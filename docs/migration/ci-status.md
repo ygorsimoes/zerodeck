@@ -183,11 +183,14 @@ workspace run total of **750**):
 - **Release workflows:** every workflow gate is enabled after D1–D3. `release.yml:cut`,
   `release-pipeline.yml:prepare/build/qualify/publish/channels/aliases/verify`,
   `qualify-release.yml:qualify`, `channels.yml:sign` and `preview.yml:publish` are wired to
-  `apps/release`. The `ci.yml` `docker` job still does not upload a `ci-package` artifact or call
-  `just test-qualification`; packaged qualification consumes the candidate archives in
-  `qualify-release.yml` via the Blood harness (`apps/installer/qualification_tests.blood`) and
-  writes `dist/lifecycle-result.json`. The `justfile` recipes `_test-qualification` and
-  `_docs-links` are wired, and `_release-scripts` runs `deploy/update/tests/install-local-e2e.sh`.
+  `apps/release`. The `ci.yml` `docker` job packages the PR archives with `just check-runtime`
+  and uploads the `ci-package` artifact with 14-day retention; the `lifecycle` job downloads and
+  checksum-verifies that exact artifact and runs `just test-qualification` against it, linking the
+  preview artifact to the tested `ci-<run>-<sha>` build identity. `qualify-release.yml` still
+  consumes the release candidate archives via the Blood harness
+  (`apps/installer/qualification_tests.blood`) and writes `dist/lifecycle-result.json`. The
+  `justfile` recipes `_test-qualification` and `_docs-links` are wired, and `_release-scripts` runs
+  `deploy/update/tests/install-local-e2e.sh`.
 - **Online `install.sh` mode:** active through `deploy/update/install.sh` and
   `apps/installer/online.blood`. Channel, exact-version and preview selection verify signed
   metadata against the trusted root, enforce monotonic sequences/expiry/revocations, resolve hosts
@@ -211,3 +214,28 @@ workspace run total of **750**):
   Deck / Gaming Mode / real Steam client run, no new RSS/CPU/latency measurement on Deck, no
   automated Rust×Blood differential suite (Rust tree removed in block 15), and no architectural
   split of `apps/daemon`.
+
+
+## Wave 4 security and distribution fixes
+
+- **P0-01 installer elevation and confirmation:** `zerodeck-install install` verifies its own
+  running `/proc/self/exe` SHA-256 and keyring digest, copies both into a root-only `/run` directory
+  under `sudo`, re-hashes them before re-executing the verified helper, and rejects missing sudo
+  with a clear authorization error. Interactive TTY runs present the verified plan and ask
+  `[y/N]`; non-interactive stdin without `--yes` fails with an explanatory `--yes` error; `--yes`
+  and `--no-sudo` remain explicit.
+- **FS2 privileged Python isolation:** the Python host probe refuses user-owned, symlinked or
+  non-root-writable `python_host_dir` trees/ancestors in the root context, runs with `-I -s` from
+  `WorkingDirectory=/`, drops to the resolved host uid/gid when available, and the Python worker
+  bootstrap uses the same isolated startup with controlled `HOME` (`/root` for root plugins) and a
+  validated `sys.path`. `deploy/systemd/zerodeck.service` now uses `WorkingDirectory=/`.
+- **P0-03 PR preview artifact:** restored the `ci-package` upload (`14`-day retention) from the
+  `docker` job and the `lifecycle` job downloading/qualifying it; `preview.yml` consumes the same
+  SHA-bound artifact as before.
+- **P1-11 trust transaction:** online installs commit `state/trust.json` under the root
+  `maintenance.lock` inside the host transaction before the commit marker, revalidating the
+  monotonic sequence/floor against the latest on-disk trust state; a trust write failure rolls the
+  host transaction back and a concurrent higher floor is never overwritten.
+- **P1-12 local manifest binding:** `deploy/update/install.sh` local verified mode delegates to
+  `zerodeck-install install` so explicit `--sha256`/`--generation-sha256` are compared with the
+  signed manifest and any divergence is rejected before the host transaction.

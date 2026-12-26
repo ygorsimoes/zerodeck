@@ -453,12 +453,20 @@ pub fn PythonHostProbe.describe(p: PythonHostProbe) -> str {
     }
 }
 
-/// Runs `python_bin -c "import zerodeck_py_host"` with `python_host_dir` on `PYTHONPATH`
-/// and a bounded timeout in milliseconds.
-pub fn probe_python_host_with_timeout(
+priv fn probe_script() -> str {
+    // Root-context probe: reject any python_host_dir that is not root-only trusted (including its
+    // secure ancestors, allowing root-owned sticky /tmp or /var/tmp), then import from an
+    // isolated interpreter (`-I -s`, trusted cwd `/`) with no PYTHONPATH/HOME/user-site influence.
+    "import os, sys, stat, traceback\n_root = sys.argv[1]\ndef _reject(msg):\n    sys.stderr.write(msg)\n    raise SystemExit(126)\ndef _check_root_only():\n    if not os.path.isabs(_root) or not os.path.isdir(_root) or os.path.islink(_root):\n        _reject('python_host_dir is not an absolute real directory')\n    cur = _root\n    while True:\n        st = os.lstat(cur)\n        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0:\n            _reject('python_host_dir or ancestor is not root-owned: ' + cur)\n        if (st.st_mode & 0o022) != 0 and not (cur != _root and (st.st_mode & 0o1000) != 0):\n            _reject('python_host_dir or ancestor is writable by non-root: ' + cur)\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            break\n        cur = parent\n    pending = [_root]\n    while pending:\n        p = pending.pop()\n        st = os.lstat(p)\n        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:\n            _reject('python_host_dir contains an untrusted entry: ' + p)\n        if stat.S_ISDIR(st.st_mode):\n            for name in os.listdir(p):\n                pending.append(os.path.join(p, name))\nif os.geteuid() == 0 or (len(sys.argv) > 2 and sys.argv[2] == '1'):\n    _check_root_only()\n_dn = os.open(os.devnull, os.O_WRONLY)\nos.dup2(_dn, 1)\nos.close(_dn)\n_oe = sys.stderr\n_buf = []\nclass _Cap:\n    def write(self, s):\n        if len(''.join(_buf)) < 1024:\n            _buf.append(s[:1024])\n    def flush(self):\n        pass\nsys.stderr = _Cap()\nsys.path.insert(0, _root)\ntry:\n    import zerodeck_py_host\nexcept BaseException:\n    _oe.write(traceback.format_exc()[-512:])\n    _oe.flush()\n    raise SystemExit(1)\n"
+}
+
+priv fn probe_python_host_core(
     python_bin: str,
     python_host_dir: str,
     timeout_ms: u64,
+    drop_uid: Option<u32>,
+    drop_gid: Option<u32>,
+    drop_groups: Vec<u32>,
 ) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
     if (try std.sys.Fs.exists(python_bin)) is .Ok(true) {
     } else {
@@ -470,15 +478,28 @@ pub fn probe_python_host_with_timeout(
         return .MissingPackage
     }
     let req = processes.SpawnRequest.new(python_bin)
+    req.arg("-I")
+    req.arg("-s")
     req.arg("-c")
-    // Redirect stdout to /dev/null and cap stderr inside Python so a noisy import (> 64 KiB)
-    // cannot block on a full pipe and masquerade as a timeout.
-    req.arg("import os, sys, traceback\n_dn = os.open(os.devnull, os.O_WRONLY)\nos.dup2(_dn, 1)\nos.close(_dn)\n_oe = sys.stderr\n_buf = []\nclass _Cap:\n    def write(self, s):\n        if len(''.join(_buf)) < 1024:\n            _buf.append(s[:1024])\n    def flush(self):\n        pass\nsys.stderr = _Cap()\ntry:\n    import zerodeck_py_host\nexcept BaseException:\n    _oe.write(traceback.format_exc()[-512:])\n    _oe.flush()\n    raise SystemExit(1)\n")
-    req.env("PYTHONPATH", python_host_dir)
+    req.arg(probe_script())
+    req.arg(python_host_dir.clone())
+    let probe_from_root: str = match std.os.current_euid() { .Some(0u32) => "1".clone(), _ => "0".clone() }
+    req.arg(probe_from_root)
     req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.env("PYTHONNOUSERSITE", "1")
     req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", "/")
+    req.cwd("/")
     req.new_pgroup()
     req.pdeathsig(SIGTERM)
+    match (drop_uid, drop_gid) {
+        (.Some(uid), .Some(gid)) => {
+            if uid != 0u32 {
+                req.drop_privs(uid, gid, drop_groups.view_of())
+            }
+        }
+        _ => {}
+    }
 
     let spawned = match (try req.spawn()) {
         .Ok(s) => s,
@@ -513,6 +534,27 @@ pub fn probe_python_host_with_timeout(
         }
         .Err(err) => .SpawnFailed { detail: storage.io_error_detail(err) },
     }
+}
+
+/// Runs the Python host import probe after the path checks and a bounded timeout.
+pub fn probe_python_host_with_timeout(
+    python_bin: str,
+    python_host_dir: str,
+    timeout_ms: u64,
+) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    probe_python_host_core(python_bin, python_host_dir, timeout_ms, .None, .None, Vec.new<u32>())
+}
+
+/// Runs the Python host import probe with the default timeout, dropping to the resolved host
+/// identity when running as root so the import never executes privileged.
+pub fn probe_python_host_detail_for_user(
+    python_bin: str,
+    python_host_dir: str,
+    drop_uid: Option<u32>,
+    drop_gid: Option<u32>,
+    drop_groups: Vec<u32>,
+) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    probe_python_host_core(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS, drop_uid, drop_gid, drop_groups)
 }
 
 /// Runs the Python host import probe with the default timeout and returns the detailed outcome.
@@ -1448,9 +1490,14 @@ pub fn spawn_plugin_worker(
     let child_raw = child_fd.borrow().raw_fd()
     let pass_fd = if child_raw <= 2i32 { 3i32 } else { child_raw }
 
+    let worker_home: str = if is_root && plugin.root_flag { "/root".clone() } else { cfg.user_home.clone() }
     let req = processes.SpawnRequest.new(cfg.python_bin)
-    req.arg("-m")
-    req.arg("zerodeck_py_host")
+    req.arg("-I")
+    req.arg("-s")
+    req.arg("-c")
+    req.arg("import runpy, sys\n_h = sys.argv[1]\n_p = sys.argv[2]\ndel sys.argv[1:3]\nsys.path.insert(0, _h)\nsys.path.insert(1, _p)\nrunpy.run_module('zerodeck_py_host', run_name='__main__', alter_sys=True)\n")
+    req.arg(cfg.python_host_dir.clone())
+    req.arg(plugin.dir.clone())
     req.arg("--entrypoint")
     req.arg(plugin.entrypoint)
     req.arg("--plugin-name")
@@ -1462,10 +1509,10 @@ pub fn spawn_plugin_worker(
     req.arg("--fd")
     req.arg("${pass_fd}")
 
-    req.env("PYTHONPATH", cfg.python_host_dir)
     req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.env("PYTHONNOUSERSITE", "1")
     req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-    req.env("HOME", cfg.user_home)
+    req.env("HOME", worker_home)
     req.env("LANG", "C.UTF-8")
     req.env("DECKY_PLUGIN_NAME", plugin.name)
     req.env("DECKY_PLUGIN_DIR", plugin.dir)
@@ -1473,6 +1520,7 @@ pub fn spawn_plugin_worker(
     req.env("DECKY_PLUGIN_SETTINGS_DIR", "${cfg.settings_dir}/${plugin.name}")
     req.env("DECKY_PLUGIN_LOG_DIR", "${cfg.log_dir}/${plugin.name}")
     req.env("DECKY_USER_HOME", cfg.user_home)
+    req.cwd(plugin.dir.clone())
 
     req.new_pgroup()
     req.pdeathsig(SIGTERM)

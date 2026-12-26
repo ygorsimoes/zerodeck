@@ -408,13 +408,15 @@ test "install without TTY and without --yes fails closed before any mutation" {
             }
         }
         match run_install(cli) {
-            .Err(failed) => {
-                assert failed.mapped.stage == "install"
-                assert failed.mapped.code == "INSTALL_FAILED"
-                assert std.text.contains(failed.mapped.detail.clone(), "--yes")
+            .Ok(done) => {
+                assert done.exit_code != EXIT_OK
+                match done.stderr_text {
+                    .Some(text) => assert std.text.contains(text.clone(), "--yes"),
+                    .None => assert false,
+                }
                 assert !std.sys.Fs.exists(root.clone())?
             }
-            .Ok(_) => assert false,
+            .Err(_) => assert false,
         }
     }
 }

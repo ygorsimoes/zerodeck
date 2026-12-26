@@ -190,14 +190,28 @@ jobs:
             echo "- build id: \`${ZERODECK_BUILD_ID}\`"
             echo "- check-runtime: ${elapsed}s"
           } >>"${GITHUB_STEP_SUMMARY}"
-      # `just check-runtime` validates the packaged image. Candidate archives are packaged,
-      # qualified and attested by release-pipeline.yml / qualify-release.yml instead of a PR
-      # ci-package artifact; CI keeps the lifecycle and recovery suites below.
+      - name: Keep the PR release archives for lifecycle qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-package
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/install.sh
+            dist/uninstall.sh
+            dist/install.sh.sha256
+            dist/ZeroDeck-Install.desktop
+            dist/zerodeck-install-linux-x86_64
+            dist/zerodeck-recover-linux-x86_64
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
 
   # Packaged lifecycle in the pinned dev image: real archives, real controller, fake systemctl and
   # readiness seams. This replaces the retired QEMU/KVM gate without privileged hardware.
   lifecycle:
     name: lifecycle
+    needs: [docker]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -207,13 +221,37 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-image
-      # `just test-qualification` runs the packaged lifecycle harness in qualify-release.yml on
-      # the exact draft/published candidate archives.
-      - name: Run the packaged lifecycle and recovery suites
+      - name: Download the packaged release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-package
+          path: dist
+      - name: Verify the packaged archives
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+      - name: Run the packaged lifecycle and qualification
+        env:
+          ZERODECK_LIFECYCLE_PROFILE: ${{ inputs.lifecycle_profile || 'full' }}
         run: |
           set -euo pipefail
           just test-lifecycle
           just test-recovery
+          manual="dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.tar.gz"
+          managed="dist/zerodeck-ci-${{ github.run_number }}-linux-x86_64.managed.tar.gz"
+          [[ -f "${manual}" && -f "${managed}" ]] || {
+            echo "the CI package is missing the expected archives" >&2
+            exit 1
+          }
+          export ZERODECK_LIFECYCLE_MANUAL="${manual}"
+          export ZERODECK_LIFECYCLE_MANAGED="${managed}"
+          manual_sha="$(sha256sum "${manual}" | cut -d' ' -f1)"
+          managed_sha="$(sha256sum "${managed}" | cut -d' ' -f1)"
+          export ZERODECK_LIFECYCLE_MANUAL_SHA256="${manual_sha}"
+          export ZERODECK_LIFECYCLE_MANAGED_SHA256="${managed_sha}"
+          version="$(tar -xOzf "${managed}" release.json | jq -r .version)"
+          export ZERODECK_LIFECYCLE_TAG="v${version}"
+          just test-qualification
 
   # Root-only tests (`drop_privs`, privileged host transactions) in the compose `privileged-test`
   # container (not a required check).

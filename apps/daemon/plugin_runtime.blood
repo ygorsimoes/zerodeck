@@ -1132,9 +1132,7 @@ pub fn install_plugin_managed_with_workers(
     let had_running_worker = match existing_name.clone() {
         .Some(prev_name) => {
             let was_active = stop_worker_by_name(mut workers, prev_name.clone())
-            if was_active {
-                let _ = coord.discard_plugin_calls(now_ns, prev_name)
-            }
+            coord.discard_and_queue_outputs(now_ns, prev_name)
             was_active
         }
         .None => false,
@@ -1187,6 +1185,7 @@ pub fn set_plugin_disabled(
     mut coord: CallCoordinator,
     plugin_name: str,
     disable: bool,
+    now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
     let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
@@ -1214,6 +1213,9 @@ pub fn set_plugin_disabled(
         .Ok(()) => {}
         .Err(err) => return .Err(err.clone()),
     }
+    if disable {
+        coord.discard_and_queue_outputs(now_ns, name.clone())
+    }
     coord.plugin_mutation_dirty = true
     coord.inventory_revision = coord.inventory_revision + 1u64
     .Ok("true".clone())
@@ -1238,6 +1240,7 @@ pub fn set_plugin_order_managed(
 pub fn reload_plugin_managed(
     mut coord: CallCoordinator,
     plugin_name: str,
+    now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
     if coord.safe_mode {
         return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
@@ -1268,8 +1271,10 @@ pub fn reload_plugin_managed(
         }
     }
     if refreshed.name != existing.name {
+        coord.discard_and_queue_outputs(now_ns, existing.name.clone())
         coord.plugin_reload_pending.push(existing.name.clone())
     } else if lstat_optional("${dir_path}/main.py") is .Some(_) || refreshed.has_native_backend {
+        coord.discard_and_queue_outputs(now_ns, existing.name.clone())
         let exists = false
         for r in coord.plugin_reload_pending.clone() {
             if r == refreshed.name {
@@ -1289,6 +1294,7 @@ pub fn uninstall_plugin_managed(
     mut coord: CallCoordinator,
     plugin_name: str,
     purge_data: bool,
+    now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
     let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
@@ -1301,6 +1307,7 @@ pub fn uninstall_plugin_managed(
         .Ok(()) => {}
         .Err(_) => return .Err(("PluginAdministrationRequiredError", "plugin `${plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone())),
     }
+    coord.discard_and_queue_outputs(now_ns, plugin.name.clone())
     let plugins_dir = coord.plugins_dir.clone()
     let dir_name = plugin.directory.clone()
     let journal_path = "${plugins_dir}/${plugins.journal_file_name(dir_name.clone())}"

@@ -263,7 +263,7 @@ pub fn dispatch_route(
             .Err(msg) => return .Err(("ValueError", msg)),
         }
         if coord.plugin_manager_ready {
-            match reload_plugin_managed(mut coord, name) {
+            match reload_plugin_managed(mut coord, name, now_ns) {
                 .Ok(result) => return .Ok(result),
                 .Err(err) => return .Err(err),
             }
@@ -290,7 +290,7 @@ pub fn dispatch_route(
             .Err(msg) => return .Err(("ValueError", msg)),
         }
         if coord.plugin_manager_ready {
-            match uninstall_plugin_managed(mut coord, parsed.0, parsed.1) {
+            match uninstall_plugin_managed(mut coord, parsed.0, parsed.1, now_ns) {
                 .Ok(result) => return .Ok(result),
                 .Err(err) => return .Err(err),
             }
@@ -307,7 +307,7 @@ pub fn dispatch_route(
         }
         let disabling = route == "loader/disable_plugin"
         if coord.plugin_manager_ready {
-            match set_plugin_disabled(mut coord, name, disabling) {
+            match set_plugin_disabled(mut coord, name, disabling, now_ns) {
                 .Ok(result) => return .Ok(result),
                 .Err(err) => return .Err(err),
             }

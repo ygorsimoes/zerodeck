@@ -157,7 +157,8 @@ pub fn rollback_replacement(
     storage.SafeFs,
 } {
     if candidate_name is .Some(cname) {
-        let _ = stop_worker_by_name(mut workers, cname)
+        let _ = stop_worker_by_name(mut workers, cname.clone())
+        coord.discard_and_queue_outputs(now_ns, cname)
     }
     let restored_ok = restore_pending_trees(pending.clone())
     if restored_ok {

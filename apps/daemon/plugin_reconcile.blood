@@ -363,6 +363,7 @@ pub fn reconcile_plugin_workers_at(
                 }
             }
             let _ = w.stop()
+            coord.discard_and_queue_outputs(now_ns, name.clone())
             if catalog_opt is .None {
                 clear_plugin_restart(mut coord, name.clone())
                 plugin_failure_clear(mut coord, name)

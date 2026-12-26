@@ -1003,6 +1003,23 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
             body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
         }
     }
+    fn start_plugin_method(
+        _plugin_name: str,
+        _method_name: str,
+        _args_json: Option<str>,
+        _legacy: Option<bool>,
+    ) -> gateway_http.PluginCallStart {
+        .Ready {
+            reply: gateway_http.PluginCallHttpReply {
+                status: 503u16,
+                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+            },
+        }
+    }
+    fn drain_http_plugin_replies() -> Vec<gateway_http.CompletedHttpRpc> {
+        Vec.new<gateway_http.CompletedHttpRpc>()
+    }
+    fn has_http_plugin_replies() -> bool { false }
 }
 
 test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods and rejects traversal" {

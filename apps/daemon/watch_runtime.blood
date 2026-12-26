@@ -187,6 +187,7 @@ pub fn watch_tick_locked(
                 .Ok(refreshed) => {
                     let pname = refreshed.name.clone()
                     replace_plugin_entry(mut state.coord, refreshed)
+                    state.coord.discard_and_queue_outputs(now_ns, pname.clone())
                     let already = false
                     for r in state.coord.plugin_reload_pending.clone() {
                         if r == pname {

@@ -470,10 +470,28 @@ verify-managed-image image archive:
     # container must be able to traverse the bind mount to execute the packaged daemon.
     chmod -R a+rX "${generation}"
     image_arch="$(docker image inspect --format '{{{{.Architecture}}' '{{ image }}')"
+    image_env_value() {
+        docker image inspect '{{ image }}' | python3 -c 'import json, sys; key = sys.argv[1] + "="; env = json.load(sys.stdin)[0]["Config"]["Env"]; print(next((v[len(key):] for v in env if v.startswith(key)), ""))' "$1"
+    }
+    image_version="$(image_env_value ZERODECK_VERSION)"
+    image_build_id="$(image_env_value ZERODECK_BUILD_ID)"
+    [[ -f "${generation}/release.json" ]] || { echo "error: managed archive has no release.json" >&2; exit 1; }
+    release_version="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "${generation}/release.json")"
+    release_build_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["build_id"])' "${generation}/release.json")"
+    [[ -n "${image_version}" && -n "${image_build_id}" ]] || {
+        echo "error: runtime image '{{ image }}' does not declare ZERODECK_VERSION/ZERODECK_BUILD_ID" >&2
+        exit 1
+    }
+    [[ "${release_version}/${release_build_id}" == "${image_version}/${image_build_id}" ]] || {
+        echo "error: managed archive identity ${release_version}/${release_build_id} differs from image identity ${image_version}/${image_build_id}" >&2
+        exit 1
+    }
     docker run --rm --platform "linux/${image_arch}" -v "${generation}:/generation:ro" \
         -e UNPRIVILEGED_PATH=/homebrew -e PRIVILEGED_PATH=/homebrew -e PYTHONPATH= \
+        -e ZERODECK_PYTHON_HOST=/generation/python -e ZERODECK_FRONTEND_DIR=/generation/frontend \
+        -e ZERODECK_VERSION="${release_version}" -e ZERODECK_BUILD_ID="${release_build_id}" \
         --entrypoint /generation/bin/zerodeckd "{{ image }}" \
-        --managed-generation /generation --check-config
+        --check-config
 
 [private]
 _dist mode tag image: _blood-build-release

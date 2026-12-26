@@ -1,19 +1,24 @@
 ---
 import Layout from '@/layouts/Layout.astro';
-import InstallSelector from '@/components/InstallSelector';
-import { BASE_PATH } from '@/lib/urls';
+import InstallSelector from '@/components/InstallSelector.astro';
+import { BASE_PATH, docsRoute } from '@/lib/urls';
+
+const steamDeckGuide = docsRoute('guides/steamdeck');
+const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
 ---
 
 <Layout title="Download — ZeroDeck" description="Install ZeroDeck on Steam Deck using the official installer.">
-  <main class="mx-auto w-full max-w-4xl flex-1 px-6 py-12">
-    <a href={`${BASE_PATH}/`} class="text-sm text-fd-muted-foreground hover:text-fd-foreground">← ZeroDeck</a>
+  <div class="mx-auto w-full max-w-4xl flex-1 px-6 py-12">
+    <p class="text-sm text-fd-muted-foreground">
+      <a class="zd-inline-link" href={`${BASE_PATH}/`}>← ZeroDeck</a>
+    </p>
     <h1 class="mt-4 text-4xl font-bold">Install ZeroDeck</h1>
-    <p class="mt-3 text-fd-muted-foreground">
+    <p class="mt-3 text-base leading-7 text-fd-muted-foreground">
       Run the command in Konsole on Desktop Mode as your normal desktop user. The installer verifies
       the release, requests elevation once, shows the plan and asks for confirmation before applying
       it.
     </p>
-    <p class="mt-3 rounded-lg border border-fd-border bg-fd-muted/40 px-4 py-3 text-sm text-fd-muted-foreground">
+    <p class="mt-3 rounded-lg border border-fd-border bg-fd-muted/40 px-4 py-3 text-base leading-7 text-fd-muted-foreground">
       The installer verifies the signed channel metadata and bounded, hashed archives before
       changing anything. It supports <code>--channel stable|beta|testing</code>,
       <code>--version vX.Y.Z</code>, <code>--pr N [--full]</code> and
@@ -21,34 +26,35 @@ import { BASE_PATH } from '@/lib/urls';
     </p>
 
     <div class="mt-8">
-      <InstallSelector client:load />
+      <InstallSelector />
     </div>
 
     <section class="mt-10 rounded-2xl border border-fd-border p-6">
       <h2 class="text-xl font-semibold">Graphical installer</h2>
-      <p class="mt-2 text-sm text-fd-muted-foreground">
+      <p class="mt-2 text-base leading-7 text-fd-muted-foreground">
         Prefer the desktop launcher? Download the official installer launcher from the latest release:
       </p>
       <a
-        class="mt-4 inline-block rounded-lg border border-fd-border px-4 py-2 font-medium hover:bg-fd-accent"
+        class="zd-outline-action mt-4"
         href="https://github.com/ygorsimoes/zerodeck/releases/latest/download/ZeroDeck-Install.desktop"
       >
         Download ZeroDeck-Install.desktop
       </a>
     </section>
 
-    <section class="mt-8 space-y-3 text-sm text-fd-muted-foreground">
+    <section class="mt-8 space-y-3 text-base leading-7 text-fd-muted-foreground">
       <p>
         Requirements: stock SteamOS on a Steam Deck, Desktop Mode access and a supported x86_64 release.
         ZeroDeck is pre-alpha; read the
-        <a class="underline" href={`${BASE_PATH}/docs/guides/steamdeck/`}>Steam Deck guide</a>
-        before installing.
+        <a class="underline" href={steamDeckGuide}>Steam Deck guide</a>
+        before installing, and check the
+        <a class="underline" href={compatibilityMatrix}>compatibility matrix</a>.
       </p>
       <p>
         ZeroDeck and Decky Loader files may coexist on disk, but both loaders target the same Steam UI
         port and cannot operate simultaneously. Keep at most one loader active at a time: disable or
         uninstall Decky Loader before starting ZeroDeck, and review the
-        <a class="underline" href={`${BASE_PATH}/docs/guides/steamdeck/`}>compatibility notes</a>
+        <a class="underline" href={steamDeckGuide}>compatibility notes</a>
         and recovery instructions first. Uninstall with the official
         <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh">uninstall script</a>.
       </p>
@@ -57,5 +63,5 @@ import { BASE_PATH } from '@/lib/urls';
         never executes commands, accesses the local daemon or receives signing keys.
       </p>
     </section>
-  </main>
+  </div>
 </Layout>

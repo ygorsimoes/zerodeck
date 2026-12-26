@@ -205,7 +205,7 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     && blood build --release release.main -o /app/out/zerodeck-release \
     && blood build --release signer.main -o /app/out/zerodeck-signer
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # x-zerodeck-start-version
 ARG VERSION=0.1.7
 # x-zerodeck-end

@@ -92,7 +92,7 @@ grep -qx '42' "${log}"
 grep -qx -- '--full' "${log}"
 grep -qx -- '--force-reinstall' "${log}"
 
-# Local verified archive mode verifies the signed manifest and delegates to `host`.
+# Local verified archive mode delegates the manifest/hash binding to `install`.
 : >"${log}"
 PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
     bash "${tmp}/install.sh" \
@@ -102,17 +102,21 @@ PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="
         --root "${tmp}/root" --config-dir "${tmp}/config" \
         --yes --allow-http --targets-url http://127.0.0.1:9/releases >/dev/null 2>"${tmp}/err"
 
-grep -qx 'verify' "${log}"
-grep -qx 'host' "${log}"
+grep -qx 'install' "${log}"
+grep -qx -- '--keys' "${log}"
 grep -qx -- '--package' "${log}"
 grep -qx "${tmp}/manual.tar" "${log}"
 grep -qx "${manual_sha}" "${log}"
 grep -qx "${tmp}/managed.tar" "${log}"
 grep -qx "${managed_sha}" "${log}"
+grep -qx -- '--manifest' "${log}"
+grep -qx "${tmp}/install.json" "${log}"
+grep -qx -- '--signature' "${log}"
+grep -qx "${tmp}/install.json.sig" "${log}"
 grep -qx -- '--root' "${log}"
 grep -qx "${tmp}/root" "${log}"
 grep -qx -- '--config-dir' "${log}"
 grep -qx "${tmp}/config" "${log}"
-grep -qx -- '--start' "${log}"
+grep -qx -- '--yes' "${log}"
 
 echo "install.sh local and online e2e passed"

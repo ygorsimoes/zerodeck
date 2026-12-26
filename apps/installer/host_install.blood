@@ -19,6 +19,12 @@ pub struct HostOutcome {
     pub warnings: Vec<str>,
 }
 
+/// Monotonic trust update committed inside the host transaction under the maintenance lock.
+pub struct HostTrustUpdate {
+    pub candidate: trust.TrustCandidate,
+    pub now_ns: u64,
+}
+
 @derive(Eq)
 pub struct ArchiveScan {
     pub entry_count: u64,
@@ -94,6 +100,63 @@ fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> need
 }
 
 pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+} {
+    run_host_with_trust(cli, .None)
+}
+
+fn host_acquire_lock(root: str) -> Result<std.os.Fd, MappedError> needs { std.sys.Fs } {
+    let lock_path = host.path_join(root.clone(), "maintenance.lock".clone())
+    let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path.clone()), .ReadWriteCreateNoFollow, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err))),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err)))
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(map_fs_error(.NotRegular { path: lock_path.clone() }))
+    }
+    match (try std.sys.Fs.lock(fd, .Exclusive)) {
+        .Ok(()) => .Ok(move fd),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err)))
+        }
+    }
+}
+
+fn host_commit_optional_trust(
+    root: str,
+    trust_update: Option<HostTrustUpdate>,
+) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+    match trust_update {
+        .Some(update) => online_commit_trust(root, update.candidate, update.now_ns),
+        .None => .Ok(()),
+    }
+}
+
+fn host_commit_trust_idempotent(root: str, update: HostTrustUpdate) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+    match host_fs.create_dir_mode(root.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    let fd = match host_acquire_lock(root.clone()) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(err),
+    }
+    let res = online_commit_trust(root, update.candidate, update.now_ns)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> Result<HostOutcome, MappedError> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
 } {
@@ -271,6 +334,13 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
         disk.current_generation.clone(),
         disk.confirmed_generation.clone(),
     ) {
+        match trust_update.clone() {
+            .Some(update) => match host_commit_trust_idempotent(cli.root.clone(), update) {
+                .Ok(()) => {}
+                .Err(mapped) => return .Err(mapped),
+            },
+            .None => {}
+        }
         return .Ok(HostOutcome {
             generation: generation_id,
             version: managed_identity.version,
@@ -311,6 +381,16 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
             warnings: Vec.new<str>(),
         })
     }
+
+    match host_fs.create_dir_mode(cli.root.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    let lock_fd = match host_acquire_lock(cli.root.clone()) {
+        .Ok(f) => move f,
+        .Err(mapped) => return .Err(mapped),
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
 
     let txn_opt = new_uuid()
     let transaction_id = match txn_opt {
@@ -354,12 +434,15 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
 
     // 2. Reload systemd, enable units, and optionally start/verify the service. The journal stays
     // uncommitted until readiness succeeds; any failure restores the previous installation.
-    let post_result = post_apply_activate(
+    let post_result: Result<(), MappedError> = match post_apply_activate(
         cli.clone(),
         service_before.clone(),
         managed_identity.version.clone(),
         managed_identity.build_id.clone(),
-    )
+    ) {
+        .Ok(()) => host_commit_optional_trust(cli.root.clone(), trust_update),
+        .Err(mapped) => .Err(mapped),
+    }
     match post_result {
         .Ok(()) => {}
         .Err(mapped) => {

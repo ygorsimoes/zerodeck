@@ -39,6 +39,7 @@ pub struct OnlinePlan {
     pub sequence: u64,
     pub expires: u64,
     pub next_trust: trust.TrustState,
+    pub trust_candidate: trust.TrustCandidate,
     pub exact: bool,
     pub known_tag: bool,
 }
@@ -519,6 +520,22 @@ fn online_write_trust(root: str, state: trust.TrustState) -> Result<(), MappedEr
     }
 }
 
+/// Revalidates the signed candidate against the latest persisted monotonic trust floor and writes
+/// the resulting state at commit time. Called under the host maintenance lock and before the host
+/// commit marker so a failed trust write rolls the whole transaction back.
+fn online_commit_trust(
+    root: str,
+    candidate: trust.TrustCandidate,
+    now_ns: u64,
+) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+    let current = online_read_trust(root.clone())?
+    let next: trust.TrustState = match trust.accept(current, candidate, now_ns) {
+        .Accept(next) => next,
+        .Reject(reason) => return .Err(online_plan_error("trust state changed during installation: ${trust.RejectReason.code(reason)}")),
+    }
+    online_write_trust(root, next)
+}
+
 fn online_validate_pinned_root(ctx: OnlineContext, current: trust.TrustState) -> Result<(), MappedError> needs { std.sys.Fs } {
     match current.trusted_root.clone() {
         .Some(expected) => {
@@ -818,7 +835,7 @@ fn online_prepare_channel(
         installed_version: online_installed_version(ctx.root.clone()),
         allow_downgrade: false,
     }
-    let next_trust: trust.TrustState = match trust.accept(current_trust.clone(), candidate, now_ns) {
+    let next_trust: trust.TrustState = match trust.accept(current_trust.clone(), candidate.clone(), now_ns) {
         .Accept(next) => next,
         .Reject(reason) => return .Err(online_plan_error("trust policy rejected ${channel} metadata: ${trust.RejectReason.code(reason)}")),
     }
@@ -837,6 +854,7 @@ fn online_prepare_channel(
         sequence: manifest.sequence,
         expires: manifest.expires,
         next_trust,
+        trust_candidate: candidate,
         exact: false,
         known_tag: true,
     })
@@ -979,7 +997,7 @@ fn online_prepare_exact(
         trusted_root: ctx.keys_digest.clone(),
         pinned: true,
     }
-    let next_trust: trust.TrustState = match trust.accept(current_trust.clone(), candidate, now_ns) {
+    let next_trust: trust.TrustState = match trust.accept(current_trust.clone(), candidate.clone(), now_ns) {
         .Accept(next) => next,
         .Reject(reason) => return .Err(online_plan_error("trust policy rejected ${tag} metadata: ${trust.RejectReason.code(reason)}")),
     }
@@ -998,6 +1016,7 @@ fn online_prepare_exact(
         sequence: descriptor.sequence,
         expires: descriptor.expires,
         next_trust,
+        trust_candidate: candidate,
         exact: true,
         known_tag: true,
     })
@@ -1594,6 +1613,18 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
         ))
     }
 
+    // Present the verified plan and ask for confirmation before downloading assets or mutating.
+    if cli.pr is .None {
+        let plan_text: str = online_plan_text(plan.clone(), required_disk, current_gen.clone())
+        if !cli.quiet {
+            write_stdout(plan_text.clone())
+        }
+        match install_confirm(cli.yes, "Install this verified plan? [y/N]".clone()) {
+            .Ok(()) => {}
+            .Err(mapped) => return .Err(online_fail(cli.clone(), operation.clone(), mapped)),
+        }
+    }
+
     // `--pr` installs the channel baseline first, validates the signed preview index/descriptor
     // (including local and index revocations), then delegates the switch to the installed
     // controller so the same authenticated preview activation path is used.
@@ -1646,12 +1677,12 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
         json: false,
         report_to_stderr: cli.report_to_stderr,
     };
-    match run_host(host_cli.clone()) {
+    let trust_update = HostTrustUpdate {
+        candidate: plan.trust_candidate.clone(),
+        now_ns: host_fs.now_ns(),
+    }
+    match run_host_with_trust(host_cli.clone(), .Some(trust_update)) {
         .Ok(outcome) => {
-            match online_write_trust(cli.root.clone(), plan.next_trust.clone()) {
-                .Ok(()) => {}
-                .Err(mapped) => return .Err(online_fail(cli.clone(), operation.clone(), mapped)),
-            }
             let text: str = if cli.quiet {
                 "".clone()
             } else {

@@ -33,6 +33,7 @@ struct Done {
     pub stdout_text: Option<str>,
     pub quiet: bool,
     pub exit_code: u8,
+    pub stderr_text: Option<str> = Option<str>.None,
 }
 
 struct Failed {
@@ -191,14 +192,14 @@ fn install_is_local(cli: InstallCli) -> bool {
         || cli.start || cli.convert_existing_zerodeck
 }
 
-fn install_confirm(yes: bool) -> Result<(), MappedError> needs { std.sys.Stdio } {
+fn install_confirm(yes: bool, prompt_text: str) -> Result<(), MappedError> needs { std.sys.Stdio } {
     if yes {
         return .Ok(())
     }
     if !std.sys.Stdio.is_tty(0i32) {
-        return .Err(reject_normalized("rerun with --yes in a noninteractive environment"))
+        return .Err(reject_normalized("confirmation requires an interactive terminal; rerun with --yes in a noninteractive environment"))
     }
-    std.sys.Stdio.eprintln("Install this verified local plan? [y/N]")
+    std.sys.Stdio.eprintln(prompt_text)
     let input = std.bytes.Bytes.with_capacity(64u64)
     let read = try { std.sys.Stdio.read_in(mut input)? }
     match read {
@@ -213,6 +214,206 @@ fn install_confirm(yes: bool) -> Result<(), MappedError> needs { std.sys.Stdio }
         return .Err(reject_normalized("cancelled"))
     }
     .Ok(())
+}
+
+fn noninteractive_install_done(cli: InstallCli, operation: str) -> Done {
+    let mapped = reject_normalized("confirmation requires an interactive terminal; rerun with --yes in a noninteractive environment")
+    let text = "zerodeck-install: ${mapped.title} (${mapped.stage}, ${mapped.code})\n  detail: ${mapped.detail}\n  next: ${mapped.next_step}\n"
+    let report = Report.empty(.Failure)
+    report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+    Done {
+        report,
+        report_to_stderr: false,
+        record_file: false,
+        operation: operation.clone(),
+        stdout_text: .None,
+        quiet: true,
+        exit_code: EXIT_ERROR,
+        stderr_text: .Some(text),
+    }
+}
+
+fn push_flag(mut out: Vec<str>, flag: str, value: str) {
+    out.push(flag.clone())
+    out.push(value.clone())
+}
+
+fn child_install_args(cli: InstallCli) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("install".clone())
+    push_flag(mut out, "--keys".clone(), cli.keys.clone())
+    push_flag(mut out, "--channel".clone(), cli.channel.clone())
+    match cli.version.clone() {
+        .Some(v) => push_flag(mut out, "--version".clone(), v),
+        .None => {}
+    }
+    match cli.pr {
+        .Some(pr) => push_flag(mut out, "--pr".clone(), "${pr}"),
+        .None => {}
+    }
+    if cli.full { out.push("--full".clone()) }
+    if cli.check { out.push("--check".clone()) }
+    if cli.json { out.push("--json".clone()) }
+    if cli.quiet { out.push("--quiet".clone()) }
+    if cli.verbose { out.push("--verbose".clone()) }
+    if cli.no_color { out.push("--no-color".clone()) }
+    if cli.yes { out.push("--yes".clone()) }
+    if cli.force_reinstall { out.push("--force-reinstall".clone()) }
+    push_flag(mut out, "--metadata-url".clone(), cli.metadata_url.clone())
+    push_flag(mut out, "--targets-url".clone(), cli.targets_url.clone())
+    push_flag(mut out, "--root".clone(), cli.root.clone())
+    push_flag(mut out, "--controller-root".clone(), cli.controller_root.clone())
+    push_flag(mut out, "--systemd-dir".clone(), cli.systemd_dir.clone())
+    push_flag(mut out, "--config-dir".clone(), cli.config_dir.clone())
+    push_flag(mut out, "--keep-list-dir".clone(), cli.keep_list_dir.clone())
+    push_flag(mut out, "--data-dir".clone(), cli.data_dir.clone())
+    push_flag(mut out, "--ready-url".clone(), cli.ready_url.clone())
+    push_flag(mut out, "--systemctl".clone(), cli.systemctl.clone())
+    if cli.allow_http { out.push("--allow-http".clone()) }
+    if cli.no_sudo { out.push("--no-sudo".clone()) }
+    if cli.report_to_stderr { out.push("--report-to-stderr".clone()) }
+    match cli.package.clone() { .Some(v) => push_flag(mut out, "--package".clone(), v), .None => {} }
+    match cli.sha256.clone() { .Some(v) => push_flag(mut out, "--sha256".clone(), v), .None => {} }
+    match cli.generation.clone() { .Some(v) => push_flag(mut out, "--generation".clone(), v), .None => {} }
+    match cli.generation_sha256.clone() { .Some(v) => push_flag(mut out, "--generation-sha256".clone(), v), .None => {} }
+    match cli.expected_version.clone() { .Some(v) => push_flag(mut out, "--expected-version".clone(), v), .None => {} }
+    match cli.expected_build_id.clone() { .Some(v) => push_flag(mut out, "--expected-build-id".clone(), v), .None => {} }
+    match cli.manifest.clone() { .Some(v) => push_flag(mut out, "--manifest".clone(), v), .None => {} }
+    match cli.signature.clone() { .Some(v) => push_flag(mut out, "--signature".clone(), v), .None => {} }
+    if cli.start { out.push("--start".clone()) }
+    if cli.convert_existing_zerodeck { out.push("--convert-existing-zerodeck".clone()) }
+    out
+}
+
+fn self_executable_digest() -> Result<str, str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open("/proc/self/exe".clone(), .Read)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err("cannot open /proc/self/exe: ${host_fs.io_detail(err)}"),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("cannot stat /proc/self/exe: ${host_fs.io_detail(err)}")
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("the running installer executable is not a regular file")
+    }
+    let hasher = hash.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let off = 0u64
+    let failed: Option<str> = .None
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(fd, off, 65536u64, mut chunk)?)
+        } catch {
+            err => .Err(err)
+        }
+        let n = match read_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                failed = .Some("cannot read /proc/self/exe: ${host_fs.io_detail(err)}")
+                break
+            }
+        }
+        if n == 0u64 { break }
+        hasher = hasher.update(chunk.view_of())
+        off = off + n
+        if off > 1073741824u64 {
+            failed = .Some("the running installer executable exceeds the integrity limit".clone())
+            break
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match failed {
+        .Some(msg) => .Err(msg),
+        .None => .Ok(hasher.hex()),
+    }
+}
+
+fn raw_command_of(words: Vec<str>) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = Vec.new()
+    for word in words {
+        let one = std.bytes.Bytes.with_capacity(word.len)
+        one.push_str(word.clone())
+        argv.push(move one)
+    }
+    std.sys.RawCommand.new(move argv)
+}
+
+fn elevation_failure(cli: InstallCli, operation: str, detail: str) -> Failed {
+    let mapped = MappedError {
+        stage: "authorization".clone(),
+        code: "AUTHORIZATION_FAILED".clone(),
+        title: "Elevated installation did not complete.".clone(),
+        detail: detail.clone(),
+        next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun, or run as root / pass --no-sudo.".clone(),
+    }
+    install_fail(cli, operation, mapped)
+}
+
+fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    let helper_digest = match self_executable_digest() {
+        .Ok(d) => d,
+        .Err(detail) => return .Err(elevation_failure(cli.clone(), operation.clone(), "cannot verify the running installer before elevation: ${detail}")),
+    };
+    let keys_bytes = match host_fs.read_regular_bounded(cli.keys.clone(), MAX_TRUSTED_KEYS_BYTES, false) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(elevation_failure(cli.clone(), operation.clone(), "cannot read trusted keys before elevation: ${host_fs.HostFsError.message(err)}")),
+    };
+    let keys_digest: str = sha256_hex(keys_bytes.view_of())
+    let script = "set -eu\ndir=$$(mktemp -d /run/zerodeck-install.XXXXXX)\ntrap 'rm -rf \"$$dir\"' EXIT\ncp -- \"$$1\" \"$$dir/helper\"\nchmod 700 \"$$dir/helper\"\necho \"$$2  $$dir/helper\" | sha256sum -c - >/dev/null\ncp -- \"$$3\" \"$$dir/keys\"\nchmod 600 \"$$dir/keys\"\necho \"$$4  $$dir/keys\" | sha256sum -c - >/dev/null\nexport ZERODECK_PROTECTED_INSTALL_KEYS=\"$$dir/keys\"\nshift 4\n\"$$dir/helper\" \"$$@\"\n"
+    let exe_path: str = "/proc/${std.os.current_pid()}/exe".clone()
+    let words = Vec.new<str>()
+    words.push("sudo".clone())
+    words.push("--".clone())
+    words.push("/bin/sh".clone())
+    words.push("-c".clone())
+    words.push(script.clone())
+    words.push("zerodeck".clone())
+    words.push(exe_path.clone())
+    words.push(helper_digest.clone())
+    words.push(cli.keys.clone())
+    words.push(keys_digest.clone())
+    for arg in child_install_args(cli.clone()) {
+        words.push(arg.clone())
+    }
+    let cmd = raw_command_of(words)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit = match (try std.sys.run_raw_inherit(cmd, opts)) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(elevation_failure(cli.clone(), operation.clone(), "cannot request elevation via sudo: ${host_fs.io_detail(err)}; rerun as root or pass --no-sudo")),
+    };
+    let code: u8 = match exit {
+        .Code { code } => code,
+        .Signal { number } => {
+            let _ = number
+            1u8
+        }
+        .Unknown => 1u8,
+    }
+    let report = Report.empty(if code == 0u8 { .Success } else { .Failure })
+    report = report.with_stage(if code == 0u8 { "complete" } else { "authorization" }.clone(), if code == 0u8 { .None } else { .Some("AUTHORIZATION_FAILED".clone()) })
+    .Ok(Done {
+        report,
+        report_to_stderr: false,
+        record_file: false,
+        operation: operation.clone(),
+        stdout_text: .None,
+        quiet: true,
+        exit_code: if code == 0u8 { EXIT_OK } else { if code == 0u8 { EXIT_OK } else { code } },
+    })
 }
 
 fn verified_manifest_from_install(
@@ -310,7 +511,11 @@ fn run_install_local(
         (.None, .Some(m)) => Option.Some(m.build_id.clone()),
         (.None, .None) => Option.None,
     };
-    match install_confirm(cli.yes) {
+    if !cli.quiet && !cli.json {
+        let plan_line = "plan: local verified archives ${package_sha} / ${generation_sha} -> ${expected_version ?? "unknown"}"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${plan_line}\n").view_of())?; 0u64 } catch { _ => 0u64 }
+    }
+    match install_confirm(cli.yes, "Install this verified local plan? [y/N]".clone()) {
         .Ok(()) => {}
         .Err(mapped) => return .Err(install_fail(cli, operation, mapped)),
     }
@@ -377,11 +582,18 @@ fn run_install_local(
     }
 }
 
-fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
+fn run_install(cli_in: InstallCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
     tls_native.TlsClient, storage.SafeFs, trust_crypto.SodiumHost
 } {
+    let cli = cli_in
+    match std.sys.Env.var("ZERODECK_PROTECTED_INSTALL_KEYS".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            cli.keys = v
+        },
+        .None => {}
+    }
     let operation = if cli.pr is .Some(_) {
         "preview"
     } else if cli.force_reinstall {
@@ -424,24 +636,18 @@ fn run_install(cli: InstallCli) -> Result<Done, Failed> needs {
         std.sys.IoError { .. } => false,
     };
     if should_elevate(euid, cli.no_sudo, cli.check, root_exists) {
-        return .Err(install_fail(cli.clone(), operation.clone(), MappedError {
-            stage: "authorization".clone(),
-            code: "AUTHORIZATION_FAILED".clone(),
-            title: "Elevated installation did not complete.".clone(),
-            detail: "sudo elevation is unavailable in this block; rerun as root or pass --no-sudo".clone(),
-            next_step: "Approve the sudo prompt; if it was approved, read the error above and rerun.".clone(),
-        }))
+        if !cli.check {
+            write_stderr("Requesting elevation and continuing as administrator...")
+        }
+        return elevate_install(cli, operation)
+    }
+
+    if !cli.check && !cli.yes && !std.sys.Stdio.is_tty(0i32) {
+        return .Ok(noninteractive_install_done(cli, operation))
     }
 
     if local {
         return run_install_local(cli, operation, host_fs.now_secs())
-    }
-
-    if !cli.check && !cli.yes {
-        if !std.sys.Stdio.is_tty(0i32) {
-            return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("rerun with --yes in a noninteractive environment".clone())))
-        }
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("cancelled".clone())))
     }
 
     run_install_online(cli, operation)
@@ -755,6 +961,16 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                             }
                             .Err(err) => write_stderr("Could not save installation report: ${host_fs.HostFsError.message(err)}"),
                         }
+                    }
+                    match done.stderr_text {
+                        .Some(text) => {
+                            if std.text.ends_with(text.clone(), "\n") {
+                                std.sys.Stdio.eprintln(text[0u64..text.len() - 1u64].clone())
+                            } else {
+                                write_stderr(text)
+                            }
+                        }
+                        .None => {}
                     }
                     match done.stdout_text {
                         .Some(text) => write_stdout(text),

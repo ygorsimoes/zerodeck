@@ -36,6 +36,12 @@ DATA_DIR=""
 READY_URL=""
 SYSTEMCTL=""
 CONVERT=0
+METADATA_URL=""
+YES=0
+NO_SUDO=0
+JSON=0
+VERBOSE=0
+NO_COLOR=0
 ONLINE_ARGS_Q=""
 HOST_ARGS_Q=""
 
@@ -139,15 +145,15 @@ while [ $# -gt 0 ]; do
         --channel) need_value "$@"; CHANNEL="$2"; add_online_arg --channel; add_online_arg "$2"; shift 2 ;;
         --version|--pr) need_value "$@"; ONLINE_SELECTOR=1; add_online_arg "$1"; add_online_arg "$2"; shift 2 ;;
         --beta|--full) ONLINE_SELECTOR=1; add_online_arg "$1"; shift ;;
-        --metadata-url) need_value "$@"; add_online_arg --metadata-url; add_online_arg "$2"; shift 2 ;;
+        --metadata-url) need_value "$@"; METADATA_URL="$2"; add_online_arg --metadata-url; add_online_arg "$2"; shift 2 ;;
         --targets-url) need_value "$@"; TARGETS_URL="$2"; add_online_arg --targets-url; add_online_arg "$2"; shift 2 ;;
         --check|--dry-run) CHECK_ONLY=1; add_online_arg "$1"; shift ;;
         --quiet) QUIET=1; add_online_arg --quiet; shift ;;
-        --verbose) add_online_arg --verbose; shift ;;
-        --no-color) add_online_arg --no-color; shift ;;
-        --json) add_online_arg --json; shift ;;
-        --yes) add_online_arg --yes; shift ;;
-        --no-sudo) add_online_arg --no-sudo; shift ;;
+        --verbose) VERBOSE=1; add_online_arg --verbose; shift ;;
+        --no-color) NO_COLOR=1; add_online_arg --no-color; shift ;;
+        --json) JSON=1; add_online_arg --json; shift ;;
+        --yes) YES=1; add_online_arg --yes; shift ;;
+        --no-sudo) NO_SUDO=1; add_online_arg --no-sudo; shift ;;
         --force-reinstall) CONVERT=1; add_online_arg --force-reinstall; shift ;;
         --allow-http) ALLOW_HTTP=1; add_online_arg --allow-http; shift ;;
         --trusted-root) need_value "$@"; TRUSTED_ROOT="$2"; shift 2 ;;
@@ -247,50 +253,55 @@ if [ "${LOCAL_MODE}" -eq 0 ]; then
     exit 0
 fi
 
-if [ -n "${MANIFEST}" ]; then
-    announce "Verifying the signed local install manifest..."
-    if [ -z "${PACKAGE_SHA256}" ] || [ -z "${GENERATION_SHA256}" ]; then
-        manifest_json="$("${helper}" verify --json --manifest "${MANIFEST}" --signature "${SIGNATURE}" --keys "${keys}" --channel "${CHANNEL}")"
-        command -v python3 >/dev/null 2>&1 || die "python3 is required to extract digests from --manifest" "pass --sha256 and --generation-sha256 explicitly"
-        PACKAGE_SHA256="$(printf '%s' "${manifest_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["manual"]["digest"])')" || \
-            die "cannot read the manual digest from the signed manifest" "pass --sha256 explicitly"
-        GENERATION_SHA256="$(printf '%s' "${manifest_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["managed"]["digest"])')" || \
-            die "cannot read the managed digest from the signed manifest" "pass --generation-sha256 explicitly"
-    else
-        "${helper}" verify --manifest "${MANIFEST}" --signature "${SIGNATURE}" --keys "${keys}" --channel "${CHANNEL}"
-    fi
-fi
-
-add_host_arg host
-add_host_arg --package
-add_host_arg "${PACKAGE}"
-add_host_arg --sha256
-add_host_arg "${PACKAGE_SHA256}"
-add_host_arg --generation
-add_host_arg "${GENERATION}"
-add_host_arg --generation-sha256
-add_host_arg "${GENERATION_SHA256}"
-[ -n "${EXPECTED_VERSION}" ] && add_host_arg --expected-version && add_host_arg "${EXPECTED_VERSION}"
-[ -n "${EXPECTED_BUILD_ID}" ] && add_host_arg --expected-build-id && add_host_arg "${EXPECTED_BUILD_ID}"
-[ -n "${ROOT}" ] && add_host_arg --root && add_host_arg "${ROOT}"
-[ -n "${CONTROLLER_ROOT}" ] && add_host_arg --controller-root && add_host_arg "${CONTROLLER_ROOT}"
-[ -n "${SYSTEMD_DIR}" ] && add_host_arg --systemd-dir && add_host_arg "${SYSTEMD_DIR}"
-[ -n "${CONFIG_DIR}" ] && add_host_arg --config-dir && add_host_arg "${CONFIG_DIR}"
-[ -n "${KEEP_LIST_DIR}" ] && add_host_arg --keep-list-dir && add_host_arg "${KEEP_LIST_DIR}"
-[ -n "${DATA_DIR}" ] && add_host_arg --data-dir && add_host_arg "${DATA_DIR}"
-[ -n "${READY_URL}" ] && add_host_arg --ready-url && add_host_arg "${READY_URL}"
-[ -n "${SYSTEMCTL}" ] && add_host_arg --systemctl && add_host_arg "${SYSTEMCTL}"
-if [ "${CONVERT}" -eq 1 ]; then
-    add_host_arg --convert-existing-zerodeck
-fi
+# Local verified archive installs go through `zerodeck-install install` so the verified signed
+# manifest is bound to the explicit digests, confirmation and elevation are handled by the helper,
+# and no loose hash is forwarded around the manifest check.
+announce "Verifying the signed local install manifest..."
+add_local_arg() {
+    LOCAL_ARGS_Q="${LOCAL_ARGS_Q} $(quote_arg "$1")"
+}
+LOCAL_ARGS_Q=""
+add_local_arg install
+add_local_arg --keys
+add_local_arg "${keys}"
+add_local_arg --channel
+add_local_arg "${CHANNEL}"
+[ -n "${METADATA_URL}" ] && add_local_arg --metadata-url && add_local_arg "${METADATA_URL}"
+add_local_arg --targets-url
+add_local_arg "${TARGETS_URL}"
+add_local_arg --package
+add_local_arg "${PACKAGE}"
+[ -n "${PACKAGE_SHA256}" ] && add_local_arg --sha256 && add_local_arg "${PACKAGE_SHA256}"
+add_local_arg --generation
+add_local_arg "${GENERATION}"
+[ -n "${GENERATION_SHA256}" ] && add_local_arg --generation-sha256 && add_local_arg "${GENERATION_SHA256}"
+[ -n "${MANIFEST}" ] && add_local_arg --manifest && add_local_arg "${MANIFEST}"
+[ -n "${SIGNATURE}" ] && add_local_arg --signature && add_local_arg "${SIGNATURE}"
+[ -n "${EXPECTED_VERSION}" ] && add_local_arg --expected-version && add_local_arg "${EXPECTED_VERSION}"
+[ -n "${EXPECTED_BUILD_ID}" ] && add_local_arg --expected-build-id && add_local_arg "${EXPECTED_BUILD_ID}"
+[ -n "${ROOT}" ] && add_local_arg --root && add_local_arg "${ROOT}"
+[ -n "${CONTROLLER_ROOT}" ] && add_local_arg --controller-root && add_local_arg "${CONTROLLER_ROOT}"
+[ -n "${SYSTEMD_DIR}" ] && add_local_arg --systemd-dir && add_local_arg "${SYSTEMD_DIR}"
+[ -n "${CONFIG_DIR}" ] && add_local_arg --config-dir && add_local_arg "${CONFIG_DIR}"
+[ -n "${KEEP_LIST_DIR}" ] && add_local_arg --keep-list-dir && add_local_arg "${KEEP_LIST_DIR}"
+[ -n "${DATA_DIR}" ] && add_local_arg --data-dir && add_local_arg "${DATA_DIR}"
+[ -n "${READY_URL}" ] && add_local_arg --ready-url && add_local_arg "${READY_URL}"
+[ -n "${SYSTEMCTL}" ] && add_local_arg --systemctl && add_local_arg "${SYSTEMCTL}"
+[ "${QUIET}" -eq 1 ] && add_local_arg --quiet
+[ "${VERBOSE}" -eq 1 ] && add_local_arg --verbose
+[ "${NO_COLOR}" -eq 1 ] && add_local_arg --no-color
+[ "${JSON}" -eq 1 ] && add_local_arg --json
+[ "${YES}" -eq 1 ] && add_local_arg --yes
+[ "${NO_SUDO}" -eq 1 ] && add_local_arg --no-sudo
+[ "${ALLOW_HTTP}" -eq 1 ] && add_local_arg --allow-http
+[ "${CONVERT}" -eq 1 ] && add_local_arg --force-reinstall
 if [ "${CHECK_ONLY}" -eq 1 ]; then
-    add_host_arg --check
+    add_local_arg --check
     announce "Checking the signed local install plan..."
 else
-    add_host_arg --start
     announce "Installing ZeroDeck from local verified archives..."
 fi
-eval "set -- ${HOST_ARGS_Q}"
+eval "set -- ${LOCAL_ARGS_Q}"
 
 # `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give the
 # helper the terminal for confirmation while bash keeps reading the pipe.

@@ -14,7 +14,7 @@
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
 ARG PNPM_VERSION=12.29.0
 
-FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
@@ -205,7 +205,7 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     && blood build --release release.main -o /app/out/zerodeck-release \
     && blood build --release signer.main -o /app/out/zerodeck-signer
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # x-zerodeck-start-version
 ARG VERSION=0.1.7
 # x-zerodeck-end

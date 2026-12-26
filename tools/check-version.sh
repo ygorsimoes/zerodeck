@@ -68,6 +68,13 @@ if [ -f frontend/package.json ]; then
   [ "$fe_v" = "$v" ] || say "frontend/package.json diz $fe_v, VERSION diz $v"
 fi
 
+# Blood badge on the website must match workspace.blood.
+if [ -f website/scripts/generate-badge.mjs ]; then
+  if ! node website/scripts/generate-badge.mjs --check >/dev/null; then
+    say "docs/assets/badge-blood.svg diverge do toolchain em workspace.blood"
+  fi
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "check-version: divergencia(s) de versao" >&2
   exit 1

@@ -1,15 +1,16 @@
 # syntax=docker/dockerfile:1
 
 # Stages:
-#   blood             pinned Blood 0.0.22 + Clang/lld 18 toolchain (Ubuntu 24.04)
+#   blood             pinned Blood 0.0.22 + Clang/lld 21 toolchain (Ubuntu 26.04)
 #   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
 #   fuzz              dev image for seeded Blood fuzz campaigns
 #   frontend-builder, browser-harness-builder, blood-builder
 #                     release build of the frontend bundle and all 7 Blood app binaries
 #   runtime           the hardened image that ships (5 runtime binaries; `docker compose up`, ghcr.io)
 #
-# Blood binaries are built on Ubuntu 24.04 (glibc 2.39) with Clang 18 and keep a GLIBC 2.34
-# symbol floor, so they run on the newer glibc shipped by SteamOS and on this runtime image.
+# Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 and gated by
+# `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
+# matching `debian:bookworm-slim` (glibc 2.36, OpenSSL 3.0.22) and SteamOS.
 
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
 ARG PNPM_VERSION=12.29.0
@@ -18,7 +19,7 @@ FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed
 
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS blood
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS blood
 ARG BLOOD_VERSION=0.0.22
 ARG BLOOD_SHA256_AMD64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -203,7 +204,15 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     && blood build --release installer.main -o /app/out/zerodeck-install \
     && blood build --release recover.main -o /app/out/zerodeck-recover \
     && blood build --release release.main -o /app/out/zerodeck-release \
-    && blood build --release signer.main -o /app/out/zerodeck-signer
+    && blood build --release signer.main -o /app/out/zerodeck-signer \
+    && ./tools/check-symbol-floor.sh \
+        /app/out/zerodeckd \
+        /app/out/zerodeck \
+        /app/out/zerodeckctl \
+        /app/out/zerodeck-install \
+        /app/out/zerodeck-recover \
+        /app/out/zerodeck-release \
+        /app/out/zerodeck-signer
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # x-zerodeck-start-version

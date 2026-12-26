@@ -634,6 +634,31 @@ _check-runtime tag image:
     smoke fail
     stop_daemon
 
+    # Verify the ELF symbol-version ABI floor of the packaged binaries against the runtime base.
+    # (`Dockerfile` also runs this gate on all 7 binaries inside `blood-builder`.)
+    mkdir -p "${work}/symbol-bins"
+    docker run --rm --entrypoint bash "{{ image }}" -c \
+        'tar -C / -cf - usr/local/bin/zerodeckd usr/local/bin/zerodeck usr/local/lib/zerodeck/bin/zerodeckctl usr/local/lib/zerodeck/bin/zerodeck-install usr/local/lib/zerodeck/bin/zerodeck-recover' \
+        | tar -C "${work}/symbol-bins" -xf -
+    if [[ "{{ native }}" == "true" ]]; then
+        just _check-symbol-floor \
+            "${work}/symbol-bins/usr/local/bin/zerodeckd" \
+            "${work}/symbol-bins/usr/local/bin/zerodeck" \
+            "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeckctl" \
+            "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-install" \
+            "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-recover"
+    else
+        docker run --rm \
+            -v "${PWD}/tools/check-symbol-floor.sh:/check-symbol-floor.sh:ro" \
+            -v "${work}/symbol-bins:/symbol-bins:ro" \
+            --entrypoint /check-symbol-floor.sh "{{ blood_image }}" \
+            /symbol-bins/usr/local/bin/zerodeckd \
+            /symbol-bins/usr/local/bin/zerodeck \
+            /symbol-bins/usr/local/lib/zerodeck/bin/zerodeckctl \
+            /symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-install \
+            /symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-recover
+    fi
+
     just _dist all "{{ tag }}" "{{ image }}"
     image_arch="$(docker image inspect --format '{{{{.Architecture}}' "{{ image }}")"
     case "${image_arch}" in
@@ -845,6 +870,11 @@ _deny:
     {{ blood }} ./tools/check-license.sh
     {{ blood }} ./tools/check-version.sh
 
+[private]
+[positional-arguments]
+_check-symbol-floor *args:
+    {{ blood }} ./tools/check-symbol-floor.sh "$@"
+
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).
 [private]
 _toolchain-sync:
@@ -867,6 +897,17 @@ _toolchain-sync:
     expect "Dockerfile BLOOD_SHA256_AMD64 vs tools/blood/Dockerfile" \
         "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' tools/blood/Dockerfile | head -n1)" \
         "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' Dockerfile | head -n1)"
+    ubuntu_main="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)[[:space:]]+AS[[:space:]]+blood$/\1/p' Dockerfile | head -n1)"
+    ubuntu_blood="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)([[:space:]]|$).*/\1/p' tools/blood/Dockerfile | head -n1)"
+    if [[ -z "${ubuntu_main}" ]]; then
+        echo "error: Dockerfile has no ubuntu base image for stage blood" >&2
+        fail=1
+    elif [[ -z "${ubuntu_blood}" ]]; then
+        echo "error: tools/blood/Dockerfile has no ubuntu base image" >&2
+        fail=1
+    else
+        expect "Dockerfile blood Ubuntu base vs tools/blood/Dockerfile" "${ubuntu_main}" "${ubuntu_blood}"
+    fi
     pnpm="$(sed -n 's/.*"packageManager": "pnpm@\([^"]*\)".*/\1/p' package.json)"
     expect "Dockerfile pnpm vs package.json packageManager" "${pnpm}" \
         $(grep -oE 'pnpm@[0-9][0-9.]*' Dockerfile | cut -d@ -f2) \
@@ -879,13 +920,15 @@ _toolchain-sync:
     expect "git-cliff in workflows vs Dockerfile GIT_CLIFF_VERSION" "$(sed -n 's/^ARG GIT_CLIFF_VERSION=//p' Dockerfile)" \
         $(grep -rhoE 'git-cliff@[0-9][0-9.]*' .github | cut -d@ -f2)
     # Every external base image is pinned by digest; stage-to-stage references have no `:` or `/`.
-    while read -r image; do
-        if [[ "${image}" == *[:/]* && "${image}" != *@sha256:* ]]; then
-            echo "error: Dockerfile base image is not pinned by digest: ${image}" >&2
-            fail=1
-        fi
-    done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile)
-    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm})"
+    for df in Dockerfile tools/blood/Dockerfile; do
+        while read -r image; do
+            if [[ "${image}" == *[:/]* && "${image}" != *@sha256:* ]]; then
+                echo "error: ${df} base image is not pinned by digest: ${image}" >&2
+                fail=1
+            fi
+        done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "${df}")
+    done
+    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, ${ubuntu_main})"
     exit "${fail}"
 
 [private]

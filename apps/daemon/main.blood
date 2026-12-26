@@ -429,19 +429,21 @@ priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64)
     }
 }
 
-priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(st) = move taken else {
         return
     }
-    let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
     stop_all_workers(move workers)
 }
 
-priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(st) = move taken else {
         return
     }
-    let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
     stop_all_workers_within(move workers, budget_ms)
 }
 

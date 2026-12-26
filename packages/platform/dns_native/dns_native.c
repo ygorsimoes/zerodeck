@@ -146,11 +146,23 @@ int32_t zc_dns_resolve(
 }
 
 #define ZC_DNS_PENDING 4
+#define ZC_DNS_CANCELLED 5
 
-typedef struct {
+/* Fixed resolver pool: bounded number of worker threads and bounded waiting queue. Jobs are
+ * cancelled cooperatively through an atomic-under-mutex flag instead of pthread_cancel, because
+ * `getaddrinfo` is not a safe cancellation point. A cancelled job still queued is removed
+ * immediately (freeing its queue slot); one already inside `getaddrinfo` returns its worker to the
+ * pool as soon as the libc call finishes. */
+#define ZC_DNS_POOL_WORKERS 4u
+#define ZC_DNS_QUEUE_CAP 64u
+
+typedef struct zc_dns_job {
     pthread_mutex_t lock;
     int refs;
     int done;
+    int canceled;
+    int in_queue;
+    struct zc_dns_job *next;
     int32_t rc;
     uint64_t count;
     uint64_t err_len;
@@ -159,34 +171,103 @@ typedef struct {
     char host[ZC_DNS_MAX_HOST + 1];
 } zc_dns_job;
 
+static pthread_mutex_t zc_dns_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t zc_dns_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t zc_dns_pool_cond = PTHREAD_COND_INITIALIZER;
+static zc_dns_job *zc_dns_head = NULL;
+static zc_dns_job *zc_dns_tail = NULL;
+static size_t zc_dns_queue_len = 0u;
+static size_t zc_dns_workers_started = 0u;
+
 static void dns_job_release_locked(zc_dns_job *job) {
     job->refs -= 1;
 }
 
-static void *dns_job_thread(void *arg) {
-    zc_dns_job *job = (zc_dns_job *)arg;
-    int32_t rc = zc_dns_resolve(
-        (const uint8_t *)job->host,
-        strlen(job->host),
-        job->recs,
-        sizeof(job->recs),
-        &job->count,
-        job->err,
-        sizeof(job->err),
-        &job->err_len
-    );
-    int free_it = 0;
-    pthread_mutex_lock(&job->lock);
-    job->done = 1;
-    job->rc = rc;
-    dns_job_release_locked(job);
-    if (job->refs == 0) free_it = 1;
-    pthread_mutex_unlock(&job->lock);
-    if (free_it) {
-        pthread_mutex_destroy(&job->lock);
-        free(job);
+static void dns_job_free_now(zc_dns_job *job) {
+    pthread_mutex_destroy(&job->lock);
+    free(job);
+}
+
+static void *dns_pool_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&zc_dns_pool_lock);
+        while (zc_dns_head == NULL) {
+            pthread_cond_wait(&zc_dns_pool_cond, &zc_dns_pool_lock);
+        }
+        zc_dns_job *job = zc_dns_head;
+        zc_dns_head = job->next;
+        if (zc_dns_head == NULL) {
+            zc_dns_tail = NULL;
+        }
+        job->next = NULL;
+        job->in_queue = 0;
+        zc_dns_queue_len -= 1u;
+        pthread_mutex_unlock(&zc_dns_pool_lock);
+
+        pthread_mutex_lock(&job->lock);
+        int canceled = job->canceled;
+        pthread_mutex_unlock(&job->lock);
+
+        int32_t rc;
+        if (canceled) {
+            rc = ZC_DNS_CANCELLED;
+            job->err_len = 0u;
+        } else {
+            rc = zc_dns_resolve(
+                (const uint8_t *)job->host,
+                strlen(job->host),
+                job->recs,
+                sizeof(job->recs),
+                &job->count,
+                job->err,
+                sizeof(job->err),
+                &job->err_len
+            );
+        }
+        int free_it = 0;
+        pthread_mutex_lock(&job->lock);
+        if (job->canceled && rc == ZC_DNS_OK) {
+            /* Cancelled while getaddrinfo was running: discard the result cooperatively. */
+            rc = ZC_DNS_CANCELLED;
+            job->err_len = 0u;
+        }
+        job->done = 1;
+        job->rc = rc;
+        dns_job_release_locked(job);
+        if (job->refs == 0) free_it = 1;
+        pthread_mutex_unlock(&job->lock);
+        if (free_it) {
+            dns_job_free_now(job);
+        }
     }
     return NULL;
+}
+
+static int dns_pool_ensure_started(void) {
+    int ok = 0;
+    pthread_mutex_lock(&zc_dns_init_lock);
+    if (zc_dns_workers_started == 0u) {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) {
+            pthread_mutex_unlock(&zc_dns_init_lock);
+            return -1;
+        }
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        size_t started = 0u;
+        for (size_t i = 0u; i < ZC_DNS_POOL_WORKERS; ++i) {
+            pthread_t tid;
+            if (pthread_create(&tid, &attr, dns_pool_worker, NULL) != 0) {
+                break;
+            }
+            started += 1u;
+        }
+        pthread_attr_destroy(&attr);
+        zc_dns_workers_started = started;
+    }
+    ok = zc_dns_workers_started > 0u;
+    pthread_mutex_unlock(&zc_dns_init_lock);
+    return ok ? 0 : -1;
 }
 
 int32_t zc_dns_resolve_start(
@@ -210,6 +291,10 @@ int32_t zc_dns_resolve_start(
             return ZC_DNS_ERR_INVALID;
         }
     }
+    if (dns_pool_ensure_started() != 0) {
+        write_err(err_buf, err_cap, err_len_out, "failed to start DNS resolver pool");
+        return ZC_DNS_ERR_FAILED;
+    }
     zc_dns_job *job = (zc_dns_job *)calloc(1, sizeof(zc_dns_job));
     if (job == NULL) {
         write_err(err_buf, err_cap, err_len_out, "out of memory");
@@ -223,23 +308,27 @@ int32_t zc_dns_resolve_start(
     memcpy(job->host, host, host_len);
     job->host[host_len] = '\0';
     job->refs = 2;
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0) {
+    job->in_queue = 1;
+
+    pthread_mutex_lock(&zc_dns_pool_lock);
+    if (zc_dns_queue_len >= ZC_DNS_QUEUE_CAP) {
+        pthread_mutex_unlock(&zc_dns_pool_lock);
         pthread_mutex_destroy(&job->lock);
         free(job);
-        write_err(err_buf, err_cap, err_len_out, "failed to initialize thread attributes");
+        write_err(err_buf, err_cap, err_len_out, "DNS resolver queue is full");
         return ZC_DNS_ERR_FAILED;
     }
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t tid;
-    int rc = pthread_create(&tid, &attr, dns_job_thread, job);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        pthread_mutex_destroy(&job->lock);
-        free(job);
-        write_err(err_buf, err_cap, err_len_out, "failed to start DNS resolver thread");
-        return ZC_DNS_ERR_FAILED;
+    job->next = NULL;
+    if (zc_dns_tail != NULL) {
+        zc_dns_tail->next = job;
+    } else {
+        zc_dns_head = job;
     }
+    zc_dns_tail = job;
+    zc_dns_queue_len += 1u;
+    pthread_cond_signal(&zc_dns_pool_cond);
+    pthread_mutex_unlock(&zc_dns_pool_lock);
+
     *handle_out = (uint64_t)(uintptr_t)job;
     return ZC_DNS_OK;
 }
@@ -281,8 +370,7 @@ int32_t zc_dns_resolve_poll(
     int free_it = job->refs == 0;
     pthread_mutex_unlock(&job->lock);
     if (free_it) {
-        pthread_mutex_destroy(&job->lock);
-        free(job);
+        dns_job_free_now(job);
     }
     return rc;
 }
@@ -290,12 +378,38 @@ int32_t zc_dns_resolve_poll(
 void zc_dns_resolve_cancel(uint64_t handle) {
     if (handle == 0) return;
     zc_dns_job *job = (zc_dns_job *)(uintptr_t)handle;
+    int free_it = 0;
+    pthread_mutex_lock(&zc_dns_pool_lock);
     pthread_mutex_lock(&job->lock);
+    job->canceled = 1;
+    if (job->in_queue) {
+        zc_dns_job *prev = NULL;
+        zc_dns_job *cur = zc_dns_head;
+        while (cur != NULL && cur != job) {
+            prev = cur;
+            cur = cur->next;
+        }
+        if (cur == job) {
+            if (prev != NULL) {
+                prev->next = job->next;
+            } else {
+                zc_dns_head = job->next;
+            }
+            if (zc_dns_tail == job) {
+                zc_dns_tail = prev;
+            }
+            job->next = NULL;
+            job->in_queue = 0;
+            zc_dns_queue_len -= 1u;
+            /* Release both the caller reference and the queued work reference. */
+            dns_job_release_locked(job);
+        }
+    }
     dns_job_release_locked(job);
-    int free_it = job->refs == 0;
+    free_it = job->refs == 0;
     pthread_mutex_unlock(&job->lock);
+    pthread_mutex_unlock(&zc_dns_pool_lock);
     if (free_it) {
-        pthread_mutex_destroy(&job->lock);
-        free(job);
+        dns_job_free_now(job);
     }
 }

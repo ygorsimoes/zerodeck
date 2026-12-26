@@ -1,6 +1,13 @@
 /// Tests for `zerodeck-install` CLI, offline host transaction flow, and reports.
 namespace installer
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn it_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 fn put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
     let i = 0u64
     while i < src.len {
@@ -424,6 +431,7 @@ test "install without TTY and without --yes fails closed before any mutation" {
 test "host install validates pair, writes files/journal/marker, preserves foreign file, and is idempotent" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -523,6 +531,7 @@ test "host install validates pair, writes files/journal/marker, preserves foreig
 test "host check and validation reject invalid pair, divergent identity, expected drift, and missing origin without mutating" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -752,6 +761,7 @@ fn it_manifest_and_signature(
 test "local signed manifest verifies, plans and installs through the host transaction" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -864,6 +874,7 @@ test "local signed manifest verifies, plans and installs through the host transa
 test "host install rolls back when authenticated readiness reports the wrong build id" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -946,6 +957,7 @@ test "install.sh local archive entry point delegates to host and rejects online 
 test "host_fs check_ownership rejects a real file owned by another uid via SafeFsHost" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -995,6 +1007,7 @@ layer LowSpaceSafeFs(free_bytes: u64): storage.SafeFs {
 test "host install refuses when statvfs reports insufficient free disk space" {
     provide { LowSpaceSafeFs(1024u64), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?

@@ -8,6 +8,13 @@
 ///   and then re-opens the same path in `extract_archive_to` (TOCTOU).
 namespace daemon
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn w3_test_skip_security(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 priv fn w3_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
     let i = 0u64
     while i < src.len() {
@@ -114,6 +121,7 @@ test "W3-1.1 root plugin spawn must refuse non-root-owned writable tree and py_m
         _ => false,
     }
     if !is_root {
+        w3_test_skip_security("requires root privileges")
         return
     }
     provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
@@ -173,6 +181,7 @@ test "W3-1.1 spawn_plugin_worker must refuse root_flag combined with has_native_
         _ => false,
     }
     if !is_root {
+        w3_test_skip_security("requires root privileges")
         return
     }
     provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {

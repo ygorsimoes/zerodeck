@@ -2,6 +2,13 @@
 /// bounded streaming downloads, negative cases and the host transaction hand-off.
 namespace installer
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn on_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 struct OnlineRoute {
     pub path: str,
     pub status: u16,
@@ -415,6 +422,7 @@ test "online download streams bounded bytes and rejects hash or size divergence"
 test "online install installs signed channel through host and persists monotonic sequence" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            on_test_skip("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-online-install")?
@@ -500,6 +508,7 @@ test "online install installs signed channel through host and persists monotonic
 test "online install rejects archive digest mismatch before host mutation" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            on_test_skip("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-online-hash")?

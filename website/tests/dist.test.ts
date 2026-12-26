@@ -3,8 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { collectDistIssues, defaultDistDir, SITE_BASE } from '../scripts/check-dist.mjs';
 import { readBloodToolchain } from '../src/lib/blood-version.ts';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 function makeDist(t: TestContext, files: Record<string, string>) {
   const dist = mkdtempSync(path.join(tmpdir(), 'zerodeck-dist-'));
@@ -112,4 +115,15 @@ test('missing cross-page fragments are reported', (t) => {
   assert.ok(issue);
   assert.match(issue, /cross-page fragment "\/zerodeck\/docs\/#missing-anchor"/);
   assert.match(issue, /docs\/index\.html/);
+});
+
+test('social and touch icons are real PNGs with expected dimensions', () => {
+  const pngSize = (name: string) => {
+    const bytes = readFileSync(path.join(repoRoot, 'docs/assets', name));
+    assert.equal(bytes.subarray(1, 4).toString('ascii'), 'PNG');
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  };
+  assert.deepEqual(pngSize('og-image.png'), { width: 1200, height: 630 });
+  assert.deepEqual(pngSize('apple-touch-icon.png'), { width: 180, height: 180 });
+  assert.deepEqual(pngSize('favicon-32x32.png'), { width: 32, height: 32 });
 });

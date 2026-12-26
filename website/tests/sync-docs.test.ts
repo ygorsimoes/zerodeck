@@ -142,7 +142,7 @@ test('sync-docs strips a leading H1 inside a centered HTML wrapper', async () =>
 
     await syncDocs({ repoRoot: root, quiet: true });
     const generated = await readFile(path.join(outDir, 'architecture/wrapped.md'), 'utf8');
-    assert.match(generated, /^---\ntitle: "Wrapped title"\n---\n/);
+    assert.match(generated, /^---\ntitle: "Wrapped title"\ndescription: "Pick a path\."\n---\n/);
     assert.equal(generated.includes('# Wrapped title'), false);
     assert.match(generated, /<div align="center">/);
     assert.match(generated, /## Start here/);

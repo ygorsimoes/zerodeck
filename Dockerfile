@@ -1,15 +1,16 @@
 # syntax=docker/dockerfile:1
 
 # Stages:
-#   blood             pinned Blood 0.0.22 + Clang/lld 18 toolchain (Ubuntu 24.04)
+#   blood             pinned Blood 0.0.22 + Clang/lld 21 toolchain (Ubuntu 26.04)
 #   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
 #   fuzz              dev image for seeded Blood fuzz campaigns
 #   frontend-builder, browser-harness-builder, blood-builder
 #                     release build of the frontend bundle and all 7 Blood app binaries
 #   runtime           the hardened image that ships (5 runtime binaries; `docker compose up`, ghcr.io)
 #
-# Blood binaries are built on Ubuntu 24.04 (glibc 2.39) with Clang 18 and keep a GLIBC 2.34
-# symbol floor, so they run on the newer glibc shipped by SteamOS and on this runtime image.
+# Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 and gated by
+# `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
+# matching `debian:bookworm-slim` (glibc 2.36, OpenSSL 3.0.22) and SteamOS.
 
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
 ARG PNPM_VERSION=12.29.0

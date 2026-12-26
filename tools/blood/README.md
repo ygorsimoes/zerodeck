@@ -5,12 +5,13 @@ used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's
 
 ## Base & Toolchain
 
-- **Base image:** `ubuntu:24.04` (digest-pinned in `Dockerfile`)
-  - **Clang 18** (`>= 16` required by Blood for native codegen) and **lld 18**
-  - **glibc 2.39** (`>= 2.34`, lower than Debian trixie's 2.41 for broader Linux/SteamOS
-    compatibility; emitted binaries are inspected with `ldd` and `objdump -T` / `readelf -V`
-    to confirm their `GLIBC_` symbol floor)
-  - **Python 3.12** (`>= 3.10` for Python host integration tests)
+- **Base image:** `ubuntu:26.04` (digest-pinned in `Dockerfile`, kept in sync with the root
+  `Dockerfile`'s `blood` stage by `just lint-infra`)
+  - **Clang 21.1.8** (`>= 16` required by Blood for native codegen) and **lld 21.1.8**
+  - **glibc 2.43** and **OpenSSL 3.5.5** at build time; emitted release binaries are gated by
+    `tools/check-symbol-floor.sh` (`readelf -V`) against the `debian:bookworm-slim` runtime floor
+    (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`)
+  - **Python 3.14** (`>= 3.10` for Python host integration tests)
   - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
 - **Blood compiler:** `0.0.22` (`blood-0.0.22-linux-x86_64.tar.gz`, SHA-256 verified fail-closed
   before extraction)

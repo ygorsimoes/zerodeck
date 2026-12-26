@@ -11,14 +11,15 @@
 #   blood-0.0.22-linux-x86_64.tar.gz
 #   sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
 #
-# Why Ubuntu 24.04 (pinned digest):
+# Why Ubuntu 26.04 (pinned digest):
 #   Blood requires Clang >= 16 to emit native code (the previous Debian bookworm-based
 #   image only shipped Clang 14, so `blood build` and `blood test --engine native` could
-#   not run). Ubuntu 24.04 ships Clang 18, lld 18, Python 3.12 (>= 3.10 for host tests),
-#   and glibc 2.39 (>= 2.34, lower than Debian trixie's glibc 2.41 for broader runtime
-#   compatibility across SteamOS and older Linux hosts).
-#   The actual max `GLIBC_*` symbol floor of emitted binaries is measured per artifact
-#   with `objdump -T` / `readelf -V` (expected: GLIBC_2.34 on Blood 0.0.22).
+#   not run). Ubuntu 26.04 ships Clang 21.1.8, lld 21.1.8, Python 3.14 (>= 3.10 for host
+#   tests), OpenSSL 3.5.5, and glibc 2.43. Because the shipped `runtime` image is
+#   `debian:bookworm-slim` (glibc 2.36, OpenSSL 3.0.22 exporting up to OPENSSL_3.0.9),
+#   `tools/check-symbol-floor.sh` enforces the ABI floor (GLIBC <= 2.36 with DT_RELR,
+#   OPENSSL <= 3.0.9, no GLIBCXX) using `readelf -V` on emitted release binaries
+#   (currently GLIBC_2.34 + GLIBC_ABI_DT_RELR, OPENSSL_3.0.0 on Blood 0.0.22).
 #
 # How to re-pin when `workspace.blood`'s `toolchain` changes:
 #   1. Update `BLOOD_VERSION` and `BLOOD_SHA256_AMD64` below (and the image tag in README).
@@ -111,7 +112,7 @@ RUN printf '%s\n' \
         > /etc/profile.d/blood.sh \
     && chmod 0644 /etc/profile.d/blood.sh
 
-# Provide unprivileged user `dev` (uid/gid 1000). Ubuntu 24.04 ships user `ubuntu` at 1000:1000.
+# Provide unprivileged user `dev` (uid/gid 1000). Ubuntu 26.04 ships user `ubuntu` at 1000:1000.
 RUN if getent passwd ubuntu >/dev/null && [ "$(id -u ubuntu)" = "${DEV_UID}" ]; then \
         usermod -l dev -d /home/dev -m ubuntu && groupmod -n dev ubuntu; \
     else \

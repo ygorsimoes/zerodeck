@@ -5,8 +5,8 @@
 - **Packages:** **43** workspace manifests (`7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`)
 - **Tests:** **778** native tests (`picked=778 executed=778 passed=778 failed=0 skipped=0 refused=0`, wave 4 close-out with `BLOOD_TEST_TIMEOUT_MS=60000`; wave 3 close-out was 750)
 - **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
-  (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
-  SHA-256 for its `blood` / `dev` / `blood-builder` stages.
+  (digest-pinned `ubuntu:26.04`); the repository `Dockerfile` pins the same Ubuntu digest, Blood
+  version, and SHA-256 for its `blood` / `dev` / `blood-builder` stages.
 
 ## Pipeline after wave 3 (what re-enabled CI runs)
 
@@ -72,9 +72,9 @@ blood build signer.main -o .blood/bin/zerodeck-signer
 
 ### Repository `Dockerfile` and `compose.yaml`
 
-- `blood` stage: digest-pinned `ubuntu:24.04` + Clang/lld 18 + `libsodium-dev` + `libssl-dev` +
-  Blood `0.0.22` downloaded with fail-closed SHA-256 verification.
-- `toolchain` / `dev` stage: derived from `blood`; keeps Node/pnpm `12.29.0`, Python 3.12,
+- `blood` stage: digest-pinned `ubuntu:26.04` + Clang/lld 21.1.8 + `libsodium-dev` + `libssl-dev`
+  (OpenSSL 3.5.5) + Blood `0.0.22` downloaded with fail-closed SHA-256 verification.
+- `toolchain` / `dev` stage: derived from `blood`; keeps Node/pnpm `12.29.0`, Python 3.14,
   `ruff`, `pyright`, `just 1.59.0`, `git-cliff 2.14.2`, `gh 2.106.1` and Playwright Chromium.
 - `fuzz` stage: same dev image; seeded fuzz campaigns use `blood test --fuzz`.
 - `blood-builder` stage: runs `blood pkg fetch` and `blood build --release` for the five runtime
@@ -93,11 +93,11 @@ removed in block 15 (see [`rust-removal.md`](rust-removal.md)).
 | Component | Version / package |
 | --- | --- |
 | Blood | `0.0.22 (#22a8a91f, store vintage #97d9c993)` |
-| Base image (`tools/blood/Dockerfile`) | `ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09` |
-| Clang / LLD | Clang 18 / LLD 18 |
-| Python | Python 3.12 |
+| Base image (`tools/blood/Dockerfile`) | `ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` |
+| Clang / LLD | Clang 21.1.8 / LLD 21.1.8 |
+| Python | Python 3.14 |
 | libsodium | `libsodium-dev` (build/dev stages), `libsodium23` (`runtime` stage) — backs `packages/lifecycle/trust_crypto/sodium_ed25519.c` |
-| OpenSSL | `libssl-dev` (build/dev stages), `libssl3` (`runtime` stage) — backs `packages/platform/tls_native/tls_native.c` |
+| OpenSSL | `libssl-dev` 3.5.5 (build/dev stages), `libssl3` 3.0.22 (`runtime` stage, up to `OPENSSL_3.0.9`) — backs `packages/platform/tls_native/tls_native.c` |
 | git | installed in `tools/blood/Dockerfile` (for `blood pkg fetch`) |
 
 ## Final verification (wave 3 close-out, `zerodeck-blood-dev:0.0.22-verify`)

@@ -35,7 +35,7 @@ Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. The
 
 Docker is the default way to develop ZeroDeck. The pinned Blood image is built from
 [`tools/blood/Dockerfile`](tools/blood/Dockerfile) (`zerodeck-blood-dev:0.0.22`): Blood 0.0.22 with
-Clang/lld 18, Python 3.12 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, and `just`. CI runs
+Clang/lld 21.1.8, Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, and `just`. CI runs
 the same recipes in the same image, so a green `just check` locally means a green required check in
 CI.
 
@@ -139,8 +139,9 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
   `ZERODECK_NATIVE=1` is set or when already inside the container.
 - Containers use your machine's native architecture for speed. The Steam Deck is `x86_64`; use
   `DOCKER_DEFAULT_PLATFORM=linux/amd64 just check` to test that architecture on Apple Silicon.
-- Blood builds use Ubuntu 24.04 (Clang/lld 18, glibc 2.39) and emit a `GLIBC_2.34` symbol floor,
-  checked with `ldd`/`objdump -T` per artifact.
+- Blood builds use Ubuntu 26.04 (Clang/lld 21.1.8, glibc 2.43, OpenSSL 3.5.5) and are gated by
+  `tools/check-symbol-floor.sh` (`readelf -V`) against the `debian:bookworm-slim` runtime floor
+  (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`).
 
 ### CI
 

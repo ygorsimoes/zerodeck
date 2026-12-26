@@ -400,6 +400,13 @@ const steps = [
 </Layout>
 
 <script>
+  import {
+    COPY_FAILED_MESSAGE,
+    COPY_FEEDBACK_MS,
+    COPY_SUCCESS_MESSAGE,
+    copyText,
+  } from '@/lib/clipboard';
+
   function revealCopyButtons() {
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy-command]')) {
       const targetId = button.dataset.copyTarget;
@@ -435,31 +442,16 @@ const steps = [
         ?.querySelector<HTMLElement>('[data-copy-status]');
       const status = scopedStatus ?? document.querySelector<HTMLElement>('[data-copy-status]');
 
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(text);
-        copied = true;
-      } catch {
-        const selection = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(target);
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-        try {
-          copied = document.execCommand('copy');
-        } catch {
-          copied = false;
-        }
-      }
+      const copied = await copyText(text, target);
 
       if (!copied) {
-        if (status) status.textContent = 'Copy failed. Select the command to copy it manually.';
+        if (status) status.textContent = COPY_FAILED_MESSAGE;
         return;
       }
 
       button.dataset.copied = 'true';
       if (label) label.textContent = 'Copied';
-      if (status) status.textContent = 'Installation command copied to clipboard.';
+      if (status) status.textContent = COPY_SUCCESS_MESSAGE;
 
       const previousTimer = Number(button.dataset.resetTimer ?? '');
       if (Number.isFinite(previousTimer) && previousTimer > 0) {
@@ -470,7 +462,7 @@ const steps = [
         delete button.dataset.resetTimer;
         if (label) label.textContent = 'Copy command';
         if (status) status.textContent = '';
-      }, 2000);
+      }, COPY_FEEDBACK_MS);
       button.dataset.resetTimer = String(timer);
     });
   }
@@ -593,13 +585,13 @@ const steps = [
   .zd-button-secondary {
     color: var(--color-fd-foreground);
     background: color-mix(in oklab, var(--color-fd-card) 84%, transparent);
-    border-color: var(--color-fd-border);
+    border-color: var(--color-fd-control-border);
     backdrop-filter: blur(8px);
   }
 
   .zd-button-secondary:hover {
     background: var(--color-fd-accent);
-    border-color: color-mix(in oklab, var(--zd-accent) 40%, var(--color-fd-border));
+    border-color: color-mix(in oklab, var(--zd-accent) 40%, var(--color-fd-control-border));
   }
 
   .zd-button:focus-visible,
@@ -680,7 +672,7 @@ const steps = [
     font-weight: 550;
     color: var(--color-fd-foreground);
     background: color-mix(in oklab, var(--color-fd-card) 82%, transparent);
-    border: 1px solid var(--zd-code-border);
+    border: 1px solid var(--color-fd-control-border);
     border-radius: var(--zd-radius-md);
     transition:
       background-color 150ms ease,
@@ -694,31 +686,12 @@ const steps = [
 
   .zd-copy-button:hover {
     background: var(--color-fd-accent);
-    border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--zd-code-border));
+    border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-control-border));
   }
 
   .zd-copy-button[data-copied='true'] {
     color: var(--color-fd-primary);
-    border-color: color-mix(in oklab, var(--zd-accent) 55%, var(--zd-code-border));
-  }
-
-  .zd-inline-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    min-height: 2.75rem;
-    color: var(--color-fd-primary);
-    text-decoration: underline;
-    text-decoration-color: color-mix(in oklab, var(--zd-accent) 55%, transparent);
-    text-underline-offset: 0.25em;
-    transition:
-      color 150ms ease,
-      text-decoration-color 150ms ease;
-  }
-
-  .zd-inline-link:hover {
-    color: var(--color-fd-primary);
-    text-decoration-color: currentColor;
+    border-color: color-mix(in oklab, var(--zd-accent) 55%, var(--color-fd-control-border));
   }
 
   .zd-feature-card {
@@ -783,16 +756,4 @@ const steps = [
     border-radius: 999px;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .zd-button,
-    .zd-feature-card,
-    .zd-copy-button {
-      transition: none;
-    }
-
-    .zd-button:hover,
-    .zd-feature-card:hover {
-      transform: none;
-    }
-  }
 </style>

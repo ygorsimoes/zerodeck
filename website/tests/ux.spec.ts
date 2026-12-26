@@ -27,6 +27,50 @@ async function expectVisibleFocus(locator: Locator): Promise<void> {
   expect(style.outlineWidth).toBeGreaterThanOrEqual(2);
 }
 
+type Rgb = [number, number, number];
+
+function parseColor(value: string): Rgb {
+  const hex = value.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex?.[1]) {
+    const raw = hex[1];
+    const full =
+      raw.length === 3
+        ? raw
+            .split('')
+            .map((char) => char + char)
+            .join('')
+        : raw;
+    return [
+      Number.parseInt(full.slice(0, 2), 16),
+      Number.parseInt(full.slice(2, 4), 16),
+      Number.parseInt(full.slice(4, 6), 16),
+    ];
+  }
+  const rgb = value.match(/rgba?\(([^)]+)\)/);
+  if (rgb?.[1]) {
+    const parts = rgb[1]
+      .split(/[,\s/]+/)
+      .filter(Boolean)
+      .map(Number);
+    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+  }
+  throw new Error(`unsupported color value: ${value}`);
+}
+
+function luminance(rgb: Rgb): number {
+  const channels = rgb.map((channel) => {
+    const normalized = channel / 255;
+    return normalized <= 0.04045 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * (channels[0] ?? 0) + 0.7152 * (channels[1] ?? 0) + 0.0722 * (channels[2] ?? 0);
+}
+
+function contrastRatio(a: string, b: string): number {
+  const la = luminance(parseColor(a));
+  const lb = luminance(parseColor(b));
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
 test.describe('skip link and landmarks', () => {
   const routes = ['/', '/download/', '/changelog/', '/404.html'];
 
@@ -156,6 +200,7 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
         fg: token('--color-fd-foreground'),
         mutefg: token('--color-fd-muted-foreground'),
         primary: token('--color-fd-primary'),
+        accent: token('--color-fd-accent'),
         border: token('--color-fd-control-border'),
         ring: token('--color-fd-ring'),
       };
@@ -171,6 +216,7 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
         borderOnBg: ratio(tokens.border, tokens.bg),
         borderOnCard: ratio(tokens.border, tokens.card),
         borderOnMuted: ratio(tokens.border, tokens.muted),
+        borderOnAccent: ratio(tokens.border, tokens.accent),
         inputBorderOnBg: inputStyle ? ratio(inputStyle.borderTopColor, tokens.bg) : 0,
         checkboxBorderOnBg: checkboxStyle ? ratio(checkboxStyle.borderTopColor, tokens.bg) : 0,
         cardBorderOnCard: cardStyle ? ratio(cardStyle.borderTopColor, tokens.card) : 0,
@@ -196,6 +242,7 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
     expect(result.ratios.borderOnBg).toBeGreaterThanOrEqual(3);
     expect(result.ratios.borderOnCard).toBeGreaterThanOrEqual(3);
     expect(result.ratios.borderOnMuted).toBeGreaterThanOrEqual(3);
+    expect(result.ratios.borderOnAccent).toBeGreaterThanOrEqual(3);
     expect(result.ratios.inputBorderOnBg).toBeGreaterThanOrEqual(3);
     expect(result.ratios.checkboxBorderOnBg).toBeGreaterThanOrEqual(3);
     expect(result.ratios.cardBorderOnCard).toBeGreaterThanOrEqual(3);
@@ -207,6 +254,41 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
     expect(result.ratios.mutedOnMuted).toBeGreaterThanOrEqual(4.5);
     expect(result.ratios.primaryOnBg).toBeGreaterThanOrEqual(4.5);
     expect(result.ratios.ringOnBg).toBeGreaterThanOrEqual(3);
+
+    await page.goto(`${BASE}/`);
+    const landingBorders = await page.evaluate(() => {
+      const root = getComputedStyle(document.documentElement);
+      const token = (name: string) => root.getPropertyValue(name).trim();
+      const secondary = document.querySelector<HTMLElement>('.zd-button-secondary');
+      const copy = document.querySelector<HTMLElement>('.zd-copy-button');
+      return {
+        bg: token('--color-fd-background'),
+        codeBg: token('--zd-code-bg'),
+        secondaryBorder: secondary ? getComputedStyle(secondary).borderTopColor : '',
+        copyBorder: copy ? getComputedStyle(copy).borderTopColor : '',
+      };
+    });
+    expect(landingBorders.secondaryBorder).not.toBe('');
+    expect(landingBorders.copyBorder).not.toBe('');
+    expect(contrastRatio(landingBorders.secondaryBorder, landingBorders.bg)).toBeGreaterThanOrEqual(
+      3,
+    );
+    expect(contrastRatio(landingBorders.copyBorder, landingBorders.codeBg)).toBeGreaterThanOrEqual(
+      3,
+    );
+
+    await page.goto(`${BASE}/docs/architecture/wire-protocol/`);
+    await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+    const docsBorders = await page.evaluate(() => {
+      const root = getComputedStyle(document.documentElement);
+      const source = document.querySelector<HTMLElement>('.zd-docs-source');
+      return {
+        card: root.getPropertyValue('--color-fd-card').trim(),
+        sourceBorder: source ? getComputedStyle(source).borderTopColor : '',
+      };
+    });
+    expect(docsBorders.sourceBorder).not.toBe('');
+    expect(contrastRatio(docsBorders.sourceBorder, docsBorders.card)).toBeGreaterThanOrEqual(3);
   }
 });
 
@@ -269,6 +351,8 @@ test('download selector shows keyboard focus, non-color selection and 44px touch
       if (element.matches('.zd-skip-link:not(:focus)')) continue;
       const style = getComputedStyle(element);
       if (style.display === 'none' || style.visibility === 'hidden') continue;
+      // WCAG 2.5.8 exempts links that flow inline inside a block of text.
+      if (element.tagName === 'A' && style.display === 'inline') continue;
       const rect = element.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
       if (rect.width < 24 || rect.height < 24) {
@@ -388,15 +472,36 @@ test.describe('320px and 360px overflow', () => {
         expect(overflow, `${route} at ${width}px`).toBeLessThanOrEqual(0);
       }
       await page.goto(`${BASE}/docs/architecture/wire-protocol/`);
-      const scrollables = await page.evaluate(() =>
-        Array.from(document.querySelectorAll<HTMLElement>('.zd-docs-body [tabindex="0"]')).map(
-          (element) => ({
-            scrollWidth: element.scrollWidth,
-            clientWidth: element.clientWidth,
-          }),
-        ),
-      );
-      expect(scrollables.length).toBeGreaterThan(0);
+      const scrollables = await page.evaluate(() => {
+        const body = document.querySelector<HTMLElement>('.zd-docs-body');
+        if (!body) throw new Error('missing .zd-docs-body');
+        const wrappers = Array.from(body.querySelectorAll<HTMLElement>('div, figure, pre')).filter(
+          (element) => {
+            const wrapsTable = element.querySelector(':scope > table') !== null;
+            const wrapsPre =
+              element.querySelector(':scope > pre') !== null || element.matches('pre');
+            const shikiViewport = element.matches('figure.shiki > div');
+            if (!wrapsTable && !wrapsPre && !shikiViewport) return false;
+            const style = getComputedStyle(element);
+            return style.overflowX === 'auto' || style.overflowX === 'scroll';
+          },
+        );
+        const overflowing = wrappers.filter((element) => element.scrollWidth > element.clientWidth);
+        return {
+          overflowing: overflowing.length,
+          missingTabindex: overflowing
+            .filter((element) => element.getAttribute('tabindex') !== '0')
+            .map((element) => `${element.tagName}.${element.className}`),
+        };
+      });
+      expect(
+        scrollables.overflowing,
+        `${width}px docs must contain an overflowing wrapper`,
+      ).toBeGreaterThan(0);
+      expect(
+        scrollables.missingTabindex,
+        `${width}px overflowing wrappers need tabindex="0"`,
+      ).toEqual([]);
       await page.goto(`${BASE}/download/`);
       await expect(page.getByTestId('install-command')).toHaveAttribute('tabindex', '0');
     });
@@ -494,8 +599,17 @@ test('SEO metadata, social cards, robots.txt and 404 indexing are complete', asy
   const imagePath = new URL(landingMeta.ogImage).pathname;
   const imageResponse = await request.get(imagePath);
   expect(imageResponse.ok()).toBeTruthy();
-  expect((await request.get(landingMeta.appleTouch)).ok()).toBeTruthy();
-  expect((await request.get(landingMeta.pngIcon)).ok()).toBeTruthy();
+  expect(imageResponse.headers()['content-type']).toBe('image/png');
+  const imageBytes = await imageResponse.body();
+  expect(imageBytes.subarray(1, 4).toString('ascii')).toBe('PNG');
+  expect(imageBytes.readUInt32BE(16)).toBe(1200);
+  expect(imageBytes.readUInt32BE(20)).toBe(630);
+  const appleTouch = await request.get(landingMeta.appleTouch);
+  expect(appleTouch.ok()).toBeTruthy();
+  expect(appleTouch.headers()['content-type']).toBe('image/png');
+  const pngIcon = await request.get(landingMeta.pngIcon);
+  expect(pngIcon.ok()).toBeTruthy();
+  expect(pngIcon.headers()['content-type']).toBe('image/png');
 
   await page.goto(`${BASE}/docs/`);
   const docsOverviewDescription = await page
@@ -597,6 +711,27 @@ test('docs keep heading anchor buttons out of heading names and lift targets', a
   expect(codeCopyBox?.height ?? 0).toBeGreaterThanOrEqual(44);
 });
 
+test('docs anchor copy uses one status region and reports clipboard failures', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error('clipboard denied')) },
+    });
+  });
+  await page.goto(`${BASE}/docs/architecture/wire-protocol/`);
+  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+  await expect(page.locator('.zd-anchor-button[aria-live]')).toHaveCount(0);
+  const status = page.locator('[data-heading-copy-status]');
+  await expect(status).toHaveCount(1);
+  await expect(status).toHaveAttribute('role', 'status');
+  await expect(status).toHaveAttribute('aria-live', 'polite');
+  const anchorButton = page.locator('[data-heading-anchor="authentication--cors"] button');
+  await expect(anchorButton).toHaveAttribute('aria-label', 'Copy anchor link');
+  await anchorButton.click();
+  await expect(anchorButton).toHaveAttribute('aria-label', 'Copy failed');
+  await expect(status).toContainText(/Copy failed/i);
+});
+
 test('all routes keep visible interactive targets at least 24px', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   for (const route of [
@@ -617,6 +752,8 @@ test('all routes keep visible interactive targets at least 24px', async ({ page 
         if (element.matches('a[href="#nd-page"]:not(:focus)')) continue;
         const style = getComputedStyle(element);
         if (style.display === 'none' || style.visibility === 'hidden') continue;
+        // WCAG 2.5.8 exempts links that flow inline inside a block of text.
+        if (element.tagName === 'A' && style.display === 'inline') continue;
         const rect = element.getBoundingClientRect();
         if (rect.width === 0 || rect.height === 0) continue;
         if (rect.width < 24 || rect.height < 24) {
@@ -642,4 +779,87 @@ test('fonts are preloaded and the shell logo reserves intrinsic dimensions', asy
   await expect(logo).toHaveAttribute('width', '32');
   await expect(logo).toHaveAttribute('height', '32');
   await expect(logo).toHaveAttribute('decoding', 'async');
+});
+
+test('search dialog traps focus while open and restores focus to its trigger on close', async ({
+  page,
+}) => {
+  await page.goto(`${BASE}/docs/`);
+  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+  const trigger = page.locator('#nd-sidebar button[data-search-full]');
+  await trigger.click();
+  const dialog = page.locator('[role="dialog"]');
+  await expect(dialog).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Search' })).toBeFocused();
+
+  for (let index = 0; index < 8; index += 1) {
+    await page.keyboard.press('Tab');
+    const inside = await page.evaluate(() =>
+      Boolean(document.activeElement?.closest('[role="dialog"]')),
+    );
+    expect(inside, `Tab ${index + 1} escaped the open search dialog`).toBe(true);
+  }
+  for (let index = 0; index < 4; index += 1) {
+    await page.keyboard.press('Shift+Tab');
+    const inside = await page.evaluate(() =>
+      Boolean(document.activeElement?.closest('[role="dialog"]')),
+    );
+    expect(inside, `Shift+Tab ${index + 1} escaped the open search dialog`).toBe(true);
+  }
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+});
+
+test('search dialog reports loading, error and empty states', async ({ page }) => {
+  await page.route('**/zerodeck/api/search', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":true}' });
+  });
+  await page.goto(`${BASE}/docs/`);
+  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+  await page.locator('#nd-sidebar button[data-search-full]').click();
+  const dialog = page.locator('[role="dialog"]');
+  const input = page.getByRole('combobox', { name: 'Search' });
+  await expect(input).toBeVisible();
+  await input.fill('wire protocol');
+  await expect(dialog.locator('svg.animate-pulse')).toBeVisible();
+  await expect(dialog.locator('[role="status"]')).toContainText(/Search failed/i);
+
+  await page.unroute('**/zerodeck/api/search');
+  await page.reload();
+  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
+  await page.locator('#nd-sidebar button[data-search-full]').click();
+  const emptyInput = page.getByRole('combobox', { name: 'Search' });
+  await expect(emptyInput).toBeVisible();
+  await emptyInput.fill('zzzz-no-such-zerodeck-page');
+  await expect(page.locator('[role="dialog"]')).toContainText(/No results found/i);
+});
+
+test('landing standalone actions keep 44px touch targets', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/`);
+  const issues = await page.evaluate(() => {
+    const selectors = [
+      'body > header nav[aria-label="Main navigation"] a',
+      '[data-zd-theme-toggle]',
+      '.zd-button',
+      '.zd-inline-link',
+      '[data-copy-command]',
+      'body > footer a',
+    ];
+    const problems: string[] = [];
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll<HTMLElement>(selector)) {
+        const rect = element.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        if (rect.height < 44) {
+          problems.push(`${selector} height ${Math.round(rect.height)}`);
+        }
+      }
+    }
+    return problems;
+  });
+  expect(issues).toEqual([]);
 });

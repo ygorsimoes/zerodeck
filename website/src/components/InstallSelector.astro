@@ -111,6 +111,12 @@ const channels: ReadonlyArray<readonly [InstallMode, string, string]> = [
 </div>
 
 <script>
+  import {
+    COPY_FAILED_MESSAGE,
+    COPY_FEEDBACK_MS,
+    COPY_SUCCESS_MESSAGE,
+    copyText,
+  } from '@/lib/clipboard';
   import { buildInstallCommand, type InstallMode } from '@/lib/install';
 
   function initInstallSelector(root: HTMLElement) {
@@ -188,38 +194,23 @@ const channels: ReadonlyArray<readonly [InstallMode, string, string]> = [
     async function copyCommand() {
       const command = commandPre.textContent?.trim() ?? '';
       if (!command) return;
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(command);
-        copied = true;
-      } catch {
-        const selection = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(commandPre);
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-        try {
-          copied = document.execCommand('copy');
-        } catch {
-          copied = false;
-        }
-      }
+      const copied = await copyText(command, commandPre);
 
       clearCopyFeedback();
       if (!copied) {
         status.dataset.state = 'error';
-        status.textContent = 'Copy failed. Select the command to copy it manually.';
+        status.textContent = COPY_FAILED_MESSAGE;
         return;
       }
       copyButton.textContent = 'Copied';
       status.dataset.state = 'success';
-      status.textContent = 'Installation command copied to clipboard.';
+      status.textContent = COPY_SUCCESS_MESSAGE;
       resetTimer = window.setTimeout(() => {
         resetTimer = undefined;
         copyButton.textContent = 'Copy installation command';
         status.textContent = '';
         status.dataset.state = '';
-      }, 2000);
+      }, COPY_FEEDBACK_MS);
     }
 
     for (const radio of radios) radio.addEventListener('change', update);

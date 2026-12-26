@@ -10,12 +10,19 @@ import {
   useRef,
   useState,
 } from 'react';
+import { COPY_FEEDBACK_MS, copyText } from '@/lib/clipboard';
 
 type HeadingTag = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
 type AnchorHeadingProps = ComponentPropsWithoutRef<'h2'> & { as: HeadingTag };
+type CopyState = 'idle' | 'copied' | 'error';
+
+function announce(message: string) {
+  const region = document.querySelector<HTMLElement>('[data-heading-copy-status]');
+  if (region) region.textContent = message;
+}
 
 function AnchorHeading({ as, id, className, children, ...props }: AnchorHeadingProps) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<CopyState>('idle');
   const resetTimer = useRef<number | undefined>(undefined);
   const Component = as as ElementType;
 
@@ -30,21 +37,25 @@ function AnchorHeading({ as, id, className, children, ...props }: AnchorHeadingP
     if (!id) return;
     const url = new URL(window.location.href);
     url.hash = id;
-    let ok = false;
-    try {
-      await navigator.clipboard.writeText(url.href);
-      ok = true;
-    } catch {
-      ok = false;
-    }
-    if (!ok) return;
-    setCopied(true);
+    const copied = await copyText(url.href);
+    const message = copied
+      ? 'Anchor link copied to clipboard.'
+      : 'Copy failed. Copy the address from the browser.';
+    setCopyState(copied ? 'copied' : 'error');
+    announce(message);
     if (resetTimer.current !== undefined) window.clearTimeout(resetTimer.current);
     resetTimer.current = window.setTimeout(() => {
       resetTimer.current = undefined;
-      setCopied(false);
-    }, 2000);
+      setCopyState('idle');
+    }, COPY_FEEDBACK_MS);
   }
+
+  const label =
+    copyState === 'copied'
+      ? 'Anchor link copied'
+      : copyState === 'error'
+        ? 'Copy failed'
+        : 'Copy anchor link';
 
   return (
     <div className="zd-anchor-heading" data-heading-anchor={id ?? undefined}>
@@ -61,13 +72,13 @@ function AnchorHeading({ as, id, className, children, ...props }: AnchorHeadingP
         <button
           type="button"
           className="zd-anchor-button"
-          aria-label={copied ? 'Copied anchor link' : 'Copy anchor link'}
-          aria-live="polite"
+          aria-label={label}
+          data-copy-state={copyState}
           onClick={() => {
             void copyAnchor();
           }}
         >
-          {copied ? (
+          {copyState === 'copied' ? (
             <svg
               xmlns="http://www.w3.org/2000/svg"
               viewBox="0 0 24 24"
@@ -79,6 +90,20 @@ function AnchorHeading({ as, id, className, children, ...props }: AnchorHeadingP
               aria-hidden="true"
             >
               <path d="M20 6 9 17l-5-5" />
+            </svg>
+          ) : copyState === 'error' ? (
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
             </svg>
           ) : (
             <svg

@@ -166,6 +166,7 @@ export function Docs({ tree, title, description, sourcePath, render, ...props }:
             <DocsDescription className="zd-docs-description">{description}</DocsDescription>
           )}
           <DocsBody className="zd-docs-body">{body}</DocsBody>
+          <div className="sr-only" role="status" aria-live="polite" data-heading-copy-status />
         </DocsPage>
       </DocsLayout>
     </Provider>

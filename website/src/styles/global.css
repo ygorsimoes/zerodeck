@@ -28,7 +28,6 @@
   color-scheme: light;
 
   --zd-accent: #9f1239;
-  --zd-accent-hover: #be123c;
   --zd-font-sans:
     "Space Grotesk", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
     sans-serif;
@@ -67,7 +66,6 @@
   color-scheme: dark;
 
   --zd-accent: #e11d48;
-  --zd-accent-hover: #fb7185;
   --zd-code-bg: #0d0608;
   --zd-code-border: #2a1418;
   --zd-shadow-card: 0 1px 2px rgb(0 0 0 / 0.35), 0 18px 48px -32px rgb(0 0 0 / 0.85);
@@ -81,7 +79,7 @@
   --color-fd-card: #12080b;
   --color-fd-card-foreground: #f4e9ea;
   --color-fd-border: #2a1418;
-  --color-fd-control-border: #806066;
+  --color-fd-control-border: #85656b;
   --color-fd-primary: #f43f5e;
   --color-fd-primary-foreground: #0a0507;
   --color-fd-secondary: #1a0c10;
@@ -209,7 +207,7 @@ body > footer a:where(:hover) {
   font-weight: 600;
   line-height: 1.2;
   color: var(--color-fd-muted-foreground);
-  border: 1px solid var(--color-fd-border);
+  border: 1px solid var(--color-fd-control-border);
   border-radius: 0.5rem;
   background: color-mix(in oklab, var(--color-fd-card) 80%, transparent);
   transition:
@@ -225,7 +223,7 @@ body > footer a:where(:hover) {
 
 .zd-docs-source:hover {
   color: var(--color-fd-foreground);
-  border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-border));
+  border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-control-border));
   background: color-mix(in oklab, var(--zd-accent) 8%, var(--color-fd-card));
 }
 
@@ -1150,13 +1148,6 @@ textarea::placeholder {
 .zd-inline-link:hover {
   color: var(--color-fd-primary);
   text-decoration-color: currentColor;
-}
-
-main p a:not(.zd-inline-link):not(.zd-button),
-.zd-docs-body a:not([data-card]),
-.zd-changelog a {
-  display: inline-block;
-  padding-block: 0.1875rem;
 }
 
 .zd-breadcrumb a {

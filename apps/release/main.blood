@@ -380,11 +380,14 @@ priv fn main_run() needs {
             usage_and_exit("unknown versions subcommand: ${sub}")
         }
     } else if cmd == "archive" {
-        if args.len() < 4u64 {
+        if args.len() < 1u64 {
             usage_and_exit("usage: zerodeck-release archive <validate|identity|mutate|pack> ...")
         }
         let sub: str = args[0]
         if sub == "validate" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release archive validate <path> <manual|managed> [--current]")
+            }
             let path: str = args[1]
             let mode = match ArchiveMode.parse(args[2]) {
                 .Ok(m) => m,
@@ -402,6 +405,9 @@ priv fn main_run() needs {
                 .Err(err) => fail_and_exit("release archive invalid: ${err}"),
             }
         } else if sub == "identity" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release archive identity <path> <manual|managed>")
+            }
             let path: str = args[1]
             let mode = match ArchiveMode.parse(args[2]) {
                 .Ok(m) => m,
@@ -418,10 +424,10 @@ priv fn main_run() needs {
                 .Err(err) => fail_and_exit("release archive invalid: ${err}"),
             }
         } else if sub == "mutate" {
-            if args.len() < 6u64 {
+            if args.len() < 5u64 {
                 usage_and_exit("usage: zerodeck-release archive mutate <src> <dst> <kind> <mode>")
             }
-            let mode = match ArchiveMode.parse(args[5]) {
+            let mode = match ArchiveMode.parse(args[4]) {
                 .Ok(m) => m,
                 .Err(err) => {
                     usage_and_exit(err)
@@ -433,6 +439,9 @@ priv fn main_run() needs {
                 .Err(err) => fail_and_exit("archive mutate failed: ${err}"),
             }
         } else if sub == "pack" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release archive pack <dir> <dest> [prefix]")
+            }
             let dir: str = args[1]
             let dest: str = args[2]
             let prefix: str = if args.len() >= 4u64 { args[3].clone() } else { "".clone() }

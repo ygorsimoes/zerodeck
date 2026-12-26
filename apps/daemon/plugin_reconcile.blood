@@ -300,6 +300,55 @@ priv fn reconcile_needed(
     false
 }
 
+/// Advances every worker currently in `starting` through its non-blocking readiness probe.
+/// Successful workers are registered as spawned; failed probes are stopped and recorded as
+/// startup failures so the existing backoff/circuit breaker state machine handles retries.
+pub fn advance_starting_workers(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    storage.SafeFs,
+} {
+    let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
+    for w in move old {
+        if w.state == "starting" {
+            let name = w.info.name.clone()
+            let dead_before = w.dead
+            match poll_worker_startup(mut w, now_ns) {
+                .Pending => workers.push_linear(move w),
+                .Ready => {
+                    plugin_failure_clear(mut coord, name.clone())
+                    note_plugin_spawned(mut coord, name, now_ns)
+                    workers.push_linear(move w)
+                }
+                .Failed { reason } => {
+                    let _ = w.stop()
+                    let why = if dead_before { "worker exited during startup".clone() } else { reason.clone() }
+                    record_plugin_crash(mut coord, name, why, now_ns, true)
+                }
+            }
+        } else {
+            workers.push_linear(move w)
+        }
+    }
+}
+
+pub fn has_starting_workers(workers: Vec<PluginWorker>) -> bool {
+    for i in 0u64..workers.len_linear() {
+        if workers.items[i].state == "starting" && !workers.items[i].dead {
+            return true
+        }
+    }
+    false
+}
+
 /// Brings worker processes in line with the catalog at monotonic timestamp `now_ns`.
 /// Restarts workers whose descriptor changed, automatically recovers dead workers with backoff
 /// and crash-loop circuit breaking, and never sleeps on the reactor loop.
@@ -317,6 +366,7 @@ pub fn reconcile_plugin_workers_at(
     std.sys.Process,
     storage.SafeFs,
 } {
+    advance_starting_workers(mut coord, mut workers, now_ns)
     if !reconcile_needed(coord.clone(), workers, now_ns) {
         return
     }
@@ -383,13 +433,21 @@ pub fn reconcile_plugin_workers_at(
             continue
         }
         if !plugin_retry_allowed(coord.clone(), p.name.clone(), now_ns) {
-            continue
+            // The first unexpected exit gets one immediate recovery attempt when there has been
+            // no startup failure and no crash-loop trip yet; later crashes honour full backoff.
+            let first_exit = match plugin_restart_state(coord.clone(), p.name.clone()) {
+                .Some(st) => !st.tripped
+                    && st.startup_failures == 0u64
+                    && st.recent_crashes_ns.len() <= 1u64,
+                .None => false,
+            }
+            if !first_exit {
+                continue
+            }
         }
         coord.plugin_generation = coord.plugin_generation + 1u64
-        match spawn_plugin_worker(cfg.clone(), p.clone(), coord.plugin_generation) {
+        match start_plugin_worker(cfg.clone(), p.clone(), coord.plugin_generation, now_ns) {
             .Ok(w) => {
-                plugin_failure_clear(mut coord, p.name.clone())
-                note_plugin_spawned(mut coord, p.name.clone(), now_ns)
                 workers.push_linear(move w)
             }
             .Err(err) => {
@@ -400,7 +458,9 @@ pub fn reconcile_plugin_workers_at(
     coord.plugin_mutation_dirty = false
 }
 
-/// Brings worker processes in line with the catalog using the current monotonic clock.
+/// Brings worker processes in line with the catalog using the current monotonic clock. Direct
+/// callers get the compatibility behaviour of waiting until every started probe settles; the
+/// live daemon loop uses `reconcile_plugin_workers_at` so the reactor never waits.
 pub fn reconcile_plugin_workers(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
@@ -414,7 +474,13 @@ pub fn reconcile_plugin_workers(
     std.sys.Process,
     storage.SafeFs,
 } {
-    reconcile_plugin_workers_at(mut coord, mut workers, cfg, std.sys.Clock.now())
+    let start = std.sys.Clock.now()
+    let deadline = if start > u64.MAX - 12_000_000_000u64 { u64.MAX } else { start + 12_000_000_000u64 }
+    reconcile_plugin_workers_at(mut coord, mut workers, cfg.clone(), start)
+    while has_starting_workers(workers) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        reconcile_plugin_workers_at(mut coord, mut workers, cfg.clone(), std.sys.Clock.now())
+    }
 }
 
 test "W3-2.4 plugin_descriptor_changed detects revision, version, entrypoint, api_version, and flags changes" {

@@ -13,7 +13,7 @@ priv fn w4_is_root() -> bool {
     }
 }
 
-priv fn w4_chmod(path: str, mode: u32) needs { std.sys.Fs } {
+priv fn lc_chmod(path: str, mode: u32) needs { std.sys.Fs } {
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?)
     } catch {
@@ -28,7 +28,7 @@ priv fn w4_chmod(path: str, mode: u32) needs { std.sys.Fs } {
     }
 }
 
-priv fn w4_chown_nobody(path: str) needs { std.sys.Process } {
+priv fn lc_chown_nobody(path: str) needs { std.sys.Process } {
     if !w4_is_root() {
         return
     }
@@ -36,8 +36,8 @@ priv fn w4_chown_nobody(path: str) needs { std.sys.Process } {
     let _ = try std.sys.Process.run_status(cmd)
 }
 
-priv fn w4_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    w4_chmod(root.clone(), 0o755u32)
+priv fn lc_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    lc_chmod(root.clone(), 0o755u32)
     let dirs: [str; 4] = [
         "${root}/plugins",
         "${root}/settings",
@@ -46,14 +46,14 @@ priv fn w4_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails {
     ]
     for d in dirs {
         std.sys.Fs.make_dir_all(d.clone())?
-        w4_chmod(d.clone(), 0o755u32)
+        lc_chmod(d.clone(), 0o755u32)
         if d != "${root}/plugins" {
-            w4_chown_nobody(d.clone())
+            lc_chown_nobody(d.clone())
         }
     }
 }
 
-priv fn w4_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
+priv fn lc_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
     let is_root = w4_is_root()
     let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
     let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
@@ -81,7 +81,7 @@ priv fn w4_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
 }
 
 priv fn w4_coord_unit(root: str, python_ready: bool) -> CallCoordinator needs { std.sys.Fs } {
-    let cfg = w4_config(root.clone(), 0u16)
+    let cfg = lc_config(root.clone(), 0u16)
     let coord = CallCoordinator.new()
     coord.version = cfg.version.clone()
     coord.build_id = cfg.build_id.clone()
@@ -127,7 +127,7 @@ priv fn w4_wait_file(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std
     false
 }
 
-priv fn w4_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn lc_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
     match (try std.sys.Net.local_port(listener)) {
         .Ok(port) => {
@@ -141,21 +141,21 @@ priv fn w4_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     }
 }
 
-priv fn w4_json_parse(text: str) -> std.json.Value {
+priv fn lc_json_parse(text: str) -> std.json.Value {
     match (try std.json.Value.parse(text)) {
         .Ok(v) => v,
         .Err(_) => std.json.Value.Null,
     }
 }
 
-priv fn w4_json_str(value: std.json.Value, key: str) -> str {
+priv fn lc_json_str(value: std.json.Value, key: str) -> str {
     match value.get_view(key) {
         .Some(v) => v.as_str() ?? "",
         .None => "",
     }
 }
 
-priv fn w4_json_u64(value: std.json.Value, key: str) -> u64 {
+priv fn lc_json_u64(value: std.json.Value, key: str) -> u64 {
     match value.get_view(key) {
         .Some(v) => v.as_u64() ?? 0u64,
         .None => 0u64,
@@ -314,8 +314,8 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         std.sys.Fs.make_dir_all(root.clone())?
-        w4_chmod(root.clone(), 0o755u32)
-        w4_prepare_root(root.clone())?
+        lc_chmod(root.clone(), 0o755u32)
+        lc_prepare_root(root.clone())?
 
         let old_zip = "${root}/plugin-old.zip"
         let new_zip = "${root}/plugin-new.zip"
@@ -348,7 +348,7 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
 
         // The source archive is world-writable but in a root-owned directory, so another
         // unprivileged user can mutate its bytes in place (same inode) without replacing the path.
-        w4_chmod(old_zip.clone(), 0o666u32)
+        lc_chmod(old_zip.clone(), 0o666u32)
         let old_sha = match sha256_file_hex(old_zip.clone(), 64_000_000u64) {
             .Ok(v) => v,
             .Err(err) => {
@@ -359,8 +359,8 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
 
         let witness_dir = "${root}/witness"
         std.sys.Fs.make_dir_all(witness_dir.clone())?
-        w4_chmod(witness_dir.clone(), 0o755u32)
-        w4_chown_nobody(witness_dir.clone())
+        lc_chmod(witness_dir.clone(), 0o755u32)
+        lc_chown_nobody(witness_dir.clone())
         let witness_path = "${witness_dir}/result.txt"
         let ready_path = "${witness_dir}/ready.txt"
 
@@ -857,9 +857,9 @@ test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-104")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
-        w4_prepare_root(root.clone())?
-        let port = w4_free_port()?
-        let cfg = w4_config(root.clone(), port)
+        lc_prepare_root(root.clone())?
+        let port = lc_free_port()?
+        let cfg = lc_config(root.clone(), port)
         let zip_path = "tests/fixtures/plugins/fixture-plugin.zip".clone()
         let zip_sha = match sha256_file_hex(zip_path.clone(), 64_000_000u64) {
             .Ok(v) => v,
@@ -870,8 +870,8 @@ test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket
         }
         let (code, text) = w4_run_p104_daemon(root.clone(), port, zip_path, zip_sha, cfg)?
         std.sys.Stdio.eprintln("P1-04 daemon_exit=${code} result=${text}")
-        let parsed = w4_json_parse(text.clone())
-        let fatal = w4_json_str(parsed.clone(), "fatal")
+        let parsed = lc_json_parse(text.clone())
+        let fatal = lc_json_str(parsed.clone(), "fatal")
         if fatal.len() > 0u64 {
             std.test.fail_msg("P1-04 helper failed: ${fatal}")
             return
@@ -882,10 +882,10 @@ test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket
         }
         assert code == 0i32
         let install_ok = w4_json_bool(parsed.clone(), "install_ok")
-        let health_ms = w4_json_u64(parsed.clone(), "health_ms")
-        let ws_ms = w4_json_u64(parsed.clone(), "ws_ms")
+        let health_ms = lc_json_u64(parsed.clone(), "health_ms")
+        let ws_ms = lc_json_u64(parsed.clone(), "ws_ms")
         let streaming = w4_json_bool(parsed.clone(), "streaming_temp_seen")
-        let install_ms = w4_json_u64(parsed.clone(), "install_ms")
+        let install_ms = lc_json_u64(parsed.clone(), "install_ms")
         if !install_ok {
             std.test.fail_msg("P1-04 remote install did not succeed; cannot measure blocking (install_ms=${install_ms})")
             return
@@ -1086,7 +1086,7 @@ test "P1-05 slow worker startup blocks reconciliation of healthy worker and /hea
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-105")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
-        w4_prepare_root(root.clone())?
+        lc_prepare_root(root.clone())?
         let slow_dir = "${root}/plugins/01-slow"
         let healthy_dir = "${root}/plugins/02-healthy"
         std.sys.Fs.make_dir_all(slow_dir.clone())?
@@ -1105,19 +1105,19 @@ test "P1-05 slow worker startup blocks reconciliation of healthy worker and /hea
             "${healthy_dir}/main.py",
             "class Plugin:\n    async def ping(self):\n        return \"healthy\"\n",
         )?
-        w4_chmod(slow_dir.clone(), 0o755u32)
-        w4_chmod(healthy_dir.clone(), 0o755u32)
-        w4_chmod("${slow_dir}/plugin.json", 0o644u32)
-        w4_chmod("${slow_dir}/main.py", 0o644u32)
-        w4_chmod("${healthy_dir}/plugin.json", 0o644u32)
-        w4_chmod("${healthy_dir}/main.py", 0o644u32)
+        lc_chmod(slow_dir.clone(), 0o755u32)
+        lc_chmod(healthy_dir.clone(), 0o755u32)
+        lc_chmod("${slow_dir}/plugin.json", 0o644u32)
+        lc_chmod("${slow_dir}/main.py", 0o644u32)
+        lc_chmod("${healthy_dir}/plugin.json", 0o644u32)
+        lc_chmod("${healthy_dir}/main.py", 0o644u32)
 
-        let port = w4_free_port()?
-        let cfg = w4_config(root.clone(), port)
+        let port = lc_free_port()?
+        let cfg = lc_config(root.clone(), port)
         let (code, text) = w4_run_p105_daemon(root.clone(), port, cfg)?
         std.sys.Stdio.eprintln("P1-05 daemon_exit=${code} result=${text}")
-        let parsed = w4_json_parse(text.clone())
-        let fatal = w4_json_str(parsed.clone(), "fatal")
+        let parsed = lc_json_parse(text.clone())
+        let fatal = lc_json_str(parsed.clone(), "fatal")
         if fatal.len() > 0u64 {
             std.test.fail_msg("P1-05 helper failed: ${fatal}")
             return
@@ -1128,8 +1128,8 @@ test "P1-05 slow worker startup blocks reconciliation of healthy worker and /hea
         }
         assert code == 0i32
         let importing = w4_json_bool(parsed.clone(), "importing_seen")
-        let health_ms = w4_json_u64(parsed.clone(), "health_ms")
-        let healthy_ms = w4_json_u64(parsed.clone(), "healthy_restart_ms")
+        let health_ms = lc_json_u64(parsed.clone(), "health_ms")
+        let healthy_ms = lc_json_u64(parsed.clone(), "healthy_restart_ms")
         let healthy_restarted = w4_json_bool(parsed.clone(), "healthy_restarted")
         if !importing {
             std.test.fail_msg("P1-05 slow plugin restart marker never appeared")

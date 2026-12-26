@@ -359,8 +359,11 @@ pub fn recover(journal: InstallJournal, disk: DiskState) -> Action {
             // Swap never started; existing tree is not ours to remove.
             return .RemoveJournalKeepTarget
         }
-        return .FailAmbiguous {
-            reason: "the parked previous tree is missing and the target is not the candidate",
+        match disk.target_install_id {
+            .Some(_) => return .RemoveJournalKeepTarget,
+            .None => return .FailAmbiguous {
+                reason: "the parked previous tree is missing and the target is not the candidate",
+            },
         }
     }
 

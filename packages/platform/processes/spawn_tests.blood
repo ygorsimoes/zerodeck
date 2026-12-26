@@ -3,6 +3,13 @@
 /// descriptor leakage. Tests are Linux-only, matching the package's C boundary.
 namespace processes
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 priv fn close_raw(raw: i32) needs { std.os.Libc } {
     if raw >= 0i32 {
         std.os.close_quiet(std.os.from_raw(raw))
@@ -267,7 +274,10 @@ test "spawn drop_privs changes uid, gid and supplementary groups" {
         .Some(uid) => uid == 0u32,
         .None => false,
     };
-    if !is_root { return }
+    if !is_root {
+        test_skip("requires root privileges")
+        return
+    }
     provide { SpawnHost, std.os.Libc } {
         let script: str = "/usr/bin/id; /usr/bin/python3 -c 'import os; print(\"GROUPS\", os.getgroups())'";
         let sh: SpawnRequest = SpawnRequest.new("/bin/sh");

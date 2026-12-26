@@ -435,3 +435,15 @@ Note: `./tools/check-graph.sh` was run unchanged and still reports the pre-exist
 `std.crypto` references in `apps/installer/host_install.blood`, `apps/release/archive.blood`, and
 `packages/runtime/cef_cdp/transport.blood`. Those files are outside this block's test-only scope
 and were not touched (the `cef_cdp` item is the known review pending item).
+
+
+## 12. Runtime environmental skips (wave 4)
+
+Blood 0.0.22 only carries compile-time `@skip` metadata; a test that returned early when a
+runtime precondition was absent was silently counted as passed. Tests with environment-dependent
+preconditions (root uid, `ZERODECK_LIFECYCLE_*`, `/proc/sys/kernel/random/boot_id`) now call a
+small local `test_skip(reason)` helper that emits `BLOOD_TEST_SKIP_V1 <reason>` through `dbg`.
+`tools/test-harness.py` (used by `just _blood-test`) adds `--show-output` only to observe those
+markers, replaces the affected pass rows with `skipped <test>: <reason>` lines, and rewrites the
+final summary counters (`executed`/`passed` minus skips, `skipped=N`). Plain `blood test` still
+runs all 754 cases unchanged; the harness only corrects how environmental no-ops are reported.

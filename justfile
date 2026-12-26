@@ -632,11 +632,11 @@ _blood-lint:
 [private]
 _blood-test:
     {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native
+    {{ blood }} python3 tools/test-harness.py --engine native
     # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
     # 4 tests that hit Blood 0.0.22's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
     # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
-    {{ blood }} env BLOOD_TEST_VM=1 blood test
+    {{ blood }} env BLOOD_TEST_VM=1 python3 tools/test-harness.py
 
 [private]
 _blood-build-release:

@@ -6,6 +6,13 @@
 ///   compare the computed SHA-256 digests until lines 197-202 — after both archives are extracted.
 namespace installer
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn w3_test_skip_installer(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 fn w3_build_managed_variant(
     base: str,
     name: str,
@@ -28,6 +35,7 @@ fn w3_build_managed_variant(
 test "W3-1.2 run_host must verify sha256 before extracting untrusted manual archive" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            w3_test_skip_installer("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-12-order")?
@@ -64,6 +72,7 @@ test "W3-1.2 run_host must verify sha256 before extracting untrusted manual arch
 test "W3-1.2 run_host must not extract swapped managed archive after sha256_file" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
+            w3_test_skip_installer("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-12-toctou")?

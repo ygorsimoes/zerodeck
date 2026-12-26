@@ -1,10 +1,18 @@
 /// Packaged lifecycle qualification harness for release-qualification/v2.
 ///
 /// Consumes only the exact candidate archives named by `ZERODECK_LIFECYCLE_MANUAL` and
-/// `ZERODECK_LIFECYCLE_MANAGED`; when those variables are absent this test is a no-op for the
-/// regular suite. Run through `just test-qualification`, which sets the signed evidence digests
-/// and profile and expects `dist/lifecycle-result.json`.
+/// `ZERODECK_LIFECYCLE_MANAGED`; when those variables are absent the test reports an explicit
+/// runtime skip through `tools/test-harness.py` for the regular suite. Run through
+/// `just test-qualification`, which sets the signed evidence digests and profile and expects
+/// `dist/lifecycle-result.json`.
 namespace installer
+
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn qt_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
 
 struct QtProc {
     pub code: i32,
@@ -433,8 +441,14 @@ test "qualification packaged lifecycle scenarios consume candidate archives" {
     } {
         let manual_opt = std.sys.Env.var("ZERODECK_LIFECYCLE_MANUAL")
         let managed_opt = std.sys.Env.var("ZERODECK_LIFECYCLE_MANAGED")
-        let .Some(manual_archive) = manual_opt else { return }
-        let .Some(managed_archive) = managed_opt else { return }
+        let .Some(manual_archive) = manual_opt else {
+            qt_test_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
+            return
+        }
+        let .Some(managed_archive) = managed_opt else {
+            qt_test_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
+            return
+        }
         let .Some(expected_manual) = std.sys.Env.var("ZERODECK_LIFECYCLE_MANUAL_SHA256") else {
             std.test.fail_msg("set ZERODECK_LIFECYCLE_MANUAL_SHA256")
             return

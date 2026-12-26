@@ -2,6 +2,13 @@
 /// real Python `ci-echo` worker over `spawn_c --fd`, replay scenario ID 41, and SIGTERM shutdown.
 namespace daemon
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn vs_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 priv const IT_AUTH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 priv const CI_ECHO_SOURCE: str = "class Plugin:\n    async def echo(self, value):\n        return {\"plugin\": \"CI Echo\", \"value\": value}\n"
 priv const WS_MASK: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
@@ -1450,6 +1457,7 @@ test "non-root plugin worker drops privileges away from root (reads /proc/self/s
         .None => false,
     }
     if !is_root {
+        vs_test_skip("requires root privileges")
         return
     }
     provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {

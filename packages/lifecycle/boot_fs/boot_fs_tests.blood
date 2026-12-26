@@ -1,6 +1,13 @@
 /// Tests for `boot_fs` using `TempDir`.
 namespace boot_fs
 
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
 test "missing and stale markers refuse exec-current; matching boot marker passes" {
     provide { std.sys.SystemFs } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-stale")?
@@ -68,6 +75,7 @@ test "future schema marker is rejected without overwriting" {
 test "real kernel boot_id works when present on Linux" {
     provide { std.sys.SystemFs } {
         if !std.sys.Fs.exists(BOOT_ID_PATH)? {
+            test_skip("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id")
             return
         }
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-boot-real")?

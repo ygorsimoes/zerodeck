@@ -1,0 +1,1044 @@
+/// Independent validation regressions for wave 4 unified RPC execution findings
+/// (P1-01 reactor blocking on legacy HTTP RPC, P1-02 lost WebSocket replies during legacy
+/// HTTP RPC, P1-03 worker in-flight saturation after coordinator timeout, and P1-08 ignored
+/// DISCARD frames on plugin lifecycle transitions).
+///
+/// These tests encode the required runtime behaviour and intentionally fail on the current
+/// pre-fix head. Daemon cases start the real `zerodeckd` via `run_daemon_with_ready` and drive
+/// real loopback HTTP/WebSocket clients from a child Python helper.
+namespace daemon
+
+priv const W4_SLOW_HTTP_SOURCE: str = r#"import asyncio
+class Plugin:
+    async def slow(self, marker):
+        with open(marker, "w") as f:
+            f.write("started")
+        await asyncio.sleep(2.0)
+        return {"slept": 2}
+"#
+
+priv const W4_RACE_SOURCE: str = r#"import asyncio, os
+class Plugin:
+    async def wait_file(self, start_path, release_path, done_path, tag):
+        with open(start_path, "w") as f:
+            f.write(tag)
+        while not os.path.exists(release_path):
+            await asyncio.sleep(0.005)
+        with open(done_path, "w") as f:
+            f.write(tag)
+        return tag
+"#
+
+priv const W4_HANG_SOURCE: str = r#"import asyncio, os
+class Plugin:
+    async def hang(self, started, release):
+        with open(started, "w") as f:
+            f.write("started")
+        while not os.path.exists(release):
+            await asyncio.sleep(0.01)
+        return "released"
+    async def ping(self):
+        return "pong"
+"#
+
+priv const W4_P1_03_HANG_SOURCE: str = r#"import asyncio, os
+class Plugin:
+    async def hang(self, release):
+        while not os.path.exists(release):
+            await asyncio.sleep(0.01)
+        return {"released": True}
+"#
+
+priv const W4_UPGRADE_V2_SOURCE: str = r#"class Plugin:
+    async def ping(self):
+        return "v2"
+"#
+
+priv fn w4_chmod(path: str, mode: u32) needs { std.sys.Fs } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(fd) => {
+            let _ = try std.sys.set_file_mode(fd, mode)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn w4_chown_nobody(path: str) needs { std.sys.Process } {
+    let euid = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => return,
+    }
+    if euid != 0u32 {
+        return
+    }
+    let cmd = std.sys.argv_command(["/bin/chown", "65534:65534", path.clone()])
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn w4_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    w4_chmod(root, 0o755u32)
+    let dirs: [str; 6] = [
+        "${root}/plugins",
+        "${root}/settings",
+        "${root}/data",
+        "${root}/logs",
+        "${root}/state",
+        "${root}/markers",
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d.clone())?
+        w4_chmod(d.clone(), 0o755u32)
+        if d != "${root}/plugins" && d != "${root}/state" {
+            w4_chown_nobody(d.clone())
+        }
+    }
+}
+
+priv fn w4_write_plugin(
+    root: str,
+    dir: str,
+    name: str,
+    flags_json: str,
+    source: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    w4_prepare_root(root.clone())?
+    let plugin_dir = "${root}/plugins/${dir}"
+    std.sys.Fs.make_dir_all(plugin_dir.clone())?
+    w4_chmod("${root}/plugins", 0o755u32)
+    w4_chmod(plugin_dir.clone(), 0o755u32)
+    let manifest = "{\"name\":${std.json.encode(name.clone())},\"author\":\"ZeroDeck Tests\",\"api_version\":1,\"flags\":${flags_json}}"
+    let package = "{\"version\":\"1.0.0\",\"type\":\"module\"}"
+    std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str(manifest))?
+    std.sys.Fs.write("${plugin_dir}/package.json", std.bytes.of_str(package))?
+    std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(source))?
+    w4_chmod("${plugin_dir}/plugin.json", 0o644u32)
+    w4_chmod("${plugin_dir}/package.json", 0o644u32)
+    w4_chmod("${plugin_dir}/main.py", 0o644u32)
+}
+
+priv fn w4_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
+    let euid = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 0u32,
+    }
+    let is_root = euid == 0u32
+    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir: "${root}/plugins",
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: "w4-validation",
+        invocation_id: "w4-invocation",
+        safe_mode: false,
+        check_config: false,
+        healthcheck: false,
+        frontend_dir: .None,
+        update_status_path: .None,
+        host_user: .None,
+        host_uid,
+        host_gid,
+        host_groups: Vec.new<u32>(),
+        update_root: root.clone(),
+        controller_path: "${root}/bin/zerodeckctl",
+        cef_debugger_base_url: "http://127.0.0.1:18080",
+        cef_frontend_base_url: "http://127.0.0.1:1337",
+        disable_cef: false,
+    }
+}
+
+priv fn w4_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+    match (try std.sys.Net.local_port(listener)) {
+        .Ok(port) => {
+            std.sys.Net.close_quiet(move listener)
+            port
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
+
+priv fn w4_python_helper() -> str {
+    r#"import json, os, signal, socket, struct, sys, threading, time, traceback
+port = int(sys.argv[1])
+root = sys.argv[2]
+mode = sys.argv[3]
+result_path = sys.argv[4]
+ready_fd = int(sys.argv[5])
+markers = os.path.join(root, "markers")
+result = {}
+
+def write_file(path, text="1"):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+def wait_file(path, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.01)
+    return False
+
+def http(method, path, token=None, body=b"", timeout=10.0):
+    deadline = time.monotonic() + timeout
+    last = None
+    sock = None
+    connect_deadline = time.monotonic() + min(timeout, 5.0)
+    while time.monotonic() < connect_deadline:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1.0)
+        try:
+            s.connect(("127.0.0.1", port))
+            sock = s
+            break
+        except OSError as exc:
+            last = exc
+            s.close()
+            time.sleep(0.02)
+    if sock is None:
+        raise last
+    headers = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", "Connection: close"]
+    if token is not None:
+        headers.append(f"X-Decky-Auth: {token}")
+    if method == "POST" or body:
+        headers.append("Content-Type: application/json")
+        headers.append(f"Content-Length: {len(body)}")
+    req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
+    sock.sendall(req)
+    chunks = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock.settimeout(remaining)
+        try:
+            data = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    sock.close()
+    raw = b"".join(chunks)
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = 0
+    if lines and len(lines[0].split(b" ")) > 1:
+        try:
+            status = int(lines[0].split(b" ")[1])
+        except ValueError:
+            status = 0
+    return status, head.decode("latin1", "replace"), payload.decode("utf-8", "replace")
+
+def token_of():
+    status, _, body = http("GET", "/auth/token")
+    if status != 200:
+        raise RuntimeError(f"auth token status {status}")
+    return body.strip()
+
+def ws_open(token):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(("127.0.0.1", port))
+    s.settimeout(0.2)
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    req = (f"GET /ws?auth={token}&session=w4-session HTTP/1.1\r\n"
+           f"Host: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n")
+    s.sendall(req.encode("ascii"))
+    buf = bytearray()
+    deadline = time.monotonic() + 5.0
+    while b"\r\n\r\n" not in buf and time.monotonic() < deadline:
+        try:
+            data = s.recv(4096)
+        except socket.timeout:
+            continue
+        if not data:
+            break
+        buf.extend(data)
+    head, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    if not sep or b" 101 " not in head.split(b"\r\n", 1)[0]:
+        s.close()
+        raise RuntimeError(f"ws upgrade failed: {head!r}")
+    return (s, bytearray(rest))
+
+def ws_send(sock, text):
+    payload = text.encode("utf-8")
+    mask = b"\x37\xfa\x21\x3d"
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack(">Q", n))
+    masked = bytes(payload[i] ^ mask[i % 4] for i in range(n))
+    sock.sendall(bytes(header) + mask + masked)
+
+def ws_next(ws, timeout):
+    sock, buf = ws
+    deadline = time.monotonic() + timeout
+    while True:
+        if len(buf) >= 2:
+            op = buf[0] & 15
+            l7 = buf[1] & 127
+            ln = 0
+            need = 2
+            ready = False
+            if l7 < 126:
+                ln = l7
+                ready = True
+            elif l7 == 126 and len(buf) >= 4:
+                ln = struct.unpack(">H", bytes(buf[2:4]))[0]
+                need = 4
+                ready = True
+            elif l7 == 127 and len(buf) >= 10:
+                ln = struct.unpack(">Q", bytes(buf[2:10]))[0]
+                need = 10
+                ready = True
+            if ready and len(buf) >= need + ln:
+                payload = bytes(buf[need:need + ln])
+                del buf[:need + ln]
+                if op == 1:
+                    return payload.decode("utf-8", "replace")
+                if op == 8:
+                    return None
+                continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        sock.settimeout(min(0.2, max(0.01, remaining)))
+        try:
+            data = sock.recv(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        if not data:
+            return None
+        buf.extend(data)
+
+def ws_collect(timeout):
+    frames = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = ws_next(ws, min(0.1, max(0.01, deadline - time.monotonic())))
+        if msg is None:
+            continue
+        frames.append(msg)
+    return frames
+
+def ws_wait_id(rid, timeout):
+    frames = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = ws_next(ws, min(0.2, max(0.01, deadline - time.monotonic())))
+        if msg is None:
+            continue
+        frames.append(msg)
+        try:
+            obj = json.loads(msg)
+        except Exception:
+            continue
+        if obj.get("id") == rid:
+            return frames
+    return frames
+
+def call_payload(plugin, method, args):
+    return json.dumps({"plugin_name": plugin, "method_name": method, "args": args}).encode("utf-8")
+
+def ws_call_frame(rid, route, args):
+    return json.dumps({"type": 0, "id": rid, "route": route, "args": args}, separators=(",", ":"))
+
+def has_discard(frames, rid):
+    for msg in frames:
+        try:
+            obj = json.loads(msg)
+        except Exception:
+            continue
+        if obj.get("id") == rid and obj.get("type") == 2:
+            return True
+    return False
+
+try:
+    ready = os.read(ready_fd, 16)
+    if not ready.startswith(b"READY"):
+        raise RuntimeError(f"daemon readiness failed: {ready!r}")
+    token = token_of()
+    if mode == "p1_01":
+        ws = ws_open(token)
+        marker = os.path.join(markers, "p1_01_started")
+        holder = {}
+        payload = call_payload("SlowHttp", "slow", [marker])
+
+        def do_http():
+            t0 = time.monotonic_ns()
+            sc, _, sb = http("POST", "/methods/call_plugin_method", token, payload, timeout=15.0)
+            holder["status"] = sc
+            holder["body"] = sb
+            holder["elapsed_ms"] = (time.monotonic_ns() - t0) / 1_000_000.0
+
+        th = threading.Thread(target=do_http)
+        th.start()
+        started = wait_file(marker, 5.0)
+        health_holder = {}
+        ping_holder = {}
+
+        def do_health():
+            t_health = time.monotonic_ns()
+            hc, _, hb = http("GET", "/healthz", timeout=10.0)
+            health_holder["code"] = hc
+            health_holder["body"] = hb
+            health_holder["ms"] = (time.monotonic_ns() - t_health) / 1_000_000.0
+
+        def do_ws_ping():
+            t_ws = time.monotonic_ns()
+            ws_send(ws[0], ws_call_frame(77, "utilities/ping", []))
+            pong = ws_next(ws, 10.0)
+            ping_holder["reply"] = pong if pong is not None else ""
+            ping_holder["ms"] = (time.monotonic_ns() - t_ws) / 1_000_000.0
+
+        t_health = threading.Thread(target=do_health)
+        t_ping = threading.Thread(target=do_ws_ping)
+        t_health.start()
+        t_ping.start()
+        t_health.join(timeout=12.0)
+        t_ping.join(timeout=12.0)
+        th.join(timeout=15.0)
+        ws[0].close()
+        result = {
+            "started": started,
+            "health_code": health_holder.get("code", 0),
+            "health_body": health_holder.get("body", ""),
+            "health_ms": health_holder.get("ms", -1.0),
+            "ws_ms": ping_holder.get("ms", -1.0),
+            "ws_ping": ping_holder.get("reply", ""),
+            "http_status": holder.get("status", 0),
+            "http_body": holder.get("body", ""),
+            "http_elapsed_ms": holder.get("elapsed_ms", -1.0),
+        }
+    elif mode == "p1_02":
+        ws = ws_open(token)
+        scenarios = {}
+        orders = [("ws_first", "ws_first"), ("both", "both"), ("http_first", "http_first")]
+        for idx, (name, order) in enumerate(orders):
+            call_id = 100 + idx
+            prefix = os.path.join(markers, f"p1_02_{idx}")
+            paths = {
+                "ws_start": prefix + "_ws_start",
+                "ws_release": prefix + "_ws_release",
+                "ws_done": prefix + "_ws_done",
+                "http_start": prefix + "_http_start",
+                "http_release": prefix + "_http_release",
+                "http_done": prefix + "_http_done",
+            }
+            ws_args = ["RacePlug", "wait_file", paths["ws_start"], paths["ws_release"], paths["ws_done"], f"ws-{idx}"]
+            ws_send(ws[0], ws_call_frame(call_id, "loader/call_plugin_method", ws_args))
+            if not wait_file(paths["ws_start"], 5.0):
+                scenarios[name] = {"error": "ws_start_missing"}
+                continue
+            holder = {}
+            payload = call_payload("RacePlug", "wait_file", [paths["http_start"], paths["http_release"], paths["http_done"], f"http-{idx}"])
+
+            def do_http_round(p=payload, h=holder):
+                t0 = time.monotonic_ns()
+                try:
+                    sc, _, sb = http("POST", "/methods/call_plugin_method", token, p, timeout=10.0)
+                    h["status"] = sc
+                    h["body"] = sb
+                    h["elapsed_ms"] = (time.monotonic_ns() - t0) / 1_000_000.0
+                except BaseException as exc:
+                    h["error"] = repr(exc)
+
+            th = threading.Thread(target=do_http_round)
+            th.start()
+            if not wait_file(paths["http_start"], 5.0):
+                write_file(paths["ws_release"])
+                write_file(paths["http_release"])
+                th.join(timeout=5.0)
+                scenarios[name] = {"error": "http_start_missing"}
+                continue
+            if order == "ws_first":
+                write_file(paths["ws_release"])
+                wait_file(paths["ws_done"], 5.0)
+                time.sleep(0.2)
+                write_file(paths["http_release"])
+            elif order == "both":
+                write_file(paths["ws_release"])
+                write_file(paths["http_release"])
+            else:
+                write_file(paths["http_release"])
+                wait_file(paths["http_done"], 5.0)
+                th.join(timeout=10.0)
+                time.sleep(0.05)
+                write_file(paths["ws_release"])
+            th.join(timeout=10.0)
+            wait_file(paths["ws_done"], 5.0)
+            frames = ws_wait_id(call_id, 1.2)
+            scenarios[name] = {
+                "frames": frames,
+                "http": holder,
+                "ws_done": os.path.exists(paths["ws_done"]),
+            }
+        ws[0].close()
+        result = {"scenarios": scenarios}
+    elif mode == "p1_08_upgrade":
+        ws = ws_open(token)
+        started = os.path.join(markers, "p1_08_started")
+        release = os.path.join(markers, "p1_08_release")
+        ws_send(ws[0], ws_call_frame(10, "loader/call_plugin_method", ["RpcUpgrade", "hang", started, release]))
+        if not wait_file(started, 5.0):
+            result = {"error": "hang_start_missing"}
+        else:
+            zip_path = os.path.join(root, "upgrade.zip")
+            with open(os.path.join(root, "upgrade.sha"), "r", encoding="utf-8") as fh:
+                zip_sha = fh.read().strip()
+            install_args = [zip_path, "RpcUpgrade", "2.0.0", zip_sha, "local", True, None]
+            ws_send(ws[0], ws_call_frame(11, "loader/install_plugin", install_args))
+            frames = ws_wait_id(11, 15.0)
+            frames.extend(ws_collect(0.8))
+            ws_send(ws[0], ws_call_frame(12, "loader/call_plugin_method", ["RpcUpgrade", "ping"]))
+            ping_frames = ws_wait_id(12, 3.0)
+            result = {"frames": frames, "ping_frames": ping_frames}
+        ws[0].close()
+    elif mode == "p1_08_lifecycle":
+        ws = ws_open(token)
+        scenarios = {}
+        cases = [
+            ("disable", "RpcDisable", 20, 21, "loader/disable_plugin", ["RpcDisable"]),
+            ("uninstall", "RpcUninstall", 30, 31, "loader/uninstall_plugin", ["RpcUninstall", True]),
+            ("reload", "RpcReload", 40, 41, "loader/reload_plugin", ["RpcReload"]),
+        ]
+        for name, plugin_name, call_id, admin_id, route, admin_args in cases:
+            started = os.path.join(markers, f"p1_08_{name}_started")
+            release = os.path.join(markers, f"p1_08_{name}_release")
+            ws_send(ws[0], ws_call_frame(call_id, "loader/call_plugin_method", [plugin_name, "hang", started, release]))
+            if not wait_file(started, 5.0):
+                scenarios[name] = {"error": "hang_start_missing"}
+                continue
+            ws_send(ws[0], ws_call_frame(admin_id, route, admin_args))
+            admin_frames = ws_wait_id(admin_id, 10.0)
+            more = ws_collect(1.0)
+            frames = admin_frames + more
+            scenarios[name] = {
+                "frames": frames,
+                "discard_seen": has_discard(frames, call_id),
+            }
+        ws[0].close()
+        result = {"scenarios": scenarios}
+    else:
+        result = {"fatal": f"unknown mode {mode}"}
+except BaseException:
+    result = {"fatal": traceback.format_exc()}
+finally:
+    try:
+        with open(result_path, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+    except BaseException:
+        pass
+    try:
+        os.kill(os.getppid(), signal.SIGTERM)
+    except BaseException:
+        pass
+"#
+}
+
+priv fn w4_run_daemon_case(
+    root: str,
+    port: u16,
+    mode: str,
+    cfg: DaemonConfig,
+) -> (i32, str) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} fails { std.sys.IoError, std.Malformed } {
+    let result_path = "${root}/result.json"
+    let (ready_tx, ready_rx) = std.sys.Unix.pair()?
+    let ready_tx_raw = std.os.into_raw(move ready_tx)
+    let ready_rx_raw = std.os.into_raw(move ready_rx)
+    let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
+    let req = processes.SpawnRequest.new("/usr/bin/python3")
+    req.arg("-c")
+    req.arg(w4_python_helper())
+    req.arg("${port}")
+    req.arg(root.clone())
+    req.arg(mode.clone())
+    req.arg(result_path.clone())
+    req.arg("${pass_ready_rx}")
+    req.env("PATH", "/usr/bin:/bin")
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.inherit_fd(ready_rx_raw)
+    let child = req.spawn()?
+    std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
+    std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+    std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+    let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+    let _ = processes.wait_kill(child.pid, 0i32)?
+    let exists = std.sys.Fs.exists(result_path.clone())?
+    let result_text = if exists {
+        std.sys.Fs.read_text(result_path.clone())?
+    } else {
+        "".clone()
+    }
+    (exit_code, result_text)
+}
+
+priv fn w4_json_parse(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn w4_json_get(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn w4_json_str(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn w4_json_u64(value: std.json.Value, key: str) -> u64 {
+    match value.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn w4_json_f64(value: std.json.Value, key: str) -> f64 {
+    match value.get_view(key) {
+        .Some(v) => v.as_f64() ?? 0.0f64,
+        .None => 0.0f64,
+    }
+}
+
+priv fn w4_json_arr_len(value: std.json.Value, key: str) -> u64 {
+    match value.get_view(key) {
+        .Some(v) => match v {
+            .List(items) => items.len(),
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn w4_json_arr_item(value: std.json.Value, key: str, idx: u64) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(v) => match v {
+            .List(items) => if idx < items.len() { items[idx].clone() } else { std.json.Value.Null },
+            _ => std.json.Value.Null,
+        },
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn w4_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std.test.Asserts } {
+    let fatal = w4_json_str(parsed.clone(), "fatal")
+    if fatal.len() > 0u64 {
+        std.test.fail_msg("helper failed: ${fatal}")
+    }
+    if result_text.len() == 0u64 {
+        std.test.fail_msg("helper wrote no result")
+    }
+}
+
+priv fn w4_frame_has(frames: std.json.Value, wanted: str) -> bool {
+    match frames {
+        .List(items) => {
+            for i in 0u64..items.len() {
+                let text = match items[i] {
+                    .Str(s) => s.clone(),
+                    _ => "".clone(),
+                }
+                if text.contains(wanted.clone()) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin responds" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p101")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        w4_write_plugin(root.clone(), "slow-http", "SlowHttp", "[]", W4_SLOW_HTTP_SOURCE)?
+        let port = w4_free_port()?
+        let cfg = w4_config(root.clone(), port)
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_01".clone(), cfg)?
+        assert code == 0i32
+        let parsed = w4_json_parse(text.clone())
+        w4_assert_no_fatal(text, parsed.clone())
+        let health_ms = w4_json_f64(parsed.clone(), "health_ms")
+        let ws_ms = w4_json_f64(parsed.clone(), "ws_ms")
+        let http_elapsed_ms = w4_json_f64(parsed.clone(), "http_elapsed_ms")
+        let http_status = w4_json_u64(parsed.clone(), "http_status")
+        let http_body = w4_json_str(parsed.clone(), "http_body")
+        let health_code = w4_json_u64(parsed.clone(), "health_code")
+        let ws_ping = w4_json_str(parsed.clone(), "ws_ping")
+        std.sys.Stdio.eprintln("W4 P1-01 legacy HTTP slow call: health_ms=${health_ms} ws_ms=${ws_ms} http_status=${http_status} http_elapsed_ms=${http_elapsed_ms}")
+        if http_status != 200u64 || !http_body.contains("\"success\":true") {
+            std.test.fail_msg("legacy slow HTTP call did not succeed: status=${http_status} body=${http_body}")
+        }
+        if health_code != 200u64 {
+            std.test.fail_msg("GET /healthz returned ${health_code}")
+        }
+        if health_ms >= 250.0f64 {
+            std.test.fail_msg("P1-01 REPRODUCED: /healthz latency ${health_ms}ms and WS ping ${ws_ms}ms while legacy HTTP RPC slept 2s (http=${http_elapsed_ms}ms, expected both <250ms)")
+        }
+        if ws_ms >= 250.0f64 || !ws_ping.contains("\"pong\"") {
+            std.test.fail_msg("P1-02/01 WS ping latency ${ws_ms}ms (expected <250ms and pong) while legacy HTTP RPC was active; reply=${ws_ping}")
+        }
+    }
+}
+
+test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p102")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        w4_write_plugin(root.clone(), "race-plug", "RacePlug", "[]", W4_RACE_SOURCE)?
+        let port = w4_free_port()?
+        let cfg = w4_config(root.clone(), port)
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_02".clone(), cfg)?
+        assert code == 0i32
+        let parsed = w4_json_parse(text.clone())
+        w4_assert_no_fatal(text, parsed.clone())
+        let scenarios = w4_json_get(parsed.clone(), "scenarios")
+        let summary = ""
+        let failures = ""
+        let names: [str; 3] = ["ws_first".clone(), "both".clone(), "http_first".clone()]
+        for name in names {
+            let one = w4_json_get(scenarios.clone(), name.clone())
+            let err = w4_json_str(one.clone(), "error")
+            if err.len() > 0u64 {
+                failures = "${failures} ${name}=start_error:${err};"
+                summary = "${summary} ${name}:frames=0,got=false,http=0,body=error:${err}"
+                continue
+            }
+            let frames_len = w4_json_arr_len(one.clone(), "frames")
+            let expected_id = if name == "ws_first" { 100u64 } else if name == "both" { 101u64 } else { 102u64 }
+            let found = false
+            for i in 0u64..frames_len {
+                let frame = w4_json_arr_item(one.clone(), "frames", i)
+                let frame_text = match frame {
+                    .Str(s) => s.clone(),
+                    _ => "".clone(),
+                }
+                if frame_text.contains("\"id\":${expected_id}") && frame_text.contains("\"type\":1") {
+                    found = true
+                }
+            }
+            let http = w4_json_get(one.clone(), "http")
+            let http_status = w4_json_u64(http.clone(), "status")
+            let http_body = w4_json_str(http.clone(), "body")
+            summary = "${summary} ${name}:frames=${frames_len},got=${found},http=${http_status},body=${http_body}"
+            if http_status != 200u64 || !http_body.contains("\"success\":true") {
+                failures = "${failures} ${name}=http_status_${http_status};"
+            }
+            if !found {
+                failures = "${failures} ${name}=ws_id_${expected_id}_lost;"
+            }
+        }
+        std.sys.Stdio.eprintln("W4 P1-02 races:${summary}")
+        if failures.len() > 0u64 {
+            std.test.fail_msg("P1-02 REPRODUCED:${failures} (${summary})")
+        }
+    }
+}
+
+test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and rejects the 17th call" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p103")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        w4_prepare_root(root.clone())?
+        let plugin_dir = "${root}/plugins/hang-plug"
+        std.sys.Fs.make_dir_all(plugin_dir.clone())?
+        w4_chmod(plugin_dir.clone(), 0o755u32)
+        let manifest = "{\"name\":\"HangPlug\",\"author\":\"ZeroDeck Tests\",\"api_version\":1,\"flags\":[]}"
+        let package = "{\"version\":\"1.0.0\",\"type\":\"module\"}"
+        std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("${plugin_dir}/package.json", std.bytes.of_str(package))?
+        std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(W4_P1_03_HANG_SOURCE))?
+        w4_chmod("${plugin_dir}/plugin.json", 0o644u32)
+        w4_chmod("${plugin_dir}/package.json", 0o644u32)
+        w4_chmod("${plugin_dir}/main.py", 0o644u32)
+
+        let port = w4_free_port()?
+        let cfg = w4_config(root.clone(), port)
+        let plugin = DiscoveredPlugin {
+            name: "HangPlug".clone(),
+            dir: plugin_dir.clone(),
+            entrypoint: "${plugin_dir}/main.py".clone(),
+            version: .Some("1.0.0".clone()),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+            directory: "hang-plug".clone(),
+            revision: .Some("rev-hang".clone()),
+        }
+        let spawned = spawn_plugin_worker(cfg.clone(), plugin, 1u64)
+        let worker = match spawned {
+            .Ok(w) => move w,
+            .Err(err) => {
+                std.test.fail_msg("spawn_plugin_worker failed: ${err}")
+                return
+            }
+        }
+        let workers = Vec.new_linear<PluginWorker>()
+        workers.push_linear(move worker)
+        defer stop_all_workers(move workers)
+
+        let coord = CallCoordinator.new()
+        let scope = replay.SyncScope.Session("w4-p103")
+        let t0: u64 = 1_000_000_000_000u64
+        let release = "${root}/release"
+        let args_json = "[\"HangPlug\",\"hang\",${std.json.encode(release.clone())}]"
+        let i = 1u64
+        while i <= 16u64 {
+            let act = coord.handle_call_with(
+                t0,
+                7u64,
+                scope.clone(),
+                replay.WS_CODE_CALL,
+                ParsedCall {
+                    id: i,
+                    route: "loader/call_plugin_method".clone(),
+                    args_json: args_json.clone(),
+                },
+                "[]",
+                "[]",
+                .None,
+                .None,
+            )
+            let ipc_id = match act {
+                .InvokePlugin { ipc_id, .. } => ipc_id,
+                _ => {
+                    std.test.fail_msg("call ${i} was not admitted as InvokePlugin")
+                    return
+                }
+            }
+            let errs = dispatch_invoke_plugin(mut workers, mut coord, t0, ipc_id, "HangPlug".clone(), "hang".clone(), "[\"${release}\"]".clone(), false)
+            assert errs.len() == 0u64
+            i = i + 1u64
+        }
+        assert workers.items[0u64].in_flight_calls == 16u64
+        assert !workers.items[0u64].dead
+
+        let deadline_ns: u64 = 60_000_000_000u64
+        let expired = coord.expire_pending_calls(t0 + deadline_ns)
+        assert expired.len() == 16u64
+        assert coord.pending.len() == 0u64
+        assert coord.cache.in_flight_count() == 0u64
+        let worker_in_flight_after_timeout = workers.items[0u64].in_flight_calls
+        assert worker_in_flight_after_timeout == 16u64
+        assert !workers.items[0u64].dead
+
+        let after_timeout = t0 + deadline_ns + 1_000_000_000u64
+        let act17 = coord.handle_call_with(
+            after_timeout,
+            7u64,
+            scope.clone(),
+            replay.WS_CODE_CALL,
+            ParsedCall {
+                id: 17u64,
+                route: "loader/call_plugin_method".clone(),
+                args_json: args_json.clone(),
+            },
+            "[]",
+            "[]",
+            .None,
+            .None,
+        )
+        let ipc17 = match act17 {
+            .InvokePlugin { ipc_id, .. } => ipc_id,
+            _ => {
+                std.test.fail_msg("17th call was not admitted by coordinator after timeout")
+                return
+            }
+        }
+        let errs17 = dispatch_invoke_plugin(mut workers, mut coord, after_timeout, ipc17, "HangPlug".clone(), "hang".clone(), "[\"${release}\"]".clone(), false)
+        let err17_text = if errs17.len() > 0u64 { errs17[0u64].text.clone() } else { "".clone() }
+        let worker_alive_after_17 = !workers.items[0u64].dead
+        let refused_17 = errs17.len() > 0u64 && err17_text.contains("WorkerStopped")
+
+        // Late responses for the 16 expired calls: release the plugin and ensure completion is
+        // accounted without crashing and the worker recovers its in-flight slots.
+        std.sys.Fs.write(release.clone(), std.bytes.of_str("go"))?
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let late_outputs = 0u64
+        let late_replies = 0u64
+        while std.sys.Clock.now() < deadline && workers.items[0u64].in_flight_calls > 0u64 {
+            let replies = workers.items[0u64].poll()
+            for rep in replies {
+                late_replies = late_replies + 1u64
+                let outs = coord.complete_ipc(std.sys.Clock.now(), "HangPlug".clone(), rep)
+                late_outputs = late_outputs + outs.len()
+            }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        let in_flight_after_late = workers.items[0u64].in_flight_calls
+        std.sys.Stdio.eprintln("W4 P1-03 after timeout: pending=${coord.pending.len()} worker_in_flight=${worker_in_flight_after_timeout} alive=${worker_alive_after_17} 17th_outputs=${errs17.len()} refused=${refused_17} text=${err17_text} late_replies=${late_replies} late_outputs=${late_outputs} in_flight_after_late=${in_flight_after_late}")
+        if refused_17 {
+            std.test.fail_msg("P1-03 REPRODUCED: after coordinator expiry the live worker (in_flight=16) refused the 17th call with WorkerStopped: ${err17_text}; late replies=${late_replies} late_outputs=${late_outputs} in_flight_after_late=${in_flight_after_late}")
+        }
+        if errs17.len() != 0u64 {
+            std.test.fail_msg("17th call to live worker failed unexpectedly: ${err17_text}")
+        }
+        assert late_replies == 16u64
+        assert late_outputs == 0u64
+        assert in_flight_after_late == 0u64
+        assert coord.pending.len() == 0u64
+    }
+}
+
+test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-up")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        w4_write_plugin(root.clone(), "rpc-upgrade", "RpcUpgrade", "[]", W4_HANG_SOURCE)?
+        let port = w4_free_port()?
+        let cfg = w4_config(root.clone(), port)
+        let zip_path = "${root}/upgrade.zip"
+        vl_make_zip(cfg.python_bin.clone(), zip_path.clone(), "RpcUpgrade", "2.0.0", W4_UPGRADE_V2_SOURCE)?
+        let zip_sha = vl_sha256(zip_path.clone())?
+        std.sys.Fs.write("${root}/upgrade.sha", std.bytes.of_str(zip_sha))?
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_08_upgrade".clone(), cfg)?
+        assert code == 0i32
+        let parsed = w4_json_parse(text.clone())
+        w4_assert_no_fatal(text, parsed.clone())
+        let err = w4_json_str(parsed.clone(), "error")
+        if err.len() > 0u64 {
+            std.test.fail_msg("upgrade helper failed: ${err}")
+        }
+        let frames = w4_json_get(parsed.clone(), "frames")
+        let frames_len = w4_json_arr_len(parsed.clone(), "frames")
+        let discard_seen = w4_frame_has(frames.clone(), "\"id\":10")
+        let summary = ""
+        for i in 0u64..frames_len {
+            let f = w4_json_arr_item(parsed.clone(), "frames", i)
+            let ftext = match f {
+                .Str(s) => s.clone(),
+                _ => "".clone(),
+            }
+            summary = "${summary} | ${ftext}"
+        }
+        let ping_frames = w4_json_get(parsed.clone(), "ping_frames")
+        let ping_seen = w4_frame_has(ping_frames.clone(), "\"result\":\"v2\"")
+        std.sys.Stdio.eprintln("W4 P1-08 upgrade frames=${frames_len} discard_id10=${discard_seen} ping=${ping_seen} frames=${summary}")
+        if !ping_seen {
+            std.test.fail_msg("upgrade did not produce a working v2 worker: frames=${summary}")
+        }
+        if !discard_seen {
+            std.test.fail_msg("P1-08 REPRODUCED: pending WS call id=10 received no DISCARD/error frame after plugin upgrade; frames=${frames_len}${summary}")
+        }
+    }
+}
+
+test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without DISCARD" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-lc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        w4_write_plugin(root.clone(), "rpc-disable", "RpcDisable", "[]", W4_HANG_SOURCE)?
+        w4_write_plugin(root.clone(), "rpc-uninstall", "RpcUninstall", "[]", W4_HANG_SOURCE)?
+        w4_write_plugin(root.clone(), "rpc-reload", "RpcReload", "[]", W4_HANG_SOURCE)?
+        let port = w4_free_port()?
+        let cfg = w4_config(root.clone(), port)
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_08_lifecycle".clone(), cfg)?
+        assert code == 0i32
+        let parsed = w4_json_parse(text.clone())
+        w4_assert_no_fatal(text.clone(), parsed.clone())
+        let scenarios = w4_json_get(parsed.clone(), "scenarios")
+        let names: [str; 3] = ["disable".clone(), "uninstall".clone(), "reload".clone()]
+        let summary = ""
+        let failures = ""
+        for name in names {
+            let one = w4_json_get(scenarios.clone(), name.clone())
+            let err = w4_json_str(one.clone(), "error")
+            if err.len() > 0u64 {
+                failures = "${failures} ${name}=start_error:${err};"
+                summary = "${summary} ${name}:frames=0,discard=false"
+                continue
+            }
+            let frames_len = w4_json_arr_len(one.clone(), "frames")
+            let discard = false
+            for i in 0u64..frames_len {
+                let frame = w4_json_arr_item(one.clone(), "frames", i)
+                let ft = match frame {
+                    .Str(s) => s.clone(),
+                    _ => "".clone(),
+                }
+                if !ft.contains("\"route\"") && !ft.contains("\"ping\"") {
+                    // non-admin frames: inspect for DISCARD type 2
+                    if ft.contains("\"type\":2") {
+                        discard = true
+                    }
+                }
+            }
+            let explicit = w4_json_get(one.clone(), "discard_seen")
+            let explicit_b = match explicit {
+                .Bool(b) => b,
+                _ => false,
+            }
+            let has_discard = explicit_b || discard
+            summary = "${summary} ${name}:frames=${frames_len},discard=${has_discard}"
+            if !has_discard {
+                failures = "${failures} ${name}=no_discard;"
+            }
+        }
+        std.sys.Stdio.eprintln("W4 P1-08 lifecycle:${summary}")
+        if failures.len() > 0u64 {
+            std.test.fail_msg("P1-08 REPRODUCED:${failures} (${summary}) raw=${text}")
+        }
+    }
+}

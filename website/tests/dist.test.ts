@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
 import { collectDistIssues, defaultDistDir, SITE_BASE } from '../scripts/check-dist.mjs';
+import { readBloodToolchain } from '../src/lib/blood-version.ts';
 
 function makeDist(t: TestContext, files: Record<string, string>) {
   const dist = mkdtempSync(path.join(tmpdir(), 'zerodeck-dist-'));
@@ -19,6 +20,11 @@ function makeDist(t: TestContext, files: Record<string, string>) {
 test('exported HTML internal links and assets resolve under /zerodeck', () => {
   const issues = collectDistIssues();
   assert.deepEqual(issues, []);
+});
+
+test('exported landing shows the Blood toolchain version from workspace.blood', () => {
+  const html = readFileSync(path.join(defaultDistDir, 'index.html'), 'utf8');
+  assert.ok(html.includes(`Blood ${readBloodToolchain()}`));
 });
 
 test('exported docs sidebar groups pages in order and keeps Download reachable', () => {

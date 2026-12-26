@@ -611,6 +611,21 @@ _check-runtime tag image:
     smoke fail
     stop_daemon
 
+    just _dist all "{{ tag }}" "{{ image }}"
+    image_arch="$(docker image inspect --format '{{{{.Architecture}}' "{{ image }}")"
+    case "${image_arch}" in
+        amd64) arch_name=x86_64 ;;
+        arm64) arch_name=aarch64 ;;
+        *) arch_name="${image_arch}" ;;
+    esac
+    just _test-release-package "dist/zerodeck-{{ tag }}-linux-${arch_name}.tar.gz"
+    if [[ "${arch_name}" == "x86_64" ]]; then
+        just _test-release-package "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
+        just verify-managed-image "{{ image }}" "dist/zerodeck-{{ tag }}-linux-x86_64.managed.tar.gz"
+    else
+        echo "warning: the managed archive is only built for linux-x86_64; skipping it on ${arch_name}"
+    fi
+
 
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 

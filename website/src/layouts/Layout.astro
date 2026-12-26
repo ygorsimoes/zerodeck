@@ -67,67 +67,9 @@ const changelogPage = `${BASE_PATH}/changelog/`;
     {description && <meta name="twitter:description" content={description} />}
     <meta name="twitter:image" content={image} />
     <meta name="twitter:image:alt" content={imageAlt} />
-    <script is:inline>
-      (function () {
-        var KEY = 'theme';
-        function stored() {
-          try {
-            return localStorage.getItem(KEY) || 'system';
-          } catch (error) {
-            return 'system';
-          }
-        }
-        function resolveDark() {
-          var value = stored();
-          if (value === 'dark' || value === 'light') return value === 'dark';
-          return window.matchMedia('(prefers-color-scheme: dark)').matches;
-        }
-        function apply(dark) {
-          var root = document.documentElement;
-          root.classList.toggle('dark', dark);
-          root.style.colorScheme = dark ? 'dark' : 'light';
-        }
-        function sync() {
-          var dark = document.documentElement.classList.contains('dark');
-          var buttons = document.querySelectorAll('[data-zd-theme-toggle]');
-          for (var index = 0; index < buttons.length; index += 1) {
-            buttons[index].setAttribute(
-              'aria-label',
-              dark ? 'Switch to light theme' : 'Switch to dark theme',
-            );
-            buttons[index].setAttribute('aria-pressed', dark ? 'true' : 'false');
-          }
-        }
-        apply(resolveDark());
-        if (!window.__zdThemeReady) {
-          window.__zdThemeReady = true;
-          document.addEventListener('click', function (event) {
-            var target = event.target;
-            if (!(target instanceof Element)) return;
-            var button = target.closest('[data-zd-theme-toggle]');
-            if (!button) return;
-            var dark = !document.documentElement.classList.contains('dark');
-            apply(dark);
-            try {
-              localStorage.setItem(KEY, dark ? 'dark' : 'light');
-            } catch (error) {
-              // Ignore storage failures (private mode) and keep the in-page theme.
-            }
-            sync();
-          });
-          document.addEventListener('astro:page-load', function () {
-            apply(resolveDark());
-            sync();
-          });
-          document.addEventListener('astro:after-swap', function () {
-            apply(resolveDark());
-            sync();
-          });
-          document.addEventListener('DOMContentLoaded', sync);
-        }
-        sync();
-      })();
-    </script>
+    {chrome && (
+      <script is:inline>(function(){var k='theme',r=document.documentElement,C=r.classList,q='[data-zd-theme-toggle]';function d(){var t='system';try{t=localStorage.getItem(k)||t}catch(e){}return t==='dark'||t!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches}function a(x){C.toggle('dark',x);r.style.colorScheme=x?'dark':'light'}function s(){var x=C.contains('dark');document.querySelectorAll(q).forEach(function(b){b.setAttribute('aria-label',x?'Switch to light theme':'Switch to dark theme');b.setAttribute('aria-pressed',x?'true':'false')})}function v(){a(d());s()}function h(n,f){addEventListener(n,f)}v();if(!window.__zdThemeReady){window.__zdThemeReady=1;h('click',function(e){var b=e.target instanceof Element&&e.target.closest(q);if(!b)return;var x=!C.contains('dark');a(x);try{localStorage.setItem(k,x?'dark':'light')}catch(e){}s()});h('astro:page-load',v);h('astro:after-swap',v);h('DOMContentLoaded',s)}s()})()</script>
+    )}
     <ClientRouter />
   </head>
   <body class="flex min-h-screen flex-col">

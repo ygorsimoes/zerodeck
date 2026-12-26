@@ -19,12 +19,12 @@
     "@playwright/test": "catalog:",
     "@types/jsdom": "^30.0.0",
     "@types/node": "catalog:",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.0",
     "jsdom": "^31.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "catalog:",
-    "vite": "^8.4.3"
+    "vite": "^8.4.4"
   }
 }

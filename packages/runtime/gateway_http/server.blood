@@ -76,6 +76,9 @@ pub const FETCH_STREAM_MAX_QUEUE_BYTES: u64 = 256u64 * 1024u64
 priv const FETCH_STREAM_HIGH_WATER_BYTES: u64 = 128u64 * 1024u64
 /// Upper bound on upstream chunks pulled per stream per reactor step (keeps other routes responsive).
 priv const FETCH_CHUNKS_PER_TURN: u64 = 32u64
+/// Fast reactor nap used only on a turn that made `/fetch` progress; idle network/DNS waits use
+/// the full configured `tick_ms` instead of polling every millisecond.
+priv const FETCH_FAST_POLL_MS: u64 = 1u64
 
 /// Linear slot holding an open upstream response waiting to be moved from `StreamApp.handle`
 /// into `GatewayServer.step()`.
@@ -657,6 +660,8 @@ pub linear struct GatewayServer {
     priv pending_fetches: Vec<ActiveFetchOpen>,
     priv fetch_streams: Vec<ActiveFetchStream>,
     priv finishing_fetches: Vec<http.ConnId>,
+    priv max_pending_fetches: u64,
+    priv fetch_fast_poll: bool,
     priv drain_ms: u64,
     priv tick_ms: u64,
     priv date_sec: u64,
@@ -739,6 +744,8 @@ pub fn GatewayServer.open(
             pending_fetches: Vec.new_linear<ActiveFetchOpen>(),
             fetch_streams: Vec.new_linear<ActiveFetchStream>(),
             finishing_fetches: Vec.new<http.ConnId>(),
+            max_pending_fetches: if srv_cfg.max_conns == 0u64 { 1u64 } else { srv_cfg.max_conns },
+            fetch_fast_poll: false,
             drain_ms: srv_cfg.drain_ms,
             tick_ms: srv_cfg.tick_ms,
             date_sec: 18446744073709551615u64,
@@ -806,20 +813,47 @@ priv fn push_raw_finish(
     }
 }
 
-priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs {
+priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> bool needs {
     gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
 } {
+    let progressed = false
     let incoming = s.pending_queue.take_all()
     for item in move incoming {
         let PendingFetchRequest { conn_id, params, allow_cors, mode } = move item
+        let alive = s.reactor.stream_queued(conn_id) is .Some(_)
+        if !alive {
+            progressed = true
+            continue
+        }
+        let duplicate = false
+        for i in 0u64..s.pending_fetches.len_linear() {
+            if s.pending_fetches[i].conn_id == conn_id {
+                duplicate = true
+            }
+        }
+        if duplicate || s.pending_fetches.len_linear() >= s.max_pending_fetches {
+            let out = std.bytes.Bytes.new()
+            write_fetch_error_response(
+                mut out,
+                503u16,
+                "too many concurrent fetch operations".clone(),
+                s.date_buf,
+                allow_cors,
+                mode,
+            )
+            let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
+            progressed = true
+            continue
+        }
         let started = params.start()
         match started {
             .Ok(open) => {
                 s.pending_fetches.push_linear(ActiveFetchOpen { conn_id, open, allow_cors, mode })
+                progressed = true
             }
             .Err(err) => {
                 let st = gateway_fetch.fetch_error_status(err.clone())
@@ -827,6 +861,7 @@ priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) nee
                 let out = std.bytes.Bytes.new()
                 write_fetch_error_response(mut out, st, msg, s.date_buf, allow_cors, mode)
                 let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
+                progressed = true
             }
         }
     }
@@ -835,12 +870,21 @@ priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) nee
     let kept = Vec.new_linear<ActiveFetchOpen>()
     for entry in move old {
         let ActiveFetchOpen { conn_id, open, allow_cors, mode } = move entry
+        // A disconnected client releases its pending-operation slot immediately; closing the
+        // opener cancels any DNS resolution or socket still in flight.
+        let alive = s.reactor.stream_queued(conn_id) is .Some(_)
+        if !alive {
+            open.close()
+            progressed = true
+            continue
+        }
         let step = open.step(now_ns)
         match step {
             .Pending => {
                 kept.push_linear(ActiveFetchOpen { conn_id, open, allow_cors, mode })
             }
             .Failed => {
+                progressed = true
                 let err = match open.finish() {
                     .Ok(stream) => {
                         stream.close()
@@ -855,6 +899,7 @@ priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) nee
                 let _ = push_raw_finish(mut s, conn_id, out.view_of()[9u64..out.len()], now_ms)
             }
             .Ready => {
+                progressed = true
                 let upstream_res = open.finish()
                 match upstream_res {
                     .Err(err) => {
@@ -909,11 +954,14 @@ priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) nee
     for entry in move kept {
         s.pending_fetches.push_linear(move entry)
     }
+    progressed
 }
 
-priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> bool needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let progressed = false
     let incoming = s.fetch_queue.take_all()
     for item in move incoming {
+        progressed = true
         s.fetch_streams.push_linear(move item)
     }
 
@@ -925,6 +973,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
         let queued_opt = s.reactor.stream_queued(id)
         let .Some(queued) = queued_opt else {
             upstream.close()
+            progressed = true
             continue
         }
         if queued >= FETCH_STREAM_HIGH_WATER_BYTES {
@@ -937,6 +986,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
             chunks = chunks + 1u64
             match (try upstream.try_read_chunk(now_ns)) {
                 .Ok(.Chunk { bytes }) => {
+                    progressed = true
                     frame.clear()
                     append_chunk_frame(mut frame, bytes.view_of())
                     match s.reactor.push_sse_raw_sockets(s.transport, id, frame.view_of(), now_ms) {
@@ -957,6 +1007,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
                     break
                 }
                 .Ok(.Eof) => {
+                    progressed = true
                     let tail_res = s.reactor.push_sse_raw_sockets(s.transport, id, b"0\r\n\r\n", now_ms)
                     match tail_res {
                         .Sent => {
@@ -971,6 +1022,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
                     break
                 }
                 .Err(_) => {
+                    progressed = true
                     // Upstream error or idle timeout mid-body: omit `0\r\n\r\n` so client sees truncation.
                     let _ = s.reactor.close_stream_sockets(s.transport, id)
                     keep_open = false
@@ -993,14 +1045,18 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
         match s.reactor.stream_queued(fid) {
             .Some(0u64) => {
                 let _ = s.reactor.close_stream_sockets(s.transport, fid)
+                progressed = true
             }
             .Some(_) => {
                 still_finishing.push(fid)
             }
-            .None => {}
+            .None => {
+                progressed = true
+            }
         }
     }
     s.finishing_fetches = still_finishing
+    progressed
 }
 
 /// Runs one bounded reactor turn: checks `SIGTERM`/`SIGINT`, waits up to `tick_ms`,
@@ -1027,15 +1083,16 @@ pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoade
     let has_active_fetch = s.fetch_streams.len_linear() > 0u64
         || s.finishing_fetches.len() > 0u64
         || s.pending_fetches.len_linear() > 0u64
-    let wait_ms = if has_active_fetch { 1u64 } else { s.tick_ms }
+    let wait_ms = if has_active_fetch && s.fetch_fast_poll { FETCH_FAST_POLL_MS } else { s.tick_ms }
     s.reactor.wait_capped(now_ms, wait_ms)?
     provide { GatewayDaemonStreamAppLive(s.gw_cfg, s.queue, s.fetch_queue, s.pending_queue) } {
         http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
     }
     let after_ns = std.sys.Clock.now()
     let after_ms = after_ns / 1_000_000u64
-    pump_pending_fetches(mut s, after_ns, after_ms)
-    pump_fetch_streams(mut s, after_ns, after_ms)
+    let pending_progress = pump_pending_fetches(mut s, after_ns, after_ms)
+    let stream_progress = pump_fetch_streams(mut s, after_ns, after_ms)
+    s.fetch_fast_poll = pending_progress || stream_progress
     if s.reactor.is_draining() {
         return !s.reactor.is_drained()
     }
@@ -1058,6 +1115,8 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.HostReso
         pending_fetches,
         fetch_streams,
         finishing_fetches: _,
+        max_pending_fetches: _,
+        fetch_fast_poll: _,
         drain_ms: _,
         tick_ms: _,
         date_sec: _,

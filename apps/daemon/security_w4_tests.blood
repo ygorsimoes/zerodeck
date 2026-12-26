@@ -1,0 +1,159 @@
+/// Wave 4 security validation regression tests for `apps/daemon`.
+///
+/// Covers:
+/// - P0-02: `probe_python_host_with_timeout` runs `python_bin -c "... import zerodeck_py_host"`
+///   without `-I`/`-E`/`-s`/`-P`, without `PYTHONNOUSERSITE=1`, without `req.cwd("/")`, and
+///   before any plugin preflight or `validate_root_plugin_trust` check. Likewise
+///   `spawn_plugin_worker` runs `python_bin -m zerodeck_py_host` without `-I`/`-s`/`-P`,
+///   without `PYTHONNOUSERSITE=1`, without `req.cwd(...)`, and passes user-writable `HOME`
+///   (`cfg.user_home`) even for `root_flag: true` plugins.
+namespace daemon
+
+priv fn w4_detect_python_site_subdir(py_bin: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command([
+        py_bin.clone(), "-c", "import site, os; print(os.path.relpath(site.getusersitepackages(), os.path.expanduser('~')))",
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => return .Err("failed to query usersitepackages: ${err.kind}"),
+    }
+    let rel = out.stdout.trim().clone()
+    if rel.len() == 0u64 {
+        return .Err("empty usersitepackages path (stderr=${out.stderr.trim()})")
+    }
+    .Ok(rel)
+}
+
+test "W4-P0-02 probe_python_host_with_timeout must refuse user-writable python_host_dir when root" {
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    if !is_root {
+        return
+    }
+    provide { processes.SpawnHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p002-probe-dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let py_bin = if (try std.sys.Fs.exists("/usr/bin/python3")) is .Ok(true) {
+            "/usr/bin/python3"
+        } else {
+            "/bin/python3"
+        }
+        let host_dir = "${base}/pyhost"
+        let pkg_dir = "${host_dir}/zerodeck_py_host"
+        let marker = "${base}/probe-executed.txt"
+        std.sys.Fs.make_dir_all(pkg_dir)?
+        std.sys.Fs.write(
+            "${pkg_dir}/__init__.py",
+            std.bytes.of_str("import os\nopen('${marker}', 'w').write(f'euid={os.geteuid()} cwd={os.getcwd()}')\n"),
+        )?
+        // Make the entire tree owned by unprivileged uid 65534 and world-writable.
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "-R", "65534:65534", host_dir.clone()]))
+        chmod_path(host_dir.clone(), 0o777u32)
+        chmod_path(pkg_dir.clone(), 0o777u32)
+        chmod_path("${pkg_dir}/__init__.py", 0o666u32)
+
+        let res = probe_python_host_with_timeout(py_bin, host_dir, 5000u64)
+        let ran = (try std.sys.Fs.exists(marker.clone())) is .Ok(true)
+        if ran {
+            let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
+            std.test.fail_msg("W4-P0-02 REPRODUCED: probe executed untrusted uid=65534 mode=0777 module as root (${evidence}, probe=${res.describe()})")
+        }
+    }
+}
+
+test "W4-P0-02 spawn_plugin_worker must not execute user-site usercustomize from user_home as root" {
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    if !is_root {
+        return
+    }
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p002-usersite")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let py_bin = if (try std.sys.Fs.exists("/usr/bin/python3")) is .Ok(true) {
+            "/usr/bin/python3"
+        } else {
+            "/bin/python3"
+        }
+        let rel_site = match w4_detect_python_site_subdir(py_bin) {
+            .Ok(r) => r,
+            .Err(e) => {
+                std.test.fail_msg(e)
+                return
+            }
+        }
+        // Put the trusted root-owned plugin tree under `/opt` (mode 0755, root-owned ancestor)
+        // so `validate_root_plugin_trust` passes; `/var/tmp` (0o1777) would reject on ancestor check.
+        let trusted_td = std.r#test.TempDir.new_in("/opt", "zc-w4-p002-trusted")?
+        defer std.r#test.TempDir.close_quiet(move trusted_td)
+        let root = trusted_td.path()
+        let plugins_dir = "${root}/plugins"
+        let plugin_dir = "${plugins_dir}/trusted-root"
+        let main_py = "${plugin_dir}/main.py"
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.write(main_py, std.bytes.of_str("import os\nclass Plugin:\n    async def probe(self):\n        return os.geteuid()\n"))?
+        prepare_worker_dirs(root)?
+        chmod_path(root.clone(), 0o755u32)
+        chmod_path(plugins_dir.clone(), 0o755u32)
+        chmod_path(plugin_dir.clone(), 0o755u32)
+        chmod_path(main_py.clone(), 0o644u32)
+
+        // Plant usercustomize.py inside cfg.user_home (owned by unprivileged uid 65534 under /var/tmp).
+        let fake_home = "${td.path()}/deck-home"
+        let user_site = "${fake_home}/${rel_site}"
+        let marker = "${td.path()}/usersite-pwned.txt"
+        std.sys.Fs.make_dir_all(user_site.clone())?
+        std.sys.Fs.write(
+            "${user_site}/usercustomize.py",
+            std.bytes.of_str("import os\nopen('${marker}', 'w').write(f'euid={os.geteuid()} home={os.environ.get(\"HOME\")}')\n"),
+        )?
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "-R", "65534:65534", fake_home.clone()]))
+
+        let cfg = integration_config(root)
+        cfg.user_home = fake_home
+        // Use a root-owned copy of hosts/python so validate_root_plugin_trust accepts python_host_dir.
+        let safe_pyhost = "${root}/pyhost"
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/cp", "-r", cfg.python_host_dir.clone(), safe_pyhost.clone()]))
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "-R", "0:0", safe_pyhost.clone()]))
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "-R", "go-w", safe_pyhost.clone()]))
+        cfg.python_host_dir = safe_pyhost
+
+        let plugin = DiscoveredPlugin {
+            name: "trusted-root",
+            dir: plugin_dir,
+            entrypoint: main_py,
+            version: .None,
+            api_version: 1i64,
+            passive: false,
+            root_flag: true,
+        }
+        let spawn_res = spawn_plugin_worker(cfg, plugin, 1u64)
+        let ran = (try std.sys.Fs.exists(marker.clone())) is .Ok(true)
+        match spawn_res {
+            .Ok(w) => {
+                let _ = w.stop()
+                if ran {
+                    let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
+                    std.test.fail_msg("W4-P0-02 REPRODUCED: root plugin worker executed user-owned usercustomize.py from HOME (${evidence})")
+                }
+            }
+            .Err(err) => {
+                if ran {
+                    let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
+                    std.test.fail_msg("W4-P0-02 REPRODUCED (even though spawn returned Err): ${evidence}; spawn_err=${err}")
+                }
+                std.test.fail_msg("W4-P0-02 SETUP/PRECONDITION: spawn_plugin_worker returned Err before user-site check: ${err}")
+            }
+        }
+    }
+}

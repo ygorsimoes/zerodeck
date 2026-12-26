@@ -53,7 +53,9 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/insta
 ```
 
 `install.sh` verifies the pinned Blood helper, signed channel metadata and bounded archive
-downloads, then runs the journaled host transaction. Use `--channel stable|beta|testing`
+downloads, then runs the journaled host transaction. Run as your normal desktop user, it requests
+`sudo` once, prints the verified plan and asks `[y/N]` confirmation before changing the host; pass
+`--yes` for noninteractive automation. Use `--channel stable|beta|testing`
 (`--beta` is an alias), `--version vX.Y.Z` for an exact signed descriptor, `--pr N [--full]` for
 an approved preview, and `--check`/`--dry-run` to inspect the signed plan without changing the
 host. From a checkout the same entry point is `./deploy/update/install.sh`.

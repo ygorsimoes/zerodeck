@@ -1,9 +1,9 @@
 # Blood Migration CI Status
 
-- **Date:** 2026-12-25
-- **Branch:** `refactor/zerodeck-blood` (PR #127, wave 3 close-out @ `2c7e734`)
+- **Date:** 2026-12-26
+- **Branch:** `refactor/zerodeck-blood` (PR #127, wave 4 close-out @ `c340dad`; wave 3 close-out was `2c7e734`)
 - **Packages:** **43** workspace manifests (`7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`)
-- **Tests:** **750** native tests (`executed=750 passed=750 failed=0 skipped=0 refused=0`, with `BLOOD_TEST_TIMEOUT_MS=60000` as reported for the wave 3 runs)
+- **Tests:** **776** native tests (`picked=776 executed=776 passed=776 failed=0 skipped=0 refused=0`, wave 4 close-out with `BLOOD_TEST_TIMEOUT_MS=60000`; wave 3 close-out was 750)
 - **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
   (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
   SHA-256 for its `blood` / `dev` / `blood-builder` stages.
@@ -114,10 +114,12 @@ removed in block 15 (see [`rust-removal.md`](rust-removal.md)).
 | `python3 tools/test-check-graph.py` | pass | `test-check-graph: ok (6/6)` |
 | `blood build dto_gen.main` + byte comparison | pass | `golden=44 generated=44` — `dto-parity: ok (44/44 identical)` |
 
-## Package and test inventory (750 tests / 43 packages)
+## Package and test inventory (wave 3 baseline: 750 tests / 43 packages)
 
-Static count of `test "..."` declarations across all 43 workspace packages (matches the native
-workspace run total of **750**):
+Static count of `test "..."` declarations across all 43 workspace packages at the wave 3 close-out
+(matches the wave 3 native workspace run total of **750**; wave 4 adds 26 tests for the final
+**776** total above, including new daemon/installer/gateway validation and lifecycle-recovery
+suites):
 
 | Package | Tests | Notes |
 | --- | ---: | --- |
@@ -202,6 +204,10 @@ workspace run total of **750**):
 - **Wave 3 review closure:** per-finding verdicts, fix commits and exact regression tests are in
   [`notes/wave3-review-response.md`](../../notes/wave3-review-response.md) (20 findings confirmed
   and fixed, `/fetch` 1 MiB claim refuted). The five validation reports are under `notes/`.
+- **Wave 4 review closure:** per-finding verdicts, fix commits and exact regression tests/scripts
+  are in [`notes/wave4-review-response.md`](../../notes/wave4-review-response.md) (Deep Review v2
+  on `71a3562`: 20/20 findings confirmed and fixed across four fix blocks plus three integration
+  ports). The four validation reports are under `notes/validation-w4-*.md`.
 - **`TODO(tls_native)` blockers closed:** `apps/controller/network.blood`, the release HTTP client
   and `gateway_fetch` use `tls_native`/`SystemResolver`; `apps/controller/network_tests.blood`
   asserts HTTPS no longer reports a `TODO(tls_native)` stub message.
@@ -210,32 +216,65 @@ workspace run total of **750**):
   cached in the offline image).
 - **Offline Blood package cache:** `tools/blood/Dockerfile` does not bake `$HOME/.cache/blood`;
   CI caches/restores it and `blood pkg fetch` populates it (requires `git`).
-- **Not exercised in wave 3 (see [`final-report.md`](final-report.md) §4):** no physical Steam
+- **Not exercised in waves 3/4 (see [`final-report.md`](final-report.md) §4):** no physical Steam
   Deck / Gaming Mode / real Steam client run, no new RSS/CPU/latency measurement on Deck, no
   automated Rust×Blood differential suite (Rust tree removed in block 15), and no architectural
-  split of `apps/daemon`.
+  split of `apps/daemon` into `runtime/plugins/cef/admin/gateway/replay`.
 
 
-## Wave 4 security and distribution fixes
+## Wave 4 close-out (Deep Review v2 on `71a3562`)
 
-- **P0-01 installer elevation and confirmation:** `zerodeck-install install` verifies its own
-  running `/proc/self/exe` SHA-256 and keyring digest, copies both into a root-only `/run` directory
-  under `sudo`, re-hashes them before re-executing the verified helper, and rejects missing sudo
-  with a clear authorization error. Interactive TTY runs present the verified plan and ask
-  `[y/N]`; non-interactive stdin without `--yes` fails with an explanatory `--yes` error; `--yes`
-  and `--no-sudo` remain explicit.
-- **FS2 privileged Python isolation:** the Python host probe refuses user-owned, symlinked or
-  non-root-writable `python_host_dir` trees/ancestors in the root context, runs with `-I -s` from
-  `WorkingDirectory=/`, drops to the resolved host uid/gid when available, and the Python worker
-  bootstrap uses the same isolated startup with controlled `HOME` (`/root` for root plugins) and a
-  validated `sys.path`. `deploy/systemd/zerodeck.service` now uses `WorkingDirectory=/`.
-- **P0-03 PR preview artifact:** restored the `ci-package` upload (`14`-day retention) from the
-  `docker` job and the `lifecycle` job downloading/qualifying it; `preview.yml` consumes the same
-  SHA-bound artifact as before.
-- **P1-11 trust transaction:** online installs commit `state/trust.json` under the root
-  `maintenance.lock` inside the host transaction before the commit marker, revalidating the
-  monotonic sequence/floor against the latest on-disk trust state; a trust write failure rolls the
-  host transaction back and a concurrent higher floor is never overwritten.
-- **P1-12 local manifest binding:** `deploy/update/install.sh` local verified mode delegates to
-  `zerodeck-install install` so explicit `--sha256`/`--generation-sha256` are compared with the
-  signed manifest and any divergence is rejected before the host transaction.
+- **Head and integration:** `c340dad`, after four fix blocks plus three integration ports:
+  S/FS security/distribution (`e17a6de`, `7e8d8e0`, `3c951c8`), RX unified RPC (`1e49bdb`),
+  FR runtime resources/harness (`aba5282`, `0c3de54`, `ccb2e91`, `0a54bfc`, `f37e77c`), LC async
+  plugin lifecycle/recovery (`9915812`), and ports `0dd30dc`, `c7bfbac`, `c340dad`.
+- **Validation:** **20/20 confirmed** across the four independent Docker reports
+  [`notes/validation-w4-security-dist.md`](../../notes/validation-w4-security-dist.md),
+  [`notes/validation-w4-rpc.md`](../../notes/validation-w4-rpc.md),
+  [`notes/validation-w4-lifecycle.md`](../../notes/validation-w4-lifecycle.md) and
+  [`notes/validation-w4-resources.md`](../../notes/validation-w4-resources.md); per-finding
+  matrix in [`notes/wave4-review-response.md`](../../notes/wave4-review-response.md).
+- **Final test count:** **776** native tests (`picked=776 executed=776 passed=776 failed=0
+  skipped=0 refused=0`) with `BLOOD_TEST_TIMEOUT_MS=60000` in
+  `zerodeck-blood-dev:0.0.22-verify`.
+- **Security and distribution (S/FS):**
+  - **P0-01 installer elevation and confirmation:** `zerodeck-install install` verifies its own
+    running `/proc/self/exe` SHA-256 and keyring digest, copies both into a root-only `/run` directory
+    under `sudo`, re-hashes them before re-executing the verified helper, and rejects missing sudo
+    with a clear authorization error. Interactive TTY runs present the verified plan and ask
+    `[y/N]`; non-interactive stdin without `--yes` fails with an explanatory `--yes` error; `--yes`
+    and `--no-sudo` remain explicit.
+  - **P0-02 privileged Python isolation:** the Python host probe refuses user-owned, symlinked or
+    non-root-writable `python_host_dir` trees/ancestors in the root context, runs with `-I -s`
+    from `WorkingDirectory=/`, drops to the resolved host uid/gid when available, and the Python
+    worker bootstrap uses the same isolated startup with controlled `HOME` (`/root` for root
+    plugins), explicit `sys.path` and `cwd=plugin.dir`. `deploy/systemd/zerodeck.service` now uses
+    `WorkingDirectory=/`.
+  - **P0-03 PR preview artifact:** restored the `ci-package` upload (`14`-day retention) from the
+    `docker` job and the `lifecycle` job downloading, checksum-verifying and qualifying it;
+    `preview.yml` consumes the same SHA-bound artifact as before.
+  - **P1-11 trust transaction:** online installs commit `state/trust.json` under the root
+    `maintenance.lock` inside the host transaction before the commit marker, revalidating the
+    monotonic sequence/floor against the latest on-disk trust state; a trust write failure rolls the
+    host transaction back and a concurrent higher floor is never overwritten.
+  - **P1-12 local manifest binding:** `deploy/update/install.sh` local verified mode delegates to
+    `zerodeck-install install` so explicit `--sha256`/`--generation-sha256` are compared with the
+    signed manifest and any divergence is rejected before the host transaction.
+- **RPC (RX):** legacy HTTP RPC admitted asynchronously via `PendingRpcQueue` (no reactor sleep);
+  explicit `CallOrigin` routes replies/errors/timeouts/discards between WS and HTTP;
+  `CallCoordinator` is the single source of truth for the 16-call cap; `DISCARD` frames are
+  delivered on upgrade/disable/uninstall/reload/watch/rollback/reconcile; O(1) coordinator
+  indexing and drained `take_events()`.
+- **Runtime resources and harness (FR):** bounded DNS resolver pool (4 workers / 64 queue) with
+  cooperative cancellation and `.Resolve` deadline; disconnected `/fetch` cancel, `max_conns` cap
+  and fast-poll backoff; supervised admin process groups on timeout/cancel/shutdown; periodic
+  single-pass debug watcher; `tools/test-harness.py` reports runtime environmental skips.
+- **Async plugin lifecycle (LC):** streaming private `0600` downloads and bounded reactor steps
+  for installs/remote_binary; `start_plugin_worker`/`poll_worker_startup` startup state machine
+  (boot starts workers in parallel but still waits initial readiness up to 12 s before `READY`);
+  private verified archive copy before extraction; convergent journal/legacy-tree recovery.
+- **Final verification (wave 4, `zerodeck-blood-dev:0.0.22-verify`, `BLOOD_TEST_TIMEOUT_MS=60000`):**
+  `blood check` → `ok: check`; `blood test --engine native` → `ok listed=0 picked=776 executed=776
+  passed=776 failed=0 skipped=0 refused=0`; `./tools/check-graph.sh` → `ok (43 pacotes)`;
+  `./tools/check-version.sh` → `ok (0.1.7)`; `./tools/check-license.sh` → `ok (5 dependencias
+  travadas, licencas e origens verificadas)`; `python3 tools/test-check-graph.py` → `ok (6/6)`.

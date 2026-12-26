@@ -1,5 +1,6 @@
 ---
 import Layout from '@/layouts/Layout.astro';
+import { readBloodToolchain } from '@/lib/blood-version';
 import { INSTALLER_URL } from '@/lib/install';
 import { BASE_PATH, docsRoute } from '@/lib/urls';
 
@@ -9,7 +10,7 @@ const downloadPage = `${BASE_PATH}/download/`;
 const changelogPage = `${BASE_PATH}/changelog/`;
 const installCommand = `curl -fsSL ${INSTALLER_URL} | bash`;
 
-const facts = ['Pre-alpha', 'MIT License', 'Blood 0.0.22', 'Decky-compatible'];
+const facts = ['Pre-alpha', 'MIT License', `Blood ${readBloodToolchain()}`, 'Decky-compatible'];
 
 const features = [
   {

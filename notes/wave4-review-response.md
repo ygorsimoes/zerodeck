@@ -3,8 +3,8 @@
 - **Data:** 2026-12-26
 - **Review:** `REQUEST CHANGES` sobre `refactor/zerodeck-blood` @ `71a3562` (achados P0-01–P0-03,
   P1-01–P1-12, os 8 itens da tabela §5 e "testes silenciosamente ignorados").
-- **Fechamento:** `refactor/zerodeck-blood` @ `c340dad` (4 blocos de fix + 3 ports integrados:
-  S/FS, RX, FR, LC; ports `0dd30dc`, `c7bfbac` e `c340dad`).
+- **Fechamento:** `refactor/zerodeck-blood` @ `4db64e6` (4 blocos de fix + 3 ports integrados:
+  S/FS, RX, FR, LC; ports `0dd30dc`, `c7bfbac` e `c340dad`; fix P0-02 `8741877`, merge `4db64e6`).
 - **Validação:** quatro notas independentes, todas em Docker
   (`zerodeck-blood-dev:0.0.22-verify`, `--user 0:0`):
   [`validation-w4-security-dist.md`](validation-w4-security-dist.md),
@@ -21,7 +21,7 @@
 | Achado | Veredito da validação | Commit(s) do fix | Teste(s)/script(s) de regressão (nome exato) |
 | --- | --- | --- | --- |
 | **P0-01** Instalador online inoperante para usuário comum (sem elevação/confirmação) | **CONFIRMADO** | `e17a6de` | `W4-P0-01 run_install as root without --yes must prompt interactively or not silently cancel`; `W4-P0-01 run_install as non-root without --no-sudo must attempt elevation`; `install without TTY and without --yes fails closed before any mutation`; `deploy/update/tests/install-local-e2e.sh` |
-| **P0-02** Preflight não protege toda execução privilegiada do Python (cwd/HOME/`user-site`) | **CONFIRMADO** | `7e8d8e0` | `W4-P0-02 probe_python_host_with_timeout must refuse user-writable python_host_dir when root`; `W4-P0-02 spawn_plugin_worker must not execute user-site usercustomize from user_home as root`; `deploy/update/tests/security_w4_p0_02_cwd_probe.sh` |
+| **P0-02** Preflight não protege toda execução privilegiada do Python (cwd/HOME/`user-site`) | **CONFIRMADO** | `7e8d8e0`, `8741877` (merge `4db64e6`) | Policy final em três classes: `RootSafe` (árvore/ancestrais root-owned, sem symlink, não gravável por grupo/outros) → probe root-only; `OwnerOnly { uid, gid }` (dono não-root único, só o dono grava, sem symlink) → probe e re-check derrubados ao uid/gid dono (`probe_from_root=0`), plugin com flag `root` continua recusado; `Unsafe` (grupo/outros gravam, symlink, owner misto) → recusa fail-closed com exit 126. Testes: `W4-P0-02 probe_python_host_with_timeout must refuse group/other-writable python_host_dir when root`; `W4-P0-02 probe_python_host_with_timeout accepts root-owned 0755 tree and drops for owner-only uid 1001`; `W4-P0-02 root plugin is refused when python_host_dir is owner-only uid 1001`; `W4-P0-02 spawn_plugin_worker must not execute user-site usercustomize from user_home as root`; `deploy/update/tests/security_w4_p0_02_cwd_probe.sh` |
 | **P0-03** Preview exige artefato `ci-package` que a CI não produz | **CONFIRMADO** | `3c951c8` | `deploy/update/tests/security_w4_preview_artifact.sh` (contrato de `ci.yml`/`preview.yml`); `lifecycle` job em `.github/workflows/ci.yml` |
 | **P1-01** RPC HTTP legado bloqueia todo o reactor | **CONFIRMADO** | `1e49bdb` | `W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin responds` |
 | **P1-02** Respostas WS perdidas durante RPC HTTP | **CONFIRMADO** | `1e49bdb` | `W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes` |
@@ -51,8 +51,9 @@
   helper/keyring copiados para `/run/zerodeck-install.XXXXXX` (0700), re-hash e reexecução;
   prompt `[y/N]` para planos online/locais e falha clara sem TTY/`--yes`; `install.sh` local
   delega a `zerodeck-install install` vinculando manifesto assinado e hashes explícitos; probe
-  Python com `-I -s`, `HOME=/`, `cwd=/`, validação de árvore root-only e drop para o usuário do
-  host quando root; worker Python com bootstrap isolado, `HOME=/root` para plugins root e
+  Python com `-I -s`, `HOME=/`, `cwd=/` e classificação de `python_host_dir` em três classes
+  (`RootSafe`/`OwnerOnly`/`Unsafe`) com drop do probe ao dono em `OwnerOnly` (fix `8741877`, merge
+  `4db64e6`); worker Python com bootstrap isolado, `HOME=/root` para plugins root e
   `WorkingDirectory=/` na unit; lock `maintenance.lock` e commit transacional de
   `state/trust.json` revalidando o piso monotônico antes do marcador; upload do `ci-package`
   (14 dias) no `docker` e download/qualificação no `lifecycle`.
@@ -76,6 +77,30 @@
   diretório `0700` antes da extração; rollback convergente (mantém journal se restauração falha,
   converge journal publicado obsoleto ao lado de árvore restaurada, confere limpeza de backup
   confirmado e restaura `.previous-*` legados via `plugins.reconcile_legacy`).
+
+### Incidente de CI e policy final do probe P0-02 (`8741877`, merge `4db64e6`)
+
+A primeira correção do P0-02 (`7e8d8e0`) recusava qualquer `python_host_dir` (ou ancestral) que não
+fosse root-owned no probe executado como root. Em CI/dev/Steam Deck o checkout pertence ao usuário
+comum enquanto o `zerodeckd` roda como root no container; o probe passou a falhar
+(`python_host_ready=false`, exit 126) e os plugins Python deixaram de carregar, derrubando o
+pipeline.
+
+O fix `8741877` (merge `4db64e6`) substitui "tudo não-root é recusado" pela classificação em três
+classes de `classify_python_host_dir`:
+
+- **`RootSafe`** (árvore e ancestrais root-owned, sem symlink, não graváveis por grupo/outros):
+  probe root-only como antes;
+- **`OwnerOnly { uid, gid }`** (dono não-root único em toda a árvore/ancestrais, só o dono grava,
+  sem symlink): probe e re-check derrubados ao uid/gid dono (`probe_from_root=0`); plugin com flag
+  `root` nessa árvore continua recusado;
+- **`Unsafe`** (grupo/outros gravam, symlink ou owner misto): recusa fail-closed com exit 126.
+
+Regressões em `apps/daemon/security_w4_tests.blood`: raiz 0755 `RootSafe` pronta; árvore 0755
+uid/gid 1001 `OwnerOnly` derrubada e `Ready` (`euid=1001 egid=1001 cwd=/`); 0775, symlink e owner
+misto recusados com 126; plugin `root` em árvore 1001 recusado; `usercustomize` de `user_home` não
+executado como root. A suíte nativa passou a **778/778** no worktree root-owned e o cenário de CI
+com `chown -R 1001:1001` também passa.
 
 ## Nuance do boot (registro do bloco LC)
 
@@ -126,7 +151,7 @@ Executada em Docker (`zerodeck-blood-dev:0.0.22-verify`, `--user 0:0`, cache Blo
 
 ```text
 blood check                         -> ok: check
-blood test --engine native          -> ok listed=0 picked=776 executed=776 passed=776 failed=0 skipped=0 refused=0
+blood test --engine native          -> ok listed=0 picked=778 executed=778 passed=778 failed=0 skipped=0 refused=0
 ./tools/check-graph.sh              -> check-graph: ok (43 pacotes)
 ./tools/check-version.sh            -> check-version: ok (0.1.7)
 ./tools/check-license.sh            -> check-license: ok (5 dependencias travadas, licencas e origens verificadas)

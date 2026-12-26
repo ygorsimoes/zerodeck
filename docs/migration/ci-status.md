@@ -1,9 +1,9 @@
 # Blood Migration CI Status
 
 - **Date:** 2026-12-26
-- **Branch:** `refactor/zerodeck-blood` (PR #127, wave 4 close-out @ `c340dad`; wave 3 close-out was `2c7e734`)
+- **Branch:** `refactor/zerodeck-blood` (PR #127, wave 4 close-out @ `4db64e6` after P0-02 probe fix `8741877`; wave 3 close-out was `2c7e734`)
 - **Packages:** **43** workspace manifests (`7` `apps/*`, `35` `packages/**`, `1` `tools/dto-gen`)
-- **Tests:** **776** native tests (`picked=776 executed=776 passed=776 failed=0 skipped=0 refused=0`, wave 4 close-out with `BLOOD_TEST_TIMEOUT_MS=60000`; wave 3 close-out was 750)
+- **Tests:** **778** native tests (`picked=778 executed=778 passed=778 failed=0 skipped=0 refused=0`, wave 4 close-out with `BLOOD_TEST_TIMEOUT_MS=60000`; wave 3 close-out was 750)
 - **Container image:** `zerodeck-blood-dev:0.0.22`, built from `tools/blood/Dockerfile`
   (digest-pinned `ubuntu:24.04`); the repository `Dockerfile` pins the same Blood version and
   SHA-256 for its `blood` / `dev` / `blood-builder` stages.
@@ -117,9 +117,9 @@ removed in block 15 (see [`rust-removal.md`](rust-removal.md)).
 ## Package and test inventory (wave 3 baseline: 750 tests / 43 packages)
 
 Static count of `test "..."` declarations across all 43 workspace packages at the wave 3 close-out
-(matches the wave 3 native workspace run total of **750**; wave 4 adds 26 tests for the final
-**776** total above, including new daemon/installer/gateway validation and lifecycle-recovery
-suites):
+(matches the wave 3 native workspace run total of **750**; wave 4 adds 28 tests for the final
+**778** total above, including new daemon/installer/gateway validation and lifecycle-recovery
+suites plus the post-fix P0-02 probe policy regressions):
 
 | Package | Tests | Notes |
 | --- | ---: | --- |
@@ -224,19 +224,21 @@ suites):
 
 ## Wave 4 close-out (Deep Review v2 on `71a3562`)
 
-- **Head and integration:** `c340dad`, after four fix blocks plus three integration ports:
-  S/FS security/distribution (`e17a6de`, `7e8d8e0`, `3c951c8`), RX unified RPC (`1e49bdb`),
-  FR runtime resources/harness (`aba5282`, `0c3de54`, `ccb2e91`, `0a54bfc`, `f37e77c`), LC async
-  plugin lifecycle/recovery (`9915812`), and ports `0dd30dc`, `c7bfbac`, `c340dad`.
+- **Head and integration:** `4db64e6`, after four fix blocks, three integration ports and the
+  P0-02 probe policy fix (`8741877`): S/FS security/distribution (`e17a6de`, `7e8d8e0`, `3c951c8`),
+  RX unified RPC (`1e49bdb`), FR runtime resources/harness (`aba5282`, `0c3de54`, `ccb2e91`,
+  `0a54bfc`, `f37e77c`), LC async plugin lifecycle/recovery (`9915812`), ports `0dd30dc`,
+  `c7bfbac`, `c340dad`, and merge `4db64e6`.
 - **Validation:** **20/20 confirmed** across the four independent Docker reports
   [`notes/validation-w4-security-dist.md`](../../notes/validation-w4-security-dist.md),
   [`notes/validation-w4-rpc.md`](../../notes/validation-w4-rpc.md),
   [`notes/validation-w4-lifecycle.md`](../../notes/validation-w4-lifecycle.md) and
   [`notes/validation-w4-resources.md`](../../notes/validation-w4-resources.md); per-finding
   matrix in [`notes/wave4-review-response.md`](../../notes/wave4-review-response.md).
-- **Final test count:** **776** native tests (`picked=776 executed=776 passed=776 failed=0
+- **Final test count:** **778** native tests (`picked=778 executed=778 passed=778 failed=0
   skipped=0 refused=0`) with `BLOOD_TEST_TIMEOUT_MS=60000` in
-  `zerodeck-blood-dev:0.0.22-verify`.
+  `zerodeck-blood-dev:0.0.22-verify`; passes with a root-owned worktree and in the CI scenario with
+  `chown -R 1001:1001`.
 - **Security and distribution (S/FS):**
   - **P0-01 installer elevation and confirmation:** `zerodeck-install install` verifies its own
     running `/proc/self/exe` SHA-256 and keyring digest, copies both into a root-only `/run` directory
@@ -244,12 +246,17 @@ suites):
     with a clear authorization error. Interactive TTY runs present the verified plan and ask
     `[y/N]`; non-interactive stdin without `--yes` fails with an explanatory `--yes` error; `--yes`
     and `--no-sudo` remain explicit.
-  - **P0-02 privileged Python isolation:** the Python host probe refuses user-owned, symlinked or
-    non-root-writable `python_host_dir` trees/ancestors in the root context, runs with `-I -s`
-    from `WorkingDirectory=/`, drops to the resolved host uid/gid when available, and the Python
-    worker bootstrap uses the same isolated startup with controlled `HOME` (`/root` for root
-    plugins), explicit `sys.path` and `cwd=plugin.dir`. `deploy/systemd/zerodeck.service` now uses
-    `WorkingDirectory=/`.
+  - **P0-02 privileged Python isolation:** when running as root, `python_host_dir` and its
+    ancestors are classified into three classes: `RootSafe` (root-owned, non-symlink, not
+    group/other-writable → root-only probe), `OwnerOnly { uid, gid }` (single non-root owner,
+    only the owner writes, non-symlink → probe and re-check dropped to that uid/gid with
+    `probe_from_root=0`; a `root` plugin in that tree is still refused) and `Unsafe`
+    (group/other-writable, symlink or mixed owner → fail-closed exit 126). Fix `8741877` (merge
+    `4db64e6`) replaces the earlier "refuse any non-root dir" policy that broke CI/dev/Steam Deck
+    checkouts owned by the regular user while the daemon ran as root (`python_host_ready=false`).
+    The probe runs with `-I -s`, `HOME=/` and `cwd=/`; the Python worker bootstrap uses the same
+    isolated startup with controlled `HOME` (`/root` for root plugins), explicit `sys.path` and
+    `cwd=plugin.dir`. `deploy/systemd/zerodeck.service` now uses `WorkingDirectory=/`.
   - **P0-03 PR preview artifact:** restored the `ci-package` upload (`14`-day retention) from the
     `docker` job and the `lifecycle` job downloading, checksum-verifying and qualifying it;
     `preview.yml` consumes the same SHA-bound artifact as before.
@@ -274,7 +281,7 @@ suites):
   (boot starts workers in parallel but still waits initial readiness up to 12 s before `READY`);
   private verified archive copy before extraction; convergent journal/legacy-tree recovery.
 - **Final verification (wave 4, `zerodeck-blood-dev:0.0.22-verify`, `BLOOD_TEST_TIMEOUT_MS=60000`):**
-  `blood check` → `ok: check`; `blood test --engine native` → `ok listed=0 picked=776 executed=776
-  passed=776 failed=0 skipped=0 refused=0`; `./tools/check-graph.sh` → `ok (43 pacotes)`;
+  `blood check` → `ok: check`; `blood test --engine native` → `ok listed=0 picked=778 executed=778
+  passed=778 failed=0 skipped=0 refused=0`; `./tools/check-graph.sh` → `ok (43 pacotes)`;
   `./tools/check-version.sh` → `ok (0.1.7)`; `./tools/check-license.sh` → `ok (5 dependencias
   travadas, licencas e origens verificadas)`; `python3 tools/test-check-graph.py` → `ok (6/6)`.

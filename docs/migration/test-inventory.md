@@ -446,4 +446,4 @@ small local `test_skip(reason)` helper that emits `BLOOD_TEST_SKIP_V1 <reason>` 
 `tools/test-harness.py` (used by `just _blood-test`) adds `--show-output` only to observe those
 markers, replaces the affected pass rows with `skipped <test>: <reason>` lines, and rewrites the
 final summary counters (`executed`/`passed` minus skips, `skipped=N`). Plain `blood test` still
-runs all 776 cases unchanged; the harness only corrects how environmental no-ops are reported.
+runs all 778 cases unchanged; the harness only corrects how environmental no-ops are reported.

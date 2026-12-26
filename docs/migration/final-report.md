@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-25
 - **PR / branch:** PR #127 (`refactor/zerodeck-blood`, single-PR migration per [ADR 0023](../architecture/adr/0023-blood-migration-in-one-pull-request.md))
-- **Verified commit:** `c340dad` (wave 4 fixes integrated over the wave 3 close-out `2c7e734`)
+- **Verified commit:** `4db64e6` (wave 4 fixes integrated over the wave 3 close-out `2c7e734`, plus P0-02 probe fix `8741877`)
 - **Version:** `0.1.7` (`VERSION`, enforced by `tools/check-version.sh`)
 - **Toolchain / image:** Blood `0.0.22` (`zerodeck-blood-dev:0.0.22` / `zerodeck-blood-dev:0.0.22-verify`, Clang/lld 18, `libsodium-dev`, `libssl-dev`)
 
@@ -27,7 +27,7 @@ confirmed plugin worker, lifecycle, gateway/CEF, reactor/shutdown findings; the 
 | Source lines | 97,213 | 135,719 | `packages/` + `apps/` (`137,174` incl. `tools/dto-gen`) |
 | Crates / packages | 11 crates + 1 `fuzz` | 35 packages + 7 apps + 1 tool | **43** Blood manifests in `workspace.blood` |
 | Test files | — | 90 `*_tests.blood` | Sibling unit, integration, and seeded fuzz tests |
-| Native test suite | — | **776 / 776 passed** | Wave 4 close-out with `BLOOD_TEST_TIMEOUT_MS=60000`; `failed=0 skipped=0 refused=0` (wave 3 close-out was 750) |
+| Native test suite | — | **778 / 778 passed** | Wave 4 close-out plus P0-02 probe fix (`8741877`, merge `4db64e6`) with `BLOOD_TEST_TIMEOUT_MS=60000`; `failed=0 skipped=0 refused=0` (wave 3 close-out was 750) |
 | Generated TS bindings | 44 `.ts` | **44 / 44 identical** | Byte-for-byte `diff -ru` vs `frontend/src/protocol/generated/` |
 | Native C shims | — | 5 `.c` | `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c`, `sodium_ed25519.c` |
 | Rust leftovers | — | 0 | Removed in block 15 (`docs/migration/rust-removal.md`) |
@@ -42,10 +42,11 @@ line count → **135,719** (`tools/dto-gen` adds 7 files / 1,455 lines for **380
 
 ## Wave 4 close-out (Deep Review v2 on `71a3562`)
 
-- **Head:** `c340dad` (4 fix blocks + 3 integration ports): **S/FS** security/distribution
-  (`e17a6de`, `7e8d8e0`, `3c951c8`), **RX** unified RPC (`1e49bdb`), **FR** runtime resources and
-  harness (`aba5282`, `0c3de54`, `ccb2e91`, `0a54bfc`, `f37e77c`), **LC** async plugin lifecycle
-  and recovery (`9915812`); ports `0dd30dc`, `c7bfbac`, `c340dad`.
+- **Head:** `4db64e6` (4 fix blocks + 3 integration ports + P0-02 probe policy fix): **S/FS**
+  security/distribution (`e17a6de`, `7e8d8e0`, `3c951c8`), **RX** unified RPC (`1e49bdb`), **FR**
+  runtime resources and harness (`aba5282`, `0c3de54`, `ccb2e91`, `0a54bfc`, `f37e77c`), **LC**
+  async plugin lifecycle and recovery (`9915812`); ports `0dd30dc`, `c7bfbac`, `c340dad`; P0-02
+  probe fix `8741877` (merge `4db64e6`).
 - **Validation:** **20/20 confirmed** in four independent Docker reports
   ([`validation-w4-security-dist.md`](../../notes/validation-w4-security-dist.md),
   [`validation-w4-rpc.md`](../../notes/validation-w4-rpc.md),
@@ -54,16 +55,20 @@ line count → **135,719** (`tools/dto-gen` adds 7 files / 1,455 lines for **380
   exact commit and regression test names in
   [`notes/wave4-review-response.md`](../../notes/wave4-review-response.md).
 - **What was fixed:** installer elevation/confirmation/transactional trust/local manifest
-  binding, isolated Python probe and root workers (`-I -s`, `WorkingDirectory=/`), `ci-package`
+  binding, isolated Python probe and root workers (`-I -s`, `WorkingDirectory=/`; post-fix
+  `8741877` classifies `python_host_dir` as `RootSafe` → root-only probe, `OwnerOnly { uid, gid }`
+  → probe/re-check dropped to the owner uid with `probe_from_root=0` while `root` plugins stay
+  refused, or `Unsafe` → fail-closed exit 126), `ci-package`
   artifact restored and consumed by the `lifecycle` qualification job, async legacy HTTP RPC with
   explicit WS/HTTP completion routing, coordinator as single source of truth for in-flight caps,
   `DISCARD` delivery on lifecycle transitions, O(1) coordinator indexing, streaming/private-copy
   plugin installs, worker startup/reconciliation state machine, convergent plugin recovery,
   bounded DNS pool and resolve deadline, `/fetch` disconnect cancel and poll backoff, supervised
   admin process groups, periodic single-pass debug watcher and explicit runtime-skip reporting.
-- **Final verification count:** **776** native tests (`picked=776 executed=776 passed=776
+- **Final verification count:** **778** native tests (`picked=778 executed=778 passed=778
   failed=0 skipped=0 refused=0`) with `BLOOD_TEST_TIMEOUT_MS=60000` in
-  `zerodeck-blood-dev:0.0.22-verify`.
+  `zerodeck-blood-dev:0.0.22-verify`; passes with a root-owned worktree and in the CI scenario
+  with `chown -R 1001:1001`.
 - **Limits kept explicit:** the initial worker launch is parallel but the daemon still waits for
   initial readiness (12 s cap) before `READY`; the `apps/daemon` architectural split into
   `runtime/plugins/cef/admin/gateway/replay` was **not** done; physical Steam Deck validation,
@@ -196,7 +201,9 @@ manifest. Verified **local archive** installs (`--package`, `--sha256`, `--gener
 - **Wave 4 closure:** Deep Review v2 on `71a3562` confirmed 20/20 findings across four validation
   reports; the per-finding verdict, fix commit and exact regression test/script matrix is in
   [`notes/wave4-review-response.md`](../../notes/wave4-review-response.md). Fixes landed in four
-  blocks (S/FS, RX, FR, LC) plus three integration ports (`0dd30dc`, `c7bfbac`, `c340dad`) and
+  blocks (S/FS, RX, FR, LC), three integration ports (`0dd30dc`, `c7bfbac`, `c340dad`) and the
+  P0-02 probe policy fix (`8741877`, merge `4db64e6`) after the original root-only rejection broke
+  CI/dev/Steam Deck checkouts owned by the regular user; they
   restored installer elevation/confirmation, Python probe isolation, the `ci-package`/lifecycle
   qualification artifact, transactional trust and local manifest binding, async HTTP RPC and
   completion routing, single in-flight accounting, `DISCARD` delivery, streaming/private-copy

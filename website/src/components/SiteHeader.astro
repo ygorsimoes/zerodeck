@@ -1,0 +1,42 @@
+---
+import ThemeToggle from '@/components/ThemeToggle.astro';
+import { BASE_PATH, docsRoute } from '@/lib/urls';
+
+const docsHome = docsRoute('');
+const downloadPage = `${BASE_PATH}/download/`;
+const changelogPage = `${BASE_PATH}/changelog/`;
+const githubUrl = 'https://github.com/ygorsimoes/zerodeck';
+const current = Astro.url.pathname;
+
+function currentPage(href: string): 'page' | undefined {
+  const normalized = href.length > 1 ? href.replace(/\/$/, '') : href;
+  const path = current.length > 1 ? current.replace(/\/$/, '') : current;
+  if (href === docsHome) return path.startsWith(`${BASE_PATH}/docs`) ? 'page' : undefined;
+  return path === normalized ? 'page' : undefined;
+}
+---
+
+<header class="zd-site-header">
+  <div class="zd-site-header-inner">
+    <a href={`${BASE_PATH}/`} class="zd-brand">
+      <img
+        src={`${BASE_PATH}/docs/assets/logo.svg`}
+        alt=""
+        width={32}
+        height={32}
+        decoding="async"
+        class="h-8 w-8"
+      />
+      <span>ZeroDeck</span>
+    </a>
+    <nav class="zd-site-nav" aria-label="Main navigation">
+      <a href={docsHome} class="zd-nav-link" aria-current={currentPage(docsHome)}>Docs</a>
+      <a href={downloadPage} class="zd-nav-link" aria-current={currentPage(downloadPage)}>Download</a>
+      <a href={changelogPage} class="zd-nav-link" aria-current={currentPage(changelogPage)}>
+        Changelog
+      </a>
+      <a href={githubUrl} class="zd-nav-link" rel="noopener noreferrer">GitHub</a>
+      <ThemeToggle />
+    </nav>
+  </div>
+</header>

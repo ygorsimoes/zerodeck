@@ -1,5 +1,8 @@
 ---
 import { ClientRouter } from 'astro:transitions';
+import spaceGroteskUrl from '@/assets/fonts/space-grotesk-latin.woff2?url';
+import jetbrainsMonoUrl from '@/assets/fonts/jetbrains-mono-latin.woff2?url';
+import SiteHeader from '@/components/SiteHeader.astro';
 import { revision } from '@/lib/revision';
 import { BASE_PATH } from '@/lib/urls';
 import '@/styles/global.css';
@@ -7,11 +10,27 @@ import '@/styles/global.css';
 interface Props {
   title: string;
   description?: string;
+  type?: 'website' | 'article';
+  image?: string;
+  noindex?: boolean;
+  chrome?: boolean;
 }
 
-const { title, description } = Astro.props;
-const canonical = new URL(Astro.url.pathname, Astro.site).href;
-const image = new URL(`${BASE_PATH}/docs/assets/banner-dark.svg`, Astro.site).href;
+const {
+  title,
+  description,
+  type = 'website',
+  image: imagePath,
+  noindex = false,
+  chrome = true,
+} = Astro.props;
+const canonical = noindex ? undefined : new URL(Astro.url.pathname, Astro.site).href;
+const image = new URL(imagePath ?? `${BASE_PATH}/docs/assets/og-image.png`, Astro.site).href;
+const imageAlt =
+  'ZeroDeck — Native. Fast. Built in Blood. The next-generation plugin loader for Steam Deck.';
+const docsHome = `${BASE_PATH}/docs/`;
+const downloadPage = `${BASE_PATH}/download/`;
+const changelogPage = `${BASE_PATH}/changelog/`;
 ---
 
 <html lang="en" transition:animate="none">
@@ -20,20 +39,117 @@ const image = new URL(`${BASE_PATH}/docs/assets/banner-dark.svg`, Astro.site).hr
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     {description && <meta name="description" content={description} />}
-    <link rel="canonical" href={canonical} />
+    {noindex && <meta name="robots" content="noindex" />}
+    {canonical && <link rel="canonical" href={canonical} />}
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fdf7f7" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0507" />
     <link rel="icon" href={`${BASE_PATH}/docs/assets/logo.svg`} type="image/svg+xml" />
+    <link
+      rel="icon"
+      href={`${BASE_PATH}/docs/assets/favicon-32x32.png`}
+      type="image/png"
+      sizes="32x32"
+    />
+    <link rel="apple-touch-icon" href={`${BASE_PATH}/docs/assets/apple-touch-icon.png`} />
+    <link rel="preload" href={spaceGroteskUrl} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={jetbrainsMonoUrl} as="font" type="font/woff2" crossorigin />
+    <meta property="og:site_name" content="ZeroDeck" />
     <meta property="og:title" content={title} />
     {description && <meta property="og:description" content={description} />}
-    <meta property="og:type" content="website" />
-    <meta property="og:url" content={canonical} />
+    <meta property="og:type" content={type} />
+    {canonical && <meta property="og:url" content={canonical} />}
     <meta property="og:image" content={image} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={imageAlt} />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    {description && <meta name="twitter:description" content={description} />}
+    <meta name="twitter:image" content={image} />
+    <meta name="twitter:image:alt" content={imageAlt} />
+    <script is:inline>
+      (function () {
+        var KEY = 'theme';
+        function stored() {
+          try {
+            return localStorage.getItem(KEY) || 'system';
+          } catch (error) {
+            return 'system';
+          }
+        }
+        function resolveDark() {
+          var value = stored();
+          if (value === 'dark' || value === 'light') return value === 'dark';
+          return window.matchMedia('(prefers-color-scheme: dark)').matches;
+        }
+        function apply(dark) {
+          var root = document.documentElement;
+          root.classList.toggle('dark', dark);
+          root.style.colorScheme = dark ? 'dark' : 'light';
+        }
+        function sync() {
+          var dark = document.documentElement.classList.contains('dark');
+          var buttons = document.querySelectorAll('[data-zd-theme-toggle]');
+          for (var index = 0; index < buttons.length; index += 1) {
+            buttons[index].setAttribute(
+              'aria-label',
+              dark ? 'Switch to light theme' : 'Switch to dark theme',
+            );
+            buttons[index].setAttribute('aria-pressed', dark ? 'true' : 'false');
+          }
+        }
+        apply(resolveDark());
+        if (!window.__zdThemeReady) {
+          window.__zdThemeReady = true;
+          document.addEventListener('click', function (event) {
+            var target = event.target;
+            if (!(target instanceof Element)) return;
+            var button = target.closest('[data-zd-theme-toggle]');
+            if (!button) return;
+            var dark = !document.documentElement.classList.contains('dark');
+            apply(dark);
+            try {
+              localStorage.setItem(KEY, dark ? 'dark' : 'light');
+            } catch (error) {
+              // Ignore storage failures (private mode) and keep the in-page theme.
+            }
+            sync();
+          });
+          document.addEventListener('astro:page-load', function () {
+            apply(resolveDark());
+            sync();
+          });
+          document.addEventListener('astro:after-swap', function () {
+            apply(resolveDark());
+            sync();
+          });
+          document.addEventListener('DOMContentLoaded', sync);
+        }
+        sync();
+      })();
+    </script>
     <ClientRouter />
   </head>
   <body class="flex min-h-screen flex-col">
-    <slot />
+    {
+      chrome && (
+        <a class="zd-skip-link" href="#main-content">
+          Skip to content
+        </a>
+      )
+    }
+    {chrome && <SiteHeader />}
+    {
+      chrome ? (
+        <main id="main-content" tabindex="-1" class="flex flex-1 flex-col">
+          <slot />
+        </main>
+      ) : (
+        <slot />
+      )
+    }
     <footer
-      class="border-t border-fd-border px-6 py-6 text-center text-xs text-fd-muted-foreground"
+      class="border-t border-fd-border px-6 py-6 text-center text-sm text-fd-muted-foreground"
       data-testid="site-footer"
     >
       <p>
@@ -41,12 +157,15 @@ const image = new URL(`${BASE_PATH}/docs/assets/banner-dark.svg`, Astro.site).hr
         Revision <code class="break-all" data-testid="site-revision">{revision}</code>.
       </p>
       <p class="mt-2">
+        <a class="underline" href={docsHome}>Docs</a> ·
+        <a class="underline" href={downloadPage}>Download</a> ·
+        <a class="underline" href={changelogPage}>Changelog</a> ·
         <a class="underline" href="https://github.com/ygorsimoes/zerodeck">GitHub</a> ·
-        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases">Official releases</a>
+        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases">Releases</a>
         ·
-        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md">Security</a>
-        ·
-        <a class="underline" href={`${BASE_PATH}/docs/`}>Docs</a>
+        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md"
+          >Security</a
+        >
       </p>
     </footer>
   </body>

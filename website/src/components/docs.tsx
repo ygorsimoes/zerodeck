@@ -132,6 +132,7 @@ export function Docs({ tree, title, description, sourcePath, render, ...props }:
               src={`${BASE_PATH}/docs/assets/logo.svg`}
               width={56}
               height={56}
+              decoding="async"
               alt=""
             />
           )}

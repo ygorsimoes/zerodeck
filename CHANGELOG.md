@@ -14,8 +14,9 @@ All 11 former Rust crates, `fuzz/` targets, and Cargo manifests/configs were rem
   DTO files (`frontend/src/protocol/generated/`) are unchanged. Deliberate fail-closed admin plan
   hardening is documented in
   [ADR 0024](docs/architecture/adr/0024-blood-lifecycle-strict-administration.md). Online
-  `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) are rejected
-  explicitly in this build (local verified archive installs work).
+  `install.sh` channel flags (`--channel`/`--version`/`--pr`/`--beta`/`--full`) are parsed by
+  `install.sh` (`deploy/update/install.sh:145-147`) and forwarded to the pinned `zerodeck-install`
+  helper (`deploy/update/install.sh:241-249`); local verified archive installs are supported too.
 - **Apps (7):** `apps/cli` (`zerodeck`), `apps/controller` (`zerodeckctl`), `apps/daemon`
   (`zerodeckd`), `apps/installer` (`zerodeck-install`), `apps/recover` (`zerodeck-recover`),
   `apps/release` (`zerodeck-release`), `apps/signer` (`zerodeck-signer`).
@@ -35,8 +36,8 @@ All 11 former Rust crates, `fuzz/` targets, and Cargo manifests/configs were rem
   `package-licenses.json`; `tools/check_licenses.sh` compat wrapper), `tools/check-version.sh`,
   `tools/gen-version.sh`, pinned `tools/blood/Dockerfile` (`zerodeck-blood-dev:0.0.22`), and
   `scripts/dev-run.sh`. What works today: verified local signed archive installs, `scripts/dev-run.sh`,
-  and `just check-blood`. Release/preview/channel/qualification workflows are active; online
-  `install.sh` selector mode remains the next release-tooling step.
+  `just check-blood`, and online `install.sh` channel/version/PR selector installs. Release,
+  preview, channel and qualification workflows are active.
 - **Full report:** see [`docs/migration/final-report.md`](docs/migration/final-report.md).
 
 ## [0.1.7](https://github.com/ygorsimoes/zerodeck/compare/v0.1.6...v0.1.7) (2026-12-04)

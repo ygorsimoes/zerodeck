@@ -670,15 +670,41 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let probe_gid: Option<u32> = .None
     let probe_groups: Vec<u32> = Vec.new<u32>()
     if match std.os.current_euid() { .Some(0u32) => true, _ => false } {
-        match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user.clone()) {
-            .Ok(identity) => {
-                if identity.uid != 0u32 {
-                    probe_uid = .Some(identity.uid)
-                    probe_gid = .Some(identity.gid)
-                    probe_groups = identity.supplemental_gids
+        // When the python host tree is owner-only for a non-root uid X (e.g. a CI checkout or
+        // Steam Deck repo owned by `deck`), drop the probe to X instead of failing or requiring
+        // root ownership; root plugins remain rejected by `validate_root_plugin_trust`.
+        match classify_python_host_dir(cfg.python_host_dir.clone()) {
+            .OwnerOnly { uid, gid } => {
+                let (resolved_gid, resolved_groups) = resolve_drop_identity_for_uid(uid, gid)
+                probe_uid = .Some(uid)
+                probe_gid = .Some(resolved_gid)
+                probe_groups = resolved_groups
+            }
+            .RootSafe => {
+                match (cfg.host_uid, cfg.host_gid) {
+                    (.Some(u), .Some(g)) => {
+                        if u != 0u32 {
+                            probe_uid = .Some(u)
+                            probe_gid = .Some(g)
+                            probe_groups = cfg.host_groups.clone()
+                        }
+                    }
+                    _ => {}
+                }
+                if probe_uid is .None {
+                    match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user.clone()) {
+                        .Ok(identity) => {
+                            if identity.uid != 0u32 {
+                                probe_uid = .Some(identity.uid)
+                                probe_gid = .Some(identity.gid)
+                                probe_groups = identity.supplemental_gids
+                            }
+                        }
+                        .Err(_) => {}
+                    }
                 }
             }
-            .Err(_) => {}
+            .Unsafe { .. } => {}
         }
     }
     let python_probe = probe_python_host_detail_for_user(
@@ -689,6 +715,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         probe_groups,
     )
     let python_host_ready = python_probe.is_ready()
+    if !python_host_ready {
+        std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+    }
     let discovered = if cfg.check_config {
         discover_plugins(cfg.plugins_dir.clone())
     } else {

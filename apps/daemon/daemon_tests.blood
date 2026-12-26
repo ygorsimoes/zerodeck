@@ -334,7 +334,7 @@ test "parse_ws_inbound rejects missing, non-u64, and duplicate ids via contracts
 }
 
 test "probe_python_host runs real import and distinguishes missing, broken, corrupt, and timed-out hosts" {
-    provide { processes.SpawnHost, std.sys.Host } {
+    provide { storage.SafeFsHost, processes.SpawnHost, std.sys.Host } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-py-probe")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = td.path()

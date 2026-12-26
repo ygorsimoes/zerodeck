@@ -458,11 +458,171 @@ pub fn PythonHostProbe.describe(p: PythonHostProbe) -> str {
     }
 }
 
+/// Trust classification of `python_host_dir` and its ancestors when probing from root.
+@derive(Eq, Show)
+pub enum PythonHostTrust {
+    RootSafe,
+    OwnerOnly { uid: u32, gid: u32 },
+    Unsafe { reason: str },
+}
+
+priv fn normalize_abs_no_parent(path: str) -> Result<(str, Vec<str>), str> {
+    if path.len() == 0u64 || path.byte(0u64) != 47u8 {
+        return .Err("python_host_dir is not an absolute real directory".clone())
+    }
+    let prefixes = Vec.new<str>()
+    prefixes.push("/".clone())
+    let cur = "/".clone()
+    for raw in std.text.split(path, "/") {
+        if raw.len() == 0u64 || raw == "." {
+            continue
+        }
+        if raw == ".." {
+            return .Err("python_host_dir contains parent traversal".clone())
+        }
+        cur = std.path.join_in(.Posix, cur, raw)
+        prefixes.push(cur.clone())
+    }
+    .Ok((cur, prefixes))
+}
+
+/// Classifies `python_host_dir` and its ancestors for a root-privileged caller:
+/// - `RootSafe`: every ancestor and entry is root-owned, non-symlink, and not group/other-writable
+///   (allowing root-owned sticky ancestor directories such as `/tmp` and `/var/tmp`).
+/// - `OwnerOnly { uid, gid }`: non-symlink, not group/other-writable (same root-owned sticky
+///   ancestor rule), and every non-root uid across ancestors and entries is the single uid `X != 0`.
+/// - `Unsafe { reason }`: symlink, group/other-writable entry or dir, inconsistent owner uid,
+///   unreadable directory, or missing metadata.
+pub fn classify_python_host_dir(root: str) -> PythonHostTrust needs { std.sys.Fs, storage.SafeFs } {
+    let (norm_root, prefixes) = match normalize_abs_no_parent(root) {
+        .Ok(v) => v,
+        .Err(reason) => return .Unsafe { reason },
+    }
+    let owner_uid: Option<u32> = .None
+    let owner_gid: u32 = 0u32
+    for prefix in prefixes {
+        let st = match (try std.sys.Fs.lstat(prefix.clone())) {
+            .Ok(v) => v,
+            .Err(err) => return .Unsafe { reason: "python_host_dir or ancestor is unreadable: ${prefix} (${storage.io_error_detail(err)})" },
+        }
+        if st.kind is .Symlink {
+            return .Unsafe { reason: "python_host_dir or ancestor is a symlink: ${prefix}" }
+        }
+        if !(st.kind is .Dir) {
+            return .Unsafe { reason: "python_host_dir or ancestor is not a directory: ${prefix}" }
+        }
+        let owner = match storage.lstat_owner(prefix.clone()) {
+            .Ok(.Some(o)) => o,
+            .Ok(.None) => return .Unsafe { reason: "python_host_dir or ancestor owner unavailable: ${prefix}" },
+            .Err(err) => return .Unsafe { reason: "python_host_dir or ancestor owner unreadable: ${prefix} (${storage.platform_error_message(err)})" },
+        }
+        let mode = st.mode.to_u32()
+        let root_sticky_ancestor = prefix != norm_root && owner.uid == 0u32 && (mode & 0o1000u32) != 0u32
+        if (mode & 0o022u32) != 0u32 && !root_sticky_ancestor {
+            return .Unsafe { reason: "python_host_dir or ancestor is writable by non-root: ${prefix}" }
+        }
+        if owner.uid != 0u32 {
+            match owner_uid {
+                .None => {
+                    owner_uid = .Some(owner.uid)
+                    owner_gid = owner.gid
+                }
+                .Some(existing) => {
+                    if existing != owner.uid {
+                        return .Unsafe { reason: "python_host_dir or ancestor has inconsistent owner uid: ${prefix}" }
+                    }
+                }
+            }
+        }
+    }
+    let pending = Vec.new<str>()
+    pending.push(norm_root.clone())
+    let idx = 0u64
+    while idx < pending.len() {
+        let p = pending[idx].clone()
+        idx = idx + 1u64
+        let st = match (try std.sys.Fs.lstat(p.clone())) {
+            .Ok(v) => v,
+            .Err(err) => return .Unsafe { reason: "python_host_dir entry is unreadable: ${p} (${storage.io_error_detail(err)})" },
+        }
+        if st.kind is .Symlink {
+            return .Unsafe { reason: "python_host_dir contains a symlink: ${p}" }
+        }
+        let owner = match storage.lstat_owner(p.clone()) {
+            .Ok(.Some(o)) => o,
+            .Ok(.None) => return .Unsafe { reason: "python_host_dir entry owner unavailable: ${p}" },
+            .Err(err) => return .Unsafe { reason: "python_host_dir entry owner unreadable: ${p} (${storage.platform_error_message(err)})" },
+        }
+        if (st.mode.to_u32() & 0o022u32) != 0u32 {
+            return .Unsafe { reason: "python_host_dir contains a group/other-writable entry: ${p}" }
+        }
+        if owner.uid != 0u32 {
+            match owner_uid {
+                .None => {
+                    owner_uid = .Some(owner.uid)
+                    owner_gid = owner.gid
+                }
+                .Some(existing) => {
+                    if existing != owner.uid {
+                        return .Unsafe { reason: "python_host_dir contains an entry owned by another uid: ${p}" }
+                    }
+                }
+            }
+        }
+        if st.kind is .Dir {
+            let entries = match (try std.sys.Fs.list(p.clone())) {
+                .Ok(list) => list,
+                .Err(err) => return .Unsafe { reason: "python_host_dir directory is unreadable: ${p} (${storage.io_error_detail(err)})" },
+            }
+            for entry in entries {
+                pending.push(plugin_join_child(p.clone(), entry.name.clone()))
+            }
+        }
+    }
+    match owner_uid {
+        .Some(uid) => .OwnerOnly { uid, gid: owner_gid },
+        .None => .RootSafe,
+    }
+}
+
+priv fn resolve_drop_identity_for_uid(uid: u32, fallback_gid: u32) -> (u32, Vec<u32>) needs { std.sys.Fs } {
+    let passwd: str = try {
+        std.sys.Fs.read_text("/etc/passwd")?.clone()
+    } catch {
+        _ => return (fallback_gid, Vec.new<u32>()),
+    }
+    let group: str = try {
+        std.sys.Fs.read_text("/etc/group")?.clone()
+    } catch {
+        _ => "",
+    }
+    for raw in std.text.lines(passwd) {
+        let line = std.text.trim(raw)
+        if line.len() == 0u64 || std.text.starts_with(line, "#") {
+            continue
+        }
+        let fields = std.text.split(line, ":")
+        if fields.len() < 7u64 {
+            continue
+        }
+        let row_uid = std.text.parse_u64(std.text.trim(fields[2u64])) ?? continue
+        let row_gid = std.text.parse_u64(std.text.trim(fields[3u64])) ?? continue
+        if row_uid == uid.to_u64() && row_gid <= 4294967295u64 {
+            let username = std.text.trim(fields[0u64])
+            let gid = row_gid.to_u32()
+            let supp = storage_pure.parse_supplemental_groups(group, username, gid)
+            return (gid, supp)
+        }
+    }
+    (fallback_gid, Vec.new<u32>())
+}
+
 priv fn probe_script() -> str {
-    // Root-context probe: reject any python_host_dir that is not root-only trusted (including its
-    // secure ancestors, allowing root-owned sticky /tmp or /var/tmp), then import from an
-    // isolated interpreter (`-I -s`, trusted cwd `/`) with no PYTHONPATH/HOME/user-site influence.
-    "import os, sys, stat, traceback\n_root = sys.argv[1]\ndef _reject(msg):\n    sys.stderr.write(msg)\n    raise SystemExit(126)\ndef _check_root_only():\n    if not os.path.isabs(_root) or not os.path.isdir(_root) or os.path.islink(_root):\n        _reject('python_host_dir is not an absolute real directory')\n    cur = _root\n    while True:\n        st = os.lstat(cur)\n        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0:\n            _reject('python_host_dir or ancestor is not root-owned: ' + cur)\n        if (st.st_mode & 0o022) != 0 and not (cur != _root and (st.st_mode & 0o1000) != 0):\n            _reject('python_host_dir or ancestor is writable by non-root: ' + cur)\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            break\n        cur = parent\n    pending = [_root]\n    while pending:\n        p = pending.pop()\n        st = os.lstat(p)\n        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:\n            _reject('python_host_dir contains an untrusted entry: ' + p)\n        if stat.S_ISDIR(st.st_mode):\n            for name in os.listdir(p):\n                pending.append(os.path.join(p, name))\nif os.geteuid() == 0 or (len(sys.argv) > 2 and sys.argv[2] == '1'):\n    _check_root_only()\n_dn = os.open(os.devnull, os.O_WRONLY)\nos.dup2(_dn, 1)\nos.close(_dn)\n_oe = sys.stderr\n_buf = []\nclass _Cap:\n    def write(self, s):\n        if len(''.join(_buf)) < 1024:\n            _buf.append(s[:1024])\n    def flush(self):\n        pass\nsys.stderr = _Cap()\nsys.path.insert(0, _root)\ntry:\n    import zerodeck_py_host\nexcept BaseException:\n    _oe.write(traceback.format_exc()[-512:])\n    _oe.flush()\n    raise SystemExit(1)\n"
+    // Re-validate python_host_dir and its ancestors (root-only when running as root, or
+    // {0, expected_owner} when dropped to an owner-only non-root uid, always allowing root-owned
+    // sticky ancestor dirs such as /tmp or /var/tmp), then import from an isolated interpreter
+    // (`-I -s`, trusted cwd `/`) with no PYTHONPATH/HOME/user-site influence.
+    "import os, sys, stat, traceback\n_root = sys.argv[1]\n_mode = sys.argv[2] if len(sys.argv) > 2 else '0'\n_owner_arg = sys.argv[3] if len(sys.argv) > 3 else ''\ndef _reject(msg):\n    sys.stderr.write(msg)\n    raise SystemExit(126)\ndef _check_trusted_tree(allowed_uid):\n    if not os.path.isabs(_root):\n        _reject('python_host_dir is not an absolute real directory')\n    parts = [p for p in _root.split('/') if p and p != '.']\n    if '..' in parts:\n        _reject('python_host_dir contains parent traversal')\n    norm_root = '/' + '/'.join(parts)\n    cur = norm_root\n    while True:\n        st = os.lstat(cur)\n        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n            _reject('python_host_dir or ancestor is not a real directory: ' + cur)\n        if st.st_uid != 0 and (allowed_uid is None or st.st_uid != allowed_uid):\n            _reject('python_host_dir or ancestor has untrusted owner: ' + cur)\n        if (st.st_mode & 0o022) != 0 and not (cur != norm_root and st.st_uid == 0 and (st.st_mode & 0o1000) != 0):\n            _reject('python_host_dir or ancestor is writable by non-root: ' + cur)\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            break\n        cur = parent\n    pending = [norm_root]\n    while pending:\n        p = pending.pop()\n        st = os.lstat(p)\n        if stat.S_ISLNK(st.st_mode):\n            _reject('python_host_dir contains a symlink: ' + p)\n        if st.st_uid != 0 and (allowed_uid is None or st.st_uid != allowed_uid):\n            _reject('python_host_dir contains an untrusted entry: ' + p)\n        if (st.st_mode & 0o022) != 0:\n            _reject('python_host_dir contains a writable entry: ' + p)\n        if stat.S_ISDIR(st.st_mode):\n            for name in os.listdir(p):\n                pending.append(os.path.join(p, name))\nif os.geteuid() == 0 or _mode == '1':\n    _check_trusted_tree(None)\nelif _owner_arg != '':\n    _owner = int(_owner_arg)\n    _check_trusted_tree(_owner if _owner != 0 else None)\n_dn = os.open(os.devnull, os.O_WRONLY)\nos.dup2(_dn, 1)\nos.close(_dn)\n_oe = sys.stderr\n_buf = []\nclass _Cap:\n    def write(self, s):\n        if len(''.join(_buf)) < 1024:\n            _buf.append(s[:1024])\n    def flush(self):\n        pass\nsys.stderr = _Cap()\nsys.path.insert(0, _root)\ntry:\n    import zerodeck_py_host\nexcept BaseException:\n    _oe.write(traceback.format_exc()[-512:])\n    _oe.flush()\n    raise SystemExit(1)\n"
 }
 
 priv fn probe_python_host_core(
@@ -472,7 +632,7 @@ priv fn probe_python_host_core(
     drop_uid: Option<u32>,
     drop_gid: Option<u32>,
     drop_groups: Vec<u32>,
-) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
     if (try std.sys.Fs.exists(python_bin)) is .Ok(true) {
     } else {
         return .MissingBinary
@@ -482,14 +642,44 @@ priv fn probe_python_host_core(
     } else {
         return .MissingPackage
     }
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    let eff_drop_uid: Option<u32> = drop_uid
+    let eff_drop_gid: Option<u32> = drop_gid
+    let eff_drop_groups: Vec<u32> = drop_groups.clone()
+    let probe_from_root: str = "0".clone()
+    let expected_owner_arg: str = "".clone()
+    if is_root {
+        match classify_python_host_dir(python_host_dir.clone()) {
+            .Unsafe { reason } => return .ImportFailed { exit_code: 126i32, stderr: reason },
+            .OwnerOnly { uid, gid } => {
+                let (resolved_gid, resolved_groups) = resolve_drop_identity_for_uid(uid, gid)
+                eff_drop_uid = .Some(uid)
+                eff_drop_gid = .Some(resolved_gid)
+                eff_drop_groups = resolved_groups
+                probe_from_root = "0".clone()
+                expected_owner_arg = "${uid}"
+            }
+            .RootSafe => {
+                expected_owner_arg = "0".clone()
+                let will_drop = match (eff_drop_uid, eff_drop_gid) {
+                    (.Some(u), .Some(_)) => u != 0u32,
+                    _ => false,
+                }
+                probe_from_root = if will_drop { "0".clone() } else { "1".clone() }
+            }
+        }
+    }
     let req = processes.SpawnRequest.new(python_bin)
     req.arg("-I")
     req.arg("-s")
     req.arg("-c")
     req.arg(probe_script())
     req.arg(python_host_dir.clone())
-    let probe_from_root: str = match std.os.current_euid() { .Some(0u32) => "1".clone(), _ => "0".clone() }
     req.arg(probe_from_root)
+    req.arg(expected_owner_arg)
     req.env("PYTHONDONTWRITEBYTECODE", "1")
     req.env("PYTHONNOUSERSITE", "1")
     req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -497,10 +687,10 @@ priv fn probe_python_host_core(
     req.cwd("/")
     req.new_pgroup()
     req.pdeathsig(SIGTERM)
-    match (drop_uid, drop_gid) {
+    match (eff_drop_uid, eff_drop_gid) {
         (.Some(uid), .Some(gid)) => {
             if uid != 0u32 {
-                req.drop_privs(uid, gid, drop_groups.view_of())
+                req.drop_privs(uid, gid, eff_drop_groups.view_of())
             }
         }
         _ => {}
@@ -546,7 +736,7 @@ pub fn probe_python_host_with_timeout(
     python_bin: str,
     python_host_dir: str,
     timeout_ms: u64,
-) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
     probe_python_host_core(python_bin, python_host_dir, timeout_ms, .None, .None, Vec.new<u32>())
 }
 
@@ -558,7 +748,7 @@ pub fn probe_python_host_detail_for_user(
     drop_uid: Option<u32>,
     drop_gid: Option<u32>,
     drop_groups: Vec<u32>,
-) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
     probe_python_host_core(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS, drop_uid, drop_gid, drop_groups)
 }
 
@@ -566,7 +756,7 @@ pub fn probe_python_host_detail_for_user(
 pub fn probe_python_host_detail(
     python_bin: str,
     python_host_dir: str,
-) -> PythonHostProbe needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
     probe_python_host_with_timeout(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS)
 }
 
@@ -574,7 +764,7 @@ pub fn probe_python_host_detail(
 pub fn probe_python_host(
     python_bin: str,
     python_host_dir: str,
-) -> bool needs { std.sys.Fs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
     probe_python_host_detail(python_bin, python_host_dir).is_ready()
 }
 

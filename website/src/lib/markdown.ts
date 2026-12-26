@@ -32,6 +32,13 @@ function isExternalUrl(url: string): boolean {
   return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(url);
 }
 
+function isSafeLinkUrl(url: string): boolean {
+  if (/^(?:https?:|mailto:)/i.test(url)) return true;
+  if (url.startsWith('#')) return true;
+  if (url.startsWith('/')) return !url.startsWith('//');
+  return !/^[a-z][a-z0-9+.-]*:/i.test(url);
+}
+
 function renderInline(text: string, options: MarkdownOptions): string {
   let result = '';
   let index = 0;
@@ -51,6 +58,11 @@ function renderInline(text: string, options: MarkdownOptions): string {
         const label = renderInline(match[1] ?? '', options);
         const rawUrl = match[2] ?? '';
         const url = options.resolveLink ? options.resolveLink(rawUrl) : rawUrl;
+        if (!isSafeLinkUrl(url)) {
+          result += label;
+          index += match[0].length;
+          continue;
+        }
         const external = isExternalUrl(url);
         result += `<a href="${escapeHtml(url)}"${external ? ' rel="noopener noreferrer"' : ''}>${label}</a>`;
         index += match[0].length;

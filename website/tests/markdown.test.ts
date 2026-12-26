@@ -47,3 +47,26 @@ test('renderMarkdown keeps inline HTML escaped and deduplicates heading ids', ()
   assert.equal(html.includes('<script>'), false);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
+
+test('renderMarkdown drops links with unsafe URL schemes', () => {
+  const html = renderMarkdown(
+    [
+      '[script](javascript:alert)',
+      '[data](data:text/html;base64,PHNjcmlwdD4=)',
+      '[safe](https://example.com/path)',
+      '[mail](mailto:security@example.com)',
+      '[anchor](#section)',
+      '[local](/zerodeck/docs/)',
+      '[relative](docs/guide.md)',
+    ].join('\n\n'),
+  );
+  assert.equal(html.includes('javascript:'), false);
+  assert.equal(html.includes('data:text/html'), false);
+  assert.match(html, /<p>script<\/p>/);
+  assert.match(html, /<p>data<\/p>/);
+  assert.match(html, /href="https:\/\/example\.com\/path"/);
+  assert.match(html, /href="mailto:security@example\.com"/);
+  assert.match(html, /href="#section"/);
+  assert.match(html, /href="\/zerodeck\/docs\/"/);
+  assert.match(html, /href="docs\/guide\.md"/);
+});

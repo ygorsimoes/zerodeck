@@ -27,7 +27,15 @@ priv fn w4_detect_python_site_subdir(py_bin: str) -> Result<str, str> needs { st
     .Ok(rel)
 }
 
-test "W4-P0-02 probe_python_host_with_timeout must refuse user-writable python_host_dir when root" {
+priv fn w4_python_bin() -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists("/usr/bin/python3")) is .Ok(true) {
+        "/usr/bin/python3"
+    } else {
+        "/bin/python3"
+    }
+}
+
+test "W4-P0-02 probe_python_host_with_timeout must refuse group/other-writable python_host_dir when root" {
     let is_root = match std.os.current_euid() {
         .Some(0u32) => true,
         _ => false,
@@ -35,15 +43,11 @@ test "W4-P0-02 probe_python_host_with_timeout must refuse user-writable python_h
     if !is_root {
         return
     }
-    provide { processes.SpawnHost, std.sys.Host } {
+    provide { storage.SafeFsHost, processes.SpawnHost, std.sys.Host } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p002-probe-dir")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = td.path()
-        let py_bin = if (try std.sys.Fs.exists("/usr/bin/python3")) is .Ok(true) {
-            "/usr/bin/python3"
-        } else {
-            "/bin/python3"
-        }
+        let py_bin = w4_python_bin()
         let host_dir = "${base}/pyhost"
         let pkg_dir = "${host_dir}/zerodeck_py_host"
         let marker = "${base}/probe-executed.txt"
@@ -63,6 +67,130 @@ test "W4-P0-02 probe_python_host_with_timeout must refuse user-writable python_h
         if ran {
             let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
             std.test.fail_msg("W4-P0-02 REPRODUCED: probe executed untrusted uid=65534 mode=0777 module as root (${evidence}, probe=${res.describe()})")
+        }
+        assert res is .ImportFailed { exit_code: 126i32, .. }
+    }
+}
+
+test "W4-P0-02 probe_python_host_with_timeout accepts root-owned 0755 tree and drops for owner-only uid 1001" {
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    if !is_root {
+        return
+    }
+    provide { storage.SafeFsHost, processes.SpawnHost, std.sys.Host } {
+        let py_bin = w4_python_bin()
+
+        // Root-owned 0755 under /opt stays RootSafe and probes as Ready.
+        let root_td = std.r#test.TempDir.new_in("/opt", "zc-w4-probe-root")?
+        defer std.r#test.TempDir.close_quiet(move root_td)
+        let root_host = "${root_td.path()}/pyhost"
+        let root_pkg = "${root_host}/zerodeck_py_host"
+        std.sys.Fs.make_dir_all(root_pkg.clone())?
+        std.sys.Fs.write("${root_pkg}/__init__.py", std.bytes.of_str("READY = True\n"))?
+        chmod_path(root_td.path().clone(), 0o755u32)
+        chmod_path(root_host.clone(), 0o755u32)
+        chmod_path(root_pkg.clone(), 0o755u32)
+        chmod_path("${root_pkg}/__init__.py", 0o644u32)
+        assert classify_python_host_dir(root_host.clone()) is .RootSafe
+        assert probe_python_host_with_timeout(py_bin, root_host, 5000u64) is .Ready
+
+        // Owner-only uid 1001 mode 0755 drops privileges to uid/gid 1001 and probes as Ready.
+        let owner_td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-probe-1001")?
+        defer std.r#test.TempDir.close_quiet(move owner_td)
+        let owner_host = "${owner_td.path()}/pyhost"
+        let owner_pkg = "${owner_host}/zerodeck_py_host"
+        let marker = "${owner_host}/probe-euid.txt"
+        std.sys.Fs.make_dir_all(owner_pkg.clone())?
+        std.sys.Fs.write(
+            "${owner_pkg}/__init__.py",
+            std.bytes.of_str("import os\nopen('${marker}', 'w').write(f'euid={os.geteuid()} egid={os.getegid()} cwd={os.getcwd()}')\n"),
+        )?
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "-R", "1001:1001", owner_host.clone()]))
+        chmod_path(owner_td.path().clone(), 0o755u32)
+        chmod_path(owner_host.clone(), 0o755u32)
+        chmod_path(owner_pkg.clone(), 0o755u32)
+        chmod_path("${owner_pkg}/__init__.py", 0o644u32)
+
+        assert classify_python_host_dir(owner_host.clone()) == .OwnerOnly { uid: 1001u32, gid: 1001u32 }
+        let owner_res = probe_python_host_with_timeout(py_bin, owner_host.clone(), 5000u64)
+        assert owner_res is .Ready
+        let evidence = try { std.sys.Fs.read_text(marker)? } catch { _ => "".clone() }
+        assert evidence == "euid=1001 egid=1001 cwd=/"
+
+        // Owner-only uid 1001 with group-writable 0775 is refused.
+        chmod_path(owner_host.clone(), 0o775u32)
+        let gw_res = probe_python_host_with_timeout(py_bin, owner_host.clone(), 5000u64)
+        assert gw_res is .ImportFailed { exit_code: 126i32, .. }
+        chmod_path(owner_host.clone(), 0o755u32)
+
+        // Owner-only uid 1001 with a symlink inside the tree is refused.
+        let link_path = "${owner_pkg}/extra.py"
+        std.sys.Fs.symlink("${owner_pkg}/__init__.py", link_path.clone())?
+        let sym_res = probe_python_host_with_timeout(py_bin, owner_host.clone(), 5000u64)
+        assert sym_res is .ImportFailed { exit_code: 126i32, .. }
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(link_path))?; true } catch { _ => false }
+
+        // Inconsistent owner uid inside the tree is refused.
+        let other_file = "${owner_pkg}/other.py"
+        std.sys.Fs.write(other_file.clone(), std.bytes.of_str("X = 1\n"))?
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "65534:65534", other_file.clone()]))
+        chmod_path(other_file.clone(), 0o644u32)
+        let mixed_res = probe_python_host_with_timeout(py_bin, owner_host.clone(), 5000u64)
+        assert mixed_res is .ImportFailed { exit_code: 126i32, .. }
+    }
+}
+
+test "W4-P0-02 root plugin is refused when python_host_dir is owner-only uid 1001" {
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    if !is_root {
+        return
+    }
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let trusted_td = std.r#test.TempDir.new_in("/opt", "zc-w4-root-plugin-1001")?
+        defer std.r#test.TempDir.close_quiet(move trusted_td)
+        let root = trusted_td.path()
+        let plugins_dir = "${root}/plugins"
+        let plugin_dir = "${plugins_dir}/root-with-1001-host"
+        let main_py = "${plugin_dir}/main.py"
+        std.sys.Fs.create_dir(plugins_dir.clone())?
+        std.sys.Fs.create_dir(plugin_dir.clone())?
+        std.sys.Fs.write(main_py.clone(), std.bytes.of_str("class Plugin:\n    async def probe(self):\n        return 0\n"))?
+        prepare_worker_dirs(root)?
+        chmod_path(root.clone(), 0o755u32)
+        chmod_path(plugins_dir.clone(), 0o755u32)
+        chmod_path(plugin_dir.clone(), 0o755u32)
+        chmod_path(main_py.clone(), 0o644u32)
+
+        let cfg = integration_config(root)
+        let host_1001 = "${root}/pyhost-1001"
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/cp", "-r", cfg.python_host_dir.clone(), host_1001.clone()]))
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "-R", "1001:1001", host_1001.clone()]))
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "-R", "go-w", host_1001.clone()]))
+        cfg.python_host_dir = host_1001
+
+        let plugin = DiscoveredPlugin {
+            name: "root-with-1001-host",
+            dir: plugin_dir,
+            entrypoint: main_py,
+            version: .None,
+            api_version: 1i64,
+            passive: false,
+            root_flag: true,
+        }
+        match spawn_plugin_worker(cfg, plugin, 1u64) {
+            .Ok(w) => {
+                let _ = w.stop()
+                std.test.fail_msg("root plugin spawned against uid=1001 python_host_dir")
+            }
+            .Err(err) => {
+                assert err.contains("refusing to spawn root plugin")
+            }
         }
     }
 }

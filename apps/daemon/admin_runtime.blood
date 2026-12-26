@@ -761,9 +761,18 @@ pub const ADMIN_KIND_APPLY: u8 = 2u8;
 pub const ADMIN_KIND_CANCEL: u8 = 3u8;
 priv const ADMIN_COMMAND_DEADLINE_NS: u64 = 10_000_000_000u64;
 priv const ADMIN_APPLY_WAIT_NS: u64 = 1_000_000_000u64;
-priv const ADMIN_SHELL_SCRIPT: str = "out=\"$$1\"; err=\"$$2\"; st=\"$$3\"; shift 3\n( \"$$@\" >\"$$out\" 2>\"$$err\"; printf '%s' \"$$?\" >\"$$st\" ) &\nexit 0\n";
+/// Per-job output cap: `ulimit -f` counts 512-byte blocks, so 8192 blocks == 4 MiB per stream,
+/// matching `ADMIN_MAX_STATE_BYTES`.
+priv const ADMIN_OUTPUT_ULIMIT_BLOCKS: u64 = 8192u64;
+/// Grace period between SIGTERM and SIGKILL when an administrative job is cancelled or times out.
+priv const ADMIN_KILL_GRACE_MS: u64 = 250u64;
+/// Supervises the command in a background process group (PGID == launcher PID) that the daemon
+/// tracks from spawn until completion/timeout/shutdown and terminates as a group on timeout.
+priv const ADMIN_SHELL_SCRIPT: str = "out=\"$$1\"; err=\"$$2\"; st=\"$$3\"; shift 3\nulimit -f ${ADMIN_OUTPUT_ULIMIT_BLOCKS} 2>/dev/null\n( \"$$@\" >\"$$out\" 2>\"$$err\"; printf '%s' \"$$?\" >\"$$st\" ) &\nexit 0\n";
 
-/// One asynchronous controller/systemctl invocation driven by `step_admin_jobs`.
+/// One asynchronous controller/systemctl invocation driven by `step_admin_jobs`. `pid` holds the
+/// child process-group id (the spawned group leader), used to terminate the whole group on
+/// timeout, cancellation and daemon shutdown (`kill_on_drop` parity); `0` is the apply-wait stage.
 pub struct AdminJob {
     pub ipc_id: str,
     pub kind: u8,
@@ -772,6 +781,7 @@ pub struct AdminJob {
     pub out_path: str,
     pub err_path: str,
     pub status_path: str,
+    pub pid: i32,
     pub deadline_ns: u64,
 }
 
@@ -851,12 +861,16 @@ priv fn admin_spawn_job(
         reset_sigpipe: true,
     }
     let child_res = try std.sys.spawn_io(cmd, opts)
-    match move child_res {
+    let pid: i32 = match move child_res {
         .Ok(child) => {
+            // The launcher shell is the process-group leader (`own_group: true`); its PID is the
+            // PGID inherited by the detached job, which survives after the launcher is reaped.
+            let pgid = std.sys.IoChild.pid(child).to_i32()
             match (try child.close()) {
                 .Ok(_) => {}
                 .Err(_) => {}
             }
+            pgid
         }
         .Err(err) => return .Err(("AdminRejected", "${spawn_error}: ${storage.io_error_detail(err)}")),
     }
@@ -868,8 +882,95 @@ priv fn admin_spawn_job(
         out_path,
         err_path,
         status_path,
+        pid,
         deadline_ns,
     })
+}
+
+/// Sends `sig` to the job's process group through `/bin/sh`'s builtin `kill` (std.Process.kill
+/// only accepts positive PIDs).
+priv fn admin_signal_group(pgid: i32, sig: i32) needs { std.sys.Process } {
+    if pgid <= 0i32 || sig <= 0i32 {
+        return
+    }
+    let argv: Vec<str> = [
+        "/bin/sh".clone(),
+        "-c".clone(),
+        "kill -${sig} -${pgid} 2>/dev/null || true".clone(),
+    ]
+    let cmd = std.sys.argv_command(argv)
+    let _ = try { std.sys.Process.run_status(cmd)?; () } catch { _ => () }
+}
+
+/// True while at least one non-zombie process remains in process group `pgid`.
+priv fn admin_group_has_live(pgid: i32) -> bool needs { std.sys.Fs } {
+    if pgid <= 0i32 {
+        return false
+    }
+    let entries = match (try std.sys.Fs.list("/proc")) {
+        .Ok(list) => list,
+        .Err(_) => return false,
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        let pid_i64: i64 = try { std.num.parse_i64(name)? } catch { _ => -1i64 }
+        if pid_i64 <= 0i64 {
+            continue
+        }
+        let stat_opt: Option<str> = try std.sys.Fs.read_text("/proc/${pid_i64}/stat")
+        let .Some(text) = stat_opt else {
+            continue
+        }
+        let close_at = 0u64
+        for j in 0u64..text.len() {
+            if text.byte(j) == 41u8 {
+                close_at = j
+            }
+        }
+        if close_at + 2u64 >= text.len() {
+            continue
+        }
+        let state = text.byte(close_at + 2u64)
+        if state == 90u8 || state == 88u8 || state == 120u8 {
+            continue
+        }
+        let rest = text[(close_at + 2u64)..text.len()].clone()
+        let parts = std.text.split_whitespace(rest)
+        if parts.len() < 3u64 {
+            continue
+        }
+        let pgrp: i64 = try { std.num.parse_i64(parts[2u64].clone())? } catch { _ => -1i64 }
+        if pgrp == pgid.to_i64() {
+            return true
+        }
+    }
+    false
+}
+
+/// Terminates the job's process group with SIGTERM, waits up to `ADMIN_KILL_GRACE_MS`, then
+/// escalates to SIGKILL; returns only after no live process remains in the group.
+priv fn admin_terminate_group(pgid: i32) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if pgid <= 0i32 {
+        return
+    }
+    admin_signal_group(pgid, 15i32)
+    let grace_ns = ADMIN_KILL_GRACE_MS * 1_000_000u64
+    let now0 = std.sys.Clock.now()
+    let term_deadline = if now0 > u64.MAX - grace_ns { u64.MAX } else { now0 + grace_ns }
+    while std.sys.Clock.now() < term_deadline {
+        if !admin_group_has_live(pgid) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    admin_signal_group(pgid, 9i32)
+    let kill_deadline = std.sys.Clock.now() + 1_000_000_000u64
+    while std.sys.Clock.now() < kill_deadline {
+        if !admin_group_has_live(pgid) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
 }
 
 priv fn admin_start_check_job(
@@ -1246,6 +1347,7 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
                 let trimmed = raw.trim().clone()
                 if trimmed.len() == 0u64 {
                     if now_ns >= job.deadline_ns {
+                        admin_terminate_group(job.pid)
                         admin_cleanup_paths(job.out_path.clone(), job.err_path.clone(), job.status_path.clone())
                         admin_complete_queued(
                             mut out,
@@ -1345,6 +1447,7 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
                         out_path: "".clone(),
                         err_path: "".clone(),
                         status_path: "".clone(),
+                        pid: 0i32,
                         deadline_ns: admin_sat_add(now_ns, ADMIN_APPLY_WAIT_NS),
                     }
                     kept.push(wait_job)
@@ -1416,6 +1519,7 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
             }
             .None => {
                 if now_ns >= job.deadline_ns {
+                    admin_terminate_group(job.pid)
                     admin_cleanup_paths(job.out_path.clone(), job.err_path.clone(), job.status_path.clone())
                     admin_complete_queued(
                         mut out,
@@ -1433,6 +1537,18 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
     coord.admin_jobs = kept
     move out
 }
+/// Daemon-shutdown policy matching Rust `kill_on_drop(true)`: terminate every in-flight admin
+/// process group, confirm it is gone, and remove its state files without waiting for completion.
+pub fn admin_shutdown_jobs(mut coord: CallCoordinator) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let old = std.mem.replace<Vec<AdminJob>>(mut coord.admin_jobs, Vec.new<AdminJob>())
+    for job in move old {
+        if job.pid > 0i32 {
+            admin_terminate_group(job.pid)
+        }
+        admin_cleanup_paths(job.out_path.clone(), job.err_path.clone(), job.status_path.clone())
+    }
+}
+
 fn admin_output_ok(out: std.sys.Output) -> bool {
     match out.status {
         .Code { code } => code == 0u8,

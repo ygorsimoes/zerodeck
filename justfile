@@ -634,6 +634,31 @@ _check-runtime tag image:
     smoke fail
     stop_daemon
 
+    # Verify the ELF symbol-version ABI floor of the packaged binaries against the runtime base.
+    # (`Dockerfile` also runs this gate on all 7 binaries inside `blood-builder`.)
+    mkdir -p "${work}/symbol-bins"
+    docker run --rm --entrypoint bash "{{ image }}" -c \
+        'tar -C / -cf - usr/local/bin/zerodeckd usr/local/bin/zerodeck usr/local/lib/zerodeck/bin/zerodeckctl usr/local/lib/zerodeck/bin/zerodeck-install usr/local/lib/zerodeck/bin/zerodeck-recover' \
+        | tar -C "${work}/symbol-bins" -xf -
+    if [[ "{{ native }}" == "true" ]]; then
+        just _check-symbol-floor \
+            "${work}/symbol-bins/usr/local/bin/zerodeckd" \
+            "${work}/symbol-bins/usr/local/bin/zerodeck" \
+            "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeckctl" \
+            "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-install" \
+            "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-recover"
+    else
+        docker run --rm \
+            -v "${PWD}/tools/check-symbol-floor.sh:/check-symbol-floor.sh:ro" \
+            -v "${work}/symbol-bins:/symbol-bins:ro" \
+            --entrypoint /check-symbol-floor.sh "{{ blood_image }}" \
+            /symbol-bins/usr/local/bin/zerodeckd \
+            /symbol-bins/usr/local/bin/zerodeck \
+            /symbol-bins/usr/local/lib/zerodeck/bin/zerodeckctl \
+            /symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-install \
+            /symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-recover
+    fi
+
     just _dist all "{{ tag }}" "{{ image }}"
     image_arch="$(docker image inspect --format '{{{{.Architecture}}' "{{ image }}")"
     case "${image_arch}" in
@@ -844,6 +869,11 @@ _deny:
     {{ blood }} ./tools/check-graph.sh
     {{ blood }} ./tools/check-license.sh
     {{ blood }} ./tools/check-version.sh
+
+[private]
+[positional-arguments]
+_check-symbol-floor *args:
+    {{ blood }} ./tools/check-symbol-floor.sh "$@"
 
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).
 [private]

@@ -203,7 +203,15 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     && blood build --release installer.main -o /app/out/zerodeck-install \
     && blood build --release recover.main -o /app/out/zerodeck-recover \
     && blood build --release release.main -o /app/out/zerodeck-release \
-    && blood build --release signer.main -o /app/out/zerodeck-signer
+    && blood build --release signer.main -o /app/out/zerodeck-signer \
+    && ./tools/check-symbol-floor.sh \
+        /app/out/zerodeckd \
+        /app/out/zerodeck \
+        /app/out/zerodeckctl \
+        /app/out/zerodeck-install \
+        /app/out/zerodeck-recover \
+        /app/out/zerodeck-release \
+        /app/out/zerodeck-signer
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # x-zerodeck-start-version

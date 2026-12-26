@@ -1319,6 +1319,7 @@ pub linear struct UpstreamOpen {
     priv phase: UpstreamOpenPhase,
     priv pin: Option<network_policy.PinnedTarget>,
     priv resolve_job: Option<ResolveJob>,
+    priv resolve_deadline_ns: u64,
     priv addr_index: u64,
     priv fd: Option<std.os.Fd>,
     priv tls: Option<tls_native.TlsStream>,
@@ -1383,6 +1384,7 @@ pub fn start_upstream_open(
         phase: .Start,
         pin: .None,
         resolve_job: .None,
+        resolve_deadline_ns: 0u64,
         addr_index: 0u64,
         fd: .None,
         tls: .None,
@@ -1471,7 +1473,7 @@ priv fn upstream_open_pin_hop(
     o.phase = .Connect
 }
 
-priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, _now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
     let policy = o.policy.clone()
     if network_policy.validate_parsed_url(policy.clone(), o.current.clone()) is .Err(error) {
         fail FetchError.Policy { error }
@@ -1480,16 +1482,21 @@ priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, _now_ns: u64) -> () needs
         .Ready { addrs } => upstream_open_pin_hop(mut o, addrs)?,
         .Pending { job } => {
             o.resolve_job = .Some(job)
+            o.resolve_deadline_ns = sat_add_ns(now_ns, ms_to_ns_sat(o.cfg.connect_timeout_ms))
             o.phase = .Resolve
         }
         .Failed { err } => fail FetchError.Upstream { detail: "DNS resolution failed for ${err.host}: ${err.detail}" },
     }
 }
 
-priv fn upstream_open_poll_resolve(mut o: UpstreamOpen, _now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_poll_resolve(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
     let job = match std.mem.replace<Option<ResolveJob>>(mut o.resolve_job, .None) {
         .Some(j) => j,
         .None => fail FetchError.Upstream { detail: "missing pending DNS resolution" },
+    }
+    if now_ns >= o.resolve_deadline_ns {
+        HostResolver.resolve_cancel(job)
+        fail FetchError.Timeout { phase: "resolve".clone() }
     }
     match HostResolver.resolve_poll(job.clone()) {
         .Pending => {
@@ -1875,6 +1882,7 @@ pub fn UpstreamOpen.finish(move o: UpstreamOpen) -> Result<UpstreamStream, Fetch
         phase: _,
         pin: _,
         resolve_job,
+        resolve_deadline_ns: _,
         addr_index: _,
         fd,
         tls,
@@ -1958,6 +1966,7 @@ pub fn UpstreamOpen.close(move o: UpstreamOpen) needs { HostResolver, FetchTls, 
         phase: _,
         pin: _,
         resolve_job,
+        resolve_deadline_ns: _,
         addr_index: _,
         fd,
         tls,

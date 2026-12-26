@@ -1,0 +1,164 @@
+/// CDP evaluation entry point and translation into `steam.CefMachine` events.
+namespace cef_cdp
+
+/// Evaluates `expression` over the tab's loopback CDP WebSocket using `Runtime.evaluate`.
+pub fn cdp_evaluate(
+    cfg: CdpConfig,
+    ws_url: str,
+    expression: str,
+    command_id: u64,
+) -> Result<(), steam.CefError> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let start = std.sys.Clock.now()
+    let deadline_ns = sat_add_ns(start, cfg.command_timeout_ns)
+    let client = WsCdpClient.open(
+        cfg,
+        ws_url,
+        command_id,
+        steam_bundle.CDP_ALLOWED_METHOD,
+        expression,
+        start,
+    )?
+    let backoff_ns: u64 = INITIAL_POLL_BACKOFF_NS
+    loop {
+        let now = std.sys.Clock.now()
+        match client.step(now) {
+            .Pending => sleep_pending_backoff(now, deadline_ns, mut backoff_ns),
+            .Done => {
+                client.close()
+                return .Ok(())
+            }
+            .Failed { err } => {
+                client.close()
+                return .Err(err)
+            }
+        }
+    }
+}
+
+// --- Translation between CDP transport facts and `steam.CefMachine` ---
+
+/// Formats a typed `steam.CefError` into a human-readable diagnostic string.
+pub fn cef_error_detail(err: steam.CefError) -> str {
+    match err {
+        .StaleConfirmation => "stale CEF confirmation",
+        .CdpTimeout => "CDP command timed out",
+        .CdpEvaluationFailed { detail } => detail.clone(),
+        .CdpResponse { detail } => detail.clone(),
+        .CdpMethodNotAllowed { method } => "CDP method not allowed: ${method}",
+        .InvalidConfig { detail } => detail.clone(),
+    }
+}
+
+/// Maps a discovery transport result into the matching `steam.Event`.
+pub fn discovery_result_to_event(
+    result: Result<Vec<steam.CdpTabDescriptor>, steam.CefError>,
+) -> steam.Event {
+    match result {
+        .Ok(tabs) => .TabsObserved { tabs: tabs.clone() },
+        .Err(.CdpTimeout) => .DiscoveryTimeout { detail: "CDP command timed out" },
+        .Err(err) => .DiscoveryError { detail: cef_error_detail(err) },
+    }
+}
+
+/// Maps an injection transport result into `steam.Event.EvaluateFinished`.
+pub fn evaluate_result_to_event(result: Result<(), steam.CefError>) -> steam.Event {
+    match result {
+        .Ok(()) => .EvaluateFinished { ok: true, detail: "" },
+        .Err(err) => .EvaluateFinished { ok: false, detail: cef_error_detail(err) },
+    }
+}
+
+/// High-level adapter pairing `CdpConfig` with `steam.CefMachine` event/decision dispatch.
+pub struct CdpAdapter {
+    pub cfg: CdpConfig,
+    pub next_cmd_id: u64,
+    pub last_error: Option<steam.CefError>,
+    pub last_confirmation_format: Option<steam_bundle.ConfirmationFormat>,
+}
+
+pub fn CdpAdapter.new(cfg: CdpConfig) -> Result<CdpAdapter, steam.CefError> {
+    cfg.validate()?
+    .Ok(CdpAdapter {
+        cfg: cfg.clone(),
+        next_cmd_id: 1u64,
+        last_error: .None,
+        last_confirmation_format: .None,
+    })
+}
+
+pub fn CdpAdapter.alloc_cmd_id(mut a: CdpAdapter) -> u64 {
+    let id = a.next_cmd_id
+    a.next_cmd_id = a.next_cmd_id + 1u64
+    id
+}
+
+/// Runs `GET /json/list`, translates the result to `steam.Event`, and applies it to `machine`.
+pub fn CdpAdapter.poll_discovery(
+    mut a: CdpAdapter,
+    mut m: steam.CefMachine,
+    now_ns: u64,
+) -> Vec<steam.Decision> needs { std.sys.Net, std.sys.Clock } {
+    let res = fetch_tabs(a.cfg)
+    match res {
+        .Ok(_) => a.last_error = .None,
+        .Err(err) => a.last_error = .Some(err.clone()),
+    }
+    m.apply(discovery_result_to_event(res), now_ns)
+}
+
+/// Assembles the QAM injection script for `attempt`, sends `Runtime.evaluate`, preserves any
+/// typed `CefError` on `last_error`, and applies `EvaluateFinished` to `machine`.
+pub fn CdpAdapter.execute_inject(
+    mut a: CdpAdapter,
+    mut m: steam.CefMachine,
+    attempt: steam.InjectionAttempt,
+    qam_mode: steam.QamMode,
+    now_ns: u64,
+) -> Vec<steam.Decision> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let spec = steam_bundle.InjectionSpec {
+        frontend_base_url: a.cfg.frontend_base_url.clone(),
+        qam_mode,
+        attempt: attempt.clone(),
+    }
+    let script = match steam_bundle.build_injection_script(spec) {
+        .Ok(s) => s,
+        .Err(err) => {
+            a.last_error = .Some(err.clone())
+            return m.apply(evaluate_result_to_event(.Err(err)), now_ns)
+        }
+    }
+    let cmd_id = a.alloc_cmd_id()
+    let res = cdp_evaluate(a.cfg, attempt.websocket_url, script, cmd_id)
+    match res {
+        .Ok(()) => a.last_error = .None,
+        .Err(err) => a.last_error = .Some(err.clone()),
+    }
+    m.apply(evaluate_result_to_event(res), now_ns)
+}
+
+/// Decodes and applies a page message (`"confirm"`, `"heartbeat"`, or `"bootstrap"`) to `machine`.
+pub fn CdpAdapter.apply_page_message(
+    mut a: CdpAdapter,
+    mut m: steam.CefMachine,
+    kind: str,
+    raw: [u8],
+    now_ns: u64,
+) -> Result<Vec<steam.Decision>, steam.CefError> {
+    let msg = steam_bundle.classify_page_message(kind, raw)?
+    match msg {
+        .Confirmation { parsed } => {
+            let fmt = steam_bundle.apply_page_confirmation(mut m, parsed, now_ns)?
+            a.last_confirmation_format = .Some(fmt)
+            .Ok(Vec.new<steam.Decision>())
+        }
+        .Heartbeat { parsed } => {
+            m.heartbeat(parsed.confirmation, now_ns)?
+            a.last_confirmation_format = .Some(parsed.format)
+            .Ok(Vec.new<steam.Decision>())
+        }
+        .Bootstrap { report } => {
+            let decisions = m.apply(.BootstrapReported { report }, now_ns)
+            .Ok(decisions)
+        }
+    }
+}

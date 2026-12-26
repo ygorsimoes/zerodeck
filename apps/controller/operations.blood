@@ -1,0 +1,201 @@
+/// Shared controller operation result types and filesystem/text helpers.
+namespace controller
+
+@derive(Eq)
+pub struct OpOutcome {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(Eq)
+pub struct OpError {
+    pub message: str,
+    pub exit_code: u8,
+    pub stdout: str,
+}
+
+pub fn op_fail(message: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 1u8, stdout: "".clone() }
+}
+
+pub fn op_fail_with_stdout(message: str, stdout: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 1u8, stdout: stdout.clone() }
+}
+
+pub fn op_usage(message: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 2u8, stdout: "".clone() }
+}
+
+pub fn op_start_required(message: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 75u8, stdout: "".clone() }
+}
+
+pub fn op_ok(stdout: str) -> OpOutcome {
+    OpOutcome { exit_code: 0u8, stdout: stdout.clone(), stderr: "".clone() }
+}
+
+pub fn op_from_result(result: Result<str, OpError>) -> OpOutcome {
+    match result {
+        .Ok(stdout) => op_ok(stdout),
+        .Err(err) => OpOutcome {
+            exit_code: err.exit_code,
+            stdout: err.stdout.clone(),
+            stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "".clone() },
+        },
+    }
+}
+
+fn ops_json_writer_text(move w: std.json.Writer) -> str {
+    let compact = w.finish()
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(v) => v,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn ops_json_escape(mut w: std.json.Writer, s: str) {
+    w.str(s)
+}
+
+fn ops_env(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+fn ops_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+fn ops_config_dir() -> str needs { std.sys.Env } {
+    ops_env_nonempty("ZERODECK_CONFIG_DIR") ?? "/etc/zerodeck"
+}
+
+fn ops_euid() -> u32 {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => 1000u32,
+    }
+}
+
+fn ops_read_update_env(config_dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join_in(.Posix, config_dir, "update.env")
+    let text = match read_text_optional(path, 64u64 * 1024u64) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .None,
+        .Err(_) => return .None,
+    }
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+            continue
+        }
+        let eq = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), 61u8)
+        if eq >= trimmed.len() {
+            continue
+        }
+        let key = trimmed[0u64..eq].trim()
+        let value = trimmed[eq + 1u64..trimmed.len()].trim()
+        if key == name && value.len() > 0u64 {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+fn ops_str_vec_has(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn ops_text_find(s: str, needle: str) -> Option<u64> {
+    let res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(s, needle)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn ops_text_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find_from(s, needle, from)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn ops_parent_in(path: str) -> Option<str> {
+    let res: Result<str, std.NotFound> = try {
+        .Ok(std.path.parent_in(.Posix, path)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn ops_resolve_program(program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.which(program.clone(), .AllowScripts) {
+        .Some(path) => path,
+        .None => program.clone(),
+    }
+}
+
+fn ops_run_status(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => .Err(err)
+    }
+    res
+}
+
+/// Allocates a canonical random v4 UUID, failing closed when OS entropy is unavailable.
+fn ops_new_uuid() -> Result<std.Uuid, OpError> needs { std.sys.Random } {
+    try {
+        .Ok(std.Uuid.v4()?)
+    } catch {
+        std.os.Errno { .. } => .Err(op_fail("could not allocate a random transaction id")),
+    }
+}
+
+fn ops_write_outcome_stdout(text: str) -> str {
+    if text.len() == 0u64 || text.ends_with("\n") {
+        text
+    } else {
+        "${text}\n".clone()
+    }
+}
+
+fn ops_bool_str(value: bool) -> str {
+    if value { "true".clone() } else { "false".clone() }
+}

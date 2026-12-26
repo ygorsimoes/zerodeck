@@ -1,0 +1,466 @@
+/// Pure outbound HTTP/SSRF policy, address classification, DNS pinning, redirect hop rules, and
+/// `/fetch` proxy header sanitization.
+///
+/// Clean-room Blood port of:
+/// - `crates/zerodeck-core/src/http_policy.rs`
+/// - `crates/zerodeck-server/src/fetch.rs` (header translation and stripping rules)
+///
+/// Zero I/O (`caps: []`), zero external dependencies. Every decision operates on plain data:
+/// `Url`, `IpAddr`, `HostResolved`, `PinnedTarget`, `Hop`, and `HeaderPair`.
+namespace network_policy
+
+/// Default maximum HTTP redirect hops followed on outbound requests (`http_policy.rs`).
+pub const DEFAULT_MAX_REDIRECTS: u64 = 5u64
+
+/// Maximum request body size accepted by the `/fetch` proxy: 16 MiB (`fetch.rs`).
+pub const MAX_FETCH_REQUEST_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Prefix for translated headers passed through `/fetch`.
+pub const DECKY_HEADER_PREFIX: str = "x-decky-header-"
+
+/// Comma-separated list of request headers additionally excluded by `/fetch`.
+pub const EXCLUDED_HEADERS_KEY: str = "x-decky-fetch-excluded-headers"
+
+/// Outbound URL scheme (cleartext HTTP or HTTPS).
+@derive(Copy, Eq)
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+/// Effective default port for `scheme`.
+pub fn default_port(scheme: Scheme) -> u16 {
+    match scheme {
+        .Http => 80u16,
+        .Https => 443u16,
+    }
+}
+
+/// Lowercase ASCII name of `scheme`.
+pub fn scheme_name(scheme: Scheme) -> str {
+    match scheme {
+        .Http => "http",
+        .Https => "https",
+    }
+}
+
+/// HTTP request method subset tracked by redirect hop rewriting.
+@derive(Copy, Eq)
+pub enum HttpMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Options,
+}
+
+/// Canonical uppercase wire name for `method`.
+pub fn method_name(method: HttpMethod) -> str {
+    match method {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+    }
+}
+
+/// Parses an ASCII HTTP method token (case-sensitive per RFC 9110 §9.1).
+pub fn parse_method(raw: str) -> Option<HttpMethod> {
+    match raw {
+        "GET" => .Some(.Get),
+        "HEAD" => .Some(.Head),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "DELETE" => .Some(.Delete),
+        "PATCH" => .Some(.Patch),
+        "OPTIONS" => .Some(.Options),
+        _ => .None,
+    }
+}
+
+/// Parsed canonical IPv4 or IPv6 address.
+@derive(Copy, Eq)
+pub enum IpAddr {
+    V4 { a: u8, b: u8, c: u8, d: u8 },
+    V6 { s0: u16, s1: u16, s2: u16, s3: u16, s4: u16, s5: u16, s6: u16, s7: u16 },
+}
+
+/// Security classification of an IP address.
+@derive(Copy, Eq)
+pub enum IpClass {
+    Public,
+    Private,
+    Loopback,
+    Unspecified,
+    LinkLocal,
+    Metadata,
+    Multicast,
+    Broadcast,
+}
+
+/// Caller profile controlling default scheme, private-LAN, and host allowlist rules.
+@derive(Copy, Eq)
+pub enum Profile {
+    /// Plugin installs and `/fetch`: allows `http://` and `https://`, public + RFC 1918 / ULA LAN.
+    /// Blocks loopback, unspecified, link-local, metadata, multicast, broadcast.
+    Plugin,
+    /// Staging binary downloads: `https://` only, public IPs only, optional host allowlist.
+    Staging,
+    /// Signed catalog/channel fetches: `https://` only, public IPs only, optional host allowlist.
+    Catalog,
+}
+
+/// Parsed HTTP(S) URL with validated authority, non-zero port, and normalized target.
+@derive(Eq)
+pub struct Url {
+    pub scheme: Scheme,
+    /// Normalized host (ASCII lowercase, trailing dots stripped; bare IPv6 without brackets).
+    pub host: str,
+    /// Explicit port, or the scheme default (`80` / `443`). Never `0`.
+    pub port: u16,
+    /// Request target path and optional `?query` (always starts with `/`).
+    pub path_and_query: str,
+    /// True when `host` is a canonical IPv4 or IPv6 literal (so no DNS lookup or TLS SNI).
+    pub is_ip_literal: bool,
+}
+
+/// Result of resolving a hostname before opening an outbound socket.
+pub struct HostResolved {
+    pub name: str,
+    pub addrs: Vec<IpAddr>,
+}
+
+/// Approved outbound dial target bound strictly to the validated DNS addresses and original name.
+pub struct PinnedTarget {
+    pub scheme: Scheme,
+    pub host: str,
+    pub port: u16,
+    pub addrs: Vec<IpAddr>,
+    /// Original normalized hostname for TLS SNI and certificate verification (`None` for IP literals).
+    pub sni_name: Option<str>,
+}
+
+/// Single HTTP header name/value pair.
+@derive(Eq)
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// Redirect hop input evaluated by `evaluate_hop`.
+pub struct Hop {
+    /// Zero-based hop counter (`0` = response to initial request).
+    pub index: u64,
+    pub status: u16,
+    pub method: HttpMethod,
+    pub current: Url,
+    pub location: str,
+    pub headers: Vec<HeaderPair>,
+    pub has_body: bool,
+    pub body_reusable: bool,
+}
+
+/// Pure decision produced by `evaluate_hop`.
+pub enum HopDecision {
+    /// Status is not a redirect (2xx, 4xx, 5xx, etc.): return the response to the caller.
+    Stop,
+    /// Follow the validated redirect target with the rewritten method/headers/body flag.
+    Follow {
+        next_url: Url,
+        method: HttpMethod,
+        headers: Vec<HeaderPair>,
+        drop_body: bool,
+        cross_origin: bool,
+    },
+}
+
+/// Outbound policy configuration derived from a `Profile` plus optional test/allowlist overrides.
+pub struct OutboundPolicy {
+    pub profile: Profile,
+    pub allow_http: bool,
+    pub allow_private: bool,
+    pub allow_loopback_for_tests: bool,
+    pub allowed_loopback_ports: Vec<u16>,
+    pub allowed_hosts: Vec<str>,
+    pub allowed_ports: Vec<u16>,
+    pub max_redirects: u64,
+}
+
+/// Typed outbound policy refusal reason.
+@derive(Eq)
+pub enum PolicyError {
+    EmptyUrl,
+    InvalidUrl { detail: str },
+    DisallowedScheme { scheme: str },
+    CredentialsInUrl,
+    MissingHost,
+    InvalidPort,
+    DisallowedPort { port: u16 },
+    HostNotAllowed { host: str },
+    BlockedLocalhost { host: str, port: u16 },
+    BlockedAddress { addr: str, kind: IpClass },
+    HttpsDowngrade,
+    InvalidRedirect { detail: str },
+    TooManyRedirects { max: u64 },
+    NonReplayableBody,
+    DnsNameMismatch { expected: str, got: str },
+    EmptyDnsResult { host: str },
+}
+
+/// Maps a `PolicyError` to the HTTP status code returned by `/fetch`.
+///
+/// Mirrors `crates/zerodeck-server/src/fetch.rs`:
+/// - malformed / empty URL -> `400 Bad Request`
+/// - SSRF / scheme / credentials / host / port / downgrade / redirect / DNS policy -> `403 Forbidden`
+/// - non-replayable streaming request body across redirect -> `502 Bad Gateway`
+pub fn policy_error_status(err: PolicyError) -> u16 {
+    match err {
+        .EmptyUrl | .InvalidUrl { .. } | .MissingHost | .InvalidPort => 400u16,
+        .NonReplayableBody => 502u16,
+        _ => 403u16,
+    }
+}
+
+/// Human-readable refusal reason suitable for HTTP error bodies (never leaks secrets).
+pub fn policy_error_message(err: PolicyError) -> str {
+    match err {
+        .EmptyUrl => "outbound URL is empty",
+        .InvalidUrl { detail } => {
+            let s = std.text.with_capacity(detail.len() + 24u64)
+            s.push("invalid outbound URL: ")
+            s.push(detail)
+            s
+        }
+        .DisallowedScheme { scheme } => {
+            let s = std.text.with_capacity(scheme.len() + 28u64)
+            s.push("disallowed URL scheme: ")
+            s.push(scheme)
+            s
+        }
+        .CredentialsInUrl => "credentials in outbound URL are forbidden",
+        .MissingHost => "outbound URL has no host",
+        .InvalidPort => "missing or invalid port in outbound URL",
+        .DisallowedPort { port } => {
+            let s = std.text.with_capacity(32u64)
+            s.push("disallowed outbound port: ")
+            s.push_u64(port.to_u64())
+            s
+        }
+        .HostNotAllowed { host } => {
+            let s = std.text.with_capacity(host.len() + 28u64)
+            s.push("outbound host not allowed: ")
+            s.push(host)
+            s
+        }
+        .BlockedLocalhost { host, port } => {
+            let s = std.text.with_capacity(host.len() + 36u64)
+            s.push("blocked localhost target: ")
+            s.push(host)
+            s.push(":")
+            s.push_u64(port.to_u64())
+            s
+        }
+        .BlockedAddress { addr, kind } => {
+            let s = std.text.with_capacity(addr.len() + 48u64)
+            s.push("blocked ")
+            s.push(ip_class_label(kind))
+            s.push(" address: ")
+            s.push(addr)
+            s
+        }
+        .HttpsDowngrade => "blocked HTTPS downgrade redirect to HTTP",
+        .InvalidRedirect { detail } => {
+            let s = std.text.with_capacity(detail.len() + 28u64)
+            s.push("invalid redirect target: ")
+            s.push(detail)
+            s
+        }
+        .TooManyRedirects { max } => {
+            let s = std.text.with_capacity(48u64)
+            s.push("outbound redirect limit exceeded (max ")
+            s.push_u64(max)
+            s.push(" hops)")
+            s
+        }
+        .NonReplayableBody => "cannot replay streaming request body across HTTP redirect",
+        .DnsNameMismatch { expected, got } => {
+            let s = std.text.with_capacity(expected.len() + got.len() + 40u64)
+            s.push("DNS response name mismatch: expected ")
+            s.push(expected)
+            s.push(", got ")
+            s.push(got)
+            s
+        }
+        .EmptyDnsResult { host } => {
+            let s = std.text.with_capacity(host.len() + 44u64)
+            s.push("DNS resolution returned no addresses for ")
+            s.push(host)
+            s
+        }
+    }
+}
+
+/// Short label for `IpClass`.
+pub fn ip_class_label(kind: IpClass) -> str {
+    match kind {
+        .Public => "public",
+        .Private => "private",
+        .Loopback => "loopback",
+        .Unspecified => "unspecified",
+        .LinkLocal => "link-local",
+        .Metadata => "cloud metadata",
+        .Multicast => "multicast",
+        .Broadcast => "broadcast",
+    }
+}
+
+/// Default `OutboundPolicy` for `profile`.
+pub fn OutboundPolicy.for_profile(profile: Profile) -> OutboundPolicy {
+    match profile {
+        .Plugin => OutboundPolicy {
+            profile: .Plugin,
+            allow_http: true,
+            allow_private: true,
+            allow_loopback_for_tests: false,
+            allowed_loopback_ports: Vec.new<u16>(),
+            allowed_hosts: Vec.new<str>(),
+            allowed_ports: Vec.new<u16>(),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+        .Staging => OutboundPolicy {
+            profile: .Staging,
+            allow_http: false,
+            allow_private: false,
+            allow_loopback_for_tests: false,
+            allowed_loopback_ports: Vec.new<u16>(),
+            allowed_hosts: Vec.new<str>(),
+            allowed_ports: Vec.new<u16>(),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+        .Catalog => OutboundPolicy {
+            profile: .Catalog,
+            allow_http: false,
+            allow_private: false,
+            allow_loopback_for_tests: false,
+            allowed_loopback_ports: Vec.new<u16>(),
+            allowed_hosts: Vec.new<str>(),
+            allowed_ports: Vec.new<u16>(),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+    }
+}
+
+/// Production plugin/proxy SSRF policy (`OutboundHttpPolicy::production`).
+pub fn OutboundPolicy.plugin() -> OutboundPolicy {
+    OutboundPolicy.for_profile(.Plugin)
+}
+
+/// Staging download policy (`https://` only, public IPs only, restricted to `allowed_hosts`).
+pub fn OutboundPolicy.staging(allowed_hosts: Vec<str>) -> OutboundPolicy {
+    let p = OutboundPolicy.for_profile(.Staging)
+    p.with_allowed_hosts(allowed_hosts)
+}
+
+/// Catalog/channel policy (`https://` only, public IPs only, restricted to `allowed_hosts`).
+pub fn OutboundPolicy.catalog(allowed_hosts: Vec<str>) -> OutboundPolicy {
+    let p = OutboundPolicy.for_profile(.Catalog)
+    p.with_allowed_hosts(allowed_hosts)
+}
+
+/// Test-only policy permitting loopback exclusively on `ports` while keeping metadata,
+/// unspecified, multicast, broadcast, credentials, and non-HTTP blocks intact.
+pub fn OutboundPolicy.for_loopback_ports_for_testing(ports: Vec<u16>) -> OutboundPolicy {
+    let p = OutboundPolicy.plugin()
+    p.allowed_loopback_ports = ports.clone()
+    p
+}
+
+pub fn OutboundPolicy.with_allow_loopback_for_tests(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
+    OutboundPolicy {
+        profile: p.profile,
+        allow_http: p.allow_http,
+        allow_private: p.allow_private,
+        allow_loopback_for_tests: allow,
+        allowed_loopback_ports: p.allowed_loopback_ports.clone(),
+        allowed_hosts: p.allowed_hosts.clone(),
+        allowed_ports: p.allowed_ports.clone(),
+        max_redirects: p.max_redirects,
+    }
+}
+
+pub fn OutboundPolicy.with_allow_http(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
+    OutboundPolicy {
+        profile: p.profile,
+        allow_http: allow,
+        allow_private: p.allow_private,
+        allow_loopback_for_tests: p.allow_loopback_for_tests,
+        allowed_loopback_ports: p.allowed_loopback_ports.clone(),
+        allowed_hosts: p.allowed_hosts.clone(),
+        allowed_ports: p.allowed_ports.clone(),
+        max_redirects: p.max_redirects,
+    }
+}
+
+pub fn OutboundPolicy.with_allow_private(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
+    OutboundPolicy {
+        profile: p.profile,
+        allow_http: p.allow_http,
+        allow_private: allow,
+        allow_loopback_for_tests: p.allow_loopback_for_tests,
+        allowed_loopback_ports: p.allowed_loopback_ports.clone(),
+        allowed_hosts: p.allowed_hosts.clone(),
+        allowed_ports: p.allowed_ports.clone(),
+        max_redirects: p.max_redirects,
+    }
+}
+
+pub fn OutboundPolicy.with_allowed_hosts(p: OutboundPolicy, hosts: Vec<str>) -> OutboundPolicy {
+    let norm = Vec.new<str>()
+    for h in hosts {
+        let nh = normalize_host(h)
+        if !nh.is_empty() {
+            norm.push(nh)
+        }
+    }
+    OutboundPolicy {
+        profile: p.profile,
+        allow_http: p.allow_http,
+        allow_private: p.allow_private,
+        allow_loopback_for_tests: p.allow_loopback_for_tests,
+        allowed_loopback_ports: p.allowed_loopback_ports.clone(),
+        allowed_hosts: norm,
+        allowed_ports: p.allowed_ports.clone(),
+        max_redirects: p.max_redirects,
+    }
+}
+
+pub fn OutboundPolicy.with_allowed_ports(p: OutboundPolicy, ports: Vec<u16>) -> OutboundPolicy {
+    OutboundPolicy {
+        profile: p.profile,
+        allow_http: p.allow_http,
+        allow_private: p.allow_private,
+        allow_loopback_for_tests: p.allow_loopback_for_tests,
+        allowed_loopback_ports: p.allowed_loopback_ports.clone(),
+        allowed_hosts: p.allowed_hosts.clone(),
+        allowed_ports: ports.clone(),
+        max_redirects: p.max_redirects,
+    }
+}
+
+pub fn OutboundPolicy.with_max_redirects(p: OutboundPolicy, max: u64) -> OutboundPolicy {
+    OutboundPolicy {
+        profile: p.profile,
+        allow_http: p.allow_http,
+        allow_private: p.allow_private,
+        allow_loopback_for_tests: p.allow_loopback_for_tests,
+        allowed_loopback_ports: p.allowed_loopback_ports.clone(),
+        allowed_hosts: p.allowed_hosts.clone(),
+        allowed_ports: p.allowed_ports.clone(),
+        max_redirects: max,
+    }
+}

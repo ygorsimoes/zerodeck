@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "name": "AdminAuthorization",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "string_enum",
+  "doc": [
+    "How privileged actions may be authorized on the current host."
+  ],
+  "rename_all": "kebab-case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Polkit",
+      "name": "polkit",
+      "doc": [
+        "A working OS-mediated prompt is available outside the Steam page."
+      ]
+    },
+    {
+      "rust_name": "CliOnly",
+      "name": "cli-only",
+      "doc": [
+        "The QAM can prepare a plan, but the operator must run the command in Desktop Mode."
+      ]
+    },
+    {
+      "rust_name": "Unavailable",
+      "name": "unavailable",
+      "doc": [
+        "No authorization mechanism is usable."
+      ],
+      "default": true
+    }
+  ]
+}

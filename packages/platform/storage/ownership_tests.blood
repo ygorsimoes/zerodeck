@@ -1,0 +1,301 @@
+/// Pure tests for ownership checks and adopt / refuse / quarantine decisions.
+///
+/// Covers `crates/zerodeck-platform/src/ownership.rs:212-270` plus `decide_ownership` and
+/// `decide_expected` (uid/gid/mode 0600 vs 0644/symlink).
+namespace storage
+
+fn meta_of(uid: u32, mode: u32) -> storage_pure.EntryMeta {
+    storage_pure.EntryMeta { uid, mode, is_symlink: false }
+}
+
+test "root-owned 0755 dir and 0644/0700 file pass and adopt" {
+    for mode in [0o040_755u32, 0o100_644u32, 0o100_700u32] {
+        let m = meta_of(0u32, mode)
+        assert check_entry(m) is .None
+        assert decide_ownership(m) == .Adopt
+    }
+}
+
+test "non-root owner and group/world writable modes are refused" {
+    let non_root = meta_of(1000u32, 0o040_755u32)
+    assert check_entry(non_root) == .Some(.NotRootOwned { uid: 1000u32 })
+    assert decide_ownership(non_root) == .Refuse { kind: .NotRootOwned { uid: 1000u32 } }
+
+    for mode in [0o775u32, 0o757u32, 0o100_664u32, 0o040_777u32] {
+        let m = meta_of(0u32, mode)
+        let want = mode & 0o7777u32
+        assert check_entry(m) == .Some(.WritableByOthers { mode: want })
+        assert decide_ownership(m) == .Refuse { kind: .WritableByOthers { mode: want } }
+    }
+}
+
+test "symlink is quarantined and violation messages match ownership.rs" {
+    let link = storage_pure.EntryMeta { uid: 0u32, mode: 0o120_777u32, is_symlink: true }
+    assert check_entry(link) == .Some(.Symlink)
+    assert decide_ownership(link) == .Quarantine { kind: .Symlink }
+
+    assert ownership_violation_message(
+        "/home/deck/homebrew/plugins/demo/main.py",
+        .NotRootOwned { uid: 1000u32 },
+    ) == "`/home/deck/homebrew/plugins/demo/main.py` is not safe to run as root: owned by uid 1000, not root"
+    assert storage_pure.violation_message(.WritableByOthers { mode: 0o775u32 })
+        == "writable by group/others (mode 0o775)"
+    assert storage_pure.violation_message(.Symlink) == "symlink"
+    assert storage_pure.violation_message(.Unreadable { detail: "Permission denied" })
+        == "unreadable: Permission denied"
+}
+
+test "decide_expected compares uid, gid, and mode (0600 vs 0644)" {
+    let secret_policy = ExpectedOwnership.secret(1000u32, 1000u32)
+
+    let ok = FullEntryMeta { uid: 1000u32, gid: 1000u32, mode: 0o100_600u32, is_symlink: false }
+    assert decide_expected(ok, secret_policy) == .Adopt
+
+    let wider = FullEntryMeta { uid: 1000u32, gid: 1000u32, mode: 0o100_644u32, is_symlink: false }
+    assert decide_expected(wider, secret_policy)
+        == .Refuse { reason: .ModeTooOpen { got: 0o644u32, allowed: 0o600u32 } }
+
+    let wrong_uid = FullEntryMeta { uid: 0u32, gid: 1000u32, mode: 0o100_600u32, is_symlink: false }
+    assert decide_expected(wrong_uid, secret_policy)
+        == .Refuse { reason: .WrongUid { got: 0u32, want: 1000u32 } }
+
+    let wrong_gid = FullEntryMeta { uid: 1000u32, gid: 998u32, mode: 0o100_600u32, is_symlink: false }
+    assert decide_expected(wrong_gid, secret_policy)
+        == .Refuse { reason: .WrongGid { got: 998u32, want: 1000u32 } }
+
+    let link = FullEntryMeta { uid: 1000u32, gid: 1000u32, mode: 0o120_600u32, is_symlink: true }
+    assert decide_expected(link, secret_policy) == .Quarantine { reason: .Symlink }
+
+    let gwrite = FullEntryMeta { uid: 0u32, gid: 0u32, mode: 0o100_620u32, is_symlink: false }
+    assert decide_expected(gwrite, ExpectedOwnership.root_only())
+        == .Refuse { reason: .WritableByOthers { mode: 0o620u32 } }
+}
+
+test "entry_meta_from_stat adapts std.sys.Stat with caller-supplied uid and gid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let secret = dir.join("key.bin")?
+        assert write_secret_durable(secret, b"k") is .Ok(())
+        let st = std.sys.Fs.lstat(secret)?
+        let m = entry_meta_from_stat(0u32, st)
+        assert !m.is_symlink
+        assert (m.mode & 0o777u32) == 0o600u32
+        assert decide_ownership(m) == .Adopt
+
+        let full = full_meta_from_stat(1000u32, 1000u32, st)
+        assert decide_expected(full, ExpectedOwnership.secret(1000u32, 1000u32)) == .Adopt
+    }
+}
+
+fn tree_entry(
+    path: str,
+    uid: u32,
+    mode: u32,
+    is_symlink: bool,
+    is_dir: bool,
+    readable: bool,
+    children: Vec<str>,
+) -> TreeFact {
+    TreeFact.Present {
+        path: path.clone(),
+        meta: storage_pure.EntryMeta { uid, mode, is_symlink },
+        is_dir,
+        readable,
+        children: children.clone(),
+    }
+}
+
+fn path_entry(path: str, uid: u32, mode: u32, is_symlink: bool) -> PathFact {
+    PathFact.Present {
+        path: path.clone(),
+        meta: storage_pure.EntryMeta { uid, mode, is_symlink },
+    }
+}
+
+test "check_root_only_tree accepts root-owned trees and names nested symlink, writable, and unreadable nodes" {
+    let clean: Vec<TreeFact> = [
+        tree_entry("/root", 0u32, 0o040_755u32, false, true, true, ["/root/py"].to_vec()),
+        tree_entry("/root/py", 0u32, 0o040_755u32, false, true, true, ["/root/py/lib.py"].to_vec()),
+        tree_entry("/root/py/lib.py", 0u32, 0o100_644u32, false, false, false, Vec.new<str>()),
+    ].to_vec()
+    assert check_root_only_tree("/root", clean) is .Ok(())
+
+    let linked: Vec<TreeFact> = [
+        tree_entry("/root", 0u32, 0o040_755u32, false, true, true, ["/root/link.py"].to_vec()),
+        tree_entry("/root/link.py", 0u32, 0o120_777u32, true, false, false, Vec.new<str>()),
+    ].to_vec()
+    match check_root_only_tree("/root", linked) {
+        .Err(v) => {
+            assert v.path == "/root/link.py";
+            match v.kind {
+                .Symlink => {}
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+
+    let writable: Vec<TreeFact> = [
+        tree_entry("/root", 0u32, 0o040_755u32, false, true, true, ["/root/py"].to_vec()),
+        tree_entry("/root/py", 0u32, 0o040_755u32, false, true, true, ["/root/py/lib.py"].to_vec()),
+        tree_entry("/root/py/lib.py", 0u32, 0o100_664u32, false, false, false, Vec.new<str>()),
+    ].to_vec()
+    match check_root_only_tree("/root", writable) {
+        .Err(v) => {
+            assert v.path == "/root/py/lib.py";
+            match v.kind {
+                .WritableByOthers { mode } => assert mode == 0o664u32,
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+
+    let unreadable_dir: Vec<TreeFact> = [
+        tree_entry("/root", 0u32, 0o040_755u32, false, true, false, Vec.new<str>()),
+    ].to_vec()
+    match check_root_only_tree("/root", unreadable_dir) {
+        .Err(v) => {
+            assert v.path == "/root";
+            match v.kind {
+                .Unreadable { .. } => {}
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+
+    let missing: Vec<TreeFact> = [
+        tree_entry("/root", 0u32, 0o040_755u32, false, true, true, ["/root/absent"].to_vec()),
+    ].to_vec()
+    match check_root_only_tree("/root", missing) {
+        .Err(v) => {
+            assert v.path == "/root/absent";
+            match v.kind {
+                .Unreadable { .. } => {}
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+}
+
+test "check_secure_ancestors checks root-owned chain, symlinked ancestor, unreadable, and root anchor" {
+    let ok_chain: Vec<PathFact> = [
+        path_entry("/", 0u32, 0o040_755u32, false),
+        path_entry("/usr", 0u32, 0o040_755u32, false),
+        path_entry("/usr/lib", 0u32, 0o040_755u32, false),
+        path_entry("/usr/lib/app", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    assert check_secure_ancestors("/usr/lib/app", ok_chain) is .Ok(())
+
+    let linked_ancestor: Vec<PathFact> = [
+        path_entry("/", 0u32, 0o040_755u32, false),
+        path_entry("/usr", 0u32, 0o040_755u32, false),
+        path_entry("/usr/lib", 0u32, 0o120_777u32, true),
+        path_entry("/usr/lib/app", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    match check_secure_ancestors("/usr/lib/app", linked_ancestor) {
+        .Err(v) => {
+            assert v.path == "/usr/lib";
+            match v.kind {
+                .Symlink => {}
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+
+    let unreadable_ancestor: Vec<PathFact> = [
+        path_entry("/", 0u32, 0o040_755u32, false),
+        path_entry("/usr", 0u32, 0o040_755u32, false),
+        PathFact.Unreadable { path: "/usr/lib".clone(), detail: "Permission denied".clone() },
+        path_entry("/usr/lib/app", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    match check_secure_ancestors("/usr/lib/app", unreadable_ancestor) {
+        .Err(v) => {
+            assert v.path == "/usr/lib";
+            match v.kind {
+                .Unreadable { detail } => assert detail == "Permission denied",
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+
+    let user_owned_root: Vec<PathFact> = [
+        path_entry("/", 1000u32, 0o040_755u32, false),
+        path_entry("/usr", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    match check_secure_ancestors("/usr", user_owned_root) {
+        .Err(v) => {
+            assert v.path == "/";
+            match v.kind {
+                .NotRootOwned { uid } => assert uid == 1000u32,
+                _ => assert false,
+            }
+        }
+        .Ok(()) => assert false,
+    }
+
+    let empty: Vec<PathFact> = Vec.new<PathFact>()
+    match check_secure_ancestors("/usr/../usr", empty) {
+        .Err(v) => match v.kind {
+            .Unreadable { detail } => assert detail == "parent components are not allowed",
+            _ => assert false,
+        },
+        .Ok(()) => assert false,
+    }
+
+    let missing_facts: Vec<PathFact> = [
+        path_entry("/", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    match check_secure_ancestors("/usr", missing_facts) {
+        .Err(v) => match v.kind {
+            .Unreadable { detail } => assert detail == "not found",
+            _ => assert false,
+        },
+        .Ok(()) => assert false,
+    }
+}
+
+test "ensure_root_owned_ancestors is a no-op for non-root and checks as root" {
+    let unsafe_root: Vec<PathFact> = [
+        path_entry("/", 1000u32, 0o040_755u32, false),
+    ].to_vec()
+    assert ensure_root_owned_ancestors("/", unsafe_root, 1000u32) is .Ok(())
+    let unsafe_root2: Vec<PathFact> = [
+        path_entry("/", 1000u32, 0o040_755u32, false),
+    ].to_vec()
+    match ensure_root_owned_ancestors("/", unsafe_root2, 0u32) {
+        .Err(v) => match v.kind {
+            .NotRootOwned { uid } => assert uid == 1000u32,
+            _ => assert false,
+        },
+        .Ok(()) => assert false,
+    }
+}
+
+test "non_root_writable_ancestors lists user-owned or writable ancestors and skips unreadable ones" {
+    let user_owned: Vec<PathFact> = [
+        path_entry("/", 0u32, 0o040_755u32, false),
+        path_entry("/home", 0u32, 0o040_755u32, false),
+        path_entry("/home/deck", 1000u32, 0o040_755u32, false),
+        path_entry("/home/deck/homebrew", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    let flagged = non_root_writable_ancestors("/home/deck/homebrew", user_owned)
+    assert flagged.len() == 1u64
+    assert flagged[0u64] == "/home/deck"
+    assert !flagged.contains("/")
+
+    let writable: Vec<PathFact> = [
+        path_entry("/", 0u32, 0o040_755u32, false),
+        path_entry("/home", 0u32, 0o040_775u32, false),
+        PathFact.Unreadable { path: "/home/deck".clone(), detail: "Permission denied".clone() },
+        path_entry("/home/deck/homebrew", 0u32, 0o040_755u32, false),
+    ].to_vec()
+    let flagged2 = non_root_writable_ancestors("/home/deck/homebrew", writable)
+    assert flagged2.len() == 1u64
+    assert flagged2[0u64] == "/home"
+}

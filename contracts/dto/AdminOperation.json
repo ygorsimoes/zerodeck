@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "name": "AdminOperation",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Persisted progress of one administrative operation."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "schema",
+      "name": "schema",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Wire schema."
+      ]
+    },
+    {
+      "rust_name": "id",
+      "name": "id",
+      "type": "Uuid",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Operation id."
+      ]
+    },
+    {
+      "rust_name": "plan_id",
+      "name": "plan_id",
+      "type": "Uuid",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Plan that created the operation."
+      ]
+    },
+    {
+      "rust_name": "action",
+      "name": "action",
+      "type": "AdminAction",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Requested action."
+      ]
+    },
+    {
+      "rust_name": "phase",
+      "name": "phase",
+      "type": "AdminPhase",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Current phase."
+      ]
+    },
+    {
+      "rust_name": "progress",
+      "name": "progress",
+      "type": "u8",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Download progress in percent, when the size is known."
+      ]
+    },
+    {
+      "rust_name": "message",
+      "name": "message",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Sanitized status message."
+      ]
+    },
+    {
+      "rust_name": "started_at",
+      "name": "started_at",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds at which the operation started."
+      ]
+    },
+    {
+      "rust_name": "finished_at",
+      "name": "finished_at",
+      "type": "u64",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds at which the operation finished."
+      ]
+    },
+    {
+      "rust_name": "error",
+      "name": "error",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Sanitized failure reason."
+      ]
+    }
+  ]
+}

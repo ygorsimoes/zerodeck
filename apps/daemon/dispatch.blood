@@ -1,0 +1,1307 @@
+/// WebSocket RPC dispatch and replay-cache coordinator for `zerodeckd`.
+///
+/// Wires `replay.ReplayCache` (per `SyncScope`), `contracts.routes` (25 WS routes), and the
+/// contract route handlers in `ws_routes.blood`.
+///
+/// Known routes that depend on an unported subsystem return the Rust contract error
+/// (`AdminUnavailableError`, `CefUnavailableError`, `BackendError`). Unknown routes fail closed
+/// with `RouteNotFoundError`.
+namespace daemon
+
+/// Encodes a `REPLY` (`type: 1`) envelope using the exact Rust wire format.
+pub fn encode_ws_reply(id: u64, result_json: str) -> str {
+    "{\"type\":${replay.WS_CODE_REPLY},\"id\":${id},\"result\":${result_json}}"
+}
+
+/// Encodes an `ERROR` (`type: -1`) envelope matching `WsErrorDetail` (`{name,error,traceback}`).
+pub fn encode_ws_error(id: u64, name: str, message: str) -> str {
+    "{\"type\":${replay.WS_CODE_ERROR},\"id\":${id},\"error\":{\"name\":${std.json.encode(name)},\"error\":${std.json.encode(message)},\"traceback\":null}}"
+}
+
+/// Encodes a `DISCARD` (`type: 2`) envelope.
+pub fn encode_ws_discard(id: u64) -> str {
+    "{\"type\":${replay.WS_CODE_DISCARD},\"id\":${id}}"
+}
+
+/// Renders a `replay.ReplyFrame` back into a wire JSON envelope.
+pub fn encode_reply_frame(frame: replay.ReplyFrame) -> str {
+    match frame {
+        .Reply { id, result_json } => encode_ws_reply(id, result_json),
+        .Error { id, name, message } => encode_ws_error(id, name, message),
+        .Discard { id } => encode_ws_discard(id),
+    }
+}
+
+/// One decoded call payload inside a `CALL` (0) or `FULL_SYNC` (4) frame.
+@derive(Eq)
+pub struct ParsedCall {
+    pub id: u64,
+    pub route: str,
+    pub args_json: str,
+}
+
+/// One decoded inbound WebSocket message.
+@derive(Eq)
+pub enum ParsedInbound {
+    Call { call: ParsedCall },
+    Ack { id: u64 },
+    FullSync { calls: Vec<ParsedCall> },
+    Invalid { id: u64, code: i16, message: str },
+}
+
+/// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message using
+/// `contracts.wire.parse_client_message` as the single wire-contract authority.
+pub fn parse_ws_inbound(text: str) -> ParsedInbound {
+    match contracts.wire.parse_client_message(text) {
+        .Ok(.Call { id, route, args }) => {
+            if route.len() == 0u64 {
+                return .Invalid { id, code: 0i16, message: "CALL missing route" }
+            }
+            let args_json = std.json.encode(args)
+            .Call { call: ParsedCall { id, route, args_json } }
+        }
+        .Ok(.ReceivedResponse { id }) => .Ack { id },
+        .Ok(.FullSync { messages }) => {
+            let calls = Vec.with_capacity<ParsedCall>(messages.len())
+            for item in messages {
+                if item.route.len() == 0u64 {
+                    return .Invalid { id: item.id, code: 4i16, message: "call payload missing route" }
+                }
+                calls.push(ParsedCall {
+                    id: item.id,
+                    route: item.route.clone(),
+                    args_json: std.json.encode(item.args),
+                })
+            }
+            .FullSync { calls }
+        }
+        .Ok(.Error { id, .. }) => .Invalid {
+            id,
+            code: replay.WS_CODE_ERROR,
+            message: "unexpected message direction for type code: -1",
+        },
+        .Ok(.Reply { id, .. }) => .Invalid {
+            id,
+            code: replay.WS_CODE_REPLY,
+            message: "unexpected message direction for type code: 1",
+        },
+        .Ok(.Discard { id }) => .Invalid {
+            id,
+            code: replay.WS_CODE_DISCARD,
+            message: "unexpected message direction for type code: 2",
+        },
+        .Ok(.Event { .. }) => .Invalid {
+            id: 0u64,
+            code: replay.WS_CODE_EVENT,
+            message: "unexpected message direction for type code: 5",
+        },
+        .Err(.InvalidJson(detail)) => .Invalid { id: 0u64, code: -1i16, message: detail },
+        .Err(.MissingMessageType) => .Invalid { id: 0u64, code: -1i16, message: "missing or non-integer type" },
+        .Err(.UnknownMessageType(code)) => .Invalid {
+            id: 0u64,
+            code: code.to_i16(),
+            message: "unknown message type code: ${code}",
+        },
+        .Err(.UnexpectedMessageDirection(code)) => .Invalid {
+            id: 0u64,
+            code: code.to_i16(),
+            message: "unexpected message direction for type code: ${code}",
+        },
+        .Err(.MissingField(field)) => .Invalid {
+            id: 0u64,
+            code: -1i16,
+            message: "missing or invalid required field: ${field}",
+        },
+    }
+}
+
+/// Outbound frame targeted at one connected WebSocket poller token.
+pub struct OutboundWs {
+    pub token_raw: u64,
+    pub text: str,
+}
+
+/// Explicit delivery origin/destination for an admitted RPC call.
+@derive(Eq)
+pub enum CallOrigin {
+    Ws { token_raw: u64 },
+    Http { call_id: u64 },
+}
+
+/// Converts a `replay.ReplyFrame` into the legacy HTTP JSON status/body pair.
+pub fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
+    match frame {
+        .Reply { id: _, result_json } => gateway_http.PluginCallHttpReply {
+            status: 200u16,
+            body: "{\"success\":true,\"result\":${result_json}}",
+        },
+        .Error { id: _, name, message } => backend_error_reply(name, message),
+        .Discard { id: _ } => gateway_http.PluginCallHttpReply {
+            status: 503u16,
+            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}",
+        },
+    }
+}
+
+/// Maps a typed RPC error `(name, message)` into the legacy HTTP status/body contract.
+pub fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
+    let msg_json = std.json.encode(message.clone())
+    let name_json = std.json.encode(name.clone())
+    if name == "CallTimeoutError" {
+        return gateway_http.PluginCallHttpReply {
+            status: 504u16,
+            body: "{\"success\":false,\"result\":${msg_json}}",
+        }
+    }
+    if name == "PluginNotFoundError" {
+        return gateway_http.PluginCallHttpReply {
+            status: 404u16,
+            body: "{\"success\":false,\"result\":${msg_json}}",
+        }
+    }
+    if name == "ValueError" {
+        return gateway_http.PluginCallHttpReply {
+            status: 400u16,
+            body: "{\"success\":false,\"result\":${msg_json}}",
+        }
+    }
+    if name == "TooManyPendingCalls" {
+        return gateway_http.PluginCallHttpReply {
+            status: 413u16,
+            body: "{\"success\":false,\"result\":${msg_json}}",
+        }
+    }
+    if name == "PluginDisabledError"
+        || name == "SafeModeError"
+        || name == "PluginBlockedError"
+        || name == "PassivePluginError"
+        || name == "PluginFailedError"
+        || name == "WorkerStopped"
+        || name == "BackendError"
+    {
+        return gateway_http.PluginCallHttpReply {
+            status: 503u16,
+            body: "{\"success\":false,\"result\":${msg_json}}",
+        }
+    }
+    // Python plugin exception from the worker: Rust returns 200 with a typed failure object.
+    gateway_http.PluginCallHttpReply {
+        status: 200u16,
+        body: "{\"success\":false,\"result\":{\"name\":${name_json},\"error\":${msg_json},\"traceback\":null}}",
+    }
+}
+
+/// One admitted call currently executing inside a Python worker (or waiting for a permit
+/// when `ipc_id` is empty).
+pub struct PendingCall {
+    pub ipc_id: str,
+    pub plugin_name: str,
+    pub method_name: str,
+    pub args_json: str,
+    pub key: replay.DedupKey,
+    pub subscribers: Vec<u64>,
+    pub legacy: bool = false,
+    /// Monotonic admission timestamp in nanoseconds.
+    pub admitted_at_ns: u64 = 0u64,
+    /// Saturating monotonic deadline in nanoseconds (`0` means unset for legacy test fixtures).
+    pub deadline_ns: u64 = 0u64,
+    /// Estimated IPC line byte size counted toward `WORKER_MAX_QUEUED_CALL_BYTES`.
+    pub encoded_bytes: u64 = 0u64,
+    /// Explicit legacy HTTP request id when this call originated from `/methods/call_plugin_method`.
+    pub http_call_id: Option<u64> = .None,
+}
+
+priv const DISPATCH_U64_MAX: u64 = 18446744073709551615u64
+
+priv fn dispatch_sat_add(a: u64, b: u64) -> u64 {
+    if b > DISPATCH_U64_MAX - a { DISPATCH_U64_MAX } else { a + b }
+}
+
+/// Server-side call deadline budget for `route` (60 s for plugin RPC, 30 min for install/uninstall).
+pub fn call_timeout_ns_for_route(route: str) -> u64 {
+    if route == "loader/install_plugin"
+        || route == "utilities/install_plugin"
+        || route == "loader/uninstall_plugin"
+    {
+        return contracts.limits.INSTALL_TIMEOUT_NS
+    }
+    contracts.limits.RPC_TIMEOUT_NS
+}
+
+pub fn pending_index_add_entry(
+    mut coord: CallCoordinator,
+    idx: u64,
+    ipc_id: str,
+    plugin_name: str,
+    encoded_bytes: u64,
+) {
+    if encoded_bytes > 0u64 {
+        let cur_b = coord.pending_bytes_by_plugin.get_cloned(plugin_name.clone()) ?? 0u64
+        let _ = coord.pending_bytes_by_plugin.insert(plugin_name.clone(), dispatch_sat_add(cur_b, encoded_bytes))
+    }
+    if ipc_id.len() > 0u64 {
+        let cur_a = coord.pending_active_by_plugin.get_cloned(plugin_name.clone()) ?? 0u64
+        let _ = coord.pending_active_by_plugin.insert(plugin_name.clone(), cur_a + 1u64)
+        let _ = coord.pending_ipc_index.insert(ipc_id.clone(), idx)
+    } else {
+        coord.pending_waiting_count = coord.pending_waiting_count + 1u64
+    }
+}
+
+priv fn pending_index_remove_entry(
+    mut coord: CallCoordinator,
+    ipc_id: str,
+    plugin_name: str,
+    encoded_bytes: u64,
+) {
+    if encoded_bytes > 0u64 {
+        let cur_b = coord.pending_bytes_by_plugin.get_cloned(plugin_name.clone()) ?? 0u64
+        if cur_b <= encoded_bytes {
+            let _ = coord.pending_bytes_by_plugin.remove(plugin_name.clone())
+        } else {
+            let _ = coord.pending_bytes_by_plugin.insert(plugin_name.clone(), cur_b - encoded_bytes)
+        }
+    }
+    if ipc_id.len() > 0u64 {
+        let cur_a = coord.pending_active_by_plugin.get_cloned(plugin_name.clone()) ?? 0u64
+        if cur_a <= 1u64 {
+            let _ = coord.pending_active_by_plugin.remove(plugin_name)
+        } else {
+            let _ = coord.pending_active_by_plugin.insert(plugin_name.clone(), cur_a - 1u64)
+        }
+        let _ = coord.pending_ipc_index.remove(ipc_id)
+    } else if coord.pending_waiting_count > 0u64 {
+        coord.pending_waiting_count = coord.pending_waiting_count - 1u64
+    }
+}
+
+priv fn pending_index_shift_after(mut coord: CallCoordinator, from_idx: u64) {
+    let n = coord.pending.len()
+    for j in from_idx..n {
+        if coord.pending[j].ipc_id.len() > 0u64 {
+            let _ = coord.pending_ipc_index.insert(coord.pending[j].ipc_id.clone(), j)
+        }
+    }
+}
+
+priv fn pending_index_rebuild(mut coord: CallCoordinator) {
+    coord.pending_active_by_plugin = std.Map.new<str, u64>()
+    coord.pending_bytes_by_plugin = std.Map.new<str, u64>()
+    coord.pending_ipc_index = std.Map.new<str, u64>()
+    coord.pending_waiting_count = 0u64
+    let n = coord.pending.len()
+    for i in 0u64..n {
+        let ipc_id = coord.pending[i].ipc_id.clone()
+        let pname = coord.pending[i].plugin_name.clone()
+        let bytes = coord.pending[i].encoded_bytes
+        pending_index_add_entry(mut coord, i, ipc_id, pname, bytes)
+    }
+}
+
+priv fn find_pending_by_ipc(
+    coord: CallCoordinator,
+    ipc_id: str,
+    plugin_name_opt: Option<str>,
+) -> Option<u64> {
+    if coord.pending_ipc_index.get_cloned(ipc_id.clone()) is .Some(idx) {
+        if idx < coord.pending.len() && coord.pending[idx].ipc_id == ipc_id {
+            match plugin_name_opt.clone() {
+                .Some(pname) => if coord.pending[idx].plugin_name == pname { return .Some(idx) },
+                .None => return .Some(idx),
+            }
+        }
+    }
+    // Fallback linear scan for legacy tests that push directly into `coord.pending`.
+    let n = coord.pending.len()
+    for i in 0u64..n {
+        if coord.pending[i].ipc_id == ipc_id {
+            match plugin_name_opt.clone() {
+                .Some(pname) => if coord.pending[i].plugin_name == pname { return .Some(i) },
+                .None => return .Some(i),
+            }
+        }
+    }
+    .None
+}
+
+priv fn emit_completion(
+    mut coord: CallCoordinator,
+    entry: PendingCall,
+    frame: replay.ReplyFrame,
+    mut ws_out: Vec<OutboundWs>,
+) {
+    if entry.http_call_id is .Some(cid) {
+        coord.completed_http_rpcs.push(gateway_http.CompletedHttpRpc {
+            call_id: cid,
+            reply: backend_frame_reply(frame.clone()),
+        })
+    }
+    if !entry.subscribers.is_empty() {
+        let wire = encode_reply_frame(frame)
+        for tok in entry.subscribers {
+            ws_out.push(OutboundWs { token_raw: tok, text: wire.clone() })
+        }
+    }
+}
+
+priv fn estimate_ipc_line_bytes(method_name: str, args_json: str) -> u64 {
+    dispatch_sat_add(64u64, dispatch_sat_add(method_name.len(), args_json.len()))
+}
+
+/// One promoted call ready to be written to its plugin worker.
+pub struct PluginInvocation {
+    pub ipc_id: str,
+    pub plugin_name: str,
+    pub method_name: str,
+    pub args_json: str,
+    pub legacy: bool = false,
+}
+
+/// Daemon-side replay cache + pending IPC call table.
+pub struct CallCoordinator {
+    pub cache: replay.ReplayCache,
+    pub pending: Vec<PendingCall>,
+    pub ready_invocations: Vec<PluginInvocation>,
+    pub next_ipc_id: u64,
+    pub shutting_down: bool,
+    pub inventory_revision: u64,
+    /// In-memory `loader.json` settings object (JSON text, root object).
+    pub settings_json: str,
+    pub settings_dirty: bool,
+    pub disabled_plugins: Vec<str>,
+    pub plugin_order: Vec<str>,
+    pub version: str,
+    pub build_id: str,
+    pub safe_mode: bool,
+    pub python_host_ready: bool,
+    pub invocation_id: str,
+    /// Optional raw persisted `update-check.json` snapshot.
+    pub update_status_raw: Option<str>,
+    /// False until a live CEF supervisor is wired; `/cef/*` and `zerodeck/cef/*` return contract errors.
+    pub cef_available: bool,
+    /// False until the controller admin backend is wired; `zerodeck/system/*` returns AdminUnavailableError.
+    pub admin_available: bool,
+    /// Allowed roots for `utilities/filepicker` (`user_home`, `/run/media`, unprivileged root).
+    pub filepicker_roots: Vec<str>,
+    pub filepicker_home: str,
+    /// Live discovered plugin catalog under `plugins_dir` (same layout/rules as the Rust manager).
+    pub plugins: Vec<DiscoveredPlugin>,
+    /// Set once the daemon initializes the live plugin manager layout (`plugins_dir` non-empty).
+    pub plugin_manager_ready: bool,
+    pub plugins_dir: str,
+    pub settings_dir: str,
+    pub data_dir: str,
+    pub log_dir: str,
+    pub python_bin: str,
+    pub python_host_dir: str,
+    pub user_home: str,
+    /// True after an install/uninstall/enable/disable/reload changed plugin visibility or workers.
+    pub plugin_mutation_dirty: bool,
+    /// Plugin names whose worker must be stopped and respawned on the next reconcile turn.
+    pub plugin_reload_pending: Vec<str>,
+    /// Spawn/preflight refusals by plugin name (reported as `Failed` in inventory summaries).
+    pub plugin_failures: Vec<(str, str)>,
+    /// Per-plugin crash backoff and circuit-breaker state.
+    pub plugin_restarts: Vec<PluginRestartState>,
+    pub plugin_generation: u64,
+    /// Resolved non-root worker identity (populated by `main.blood` when running as root).
+    pub host_uid: Option<u32>,
+    pub host_gid: Option<u32>,
+    pub host_groups: Vec<u32>,
+    pub host_identity_resolved: bool,
+    /// Root-owned update state directory used by the QAM administration backend.
+    pub update_root: str,
+    /// Controller binary invoked with fixed typed admin subcommands.
+    pub controller_path: str,
+    /// Effective authorization mechanism advertised in `SystemStatus`.
+    pub admin_authorization: str,
+    /// Capabilities advertised when the controller probe passes.
+    pub admin_capabilities: Vec<str>,
+    /// Last plan-creation timestamp (nanoseconds) for the 1 s controller rate limit.
+    pub admin_last_plan_ns: u64,
+    /// Program used to start `zerodeck-admin.service` (overridable for tests).
+    pub systemctl_path: str,
+    /// Optional `/fetch` configuration override (tests use a loopback policy).
+    pub fetch_config_override: Option<gateway_fetch.FetchConfig>,
+    /// True while the daemon owns an active CEF supervisor/machine.
+    pub cef_instance: str,
+    pub cef_machine: Option<steam.CefMachine>,
+    pub cef_cfg: cef_cdp.CdpConfig,
+    pub cef_next_cmd_id: u64,
+    /// Monotonic synthetic call id allocator for legacy HTTP plugin RPCs.
+    pub http_call_seq: u64,
+    /// Filesystem path of `state/update-check.json`, when configured.
+    pub update_status_path: Option<str>,
+    /// Cached stat fingerprint/length for the update status snapshot.
+    pub update_status_loaded: bool,
+    pub update_status_mtime_ns: i64,
+    pub update_status_len: u64,
+    pub update_status_last_check_ns: u64,
+    /// In-flight non-blocking CEF discovery or Runtime.evaluate transport.
+    pub cef_pending_discover: Option<CefPendingDiscover>,
+    pub cef_pending_inject: Option<CefPendingInject>,
+    /// In-flight asynchronous administrative controller/systemctl jobs.
+    pub admin_jobs: Vec<AdminJob>,
+    /// Completed legacy HTTP RPC replies waiting for `GatewayServer.step()` to flush.
+    pub completed_http_rpcs: Vec<gateway_http.CompletedHttpRpc>,
+    /// Deferred WS outbound frames produced by lifecycle transitions outside `ws_loop`.
+    pub deferred_ws_outputs: Vec<OutboundWs>,
+    /// Secondary O(1) pending-call indexes kept in sync with `pending`.
+    pub pending_active_by_plugin: std.Map<str, u64>,
+    pub pending_bytes_by_plugin: std.Map<str, u64>,
+    pub pending_ipc_index: std.Map<str, u64>,
+    pub pending_waiting_count: u64,
+}
+
+/// Creates a new `CallCoordinator` with default replay limits.
+pub fn CallCoordinator.new() -> CallCoordinator {
+    CallCoordinator {
+        cache: replay.ReplayCache.default(),
+        pending: Vec.new<PendingCall>(),
+        ready_invocations: Vec.new<PluginInvocation>(),
+        next_ipc_id: 1u64,
+        shutting_down: false,
+        inventory_revision: 1u64,
+        settings_json: "{}",
+        settings_dirty: false,
+        disabled_plugins: Vec.new<str>(),
+        plugin_order: Vec.new<str>(),
+        version: contracts.version.DECLARED_VERSION,
+        build_id: "blood",
+        safe_mode: false,
+        python_host_ready: false,
+        invocation_id: "",
+        update_status_raw: .None,
+        cef_available: false,
+        admin_available: false,
+        filepicker_roots: Vec.new<str>(),
+        filepicker_home: "",
+        plugins: Vec.new<DiscoveredPlugin>(),
+        plugin_manager_ready: false,
+        plugins_dir: "",
+        settings_dir: "",
+        data_dir: "",
+        log_dir: "",
+        python_bin: "",
+        python_host_dir: "",
+        user_home: "",
+        plugin_mutation_dirty: false,
+        plugin_reload_pending: Vec.new<str>(),
+        plugin_failures: Vec.new<(str, str)>(),
+        plugin_restarts: Vec.new<PluginRestartState>(),
+        plugin_generation: 0u64,
+        host_uid: Option<u32>.None,
+        host_gid: Option<u32>.None,
+        host_groups: Vec.new<u32>(),
+        host_identity_resolved: false,
+        update_root: "",
+        controller_path: "",
+        admin_authorization: "cli-only",
+        admin_capabilities: Vec.new<str>(),
+        admin_last_plan_ns: 0u64,
+        systemctl_path: "systemctl".clone(),
+        fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
+        cef_instance: "",
+        cef_machine: .None,
+        cef_cfg: cef_cdp.CdpConfig.default(),
+        cef_next_cmd_id: 1u64,
+        http_call_seq: 0u64,
+        update_status_path: Option<str>.None,
+        update_status_loaded: false,
+        update_status_mtime_ns: 0i64,
+        update_status_len: 0u64,
+        update_status_last_check_ns: 0u64,
+        cef_pending_discover: .None,
+        cef_pending_inject: .None,
+        admin_jobs: Vec.new<AdminJob>(),
+        completed_http_rpcs: Vec.new<gateway_http.CompletedHttpRpc>(),
+        deferred_ws_outputs: Vec.new<OutboundWs>(),
+        pending_active_by_plugin: std.Map.new<str, u64>(),
+        pending_bytes_by_plugin: std.Map.new<str, u64>(),
+        pending_ipc_index: std.Map.new<str, u64>(),
+        pending_waiting_count: 0u64,
+    }
+}
+
+/// Creates a `CallCoordinator` with explicit replay limits (used by tests such as ID 41).
+pub fn CallCoordinator.with_limits(
+    capacity: u64,
+    ttl_ns: u64,
+    max_executing: u64,
+    max_waiting: u64,
+    max_global_executing: u64,
+) -> CallCoordinator {
+    CallCoordinator {
+        cache: replay.ReplayCache.with_limits(capacity, ttl_ns, max_executing, max_waiting, max_global_executing),
+        pending: Vec.new<PendingCall>(),
+        ready_invocations: Vec.new<PluginInvocation>(),
+        next_ipc_id: 1u64,
+        shutting_down: false,
+        inventory_revision: 1u64,
+        settings_json: "{}",
+        settings_dirty: false,
+        disabled_plugins: Vec.new<str>(),
+        plugin_order: Vec.new<str>(),
+        version: contracts.version.DECLARED_VERSION,
+        build_id: "blood",
+        safe_mode: false,
+        python_host_ready: false,
+        invocation_id: "",
+        update_status_raw: .None,
+        cef_available: false,
+        admin_available: false,
+        filepicker_roots: Vec.new<str>(),
+        filepicker_home: "",
+        plugins: Vec.new<DiscoveredPlugin>(),
+        plugin_manager_ready: false,
+        plugins_dir: "",
+        settings_dir: "",
+        data_dir: "",
+        log_dir: "",
+        python_bin: "",
+        python_host_dir: "",
+        user_home: "",
+        plugin_mutation_dirty: false,
+        plugin_reload_pending: Vec.new<str>(),
+        plugin_failures: Vec.new<(str, str)>(),
+        plugin_restarts: Vec.new<PluginRestartState>(),
+        plugin_generation: 0u64,
+        host_uid: Option<u32>.None,
+        host_gid: Option<u32>.None,
+        host_groups: Vec.new<u32>(),
+        host_identity_resolved: false,
+        update_root: "",
+        controller_path: "",
+        admin_authorization: "cli-only",
+        admin_capabilities: Vec.new<str>(),
+        admin_last_plan_ns: 0u64,
+        systemctl_path: "systemctl".clone(),
+        fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
+        cef_instance: "",
+        cef_machine: .None,
+        cef_cfg: cef_cdp.CdpConfig.default(),
+        cef_next_cmd_id: 1u64,
+        http_call_seq: 0u64,
+        update_status_path: Option<str>.None,
+        update_status_loaded: false,
+        update_status_mtime_ns: 0i64,
+        update_status_len: 0u64,
+        update_status_last_check_ns: 0u64,
+        cef_pending_discover: .None,
+        cef_pending_inject: .None,
+        admin_jobs: Vec.new<AdminJob>(),
+        completed_http_rpcs: Vec.new<gateway_http.CompletedHttpRpc>(),
+        deferred_ws_outputs: Vec.new<OutboundWs>(),
+        pending_active_by_plugin: std.Map.new<str, u64>(),
+        pending_bytes_by_plugin: std.Map.new<str, u64>(),
+        pending_ipc_index: std.Map.new<str, u64>(),
+        pending_waiting_count: 0u64,
+    }
+}
+
+/// Outcome of routing one `CALL` or `FULL_SYNC` entry through `CallCoordinator`.
+pub enum DispatchAction {
+    /// Reply ready immediately (sync route, cached replay, or error).
+    SendNow { frame: replay.ReplyFrame },
+    /// Forward to the named Python plugin worker (`method` + JSON `args_json`).
+    InvokePlugin {
+        ipc_id: str,
+        plugin_name: str,
+        method_name: str,
+        args_json: str,
+        key: replay.DedupKey,
+        legacy: bool = false,
+    },
+    /// Joined an existing `InFlight` call; reply will arrive when that call completes.
+    Joined,
+    /// Admitted as `InFlight` without an execution permit yet; will be promoted on completion
+    /// of an earlier call (or still reattach via `FULL_SYNC` after disconnect).
+    Queued,
+    /// Execute a transactional plugin install against the daemon's live worker table.
+    InstallPlugin {
+        id: u64,
+        req: InstallRequest,
+        key: replay.DedupKey,
+    },
+}
+
+priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, token_raw: u64) {
+    let n = pending.len()
+    for i in 0u64..n {
+        if pending[i].key == key {
+            let subs = pending[i].subscribers
+            let exists = false
+            for s in subs {
+                if s == token_raw {
+                    exists = true
+                }
+            }
+            if !exists {
+                pending[i].subscribers.push(token_raw)
+            }
+            return
+        }
+    }
+}
+
+/// Checks whether `loader/get_plugins` requested `{ "include_revision": true }`.
+priv fn wants_include_revision(args_json: str) -> bool {
+    let parsed = match (try std.json.Value.parse(args_json)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if parsed is .List(items) {
+        if items.len() > 0u64 {
+            if items.get(0u64) is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    if keys[i] == "include_revision" {
+                        if values[i] is .Bool(b) {
+                            return b
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parses plugin RPC arguments for both `loader/call_plugin_method` (positional args array) and
+/// `loader/call_legacy_plugin_method` (optional kwargs object). Returns
+/// `(plugin_name, method_name, forwarded_args_json, legacy)`.
+pub fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
+    let parsed = match (try std.json.Value.parse(args_json)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+    }
+    let .List(items) = parsed else {
+        return .Err(("ValueError", "args must be a JSON array"))
+    }
+    if items.len() < 1u64 {
+        return .Err(("ValueError", "missing plugin_name argument"))
+    }
+    let .Some(plugin_name) = items[0u64].as_str() else {
+        return .Err(("ValueError", "missing plugin_name argument"))
+    }
+    if items.len() < 2u64 {
+        return .Err(("ValueError", "missing method_name argument"))
+    }
+    let .Some(method_name) = items[1u64].as_str() else {
+        return .Err(("ValueError", "missing method_name argument"))
+    }
+    if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
+        return .Err(("PermissionError", "cannot call private or empty plugin method `${method_name}`"))
+    }
+    if legacy_call {
+        if items.len() < 3u64 {
+            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
+        }
+        let third = items[2u64].clone()
+        if third is .Null {
+            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
+        }
+        if third is .Object { .. } {
+            return .Ok((plugin_name.clone(), method_name.clone(), std.json.encode(third), true))
+        }
+        return .Err(("ValueError", "legacy plugin call kwargs must be a JSON object"))
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_byte(91u8) // '['
+    for i in 2u64..items.len() {
+        if i > 2u64 {
+            rest.push_byte(44u8) // ','
+        }
+        rest.push_str(std.json.encode(items[i]))
+    }
+    rest.push_byte(93u8) // ']'
+    let rest_json = try {
+        rest.into_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
+    }
+    .Ok((plugin_name.clone(), method_name.clone(), rest_json, false))
+}
+
+/// Shared plugin-RPC admission for a replay-cache leader. Used by both WebSocket calls and the
+/// legacy HTTP endpoint so permissions, IPC limits, call deadlines and queue accounting match.
+priv fn admit_plugin_rpc_leader(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    origin: CallOrigin,
+    call_id: u64,
+    route: str,
+    args_json: str,
+    key: replay.DedupKey,
+) -> DispatchAction {
+    let legacy_call = route == "loader/call_legacy_plugin_method"
+    match parse_plugin_rpc_args(legacy_call, args_json) {
+        .Err((ename, emsg)) => {
+            let frame = replay.ReplyFrame.Error { id: call_id, name: ename, message: emsg }
+            let _ = coord.cache.complete(now_ns, key, frame)
+            return .SendNow { frame }
+        }
+        .Ok((plugin_name, method_name, forward_args, legacy_flag)) => {
+            let call_bytes = estimate_ipc_line_bytes(method_name.clone(), forward_args.clone())
+            if call_bytes > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+                let frame = replay.ReplyFrame.Error {
+                    id: call_id,
+                    name: "ValueError",
+                    message: "plugin call payload exceeds IPC line limit",
+                }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            let cur_bytes = coord.pending_bytes_by_plugin.get_cloned(plugin_name.clone()) ?? 0u64
+            if dispatch_sat_add(cur_bytes, call_bytes) > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES {
+                let frame = replay.ReplyFrame.Error {
+                    id: call_id,
+                    name: "TooManyPendingCalls",
+                    message: "plugin queued call byte budget exceeded",
+                }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            let deadline_ns = dispatch_sat_add(now_ns, call_timeout_ns_for_route(route.clone()))
+            let subs = Vec.new<u64>()
+            let http_call_id: Option<u64> = match origin {
+                .Ws { token_raw } => {
+                    subs.push(token_raw)
+                    .None
+                }
+                .Http { call_id: cid } => .Some(cid),
+            }
+            let cur_active = coord.pending_active_by_plugin.get_cloned(plugin_name.clone()) ?? 0u64
+            let plugin_saturated = cur_active >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS
+            let new_idx = coord.pending.len()
+            if plugin_saturated || !coord.cache.try_acquire_permit(key) {
+                coord.pending.push(PendingCall {
+                    ipc_id: "",
+                    plugin_name: plugin_name.clone(),
+                    method_name,
+                    args_json: forward_args,
+                    key: key.clone(),
+                    subscribers: subs,
+                    legacy: legacy_flag,
+                    admitted_at_ns: now_ns,
+                    deadline_ns,
+                    encoded_bytes: call_bytes,
+                    http_call_id,
+                })
+                pending_index_add_entry(mut coord, new_idx, "".clone(), plugin_name, call_bytes)
+                return .Queued
+            }
+            let ipc_id = "${coord.next_ipc_id}"
+            coord.next_ipc_id = coord.next_ipc_id + 1u64
+            coord.pending.push(PendingCall {
+                ipc_id: ipc_id.clone(),
+                plugin_name: plugin_name.clone(),
+                method_name: method_name.clone(),
+                args_json: forward_args.clone(),
+                key: key.clone(),
+                subscribers: subs,
+                legacy: legacy_flag,
+                admitted_at_ns: now_ns,
+                deadline_ns,
+                encoded_bytes: call_bytes,
+                http_call_id,
+            })
+            pending_index_add_entry(mut coord, new_idx, ipc_id.clone(), plugin_name.clone(), call_bytes)
+            .InvokePlugin {
+                ipc_id,
+                plugin_name,
+                method_name,
+                args_json: forward_args,
+                key: key.clone(),
+                legacy: legacy_flag,
+            }
+        }
+    }
+}
+
+/// Admits one legacy HTTP plugin RPC through the same replay cache, permissions, queue limits and
+/// deadline machinery as a WebSocket `CALL`, using a synthetic per-request call id.
+pub fn CallCoordinator.handle_http_plugin_rpc(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    call_id: u64,
+    route: str,
+    args_json: str,
+) -> DispatchAction {
+    if coord.shutting_down {
+        return .SendNow {
+            frame: .Error {
+                id: call_id,
+                name: "WorkerStopped",
+                message: "daemon is shutting down",
+            },
+        }
+    }
+    let outcome = replay.admit(
+        mut coord.cache,
+        now_ns,
+        replay.SyncScope.Session("legacy-http-session".clone()),
+        replay.WS_CODE_CALL,
+        call_id,
+        route.clone(),
+        args_json.clone(),
+    )
+    match outcome {
+        .Replay { reply } => .SendNow { frame: reply },
+        .Join { key: _ } => .SendNow {
+            frame: replay.ReplyFrame.Error {
+                id: call_id,
+                name: "IndeterminateCallOutcome",
+                message: "legacy HTTP call collided with an in-flight call".clone(),
+            },
+        },
+        .Acked { .. } => .SendNow {
+            frame: replay.ReplyFrame.Error {
+                id: call_id,
+                name: "IndeterminateCallOutcome",
+                message: "legacy HTTP call was already acknowledged".clone(),
+            },
+        },
+        .Indeterminate { reason } => .SendNow {
+            frame: replay.ReplyFrame.Error {
+                id: call_id,
+                name: reason.error_name(),
+                message: "call cannot be replayed safely: ${reason.error_name()}",
+            },
+        },
+        .Leader { key, replay_safe: _ } => {
+            admit_plugin_rpc_leader(mut coord, now_ns, .Http { call_id }, call_id, route, args_json, key)
+        }
+    }
+}
+
+/// Admits and dispatches one call (`code` is `0` for `CALL` or `4` for `FULL_SYNC`).
+pub fn CallCoordinator.handle_call(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    scope: replay.SyncScope,
+    code: i16,
+    call: ParsedCall,
+    plugins_json: str,
+    health_json: str,
+) -> DispatchAction needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    coord.handle_call_with(
+        now_ns,
+        token_raw,
+        scope,
+        code,
+        call,
+        plugins_json,
+        health_json,
+        .None,
+        .None,
+    )
+}
+
+/// Same as `handle_call` with optional precomputed runtime data for `utilities/filepicker`.
+pub fn CallCoordinator.handle_call_with(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    scope: replay.SyncScope,
+    code: i16,
+    call: ParsedCall,
+    plugins_json: str,
+    health_json: str,
+    filepicker_json: Option<str>,
+    filepicker_error: Option<(str, str)>,
+) -> DispatchAction needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if coord.shutting_down {
+        return .SendNow {
+            frame: .Error {
+                id: call.id,
+                name: "WorkerStopped",
+                message: "daemon is shutting down",
+            },
+        }
+    }
+    let outcome = replay.admit(
+        mut coord.cache,
+        now_ns,
+        scope,
+        code,
+        call.id,
+        call.route,
+        call.args_json,
+    )
+    match outcome {
+        .Replay { reply } => .SendNow { frame: reply },
+        .Join { key } => {
+            add_subscriber(mut coord.pending, key, token_raw)
+            .Joined
+        }
+        .Acked { .. } => .Joined,
+        .Indeterminate { reason } => .SendNow {
+            frame: .Error {
+                id: call.id,
+                name: reason.error_name(),
+                message: "call cannot be replayed safely: ${reason.error_name()}",
+            },
+        },
+        .Leader { key, replay_safe: _ } => {
+            if call.route == "utilities/ping" {
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json: "\"pong\"" }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            if call.route == "zerodeck/health" {
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json: health_json.clone() }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            if call.route == "loader/get_plugins" {
+                let result_json: str = if wants_include_revision(call.args_json) {
+                    "{\"revision\":${coord.inventory_revision},\"plugins\":${plugins_json}}"
+                } else {
+                    plugins_json.clone()
+                }
+                let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
+                let _ = coord.cache.complete(now_ns, key, frame)
+                return .SendNow { frame }
+            }
+            if call.route == "loader/install_plugin" || call.route == "utilities/install_plugin" {
+                let req = match parse_install_request(call.args_json) {
+                    .Ok(r) => r,
+                    .Err(msg) => {
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: "ValueError", message: msg }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        return .SendNow { frame }
+                    }
+                }
+                if !coord.plugin_manager_ready {
+                    let frame = replay.ReplyFrame.Error { id: call.id, name: "BackendError", message: "plugin manager is not initialized" }
+                    let _ = coord.cache.complete(now_ns, key, frame)
+                    return .SendNow { frame }
+                }
+                return .InstallPlugin { id: call.id, req, key }
+            }
+            if call.route == "loader/call_plugin_method" || call.route == "loader/call_legacy_plugin_method" {
+                return admit_plugin_rpc_leader(mut coord, now_ns, .Ws { token_raw }, call.id, call.route, call.args_json, key)
+            }
+            if call.route == "zerodeck/system/check"
+                || call.route == "zerodeck/system/plan"
+                || call.route == "zerodeck/system/apply"
+                || call.route == "zerodeck/system/cancel"
+            {
+                let ipc_id = "admin-${coord.next_ipc_id}"
+                coord.next_ipc_id = coord.next_ipc_id + 1u64
+                match start_admin_route(
+                    mut coord,
+                    call.route.clone(),
+                    call.args_json.clone(),
+                    ipc_id.clone(),
+                    now_ns,
+                ) {
+                    .Ok(.Some(result_json)) => {
+                        let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
+                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        return .SendNow { frame }
+                    }
+                    .Ok(.None) => {
+                        let subs = Vec.new<u64>()
+                        subs.push(token_raw)
+                        let new_idx = coord.pending.len()
+                        coord.pending.push(PendingCall {
+                            ipc_id: ipc_id.clone(),
+                            plugin_name: ADMIN_PLUGIN_NAME.clone(),
+                            method_name: call.route.clone(),
+                            args_json: "[]".clone(),
+                            key: key.clone(),
+                            subscribers: subs,
+                            legacy: false,
+                        })
+                        pending_index_add_entry(mut coord, new_idx, ipc_id, ADMIN_PLUGIN_NAME.clone(), 0u64)
+                        return .Queued
+                    }
+                    .Err((ename, emsg)) => {
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
+                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        return .SendNow { frame }
+                    }
+                }
+            }
+            let route_result = dispatch_route(
+                mut coord,
+                call.route,
+                call.args_json,
+                call.id,
+                plugins_json,
+                filepicker_json,
+                filepicker_error,
+                now_ns,
+            )
+            let frame = match route_result {
+                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json }
+                .Err((ename, emsg)) => replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg },
+            }
+            let _ = coord.cache.complete(now_ns, key, frame)
+            .SendNow { frame }
+        }
+    }
+}
+
+/// Promotes waiting admitted calls (FIFO) as execution permits become available.
+/// Single O(N) pass using `pending_active_by_plugin` — zero `CallCoordinator` clones.
+pub fn CallCoordinator.promote_waiting(mut coord: CallCoordinator) {
+    if coord.pending_waiting_count == 0u64 {
+        return
+    }
+    let n = coord.pending.len()
+    let i = 0u64
+    while i < n && coord.pending_waiting_count > 0u64 {
+        if coord.pending[i].ipc_id.len() == 0u64 {
+            let pname = coord.pending[i].plugin_name.clone()
+            let cur_active = coord.pending_active_by_plugin.get_cloned(pname.clone()) ?? 0u64
+            if cur_active >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS {
+                i = i + 1u64
+                continue
+            }
+            if !coord.cache.try_acquire_permit(coord.pending[i].key.clone()) {
+                return
+            }
+            let ipc_id = "${coord.next_ipc_id}"
+            coord.next_ipc_id = coord.next_ipc_id + 1u64
+            coord.pending[i].ipc_id = ipc_id.clone()
+            let _ = coord.pending_active_by_plugin.insert(pname.clone(), cur_active + 1u64)
+            let _ = coord.pending_ipc_index.insert(ipc_id.clone(), i)
+            coord.pending_waiting_count = coord.pending_waiting_count - 1u64
+            coord.ready_invocations.push(PluginInvocation {
+                ipc_id,
+                plugin_name: pname,
+                method_name: coord.pending[i].method_name.clone(),
+                args_json: coord.pending[i].args_json.clone(),
+                legacy: coord.pending[i].legacy,
+            })
+        }
+        i = i + 1u64
+    }
+}
+
+/// Expires pending calls (both executing and queued, including disconnected calls) whose
+/// monotonic deadline has elapsed at `now_ns`. Completes them in the replay cache with
+/// `CallTimeoutError` so permits are released while keeping at-most-once `FULL_SYNC`
+/// reconciliation intact (without modifying `ReplayCache`'s `InFlight` non-expiry invariant).
+pub fn CallCoordinator.expire_pending_calls(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let kept = Vec.new<PendingCall>()
+    let expired_any = false
+    let old = std.mem.replace<Vec<PendingCall>>(mut coord.pending, Vec.new<PendingCall>())
+    for entry in move old {
+        if entry.deadline_ns > 0u64 && now_ns >= entry.deadline_ns {
+            expired_any = true
+            let frame = replay.ReplyFrame.Error {
+                id: entry.key.id,
+                name: "CallTimeoutError",
+                message: "plugin call timed out",
+            }
+            let _ = coord.cache.complete(now_ns, entry.key, frame)
+            emit_completion(mut coord, entry, frame, mut out)
+        } else {
+            kept.push(entry)
+        }
+    }
+    coord.pending = kept
+    if expired_any {
+        pending_index_rebuild(mut coord)
+        coord.promote_waiting()
+    }
+    out
+}
+
+/// Drains invocations promoted by permit release so the caller can dispatch them to workers.
+pub fn CallCoordinator.take_invocations(mut coord: CallCoordinator) -> Vec<PluginInvocation> {
+    std.mem.replace<Vec<PluginInvocation>>(mut coord.ready_invocations, Vec.new<PluginInvocation>())
+}
+
+/// Drains completed legacy HTTP RPC replies waiting for `GatewayServer.step()`.
+pub fn CallCoordinator.take_completed_http_rpcs(
+    mut coord: CallCoordinator,
+) -> Vec<gateway_http.CompletedHttpRpc> {
+    std.mem.replace<Vec<gateway_http.CompletedHttpRpc>>(
+        mut coord.completed_http_rpcs,
+        Vec.new<gateway_http.CompletedHttpRpc>(),
+    )
+}
+
+/// Extracts a single completed HTTP RPC reply matching `call_id`, leaving all others intact.
+pub fn CallCoordinator.take_completed_http_rpc(
+    mut coord: CallCoordinator,
+    call_id: u64,
+) -> Option<gateway_http.PluginCallHttpReply> {
+    let n = coord.completed_http_rpcs.len()
+    for i in 0u64..n {
+        if coord.completed_http_rpcs[i].call_id == call_id {
+            return match coord.completed_http_rpcs.try_remove(i) {
+                .Some(item) => .Some(item.reply),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Drains deferred WS outbound frames queued by lifecycle transitions outside `ws_loop`.
+pub fn CallCoordinator.take_deferred_ws_outputs(mut coord: CallCoordinator) -> Vec<OutboundWs> {
+    std.mem.replace<Vec<OutboundWs>>(mut coord.deferred_ws_outputs, Vec.new<OutboundWs>())
+}
+
+/// Handles `RECEIVED_RESPONSE` (`type: 3` / ACK), evicting matching completed entries in `scope`.
+pub fn CallCoordinator.handle_ack(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    scope: replay.SyncScope,
+    id: u64,
+) -> u64 {
+    match replay.admit(mut coord.cache, now_ns, scope, replay.WS_CODE_RECEIVED_RESPONSE, id, "", "[]") {
+        .Acked { evicted } => evicted,
+        _ => 0u64,
+    }
+}
+
+/// Removes a disconnected connection from all pending subscriber lists while keeping
+/// daemon-owned `InFlight` calls alive so a subsequent `FULL_SYNC` can reattach.
+pub fn CallCoordinator.on_disconnect(mut coord: CallCoordinator, token_raw: u64) {
+    let n = coord.pending.len()
+    for i in 0u64..n {
+        let before = coord.pending[i].subscribers.len()
+        coord.pending[i].subscribers.retain(|s: u64| -> bool { s != token_raw })
+        if coord.pending[i].subscribers.len() < before {
+            let _ = coord.cache.detach_waiter(coord.pending[i].key, false)
+        }
+    }
+}
+
+/// Completes a pending plugin IPC call and returns outbound WS frames for attached WS subscribers.
+/// HTTP-originated completions are routed directly into `coord.completed_http_rpcs`.
+pub fn CallCoordinator.complete_ipc(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    plugin_name: str,
+    reply: IpcReply,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let .Some(idx) = find_pending_by_ipc(coord, reply.ipc_id.clone(), .Some(plugin_name.clone())) else {
+        return out
+    }
+    let .Some(call_entry) = coord.pending.try_remove(idx) else {
+        return out
+    }
+    pending_index_remove_entry(mut coord, call_entry.ipc_id.clone(), call_entry.plugin_name.clone(), call_entry.encoded_bytes)
+    pending_index_shift_after(mut coord, idx)
+
+    let frame = if reply.success {
+        replay.ReplyFrame.Reply {
+            id: call_entry.key.id,
+            result_json: reply.res_json.clone(),
+        }
+    } else {
+        replay.ReplyFrame.Error {
+            id: call_entry.key.id,
+            name: reply.error_name.clone(),
+            message: reply.error_message.clone(),
+        }
+    }
+    let _ = coord.cache.complete(now_ns, call_entry.key, frame)
+    emit_completion(mut coord, call_entry, frame, mut out)
+    coord.promote_waiting()
+    out
+}
+
+/// Fails and discards a pending call whose plugin worker was missing or stopped.
+pub fn CallCoordinator.fail_ipc(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    ipc_id: str,
+    error_name: str,
+    error_message: str,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let .Some(idx) = find_pending_by_ipc(coord, ipc_id, .None) else {
+        return out
+    }
+    let .Some(call_entry) = coord.pending.try_remove(idx) else {
+        return out
+    }
+    pending_index_remove_entry(mut coord, call_entry.ipc_id.clone(), call_entry.plugin_name.clone(), call_entry.encoded_bytes)
+    pending_index_shift_after(mut coord, idx)
+
+    let frame = replay.ReplyFrame.Error {
+        id: call_entry.key.id,
+        name: error_name.clone(),
+        message: error_message.clone(),
+    }
+    let _ = coord.cache.complete(now_ns, call_entry.key, frame)
+    emit_completion(mut coord, call_entry, frame, mut out)
+    coord.promote_waiting()
+    out
+}
+
+/// Fails all pending calls targeting `plugin_name` with `DISCARD` (`type: 2`) when its worker dies
+/// or is replaced/disabled/uninstalled/reloaded.
+pub fn CallCoordinator.discard_plugin_calls(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    plugin_name: str,
+) -> Vec<OutboundWs> {
+    let out = Vec.new<OutboundWs>()
+    let kept = Vec.new<PendingCall>()
+    let discarded_any = false
+    let old = std.mem.replace<Vec<PendingCall>>(mut coord.pending, Vec.new<PendingCall>())
+    for entry in move old {
+        if entry.plugin_name == plugin_name {
+            discarded_any = true
+            let frame = replay.ReplyFrame.Discard { id: entry.key.id }
+            let _ = coord.cache.complete(now_ns, entry.key, frame)
+            emit_completion(mut coord, entry, frame, mut out)
+        } else {
+            kept.push(entry)
+        }
+    }
+    coord.pending = kept
+    if discarded_any {
+        pending_index_rebuild(mut coord)
+        coord.promote_waiting()
+    }
+    out
+}
+
+/// Discards all pending calls for `plugin_name`, queueing WS `DISCARD` frames into
+/// `coord.deferred_ws_outputs` so callers without direct `WsLoop` access still deliver them.
+pub fn CallCoordinator.discard_and_queue_outputs(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    plugin_name: str,
+) {
+    let outs = coord.discard_plugin_calls(now_ns, plugin_name)
+    for item in outs {
+        coord.deferred_ws_outputs.push(OutboundWs { token_raw: item.token_raw, text: item.text.clone() })
+    }
+}

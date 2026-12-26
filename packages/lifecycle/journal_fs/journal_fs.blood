@@ -1,0 +1,443 @@
+/// Filesystem adapter for the pure v1 durable recovery-journal kernel (`packages/lifecycle/journal`).
+///
+/// Contract & size-limit divergence note:
+/// - Controller (`crates/zerodeck-updater/src/journal.rs:24,93`): enforces
+///   `MAX_JOURNAL_BYTES = 1 MiB` before parsing. `read_journal` uses this exact bound.
+/// - Rust independent recoverer (`crates/zerodeck-recover/src/main.rs:88`): historically read the
+///   whole file with `fs::read(&journal_path)` with no upper bound.
+/// - This adapter ALWAYS reads through an open descriptor (`OpenHow.ReadNonBlockNoFollow`) with an
+///   explicit `max_bytes` parameter (`read_journal_with_limit`). Callers that need the real-file
+///   size bound can pass the stat size explicitly; the Blood `apps/recover` binary deliberately
+///   keeps `recover_reader.MAX_JOURNAL_BYTES` (1 MiB) fail-closed so an oversized or hostile
+///   journal cannot exhaust memory during boot recovery.
+///
+/// Durability:
+/// - Private state files (`recovery-journal.json`, `last-committed`) are written via a temp file
+///   created with `std.sys.Fs.open_mode_os(..., .ReadWriteCreateNew, 0o600)`, flushed with
+///   `std.sys.Fs.sync(fd, sync_mode)`, atomically renamed with `std.sys.Fs.rename_os` (replacing
+///   any symlink rather than following it), and followed by `std.sys.Fs.sync_dir_os` on the parent
+///   directory.
+/// - General durable writes expose `write_durable_bytes`, backed by `std.sys.Fs.write_durable`
+///   with an explicit `std.os.SyncMode`.
+namespace journal_fs
+
+pub const STATE_DIR: str = "state"
+pub const RECOVERY_DIR: str = "state/recovery"
+pub const JOURNAL_FILE: str = "recovery-journal.json"
+pub const COMMIT_MARKER_FILE: str = "last-committed"
+
+/// Controller journal size cap: 1 MiB (`crates/zerodeck-updater/src/journal.rs:24`).
+pub const CONTROLLER_MAX_JOURNAL_BYTES: u64 = journal.MAX_JOURNAL_BYTES
+
+/// Maximum size for `state/last-committed` (canonical UUID plus trailing newline).
+pub const MAX_MARKER_BYTES: u64 = 1024u64
+
+/// Restrictive mode for root-owned state/journal files (`0o600`).
+pub const PRIVATE_FILE_MODE: u32 = 384u32
+
+priv const READ_CHUNK_BYTES: u64 = 65536u64
+priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
+
+/// Typed errors returned by the journal filesystem adapter.
+@derive(Eq)
+pub enum JournalFsError {
+    Io { path: str, kind: std.sys.IoKind },
+    OverLimit { path: str, size: u64, max: u64 },
+    NotRegularFile { path: str },
+    InvalidJournal { err: journal.JournalError },
+    InvalidMarkerUtf8 { path: str },
+    InvalidBackupName { path: str },
+    TempCollision { path: str },
+}
+
+/// Snapshot of on-disk journal state supplied to the pure `journal` state machine.
+@derive(Eq)
+pub struct DiskState {
+    pub journal: Option<journal.Journal>,
+    pub marker: Option<str>,
+    /// Full paths of retained backup entries under `state/recovery/<transaction_id>`.
+    pub backups: Vec<str>,
+}
+
+/// Converts a `DiskState` holding a parsed journal into the pure `journal.State` input.
+pub fn DiskState.into_state(ds: DiskState) -> Option<journal.State> {
+    match ds.journal {
+        .Some(j) => .Some(journal.State { journal: j.clone(), marker: ds.marker.clone() }),
+        .None => .None,
+    }
+}
+
+pub fn state_dir(root: str) -> str {
+    std.path.join(root, STATE_DIR)
+}
+
+pub fn recovery_dir(root: str) -> str {
+    std.path.join(root, RECOVERY_DIR)
+}
+
+pub fn transaction_backup_dir(root: str, tx_id: std.Uuid) -> str {
+    std.path.join(recovery_dir(root), tx_id.text())
+}
+
+pub fn journal_path(root: str) -> str {
+    std.path.join(state_dir(root), JOURNAL_FILE)
+}
+
+pub fn marker_path(root: str) -> str {
+    std.path.join(state_dir(root), COMMIT_MARKER_FILE)
+}
+
+priv fn map_io(err: std.sys.IoError) -> JournalFsError {
+    .Io { path: err.path.clone(), kind: err.kind }
+}
+
+priv fn ensure_parent_dir(path: str) -> Result<str, JournalFsError> needs { std.sys.Fs } {
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => return .Err(.Io { path: path.clone(), kind: .Invalid }),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+    }
+    .Ok(parent)
+}
+
+priv fn sync_parent_dir(parent: str) -> Result<(), JournalFsError> needs { std.sys.Fs } {
+    let parent_os: std.path.OsPath = std.path.OsPath.from_str(parent)
+    try {
+        std.sys.Fs.sync_dir_os(parent_os)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+    }
+    .Ok(())
+}
+
+/// Durable write using `std.sys.Fs.write_durable` with explicit `SyncMode`, followed by syncing
+/// the parent directory.
+pub fn write_durable_bytes(path: str, bytes: [u8], sync_mode: std.os.SyncMode)
+    -> Result<(), JournalFsError> needs { std.sys.Fs } {
+    let parent: str = ensure_parent_dir(path)?
+    try {
+        std.sys.Fs.write_durable(path, bytes, sync_mode)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+    }
+    sync_parent_dir(parent)
+}
+
+priv fn open_unique_temp(path: str, label: str, mode: u32)
+    -> Result<(str, std.os.Fd), JournalFsError> needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(label)
+    let attempt: u64 = 0u64
+    while attempt < MAX_TEMP_ATTEMPTS {
+        let candidate: str = "${path}.tmp-${pid}-${seed}-${attempt}"
+        let candidate_os: std.path.OsPath = std.path.OsPath.from_str(candidate)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(candidate_os, .ReadWriteCreateNew, mode)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened {
+            .Ok(fd) => return .Ok((candidate, fd)),
+            .Err(err) => {
+                if err.kind == .Exists {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(map_io(err))
+                }
+            }
+        }
+    }
+    .Err(.TempCollision { path: path.clone() })
+}
+
+/// Atomic private (`0o600`) write:
+/// 1. ensure parent directory exists,
+/// 2. create a unique sibling temp file with `open_mode_os(..., .ReadWriteCreateNew, 0o600)`,
+/// 3. write all bytes and flush with `sync(fd, sync_mode)`,
+/// 4. atomically replace `path` (including symlinks) with `rename_os`,
+/// 5. sync the parent directory with `sync_dir_os`.
+pub fn write_private_atomic(path: str, bytes: [u8], sync_mode: std.os.SyncMode)
+    -> Result<(), JournalFsError> needs { std.sys.Fs } {
+    let parent: str = ensure_parent_dir(path)?
+    let (tmp_path, fd) = open_unique_temp(path, JOURNAL_FILE, PRIVATE_FILE_MODE)?
+    let tmp_os: std.path.OsPath = std.path.OsPath.from_str(tmp_path)
+
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, sync_mode)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+    if close_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename_os(tmp_os, target_os)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rename_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(map_io(err))
+    }
+
+    sync_parent_dir(parent)
+}
+
+/// Reads a regular file from an already-open descriptor with an explicit byte bound. The
+/// descriptor is never closed here; callers own it and close it via `defer`.
+priv fn read_fd_limited(fd: std.os.Fd, path: str, max_bytes: u64)
+    -> Result<Vec<u8>, JournalFsError> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if st.kind != .File {
+        return .Err(.NotRegularFile { path: path.clone() })
+    }
+    if st.len > max_bytes {
+        return .Err(.OverLimit { path: path.clone(), size: st.len, max: max_bytes })
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let total: u64 = 0u64
+    loop {
+        let remaining: u64 = if total > max_bytes { 0u64 } else { max_bytes - total }
+        let want: u64 = if remaining < READ_CHUNK_BYTES {
+            if remaining == std.sys.MAX_FILE_LEN { remaining } else { remaining + 1u64 }
+        } else {
+            READ_CHUNK_BYTES
+        }
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut out, want)?
+        } catch {
+            err => return .Err(map_io(err)),
+        }
+        if n == 0u64 {
+            break
+        }
+        total = total + n
+        if total > max_bytes {
+            return .Err(.OverLimit { path: path.clone(), size: total, max: max_bytes })
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads a regular file via an open non-blocking `O_NOFOLLOW` descriptor with an explicit byte
+/// bound. Returns `.Ok(.None)` when the path does not exist, rejects non-regular files (including
+/// symlinks and FIFOs), and enforces `max_bytes` both before reading (`stat_fd.len`) and while
+/// reading (`read_some_max`).
+pub fn read_file_limited(path: str, max_bytes: u64)
+    -> Result<Option<Vec<u8>>, JournalFsError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind == .NotFound {
+                return .Ok(.None)
+            }
+            return .Err(.Io { path: p, kind })
+        }
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let bytes = read_fd_limited(fd, path.clone(), max_bytes)?
+    .Ok(.Some(bytes))
+}
+
+/// Reads and parses the v1 recovery journal using an explicit `max_bytes` bound.
+pub fn read_journal_with_limit(root: str, max_bytes: u64)
+    -> Result<Option<journal.Journal>, JournalFsError> needs { std.sys.Fs } {
+    let path: str = journal_path(root.clone())
+    let .Some(bytes) = read_file_limited(path, max_bytes)? else {
+        return .Ok(.None)
+    }
+    match journal.parse_in_root(bytes.view_of(), max_bytes, root) {
+        .Ok(j) => .Ok(.Some(j)),
+        .Err(err) => .Err(.InvalidJournal { err }),
+    }
+}
+
+/// Reads and parses the v1 recovery journal using the controller's 1 MiB limit.
+pub fn read_journal(root: str)
+    -> Result<Option<journal.Journal>, JournalFsError> needs { std.sys.Fs } {
+    read_journal_with_limit(root, CONTROLLER_MAX_JOURNAL_BYTES)
+}
+
+/// Reads the journal using the file's real observed size on disk (mirroring the Rust
+/// `zerodeck-recover` binary's unbounded `fs::read`), while still reading through a non-blocking
+/// `O_NOFOLLOW` descriptor and validating via `journal.parse_in_root`.
+///
+/// Note: The controller enforces `CONTROLLER_MAX_JOURNAL_BYTES` (1 MiB). Prefer
+/// `read_journal` / `read_journal_with_limit` unless explicitly documenting unbounded recovery.
+pub fn read_journal_real_size(root: str)
+    -> Result<Option<journal.Journal>, JournalFsError> needs { std.sys.Fs } {
+    let path: str = journal_path(root.clone())
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind == .NotFound {
+                return .Ok(.None)
+            }
+            return .Err(.Io { path: p, kind })
+        }
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if st.kind != .File {
+        return .Err(.NotRegularFile { path: path.clone() })
+    }
+    // Read the already-sized descriptor itself; never reopen by path (no TOCTOU swap, and growth
+    // beyond the observed `st.len` is failed closed as `OverLimit`).
+    let bytes = read_fd_limited(fd, path.clone(), st.len)?
+    match journal.parse_in_root(bytes.view_of(), st.len, root) {
+        .Ok(j) => .Ok(.Some(j)),
+        .Err(err) => .Err(.InvalidJournal { err }),
+    }
+}
+
+/// Writes the v1 recovery journal atomically with mode `0o600` and `SyncMode.Stable`.
+pub fn write_journal(root: str, j: journal.Journal)
+    -> Result<(), JournalFsError> needs { std.sys.Fs } {
+    let encoded: Vec<u8> = journal.to_bytes(j)
+    write_private_atomic(journal_path(root), encoded.view_of(), .Stable)
+}
+
+/// Reads the optional `state/last-committed` marker text (bounded to `MAX_MARKER_BYTES`).
+pub fn read_marker(root: str) -> Result<Option<str>, JournalFsError> needs { std.sys.Fs } {
+    let path: str = marker_path(root)
+    let .Some(bytes) = read_file_limited(path, MAX_MARKER_BYTES)? else {
+        return .Ok(.None)
+    }
+    let text: str = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidMarkerUtf8 { path }),
+    }
+    .Ok(.Some(text))
+}
+
+/// Writes the `state/last-committed` marker atomically with mode `0o600` and `SyncMode.Stable`.
+pub fn write_marker(root: str, tx_id: std.Uuid)
+    -> Result<(), JournalFsError> needs { std.sys.Fs } {
+    let content: str = "${tx_id.text()}\n"
+    write_private_atomic(marker_path(root), content, .Stable)
+}
+
+/// Lists retained backup entries under `state/recovery/<tx_id>` using `list_lossless` so invalid
+/// UTF-8 filenames are reported explicitly rather than silently dropped.
+pub fn list_backups(root: str, tx_id: std.Uuid)
+    -> Result<Vec<str>, JournalFsError> needs { std.sys.Fs } {
+    let dir: str = transaction_backup_dir(root, tx_id)
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(dir)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind == .NotFound {
+                return .Ok(Vec.new<str>())
+            }
+            return .Err(.Io { path: p, kind })
+        }
+    }
+    if !listing.invalid.is_empty() {
+        return .Err(.InvalidBackupName { path: dir })
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(listing.entries.len())
+    for entry in listing.entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    let paths: Vec<str> = Vec.with_capacity<str>(names.len())
+    for name in names {
+        paths.push(std.path.join(dir, name))
+    }
+    .Ok(paths)
+}
+
+/// Reads the journal (with explicit `max_bytes`), commit marker, and retained backups list.
+pub fn read_disk_state_with_limit(root: str, max_bytes: u64)
+    -> Result<DiskState, JournalFsError> needs { std.sys.Fs } {
+    let j_opt: Option<journal.Journal> = read_journal_with_limit(root, max_bytes)?
+    let marker: Option<str> = read_marker(root)?
+    let backups: Vec<str> = match j_opt {
+        .Some(j) => list_backups(root, j.id)?,
+        .None => Vec.new<str>(),
+    }
+    .Ok(DiskState { journal: j_opt, marker, backups })
+}
+
+/// Reads the disk state using the controller's 1 MiB journal limit.
+pub fn read_disk_state(root: str) -> Result<DiskState, JournalFsError> needs { std.sys.Fs } {
+    read_disk_state_with_limit(root, CONTROLLER_MAX_JOURNAL_BYTES)
+}
+
+/// Removes `state/recovery-journal.json` and the `state/recovery/<tx_id>` directory, syncing
+/// `state/`. Missing files or directories are treated as already cleaned (idempotent).
+pub fn remove_journal_and_backups(root: str, tx_id: std.Uuid)
+    -> Result<(), JournalFsError> needs { std.sys.Fs } {
+    let jpath: str = journal_path(root)
+    let rm_j: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(jpath)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rm_j is .Err(err) {
+        if err.kind != .NotFound {
+            return .Err(map_io(err))
+        }
+    }
+
+    let bdir: str = transaction_backup_dir(root, tx_id)
+    let rm_b: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove_tree(bdir)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rm_b is .Err(err) {
+        if err.kind != .NotFound {
+            return .Err(map_io(err))
+        }
+    }
+
+    let sdir: str = state_dir(root)
+    let exists_sdir: bool = try {
+        std.sys.Fs.exists(sdir)?
+    } catch {
+        err => return .Err(map_io(err)),
+    }
+    if exists_sdir {
+        sync_parent_dir(sdir)?
+    }
+    .Ok(())
+}

@@ -1,0 +1,95 @@
+/// Strict SemVer 2.0.0 differential vectors against the Rust `semver::Version` oracle.
+namespace trust
+
+fn sv_ok(raw: str) -> bool {
+    parse_semver(raw.clone()).is_some()
+}
+
+test "strict SemVer 2.0.0 oracle edge vectors" {
+    assert !sv_ok("01.2.3")
+    assert sv_ok("1.2.3+001")
+    assert !sv_ok("1.2.3+bad!")
+    assert !sv_ok("1.2.3-01")
+    assert !sv_ok("1.2.3-")
+    assert !sv_ok("1.2.3+")
+    assert sv_ok("1.2.3-0a")
+    assert !sv_ok("1.2.3-alpha.01")
+}
+
+test "strict SemVer accepts valid core, prerelease and build identifiers" {
+    for raw in [
+        "0.0.0",
+        "1.2.3",
+        "1.2.3-0",
+        "1.2.3-0.3.7",
+        "1.2.3-alpha-1",
+        "1.2.3--",
+        "1.2.3+001",
+        "1.2.3+20130313144700",
+        "1.2.3-beta+exp.sha.5114f85",
+        "1.2.3+21AF26D3----117B344092BD",
+        "1.2.3-alpha.1+build.001",
+    ] {
+        assert sv_ok(raw)
+    }
+}
+
+test "strict SemVer rejects malformed core, prerelease and build vectors" {
+    for raw in [
+        "",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1..3",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-01",
+        "1.2.3-alpha.01",
+        "1.2.3-00.alpha",
+        "1.2.3+bad!",
+        "1.2.3+build..1",
+        "1.2.3-alpha..1",
+        "1.2.3 alpha",
+        "1.2.3-alpha beta",
+        "1.2.3-0a!",
+        "18446744073709551616.0.0",
+    ] {
+        assert !sv_ok(raw)
+    }
+}
+
+test "strict SemVer build metadata is ignored for precedence" {
+    let .Some(base) = parse_semver("1.2.3".clone()) else { assert false; return }
+    let .Some(with_build) = parse_semver("1.2.3+001".clone()) else { assert false; return }
+    let .Some(other_build) = parse_semver("1.2.3+build.999".clone()) else { assert false; return }
+    assert cmp_semver(base.clone(), with_build.clone()) == 0i32
+    assert cmp_semver(with_build, other_build) == 0i32
+
+    let .Some(pre) = parse_semver("1.2.3-alpha.1+001".clone()) else { assert false; return }
+    let .Some(release) = parse_semver("1.2.3".clone()) else { assert false; return }
+    assert cmp_semver(pre, release) == -1i32
+}
+
+test "trust min_updater rejects invalid SemVer and accepts build metadata" {
+    match check_min_updater("1.2.3-01".clone(), "1.2.3".clone()) {
+        .Err(.InvalidVersion { field, value }) => {
+            assert field == "min_updater"
+            assert value == "1.2.3-01"
+        }
+        _ => assert false,
+    }
+    match check_min_updater("1.2.3+001".clone(), "1.2.3".clone()) {
+        .Ok(()) => {}
+        _ => assert false,
+    }
+    match check_min_updater("1.2.4+build.001".clone(), "1.2.3".clone()) {
+        .Err(.UpdaterTooOld { required, current }) => {
+            assert required == "1.2.4+build.001"
+            assert current == "1.2.3"
+        }
+        _ => assert false,
+    }
+}

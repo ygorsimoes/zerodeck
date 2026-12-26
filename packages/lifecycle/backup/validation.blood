@@ -1,0 +1,178 @@
+/// Backup path/hash validation and manifest structural invariants.
+namespace backup
+
+/// Returns the top-level segment of a relative path, e.g. `"settings"` for `"settings/a.json"`.
+pub fn path_root(path: str) -> str {
+    for part in path.split("/") {
+        return part.clone()
+    }
+    ""
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    let lo = ascii_lower_byte(b)
+    is_lower_hex_byte(lo)
+}
+
+/// Validates a 64-character lowercase SHA-256 hex digest.
+pub fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Lowercases and trims an expected SHA-256 string (`backup.rs:281-286`).
+priv fn normalize_expected_sha256(raw: str) -> Result<str, BackupError> {
+    let trimmed = raw.trim().clone()
+    if trimmed.len() != 64u64 {
+        return .Err(.InvalidDigest { value: raw.clone() })
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        let b = trimmed.byte(i)
+        if !is_ascii_hex_byte(b) {
+            return .Err(.InvalidDigest { value: raw.clone() })
+        }
+        out.push_byte(ascii_lower_byte(b))
+    }
+    let out_str = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidDigest { value: raw.clone() }),
+    }
+    .Ok(out_str)
+}
+
+/// Rejects absolute, empty, traversal (`..`), backslash, NUL, or `.` archive paths
+/// (`crates/zerodeck-updater/src/backup.rs:1525-1556`).
+pub fn is_valid_relative_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b == 92u8 {
+            return false
+        }
+    }
+    let segments = 0u64
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return false
+        }
+        segments = segments + 1u64
+    }
+    segments > 0u64
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+priv fn validate_root_list(roots: Vec<str>) -> Result<Vec<str>, BackupError> {
+    let out = Vec.with_capacity<str>(roots.len())
+    let seen = std.Set.new<str>()
+    for root in roots {
+        if !is_known_root(root) {
+            return .Err(.UnknownRoot { root: root.clone() })
+        }
+        if seen.contains_str(root) {
+            return .Err(.DuplicateRoot { root: root.clone() })
+        }
+        let _ = seen.insert_str_view(root)
+        out.push(root.clone())
+    }
+    .Ok(out)
+}
+
+priv fn validate_file_entry(entry: FileEntry, expected_root: Option<str>) -> Result<(), BackupError> {
+    if !is_valid_relative_path(entry.path) {
+        return .Err(.InvalidPath { path: entry.path.clone() })
+    }
+    if is_forbidden_path(entry.path) {
+        return .Err(.ForbiddenPath { path: entry.path.clone() })
+    }
+    if !is_valid_sha256(entry.sha256) {
+        return .Err(.InvalidDigest { value: entry.sha256.clone() })
+    }
+    if entry.size > MAX_BACKUP_BYTES {
+        return .Err(.ArchiveTooLarge { size: entry.size, max: MAX_BACKUP_BYTES })
+    }
+    let .Some(root) = expected_root else {
+        return .Ok(())
+    }
+    if path_root(entry.path) != root {
+        return .Err(.OutsideRoot { root: root.clone(), path: entry.path.clone() })
+    }
+    .Ok(())
+}
+
+priv fn find_root_entry_index(entries: Vec<RootEntry>, root: str) -> Option<u64> {
+    let n = entries.len()
+    let i = 0u64
+    while i < n {
+        if entries[i].root == root {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Computes the deterministic canonical sort order for known roots (`settings`, `data`).
+priv fn all_known_roots() -> Vec<str> {
+    let roots = Vec.with_capacity<str>(2u64)
+    roots.push(ROOT_SETTINGS.clone())
+    roots.push(ROOT_DATA.clone())
+    roots
+}
+
+/// Validates structural invariants of an already-constructed `Manifest`.
+pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
+    if manifest.schema != BACKUP_SCHEMA && manifest.schema != LEGACY_BACKUP_SCHEMA {
+        return .Err(.UnsupportedSchema { schema: manifest.schema.to_u64() })
+    }
+    let covered = validate_root_list(manifest.roots)?
+    if manifest.schema == LEGACY_BACKUP_SCHEMA {
+        // Rust tolerates an unused/default `root_states` field on schema 1 manifests
+        // (`backup.rs:54-62`); restore ignores it for legacy schema 1.
+        return .Ok(())
+    }
+
+    // Schema 2: exactly one state per covered root, no uncovered or repeated states
+    // (`crates/zerodeck-updater/src/backup.rs:342-364`).
+    let covered_set = std.Set.new<str>()
+    for root in covered {
+        let _ = covered_set.insert_str_view(root)
+    }
+    let seen_roots = std.Set.new<str>()
+    for entry in manifest.root_states {
+        if !covered_set.contains_str(entry.root) {
+            return .Err(.UncoveredRootState { root: entry.root.clone() })
+        }
+        if seen_roots.contains_str(entry.root) {
+            return .Err(.DuplicateRootState { root: entry.root.clone() })
+        }
+        let _ = seen_roots.insert_str_view(entry.root)
+    }
+    for root in covered {
+        if !seen_roots.contains_str(root) {
+            return .Err(.MissingRootState { root: root.clone() })
+        }
+    }
+    .Ok(())
+}

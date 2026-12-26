@@ -1,0 +1,256 @@
+/// Loopback HTTP/1.1 header, status-line, and chunked-body parsing helpers.
+namespace cef_cdp
+
+// --- HTTP/1.1 header/body parsing helpers (loopback DevTools only) ---
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn trim_ows(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && (s.byte(lo) == 32u8 || s.byte(lo) == 9u8) {
+        lo = lo + 1u64
+    }
+    while hi > lo && (s.byte(hi - 1u64) == 32u8 || s.byte(hi - 1u64) == 9u8) {
+        hi = hi - 1u64
+    }
+    s[lo..hi].clone()
+}
+
+priv fn header_has_token(value: str, token: str) -> bool {
+    let n = value.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || value.byte(i) == 44u8 {
+            if eq_ascii_ci(trim_ows(value[start..i]), token) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit = buf.len() - 3u64
+    let i: u64 = 0u64
+    while i < limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let digit = (b - 0x30u8).to_u64()
+        if val > (U64_MAX - digit) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + digit
+        i = i + 1u64
+    }
+    .Some(val)
+}
+
+priv fn parse_status_code(status_line: str) -> Result<u16, steam.CefError> {
+    // Expect `HTTP/1.x NNN ...`
+    if status_line.len() < 12u64 || !status_line.starts_with("HTTP/1.") {
+        return .Err(.CdpResponse { detail: "invalid HTTP status line" })
+    }
+    let sp = status_line.byte(8u64)
+    if sp != 32u8 {
+        return .Err(.CdpResponse { detail: "malformed HTTP status line" })
+    }
+    let .Some(code_u64) = parse_u64_dec(status_line[9u64..12u64]) else {
+        return .Err(.CdpResponse { detail: "invalid HTTP status code" })
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return .Err(.CdpResponse { detail: "HTTP status code out of range" })
+    }
+    .Ok(code_u64.to_u16())
+}
+
+priv struct HttpHead {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+    upgrade: Option<str>,
+    connection: Option<str>,
+    ws_accept: Option<str>,
+}
+
+priv fn parse_http_head(raw_head: [u8]) -> Result<HttpHead, steam.CefError> {
+    let text = try {
+        std.bytes.to_str(raw_head)?
+    } catch {
+        std.Malformed { .. } => return .Err(.CdpResponse { detail: "non-UTF8 HTTP response headers" }),
+    }
+    let status: u16 = 0u16
+    let content_length: Option<u64> = .None
+    let chunked = false
+    let upgrade: Option<str> = .None
+    let connection: Option<str> = .None
+    let ws_accept: Option<str> = .None
+
+    let first = true
+    for line in text.split("\r\n") {
+        if line.is_empty() {
+            continue
+        }
+        if first {
+            status = parse_status_code(line)?
+            first = false
+            continue
+        }
+        let colon: u64 = line.len()
+        let i: u64 = 0u64
+        while i < line.len() {
+            if line.byte(i) == 58u8 {
+                colon = i
+                break
+            }
+            i = i + 1u64
+        }
+        if colon == line.len() {
+            return .Err(.CdpResponse { detail: "malformed HTTP header line" })
+        }
+        let name = trim_ows(line[0u64..colon])
+        let val = trim_ows(line[(colon + 1u64)..line.len()])
+        if eq_ascii_ci(name, "content-length") {
+            let .Some(cl) = parse_u64_dec(val) else {
+                return .Err(.CdpResponse { detail: "invalid Content-Length" })
+            }
+            content_length = .Some(cl)
+        } else if eq_ascii_ci(name, "transfer-encoding") {
+            if header_has_token(val, "chunked") {
+                chunked = true
+            }
+        } else if eq_ascii_ci(name, "upgrade") {
+            upgrade = .Some(val)
+        } else if eq_ascii_ci(name, "connection") {
+            connection = .Some(val)
+        } else if eq_ascii_ci(name, "sec-websocket-accept") {
+            ws_accept = .Some(val)
+        }
+    }
+    if first {
+        return .Err(.CdpResponse { detail: "empty HTTP response head" })
+    }
+    .Ok(HttpHead { status, content_length, chunked, upgrade, connection, ws_accept })
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = trim_ows(s)
+    // Strip optional chunk extensions after ';'.
+    let end = trimmed.len()
+    let k: u64 = 0u64
+    while k < trimmed.len() {
+        if trimmed.byte(k) == 59u8 {
+            end = k
+            break
+        }
+        k = k + 1u64
+    }
+    let hex = trim_ows(trimmed[0u64..end])
+    if hex.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let b = ascii_lower(hex.byte(i))
+        let d: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u64()
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if val > (U64_MAX >> 4u64) {
+            return .None
+        }
+        val = (val << 4u64) | d
+        i = i + 1u64
+    }
+    .Some(val)
+}
+
+priv fn try_decode_chunked(body: [u8], max_bytes: u64) -> Result<Option<Vec<u8>>, steam.CefError> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    loop {
+        // Find CRLF terminating the chunk size line.
+        let crlf: Option<u64> = .None
+        let i = pos
+        while i + 1u64 < body.len() {
+            if body[i] == 13u8 && body[i + 1u64] == 10u8 {
+                crlf = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let .Some(line_end) = crlf else {
+            return .Ok(.None)
+        }
+        let line = try {
+            std.bytes.to_str(body[pos..line_end])?
+        } catch {
+            std.Malformed { .. } => return .Err(.CdpResponse { detail: "invalid chunk size line" }),
+        }
+        let .Some(size) = parse_hex_u64(line) else {
+            return .Err(.CdpResponse { detail: "malformed chunk size" })
+        }
+        pos = line_end + 2u64
+        if size == 0u64 {
+            // Expect trailing CRLF (or end).
+            if body.len() - pos < 2u64 {
+                return .Ok(.None)
+            }
+            return .Ok(.Some(out.into_vec()))
+        }
+        if size > max_bytes || out.len() > max_bytes - size {
+            return .Err(.CdpResponse { detail: "CDP chunked response exceeded limit" })
+        }
+        let avail = body.len() - pos
+        if avail < 2u64 || size > avail - 2u64 {
+            return .Ok(.None)
+        }
+        out.push_bytes(body[pos..(pos + size)])
+        pos = pos + size + 2u64
+    }
+}

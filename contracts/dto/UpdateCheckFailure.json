@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "UpdateCheckFailure",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "string_enum",
+  "doc": [
+    "Coarse reason a check failed, safe to show without paths or raw errors."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Unreachable",
+      "name": "unreachable",
+      "doc": [
+        "The signed channel could not be fetched."
+      ]
+    },
+    {
+      "rust_name": "Rejected",
+      "name": "rejected",
+      "doc": [
+        "The channel, keys or selection inputs were rejected."
+      ]
+    },
+    {
+      "rust_name": "Expired",
+      "name": "expired",
+      "doc": [
+        "The locally verified authorization is no longer valid."
+      ]
+    },
+    {
+      "rust_name": "Invalid",
+      "name": "invalid",
+      "doc": [
+        "The local state or command input was not usable."
+      ]
+    }
+  ]
+}

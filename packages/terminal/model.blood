@@ -1,0 +1,580 @@
+/// Pure data models mirroring `crates/zerodeck-tui/src/model.rs` and command actions.
+namespace terminal
+
+/// A loaded resource, as rendered by the dashboard.
+pub enum Load<T> {
+    Loading,
+    NeedsAuthorization,
+    Ready(T),
+    Failed(str),
+}
+
+pub fn Load.is_loading<T: ?Discard>(load: Load<T>) -> bool {
+    match load {
+        .Loading => true,
+        _ => false,
+    }
+}
+
+pub fn Load.needs_authorization<T: ?Discard>(load: Load<T>) -> bool {
+    match load {
+        .NeedsAuthorization => true,
+        _ => false,
+    }
+}
+
+pub fn Load.is_ready<T: ?Discard>(load: Load<T>) -> bool {
+    match load {
+        .Ready(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Load.is_failed<T: ?Discard>(load: Load<T>) -> bool {
+    match load {
+        .Failed(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Load.from_result<T: std.Clone>(result: Result<T, str>) -> Load<T> {
+    match result {
+        .Ok(value) => .Ready(value.clone()),
+        .Err(detail) => .Failed(detail.clone()),
+    }
+}
+
+/// Dashboard tabs, in display order.
+@derive(Copy, Eq)
+pub enum Tab {
+    Dashboard,
+    Diagnostic,
+    Qam,
+    Logs,
+    Actions,
+}
+
+pub fn Tab.all() -> [Tab; 5] {
+    [Tab.Dashboard, Tab.Diagnostic, Tab.Qam, Tab.Logs, Tab.Actions]
+}
+
+pub fn Tab.title(tab: Tab) -> str {
+    match tab {
+        .Dashboard => "Dashboard",
+        .Diagnostic => "Diagnostic",
+        .Qam => "QAM",
+        .Logs => "Logs",
+        .Actions => "Actions",
+    }
+}
+
+pub fn Tab.index(tab: Tab) -> u64 {
+    match tab {
+        .Dashboard => 0u64,
+        .Diagnostic => 1u64,
+        .Qam => 2u64,
+        .Logs => 3u64,
+        .Actions => 4u64,
+    }
+}
+
+pub fn Tab.next(tab: Tab) -> Tab {
+    match tab {
+        .Dashboard => .Diagnostic,
+        .Diagnostic => .Qam,
+        .Qam => .Logs,
+        .Logs => .Actions,
+        .Actions => .Dashboard,
+    }
+}
+
+pub fn Tab.previous(tab: Tab) -> Tab {
+    match tab {
+        .Dashboard => .Actions,
+        .Diagnostic => .Dashboard,
+        .Qam => .Diagnostic,
+        .Logs => .Qam,
+        .Actions => .Logs,
+    }
+}
+
+/// Selectable controller actions (`Action::ALL` order in `model.rs`).
+@derive(Copy, Eq)
+pub enum Action {
+    UpdateCheck,
+    Upgrade,
+    SwitchStable,
+    SwitchBeta,
+    SwitchBack,
+    Rollback,
+    QamOff,
+    QamAuto,
+    QamOn,
+}
+
+pub fn Action.all() -> [Action; 9] {
+    [
+        Action.UpdateCheck,
+        Action.Upgrade,
+        Action.SwitchStable,
+        Action.SwitchBeta,
+        Action.SwitchBack,
+        Action.Rollback,
+        Action.QamOff,
+        Action.QamAuto,
+        Action.QamOn,
+    ]
+}
+
+/// Controller arguments without the trailing `--root <ROOT>`.
+pub fn Action.args(action: Action) -> Vec<str> {
+    let args = Vec.new<str>()
+    match action {
+        .UpdateCheck => {
+            args.push("update")
+            args.push("--check-only")
+            args.push("--read-only")
+        }
+        .Upgrade => {
+            args.push("update")
+            args.push("--apply")
+            args.push("--start")
+        }
+        .SwitchStable => {
+            args.push("switch")
+            args.push("stable")
+            args.push("--start")
+        }
+        .SwitchBeta => {
+            args.push("switch")
+            args.push("beta")
+            args.push("--start")
+        }
+        .SwitchBack => {
+            args.push("switch")
+            args.push("back")
+            args.push("--start")
+        }
+        .Rollback => args.push("rollback"),
+        .QamOff => {
+            args.push("qam")
+            args.push("off")
+        }
+        .QamAuto => {
+            args.push("qam")
+            args.push("auto")
+        }
+        .QamOn => {
+            args.push("qam")
+            args.push("on")
+        }
+    }
+    args
+}
+
+pub fn Action.label(action: Action) -> str {
+    match action {
+        .UpdateCheck => "Check for update",
+        .Upgrade => "Upgrade now",
+        .SwitchStable => "Switch to stable",
+        .SwitchBeta => "Switch to beta",
+        .SwitchBack => "Switch back",
+        .Rollback => "Offline rollback",
+        .QamOff => "QAM off",
+        .QamAuto => "QAM auto",
+        .QamOn => "QAM on",
+    }
+}
+
+pub fn Action.privileged(action: Action) -> bool {
+    let _ = action
+    true
+}
+
+pub fn Action.destructive(action: Action) -> bool {
+    match action {
+        .UpdateCheck => false,
+        .Upgrade
+        | .SwitchStable
+        | .SwitchBeta
+        | .SwitchBack
+        | .Rollback
+        | .QamOff
+        | .QamAuto
+        | .QamOn => true,
+    }
+}
+
+pub fn Action.privilege_hint(action: Action) -> str {
+    if action.privileged() { "requires sudo" } else { "no sudo" }
+}
+
+pub fn Action.command_display(action: Action) -> str {
+    let args = action.args()
+    let joined = std.text.join(args, " ")
+    "zerodeckctl ${joined}"
+}
+
+/// Keyboard keys after pure input decoding.
+@derive(Copy, Eq)
+pub enum Key {
+    Char(u8),
+    Tab,
+    BackTab,
+    Enter,
+    Esc,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CtrlC,
+    Unknown,
+}
+
+/// Input events injected into the state machine.
+@derive(Copy, Eq)
+pub enum Event {
+    Key(Key),
+    Tick { now: u64 },
+    Resize { width: u64, height: u64 },
+}
+
+/// Reload targets requested by a decision.
+@derive(Copy, Eq)
+pub struct ReloadTargets {
+    pub status: bool,
+    pub doctor: bool,
+    pub logs: bool,
+}
+
+/// Decision returned for one event: what to render/reload/execute next.
+@derive(Eq)
+pub struct Effect {
+    pub redraw: bool,
+    pub reload: ReloadTargets,
+    pub load_qam: bool,
+    pub action: Option<Action>,
+    pub quit: bool,
+}
+
+pub fn Effect.none() -> Effect {
+    Effect {
+        redraw: false,
+        reload: ReloadTargets { status: false, doctor: false, logs: false },
+        load_qam: false,
+        action: .None,
+        quit: false,
+    }
+}
+
+/// Facts about the controller invocation path used to render exact commands and run actions.
+@derive(Eq)
+pub struct CommandContext {
+    pub controller: str,
+    pub root: str,
+    pub euid: u32,
+    pub no_color: bool,
+}
+
+pub fn CommandContext.default() -> CommandContext {
+    CommandContext {
+        controller: "/home/.zerodeck/bin/zerodeckctl".clone(),
+        root: "/home/.zerodeck".clone(),
+        euid: 1000u32,
+        no_color: false,
+    }
+}
+
+/// Builds the exact controller invocation (with `sudo` when needed and `--root` last) matching
+/// `zerodeck.rs`/`controller_invocation`.
+pub fn action_invocation(ctx: CommandContext, action: Action) -> str {
+    let args = action.args()
+    args.push("--root")
+    args.push(ctx.root.clone())
+    invocation_display(ctx, action.privileged(), args)
+}
+
+/// Builds the exact privileged QAM status invocation.
+pub fn qam_status_invocation(ctx: CommandContext) -> str {
+    let args = Vec.new<str>()
+    args.push("qam")
+    args.push("status")
+    args.push("--json")
+    args.push("--root")
+    args.push(ctx.root.clone())
+    invocation_display(ctx, true, args)
+}
+
+fn invocation_display(ctx: CommandContext, privileged: bool, args: Vec<str>) -> str {
+    let use_sudo: bool = privileged && ctx.euid != 0u32
+    let b = std.bytes.Bytes.new()
+    if use_sudo {
+        b.push_str("sudo")
+        if ctx.no_color {
+            b.push_str(" --preserve-env=NO_COLOR")
+        }
+        b.push_str(" ${ctx.controller}")
+    } else {
+        b.push_str(ctx.controller.clone())
+    }
+    for arg in args {
+        b.push_str(" ${arg}")
+    }
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+// --- Data model views (injected facts) ---
+
+@derive(Eq)
+pub struct PendingView {
+    pub phase: str,
+    pub candidate: Option<str>,
+    pub previous: Option<str>,
+    pub was_running: bool,
+}
+
+@derive(Eq)
+pub struct PreviewView {
+    pub pr: u64,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub tested_sha: Option<str>,
+    pub scope: Option<str>,
+    pub anchor: Option<str>,
+    pub previous_preview: Option<str>,
+    pub expires: u64,
+}
+
+@derive(Eq)
+pub struct UpdateView {
+    pub checked_at: Option<u64>,
+    pub channel: Option<str>,
+    pub outcome: Option<str>,
+    pub available_version: Option<str>,
+    pub available_digest: Option<str>,
+    pub valid_until: Option<u64>,
+    pub failure: Option<str>,
+}
+
+@derive(Copy, Eq)
+pub enum CandidateKind {
+    None,
+    Unknown,
+    Release,
+    NotIncluded,
+}
+
+@derive(Eq)
+pub struct CandidateView {
+    pub kind: CandidateKind,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub channel: str,
+    pub size: u64,
+}
+
+pub fn CandidateView.empty() -> CandidateView {
+    CandidateView {
+        kind: .NotIncluded,
+        version: "".clone(),
+        build_id: "".clone(),
+        digest: "".clone(),
+        channel: "".clone(),
+        size: 0u64,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StatusSource {
+    Public,
+    Controller,
+    Unavailable,
+}
+
+pub fn StatusSource.label(source: StatusSource) -> str {
+    match source {
+        .Public => "public snapshot",
+        .Controller => "controller",
+        .Unavailable => "unavailable",
+    }
+}
+
+@derive(Eq)
+pub struct StatusView {
+    pub source: StatusSource,
+    pub unavailable_detail: str,
+    pub controller_version: Option<str>,
+    pub installed_version: Option<str>,
+    pub installed_build_id: Option<str>,
+    pub installed_digest: Option<str>,
+    pub current: Option<str>,
+    pub last_confirmed: Option<str>,
+    pub rollback: Option<str>,
+    pub selected_channel: Option<str>,
+    pub pinned: bool,
+    pub pending: Option<PendingView>,
+    pub preview: Option<PreviewView>,
+    pub update: Option<UpdateView>,
+    pub quarantined: u64,
+    pub quarantine_digests: Vec<str>,
+    pub candidate: CandidateView,
+    pub last_result: Option<str>,
+    pub last_error: Option<str>,
+    pub updated_at: Option<u64>,
+}
+
+pub fn StatusView.empty() -> StatusView {
+    StatusView {
+        source: .Public,
+        unavailable_detail: "".clone(),
+        controller_version: .None,
+        installed_version: .None,
+        installed_build_id: .None,
+        installed_digest: .None,
+        current: .None,
+        last_confirmed: .None,
+        rollback: .None,
+        selected_channel: .None,
+        pinned: false,
+        pending: .None,
+        preview: .None,
+        update: .None,
+        quarantined: 0u64,
+        quarantine_digests: Vec.new<str>(),
+        candidate: CandidateView.empty(),
+        last_result: .None,
+        last_error: .None,
+        updated_at: .None,
+    }
+}
+
+/// Public snapshot unavailable document (`available:false`).
+pub fn StatusView.unavailable(detail: str) -> StatusView {
+    let s = StatusView.empty()
+    s.source = .Unavailable
+    s.unavailable_detail = detail.clone()
+    s
+}
+
+pub fn StatusView.header_version(s: StatusView) -> Option<str> {
+    match s.controller_version.clone() {
+        .Some(v) => .Some(v),
+        .None => s.installed_version.clone(),
+    }
+}
+
+pub fn StatusView.channel_label(s: StatusView) -> Option<str> {
+    if s.pinned { .Some("pin".clone()) } else { s.selected_channel.clone() }
+}
+
+pub fn StatusView.quarantine_count(s: StatusView) -> u64 {
+    if s.quarantined > 0u64 {
+        s.quarantined
+    } else {
+        s.quarantine_digests.len()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CheckLevel {
+    Ok,
+    Warn,
+    Fail,
+}
+
+pub fn CheckLevel.label(level: CheckLevel) -> str {
+    match level {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+pub fn CheckLevel.symbol(level: CheckLevel) -> str {
+    match level {
+        .Ok => "✔",
+        .Warn => "!",
+        .Fail => "✖",
+    }
+}
+
+pub fn CheckLevel.style(level: CheckLevel) -> Style {
+    match level {
+        .Ok => .Ok,
+        .Warn => .Warn,
+        .Fail => .Danger,
+    }
+}
+
+@derive(Eq)
+pub struct DoctorCheckView {
+    pub name: str,
+    pub status: CheckLevel,
+    pub detail: str,
+    pub code: Option<str>,
+}
+
+@derive(Eq)
+pub struct DoctorView {
+    pub healthy: bool,
+    pub checks: Vec<DoctorCheckView>,
+}
+
+pub fn DoctorView.empty() -> DoctorView {
+    DoctorView { healthy: true, checks: Vec.new<DoctorCheckView>() }
+}
+
+/// Counts of `(ok, warn, fail)` checks.
+pub fn DoctorView.counts(d: DoctorView) -> (u64, u64, u64) {
+    let ok = 0u64
+    let warn = 0u64
+    let fail = 0u64
+    for c in d.checks {
+        match c.status {
+            .Ok => ok = ok + 1u64,
+            .Warn => warn = warn + 1u64,
+            .Fail => fail = fail + 1u64,
+        }
+    }
+    (ok, warn, fail)
+}
+
+@derive(Eq)
+pub struct QamView {
+    pub mode: str,
+    pub source: str,
+}
+
+@derive(Eq)
+pub struct PluginHealthView {
+    pub name: str,
+    pub state: str,
+    pub pid: Option<u32>,
+    pub rss_bytes: Option<u64>,
+}
+
+pub struct SnapshotFact {
+    pub status: Load<StatusView>,
+    pub doctor: Load<DoctorView>,
+    pub qam: Load<QamView>,
+    pub logs: Load<str>,
+    pub plugins: Vec<PluginHealthView>,
+}
+
+/// Loaded facts arriving from a backend, tagged with the request generation.
+pub enum Update {
+    Status { generation: u64, load: Load<StatusView> },
+    Doctor { generation: u64, load: Load<DoctorView> },
+    Logs { generation: u64, load: Load<str> },
+    Qam { load: Load<QamView> },
+}

@@ -1,0 +1,400 @@
+/// Native loopback tests for `tls_native` (offline, zero internet access).
+///
+/// Generates ephemeral self-signed X.509 certificates with the `openssl` CLI in a temp dir and
+/// validates:
+/// - handshake against local `openssl s_server -www` with ALPN `http/1.1` and SHA-256 fingerprint
+/// - HTTPS `GET` and `HEAD` over `TlsStream.connect_fd` with custom CA and SNI
+/// - untrusted certificate rejected (`VerifyFailed`, fail closed)
+/// - wrong hostname rejected (`VerifyFailed`, fail closed)
+/// - handshake timeout against a silent TCP listener (`Timeout`)
+/// - `TlsStream.connect` refuses non-IP hostnames (no hidden DNS bypass)
+namespace tls_native
+
+priv fn test_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn run_cmd(prog: str, args: [str]) -> i32 needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code.to_i32(),
+            _ => -1i32,
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn gen_cert(cert_path: str, key_path: str, cn: str, san: str) -> bool needs { std.sys.Process } {
+    let subj = "/CN=${cn}"
+    let ext = "subjectAltName=${san}"
+    let rc = run_cmd(
+        "openssl",
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_path.clone(),
+            "-out",
+            cert_path.clone(),
+            "-days",
+            "1",
+            "-subj",
+            subj,
+            "-addext",
+            ext,
+        ],
+    )
+    rc == 0i32
+}
+
+priv fn pick_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    let p = match (try std.sys.Net.local_port(l)) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            fail err
+        }
+    }
+    std.sys.Net.close_quiet(move l)
+    p
+}
+
+priv fn dial_retry(port: u16, attempts: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let i: u64 = 0u64
+    while i < attempts {
+        match (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))) {
+            .Ok(fd) => return .Some(move fd),
+            .Err(_) => test_sleep_ms(25u64),
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_u16_dec(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    if val == 0u64 || val > 65535u64 {
+        .None
+    } else {
+        .Some(val.to_u16())
+    }
+}
+
+priv fn wait_port_file(port_path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < attempts {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(port_path)
+        if text_opt is .Some(text) {
+            if parse_u16_dec(text.trim()) is .Some(p) {
+                return .Some(p)
+            }
+        }
+        test_sleep_ms(15u64)
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn read_all_tls(s: TlsStream, timeout_ms: u64) -> Result<str, TlsError> needs { TlsSys } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        match (try s.read(4096u64, timeout_ms)) {
+            .Ok(.Data { bytes }) => {
+                if bytes.len() == 0u64 {
+                    break
+                }
+                out.push_bytes(bytes.view_of())
+            }
+            .Ok(.Eof) => break,
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn py_tls_server_script() -> str {
+    let s = std.text.with_capacity(2048u64)
+    s.push("import os, socket, ssl, sys\n")
+    s.push("cert, key, port_file, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n")
+    s.push("ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n")
+    s.push("ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n")
+    s.push("ctx.set_alpn_protocols(['http/1.1'])\n")
+    s.push("ctx.load_cert_chain(certfile=cert, keyfile=key)\n")
+    s.push("sni_seen = {'v': ''}\n")
+    s.push("def on_sni(sock, name, _ctx):\n")
+    s.push("    sni_seen['v'] = name or ''\n")
+    s.push("ctx.sni_callback = on_sni\n")
+    s.push("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
+    s.push("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
+    s.push("srv.bind(('127.0.0.1', 0))\n")
+    s.push("srv.listen(8)\n")
+    s.push("srv.settimeout(10.0)\n")
+    s.push("port = srv.getsockname()[1]\n")
+    s.push("tmp = port_file + '.tmp'\n")
+    s.push("with open(tmp, 'w') as f: f.write(str(port))\n")
+    s.push("os.replace(tmp, port_file)\n")
+    s.push("for _ in range(count):\n")
+    s.push("    try:\n")
+    s.push("        conn, _ = srv.accept()\n")
+    s.push("    except OSError:\n")
+    s.push("        break\n")
+    s.push("    sni_seen['v'] = ''\n")
+    s.push("    conn.settimeout(5.0)\n")
+    s.push("    try:\n")
+    s.push("        with ctx.wrap_socket(conn, server_side=True) as tls_sock:\n")
+    s.push("            data = b''\n")
+    s.push("            while b'\\r\\n\\r\\n' not in data and len(data) < 16384:\n")
+    s.push("                chunk = tls_sock.recv(4096)\n")
+    s.push("                if not chunk: break\n")
+    s.push("                data += chunk\n")
+    s.push("            line = data.split(b'\\r\\n', 1)[0].decode('latin1', 'replace')\n")
+    s.push("            method = line.split(' ', 1)[0] if line else 'GET'\n")
+    s.push("            sni = sni_seen['v']\n")
+    s.push("            body = f'ok sni={sni}'.encode('utf-8')\n")
+    s.push("            hdr = (\n")
+    s.push("                'HTTP/1.1 200 OK\\r\\n'\n")
+    s.push("                f'Content-Length: {len(body)}\\r\\n'\n")
+    s.push("                f'X-Received-Sni: {sni}\\r\\n'\n")
+    s.push("                'Content-Type: text/plain\\r\\n'\n")
+    s.push("                'Connection: close\\r\\n\\r\\n'\n")
+    s.push("            ).encode('latin1')\n")
+    s.push("            tls_sock.sendall(hdr if method == 'HEAD' else hdr + body)\n")
+    s.push("            try: tls_sock.unwrap()\n")
+    s.push("            except OSError: pass\n")
+    s.push("    except (ssl.SSLError, OSError):\n")
+    s.push("        try: conn.close()\n")
+    s.push("        except OSError: pass\n")
+    s.push("srv.close()\n")
+    s
+}
+
+test "connect rejects DNS hostnames to prevent hidden DNS bypass" {
+    provide { std.sys.Host, TlsHost } {
+        let res = try TlsStream.connect("example.com", 443u16, 1000u64, ["http/1.1"])
+        match move res {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(err) => {
+                assert err is .Invalid { .. }
+            }
+        }
+    }
+}
+
+test "handshake timeout against silent TCP peer fails with Timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TlsHost } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close_quiet(move l) }
+        let port = std.sys.Net.local_port(l)?
+        let release = std.sync.WaitFlag.new()
+        let res: Result<(), TlsError> = scope {
+            let srv = fork {
+                if (try std.sys.Net.accept(l)) is .Ok(conn) {
+                    let _ = std.sync.WaitFlag.wait_timeout(release, 5_000_000_000u64)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let r: Result<(), TlsError> = match (try TlsStream.connect("127.0.0.1", port, 150u64, ["http/1.1"])) {
+                .Ok(s) => {
+                    s.close()
+                    Result.Ok(())
+                }
+                .Err(e) => Result.Err(e),
+            }
+            std.sync.WaitFlag.notify_all(release)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            r
+        }
+        std.sync.WaitFlag.close(move release)
+        match res {
+            .Err(.Timeout { .. }) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "handshake and GET over openssl s_server with ALPN and peer fingerprint" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TlsHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-tls-ossl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cert = "${td.path()}/cert.pem"
+        let key = "${td.path()}/key.pem"
+        assert gen_cert(cert, key, "localhost", "DNS:localhost,IP:127.0.0.1")
+        let port = pick_free_port()?
+        let accept_arg = "127.0.0.1:${port}"
+
+        let got_text = scope {
+            let srv = fork {
+                let _ = run_cmd(
+                    "openssl",
+                    [
+                        "s_server",
+                        "-accept",
+                        accept_arg.clone(),
+                        "-naccept",
+                        "1",
+                        "-www",
+                        "-alpn",
+                        "http/1.1",
+                        "-cert",
+                        cert.clone(),
+                        "-key",
+                        key.clone(),
+                        "-quiet",
+                    ],
+                )
+            }
+            let fd_opt = dial_retry(port, 80u64)
+            let .Some(fd) = fd_opt else {
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                std.test.fail_msg("openssl s_server did not listen in time")
+                return
+            }
+            let s_res = try TlsStream.connect_fd_with_ca(
+                move fd,
+                "localhost",
+                "localhost",
+                5000u64,
+                ["http/1.1"],
+                cert,
+            )
+            let body = match move s_res {
+                .Err(e) => {
+                    let _ = std.tasks.Task.join_ok<()>(move srv)
+                    std.test.fail_msg(tls_error_message(e))
+                    return
+                }
+                .Ok(stream) => {
+                    assert stream.alpn() == .Some("http/1.1")
+                    let fp = stream.peer_fingerprint()
+                    match fp {
+                        .Some(bytes) => assert bytes.len() == 32u64,
+                        .None => assert false,
+                    }
+                    let w_res = try stream.write(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n", 5000u64)
+                    let text = match w_res {
+                        .Err(e) => {
+                            stream.close()
+                            let _ = std.tasks.Task.join_ok<()>(move srv)
+                            std.test.fail_msg(tls_error_message(e))
+                            return
+                        }
+                        .Ok(_) => match read_all_tls(stream, 5000u64) {
+                            .Ok(t) => t,
+                            .Err(e) => {
+                                stream.close()
+                                let _ = std.tasks.Task.join_ok<()>(move srv)
+                                std.test.fail_msg(tls_error_message(e))
+                                return
+                            }
+                        }
+                    }
+                    stream.close()
+                    let _ = std.tasks.Task.join_ok<()>(move srv)
+                    text
+                }
+            }
+            body
+        }
+        assert got_text.contains("HTTP/1.0 200 ok")
+    }
+}
+
+test "GET, HEAD, SNI, untrusted CA rejection, and wrong hostname rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TlsHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-tls-verify")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cert = "${td.path()}/cert.pem"
+        let key = "${td.path()}/key.pem"
+        let port_file = "${td.path()}/port"
+        assert gen_cert(cert, key, "pinned.test", "DNS:pinned.test,IP:127.0.0.1")
+
+        let script = py_tls_server_script()
+        scope {
+            let srv = fork {
+                let _ = run_cmd("python3", ["-c", script.clone(), cert.clone(), key.clone(), port_file.clone(), "4"])
+            }
+            let port_opt = wait_port_file(port_file, 150u64)
+            let .Some(port) = port_opt else {
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                std.test.fail_msg("python TLS test server did not publish port")
+                return
+            }
+            let addr = std.sys.SocketAddr.localhost(port)
+            let connect_tmo: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })
+
+            // 1. Valid GET with SNI = pinned.test over TCP to 127.0.0.1
+            let r1 = ""
+            if (try std.sys.Net.connect(addr, connect_tmo)) is .Ok(fd1) {
+                if (try TlsStream.connect_fd_with_ca(move fd1, "pinned.test", "pinned.test", 5000u64, ["http/1.1"], cert)) is .Ok(s1) {
+                    let _ = try s1.write(b"GET /hello HTTP/1.1\r\nHost: pinned.test\r\nConnection: close\r\n\r\n", 5000u64)
+                    if read_all_tls(s1, 5000u64) is .Ok(t) {
+                        r1 = t
+                    }
+                    s1.close()
+                }
+            }
+
+            // 2. Valid HEAD over IP literal (SNI omitted per RFC 6066, IP SAN verified)
+            let r2 = ""
+            if (try std.sys.Net.connect(addr, connect_tmo)) is .Ok(fd2) {
+                if (try TlsStream.connect_fd_with_ca(move fd2, "", "127.0.0.1", 5000u64, ["http/1.1"], cert)) is .Ok(s2) {
+                    let _ = try s2.write(b"HEAD /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 5000u64)
+                    if read_all_tls(s2, 5000u64) is .Ok(t) {
+                        r2 = t
+                    }
+                    s2.close()
+                }
+            }
+
+            // 3. Untrusted self-signed cert rejected with default system CA store
+            let r3_verify_failed = false
+            if (try std.sys.Net.connect(addr, connect_tmo)) is .Ok(fd3) {
+                match (try TlsStream.connect_fd(move fd3, "pinned.test", "pinned.test", 5000u64, ["http/1.1"])) {
+                    .Ok(s) => s.close(),
+                    .Err(e) => r3_verify_failed = e is .VerifyFailed { .. },
+                }
+            }
+
+            // 4. Wrong hostname rejected even with trusted CA
+            let r4_verify_failed = false
+            if (try std.sys.Net.connect(addr, connect_tmo)) is .Ok(fd4) {
+                match (try TlsStream.connect_fd_with_ca(move fd4, "wrong.example", "wrong.example", 5000u64, ["http/1.1"], cert)) {
+                    .Ok(s) => s.close(),
+                    .Err(e) => r4_verify_failed = e is .VerifyFailed { .. },
+                }
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            assert r1.contains("HTTP/1.1 200 OK")
+            assert r1.contains("X-Received-Sni: pinned.test")
+            assert r1.contains("ok sni=pinned.test")
+            assert r2.contains("HTTP/1.1 200 OK")
+            assert r2.contains("X-Received-Sni: \r\n")
+            assert !r2.contains("ok sni=")
+            assert r3_verify_failed
+            assert r4_verify_failed
+        }
+    }
+}

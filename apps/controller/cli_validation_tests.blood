@@ -1,0 +1,213 @@
+/// Independent validation regressions for the missing `bootstrap`, `unquarantine` and
+/// `adopt-plugin` controller subcommands.
+namespace controller
+
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn cv_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+priv fn cv_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    match host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+priv fn cv_mkdir(path: str, mode: u32) needs { std.sys.Fs } {
+    match host_fs.create_dir_mode(path.clone(), mode) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+priv fn cv_script(path: str, body: str) needs { std.sys.Fs } {
+    cv_write(path, "#!/bin/sh\n${body}", 0o755u32)
+}
+
+test "unquarantine CLI removes a reviewed digest from update state" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        gateway_fetch.LiteralResolver,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        processes.SpawnHost,
+        trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-ctl-unquarantine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        cv_mkdir(root.clone(), 0o755u32)
+        cv_mkdir(host.path_join(root.clone(), "state"), 0o700u32)
+        let digest_text = std.text.repeat("b".clone(), 64u64)
+        let .Some(digest) = state.parse_generation_id(digest_text.clone()) else {
+            assert false
+            return
+        }
+        let st = state.empty()
+        st.quarantined.push(digest.clone())
+        match write_state(root.clone(), st) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+
+        let out = run_cli([
+            "--root".clone(), root.clone(),
+            "unquarantine".clone(), digest_text.clone(),
+        ])
+        if out.exit_code != 0u8 || !out.stdout.contains("unquarantined") || !out.stdout.contains(digest_text) {
+            std.test.fail_msg("unquarantine exited ${out.exit_code}: stdout=${out.stdout} stderr=${out.stderr}")
+        }
+        match read_state(root.clone()) {
+            .Ok(.Some(after)) => assert after.quarantined.is_empty(),
+            _ => assert false,
+        }
+    }
+}
+
+test "bootstrap CLI checks a verified generation and parses its documented flags" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        gateway_fetch.LiteralResolver,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        processes.SpawnHost,
+        trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-ctl-bootstrap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        cv_mkdir(root.clone(), 0o755u32)
+        cv_mkdir(host.path_join(root.clone(), "state"), 0o700u32)
+        let digest_text = std.text.repeat("a".clone(), 64u64)
+        let .Some(digest) = state.parse_generation_id(digest_text.clone()) else {
+            assert false
+            return
+        }
+        let gen_dir = generation_dir(root.clone(), digest.clone())
+        cv_mkdir(host.path_join(gen_dir.clone(), "bin"), 0o755u32)
+        cv_mkdir(host.path_join(gen_dir.clone(), "frontend"), 0o755u32)
+        cv_mkdir(host.path_join(gen_dir.clone(), "python/zerodeck_py_host"), 0o755u32)
+        cv_write(
+            host.path_join(gen_dir.clone(), "bin/zerodeckd"),
+            "#!/bin/sh\n",
+            0o755u32,
+        )
+        cv_write(
+            host.path_join(gen_dir.clone(), "release.json"),
+            "{\"schema\":1,\"version\":\"0.1.7\",\"build_id\":\"bootstrap-test\",\"data_schema\":1}",
+            0o644u32,
+        )
+
+        let out = run_cli([
+            "--root".clone(), root.clone(),
+            "bootstrap".clone(),
+            "--generation".clone(), digest_text.clone(),
+            "--check".clone(),
+        ])
+        if out.exit_code != 0u8 || !out.stdout.contains("bootstrap check passed") || !out.stdout.contains(digest_text) {
+            std.test.fail_msg("bootstrap exited ${out.exit_code}: stdout=${out.stdout} stderr=${out.stderr}")
+        }
+        assert !std.sys.Fs.exists(current_path(root.clone()))?
+        assert !std.sys.Fs.exists(state_path(root.clone()))?
+
+        let parsed = parse_cli([
+            "bootstrap".clone(),
+            "--generation".clone(), digest_text.clone(),
+            "--convert-existing-zerodeck".clone(),
+            "--check".clone(),
+        ])
+        assert parsed is .Ok(_)
+        assert parse_cli(["bootstrap".clone(), "--prepare".clone()]) is .Ok(_)
+        assert parse_cli(["bootstrap".clone(), "--confirm".clone()]) is .Ok(_)
+    }
+}
+
+test "adopt-plugin CLI publishes a verified local archive into the root plugin store" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        gateway_fetch.LiteralResolver,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Test,
+        std.sys.Random.Live,
+        processes.SpawnHost,
+        trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let euid = std.os.current_euid() ?? 1u32
+        if euid != 0u32 {
+            cv_test_skip("requires root privileges")
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/lib", "zd-ctl-adopt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path().clone()
+        let root = host.path_join(base.clone(), "root")
+        let plugin_root = host.path_join(base.clone(), "plugin-root")
+        let bin_dir = host.path_join(base.clone(), "bin")
+        cv_mkdir(root.clone(), 0o755u32)
+        cv_mkdir(plugin_root.clone(), 0o755u32)
+        cv_mkdir(bin_dir.clone(), 0o755u32)
+        cv_mkdir(host.path_join(root.clone(), "state"), 0o700u32)
+
+        let archive = host.path_join(base.clone(), "fixture-plugin.zip")
+        let archive_bytes = std.sys.Fs.read("tests/fixtures/plugins/fixture-plugin.zip")?
+        let sha = archives.sha256_hex(archive_bytes.view_of())
+        match host_fs.write_file_durable(archive.clone(), archive_bytes.view_of(), 0o644u32, false) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        let systemctl = host.path_join(bin_dir.clone(), "systemctl")
+        cv_script(
+            systemctl.clone(),
+            "case \"$1\" in\n is-active) exit 3 ;;\n *) exit 0 ;;\nesac\n",
+        )
+
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_SYSTEMCTL", systemctl.clone()),
+            ("PATH", "/usr/bin:/bin".clone()),
+        ])?
+        let args = [
+            "--root".clone(), root.clone(),
+            "--systemctl".clone(), systemctl.clone(),
+            "adopt-plugin".clone(),
+            "--plugin-root".clone(), plugin_root.clone(),
+            "--archive".clone(), archive.clone(),
+            "--sha256".clone(), sha.clone(),
+            "--directory".clone(), "AdoptedPlug".clone(),
+            "--expected-name".clone(), "FixturePlug".clone(),
+        ]
+        let out = provide { std.sys.Env.Fixed(move env_map) } {
+            run_cli(args)
+        }
+        if out.exit_code != 0u8 || !out.stdout.contains("adopted:") || !out.stdout.contains("FixturePlug") || !out.stdout.contains("AdoptedPlug") {
+            std.test.fail_msg("adopt-plugin exited ${out.exit_code}: stdout=${out.stdout} stderr=${out.stderr}")
+        }
+        let adopted_manifest = host.path_join(plugin_root.clone(), "plugins/AdoptedPlug/plugin.json")
+        assert std.sys.Fs.exists(adopted_manifest.clone())?
+        let manifest_text = std.sys.Fs.read_text(adopted_manifest)?
+        assert manifest_text.contains("FixturePlug")
+    }
+}

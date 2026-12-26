@@ -1,0 +1,252 @@
+/// Golden UI snapshots, ANSI color roles and tab/overlay rendering tests for `packages/terminal`.
+namespace terminal
+
+const R_STATUS: str = r#"{
+  "active": "1111111111111111111111111111111111111111111111111111111111111111",
+  "rollback": "2222222222222222222222222222222222222222222222222222222222222222",
+  "candidate": {
+    "version": "0.1.8",
+    "build_id": "build-candidate",
+    "digest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "channel": "beta",
+    "size": 1048576
+  },
+  "quarantine": ["4444444444444444444444444444444444444444444444444444444444444444"],
+  "pending": {
+    "phase": "verifying",
+    "candidate": "3333333333333333333333333333333333333333333333333333333333333333",
+    "previous": "2222222222222222222222222222222222222222222222222222222222222222",
+    "was_running": true
+  },
+  "preview": {
+    "pr": 7,
+    "version": "0.1.8-rc.1",
+    "build_id": "build-preview",
+    "digest": "5555555555555555555555555555555555555555555555555555555555555555",
+    "scope": "managed",
+    "anchor": "1111111111111111111111111111111111111111111111111111111111111111",
+    "expires": 1893456000
+  },
+  "last_result": "upgraded to 0.1.7",
+  "last_error": "none"
+}"#
+
+const R_DOCTOR: str = r#"{
+  "healthy": false,
+  "checks": [
+    {"name": "update root", "status": "ok", "detail": "/home/.zerodeck"},
+    {"name": "steam", "status": "warn", "detail": "not running", "code": "steam_stopped"},
+    {"name": "daemon", "status": "fail", "detail": "unreachable"}
+  ]
+}"#
+
+const R_QAM: str = r#"{"mode":"auto","source":"file"}"#
+const R_PLUGINS: str = r#"[{"name":"decky-store","state":"running","pid":1234,"rss_bytes":4096},{"name":"broken","state":"failed","pid":null,"rss_bytes":null}]"#
+
+fn render_sample(width: u64, height: u64, colored: bool) -> Machine {
+    let m = Machine.with_theme_size(Theme.resolve(colored), width, height)
+    match parse_status(R_STATUS.clone()) {
+        .Ok(s) => m.set_status(.Ready(s)),
+        .Err(_) => {}
+    }
+    match parse_doctor(R_DOCTOR.clone()) {
+        .Ok(d) => m.set_doctor(.Ready(d)),
+        .Err(_) => {}
+    }
+    match parse_qam(R_QAM.clone()) {
+        .Ok(q) => m.set_qam(.Ready(q)),
+        .Err(_) => {}
+    }
+    m.set_logs(.Ready("line 0\nline 1\nline 2\nline 3\nline 4".clone()))
+    match parse_plugins(R_PLUGINS.clone()) {
+        .Ok(p) => m.set_plugins(p),
+        .Err(_) => {}
+    }
+    m.now_unix = 1700000000u64
+    m
+}
+
+fn fixture(name: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text("tests/fixtures/terminal/${name}")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "golden UI snapshot at 80x24 matches the fixture" {
+    provide { std.sys.SystemFs } {
+        let expected = fixture("ui_80x24.txt".clone())
+        let actual = render_plain(render_sample(80u64, 24u64, true), CommandContext.default())
+        assert actual == expected
+    }
+}
+
+test "golden UI snapshot at 120x40 matches the fixture" {
+    provide { std.sys.SystemFs } {
+        let expected = fixture("ui_120x40.txt".clone())
+        let actual = render_plain(render_sample(120u64, 40u64, true), CommandContext.default())
+        assert actual == expected
+    }
+}
+
+test "ANSI rendering uses semantic brand colors and monochrome fallback has no RGB" {
+    let colored = render_sample(120u64, 40u64, true)
+    let ansi = render_ansi(colored, CommandContext.default())
+    assert ansi.contains("\x1b[1;38;2;255;90;31m")
+    assert ansi.contains("\x1b[1;38;2;248;81;73m")
+    assert ansi.contains("\x1b[38;2;63;185;80m") == false
+    let _ = colored.handle_event(.Key(.Tab))
+    let diagnostic_ansi = render_ansi(colored.clone(), CommandContext.default())
+    assert diagnostic_ansi.contains("\x1b[38;2;63;185;80m")
+    assert diagnostic_ansi.contains("\x1b[1;38;2;248;81;73m")
+    let mono = render_sample(120u64, 40u64, false)
+    let mono_ansi = render_ansi(mono, CommandContext.default())
+    assert !mono_ansi.contains("38;2;")
+    assert mono_ansi.contains("\x1b[1m")
+    assert !render_plain(render_sample(80u64, 24u64, false), CommandContext.default()).contains("\x1b[")
+}
+
+test "diagnostic tab renders summary, checks and injected plugin health" {
+    let m = render_sample(120u64, 40u64, true)
+    let _ = m.handle_event(.Key(.Tab))
+    let text = render_plain(m, CommandContext.default())
+    for expected in [
+        "Diagnostic",
+        "Summary: 1 ok · 1 warn · 1 fail",
+        "update root",
+        "steam_stopped",
+        "daemon",
+        "Plugins: 2",
+        "decky-store",
+        "running",
+        "broken",
+        "failed",
+    ] {
+        assert text.contains(expected)
+    }
+}
+
+test "qam tab renders authorization, ready and failed states" {
+    let m = render_sample(120u64, 30u64, true)
+    let _ = m.handle_event(.Key(.Tab))
+    let _ = m.handle_event(.Key(.Tab))
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("Mode: auto")
+    assert text.contains("Source: file")
+    assert text.contains("Tip:")
+    m.set_qam(.NeedsAuthorization)
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("Authorization required")
+    assert text.contains("Press Enter to query QAM status via sudo.")
+    m.set_qam(.Failed("permission denied".clone()))
+    let text = render_plain(m, CommandContext.default())
+    assert text.contains("Failed to load QAM")
+    assert text.contains("permission denied")
+    assert text.contains("Press Enter to retry via sudo.")
+}
+
+test "logs tab scrolls with End, Up and Home" {
+    let m = render_sample(100u64, 24u64, true)
+    for _ in 0..3u64 {
+        let _ = m.handle_event(.Key(.Tab))
+    }
+    assert m.tab() == .Logs
+    let lines: str = ""
+    for i in 0..60u64 {
+        if i > 0u64 { lines.push("\n") }
+        lines.push("line ")
+        lines.push_u64(i)
+    }
+    let gen = m.logs_generation()
+    let _ = m.apply_update(.Logs { generation: gen, load: .Ready(lines.clone()) })
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("line 0")
+    let _ = m.handle_event(.Key(.End))
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("line 59")
+    let _ = m.handle_event(.Key(.Up))
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("line 58")
+    let _ = m.handle_event(.Key(.Home))
+    let text = render_plain(m, CommandContext.default())
+    assert text.contains("line 0")
+}
+
+test "actions tab and confirmation modal show exact command and warning" {
+    let m = render_sample(160u64, 30u64, true)
+    for _ in 0..4u64 {
+        let _ = m.handle_event(.Key(.Tab))
+    }
+    assert m.tab() == .Actions
+    let text = render_plain(m.clone(), CommandContext.default())
+    for expected in [
+        "Check for update",
+        "Upgrade now",
+        "requires sudo",
+        "destructive",
+        "zerodeckctl update --apply --start",
+        "▶ Check for update",
+    ] {
+        assert text.contains(expected)
+    }
+    let _ = m.handle_event(.Key(.Enter))
+    assert m.confirm_action() == .Some(.UpdateCheck)
+    let text = render_plain(m.clone(), CommandContext.default())
+    for expected in [
+        "Confirm action",
+        "This read-only check runs through the privileged controller path (sudo).",
+        "sudo /home/.zerodeck/bin/zerodeckctl update --check-only --read-only --root /home/.zerodeck",
+        "requires sudo (authorization)",
+        "Enter/y confirm · Esc/n cancel",
+    ] {
+        assert text.contains(expected)
+    }
+    let _ = m.handle_event(.Key(.Esc))
+    let _ = m.handle_event(.Key(.Char(106u8)))
+    let _ = m.handle_event(.Key(.Enter))
+    assert m.confirm_action() == .Some(.Upgrade)
+    let text = render_plain(m, CommandContext.default())
+    assert text.contains("This action changes the installation and ZeroDeck state.")
+    assert text.contains("sudo /home/.zerodeck/bin/zerodeckctl update --apply --start --root /home/.zerodeck")
+}
+
+test "help overlay renders keyboard table and footer" {
+    let m = render_sample(120u64, 30u64, true)
+    let _ = m.handle_event(.Key(.Char(63u8)))
+    let text = render_plain(m, CommandContext.default())
+    for expected in [
+        "Help — keys",
+        "Tab / Shift-Tab / ← →",
+        "Home / End / PgUp / PgDn",
+        "q / Ctrl-C",
+        "Privileged actions always open a confirmation modal",
+    ] {
+        assert text.contains(expected)
+    }
+}
+
+test "loading, failed, unavailable and narrow layouts stay readable" {
+    let m = Machine.with_theme_size(Theme.color(), 100u64, 30u64)
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("Loading status")
+    m.set_status(.Failed("permission denied".clone()))
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("Failed to load status")
+    assert text.contains("permission denied")
+    m.set_status(.Ready(StatusView.unavailable("public snapshot missing".clone())))
+    let text = render_plain(m.clone(), CommandContext.default())
+    assert text.contains("Status unavailable")
+    assert text.contains("public snapshot missing")
+    assert text.contains("zerodeck status --json")
+    let narrow = render_sample(72u64, 24u64, true)
+    let text = render_plain(narrow, CommandContext.default())
+    for expected in ["Dashboard", "Diagnostic", "QAM", "Logs", "Actions", "Installation"] {
+        assert text.contains(expected)
+    }
+    let tiny = render_plain_sized(0u64, 0u64, true, render_sample(10u64, 10u64, true), CommandContext.default())
+    assert tiny.len() > 0u64
+}

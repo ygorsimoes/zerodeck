@@ -1,5 +1,7 @@
 # 0020 — Minimal Bash entry and a Rust installer
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 `install.sh` grew into a second implementation of manifest verification, downloads, extraction and

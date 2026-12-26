@@ -1,0 +1,86 @@
+/// Typed domain failures for host filesystem/process adapters.
+namespace host_fs
+
+/// Domain error returned by every `host_fs` adapter.
+@derive(Eq)
+pub enum HostFsError {
+    /// The operation requires effective uid 0 and the caller is not root.
+    NotRoot
+    /// An I/O operation failed at `path`.
+    Io { path: str, detail: str }
+    /// A protected path is not absolute, normalized, or contains `..`/NUL.
+    InvalidPath { path: str, detail: str }
+    /// A source archive or tree entry is missing.
+    OriginMissing { path: str }
+    /// A source archive or tree entry is invalid, oversized, or malformed.
+    InvalidSource { path: str, detail: str }
+    /// A source path is a symbolic link where a plain file was required.
+    SymlinkRefused { path: str }
+    /// An entry has an unexpected file type.
+    NotRegular { path: str }
+    /// An existing entry failed the pure ownership policy.
+    OwnershipViolation { path: str, kind: storage_pure.ViolationKind }
+    /// A planned directory/file/link collides with an existing entry of another kind.
+    DestinationConflict { path: str, detail: str }
+    /// A forbidden path (`state/trust.json` or similar) was requested for mutation/journal.
+    ForbiddenPath { path: str }
+    /// An uncommitted recovery journal is already active.
+    ActiveJournal { path: str }
+    /// The recovery journal or marker is malformed/ambiguous.
+    JournalInvalid { detail: str }
+    /// `systemctl` exited non-zero or could not be launched.
+    Systemctl { unit: str, operation: str, reason: str }
+    /// A `systemctl show` value could not be interpreted.
+    InvalidOutput { operation: str, output: str }
+    /// `/proc/sys/kernel/random/boot_id` was empty or unreadable.
+    BootIdUnavailable
+    /// The plan itself is inconsistent.
+    InvalidPlan { detail: str }
+}
+
+/// Stable machine-readable error code.
+pub fn HostFsError.code(err: HostFsError) -> str {
+    match err {
+        .NotRoot => "not_root",
+        .Io { .. } => "filesystem_io",
+        .InvalidPath { .. } => "invalid_path",
+        .OriginMissing { .. } => "origin_missing",
+        .InvalidSource { .. } => "invalid_source",
+        .SymlinkRefused { .. } => "symlink_refused",
+        .NotRegular { .. } => "not_regular",
+        .OwnershipViolation { .. } => "ownership_violation",
+        .DestinationConflict { .. } => "destination_conflict",
+        .ForbiddenPath { .. } => "forbidden_path",
+        .ActiveJournal { .. } => "active_journal",
+        .JournalInvalid { .. } => "journal_invalid",
+        .Systemctl { .. } => "systemctl_failed",
+        .InvalidOutput { .. } => "invalid_output",
+        .BootIdUnavailable => "boot_id_unavailable",
+        .InvalidPlan { .. } => "invalid_plan",
+    }
+}
+
+/// Human-readable description.
+pub fn HostFsError.message(err: HostFsError) -> str {
+    match err {
+        .NotRoot => "host installation requires root privileges",
+        .Io { path, detail } => "filesystem error at `${path}`: ${detail}",
+        .InvalidPath { path, detail } => "invalid path `${path}`: ${detail}",
+        .OriginMissing { path } => "source path does not exist: `${path}`",
+        .InvalidSource { path, detail } => "invalid source `${path}`: ${detail}",
+        .SymlinkRefused { path } => "refusing to follow symbolic link at `${path}`",
+        .NotRegular { path } => "path is not a regular file: `${path}`",
+        .OwnershipViolation { path, kind } =>
+            "`${path}` is not safe to use: ${storage_pure.violation_message(kind)}",
+        .DestinationConflict { path, detail } => "destination `${path}` conflicts: ${detail}",
+        .ForbiddenPath { path } => "path is forbidden for host mutation/journal: `${path}`",
+        .ActiveJournal { path } => "an uncommitted recovery journal is already active: `${path}`",
+        .JournalInvalid { detail } => "recovery journal is invalid: ${detail}",
+        .Systemctl { unit, operation, reason } =>
+            "systemctl `${operation}` for `${unit}` failed: ${reason}",
+        .InvalidOutput { operation, output } =>
+            "systemctl `${operation}` returned an invalid value: `${output}`",
+        .BootIdUnavailable => "kernel boot_id is unavailable",
+        .InvalidPlan { detail } => "invalid host install plan: ${detail}",
+    }
+}

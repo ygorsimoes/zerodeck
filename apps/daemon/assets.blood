@@ -1,0 +1,647 @@
+/// `storage.SafePath`-backed `gateway_http.PluginAssetLoader` for static and plugin files.
+///
+/// Every file is opened through `SafePath` (component-wise `openat`, symlink rejection) so
+/// `/frontend/*`, `/static/*`, `/locales/*`, `/plugins/load_main/*`, `/plugins/{name}/*`, and
+/// `/plugins/{name}/data/*` stay inside their configured roots.
+namespace daemon
+
+priv const MAX_ASSET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_MANIFEST_BYTES: u64 = 64u64 * 1024u64
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    gateway_http.eq_ascii_ci(a, b)
+}
+
+priv fn has_suffix_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    eq_ci(s[(s.len() - suffix.len())..s.len()], suffix)
+}
+
+/// MIME type inference matching `crates/zerodeck-server/src/routes/static_files.rs`.
+pub fn content_type_for_path(path: str) -> str {
+    if has_suffix_ci(path, ".js") || has_suffix_ci(path, ".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if has_suffix_ci(path, ".css") {
+        "text/css; charset=utf-8"
+    } else if has_suffix_ci(path, ".json") || has_suffix_ci(path, ".map") {
+        "application/json"
+    } else if has_suffix_ci(path, ".html") || has_suffix_ci(path, ".htm") {
+        "text/html; charset=utf-8"
+    } else if has_suffix_ci(path, ".svg") {
+        "image/svg+xml"
+    } else if has_suffix_ci(path, ".png") {
+        "image/png"
+    } else if has_suffix_ci(path, ".jpg") || has_suffix_ci(path, ".jpeg") {
+        "image/jpeg"
+    } else if has_suffix_ci(path, ".webp") {
+        "image/webp"
+    } else if has_suffix_ci(path, ".woff2") {
+        "font/woff2"
+    } else if has_suffix_ci(path, ".wasm") {
+        "application/wasm"
+    } else if has_suffix_ci(path, ".gif") {
+        "image/gif"
+    } else if has_suffix_ci(path, ".ico") {
+        "image/x-icon"
+    } else if has_suffix_ci(path, ".avif") {
+        "image/avif"
+    } else if has_suffix_ci(path, ".ttf") {
+        "font/ttf"
+    } else if has_suffix_ci(path, ".otf") {
+        "font/otf"
+    } else if has_suffix_ci(path, ".woff") {
+        "font/woff"
+    } else if has_suffix_ci(path, ".txt")
+        || has_suffix_ci(path, ".md")
+        || has_suffix_ci(path, ".py")
+    {
+        "text/plain; charset=utf-8"
+    } else if has_suffix_ci(path, ".mp3") {
+        "audio/mpeg"
+    } else if has_suffix_ci(path, ".ogg") {
+        "audio/ogg"
+    } else if has_suffix_ci(path, ".wav") {
+        "audio/wav"
+    } else if has_suffix_ci(path, ".mp4") {
+        "video/mp4"
+    } else if has_suffix_ci(path, ".webm") {
+        "video/webm"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+priv fn is_safe_plugin_name(name: str) -> bool {
+    if name.len() == 0u64 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn load_jailed_file(root: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if root.len() == 0u64 || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    let root_jail = match storage.SafePath.new(root) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    let opened = match root_jail.open(clean_rel) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let modified_ns: Option<i64> = .Some(opened.stat.modified.ns)
+    let data = match opened.read_all(MAX_ASSET_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            opened.close()
+            return .None
+        }
+    }
+    opened.close()
+    .Some(gateway_http.AssetBody {
+        content_type: content_type_for_path(clean_rel),
+        body: move data,
+        modified_ns,
+    })
+}
+
+/// Loads `plugins_dir/<name>/<rel_path>` through `storage.SafePath`, rejecting traversal,
+/// symlinks, and non-regular files.
+pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    load_jailed_file(plugins_dir, "${name}/${clean_rel}")
+}
+
+/// Reads `plugins_dir/<dir_name>/plugin.json` through `storage.SafePath` (`openat` with
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) and a strict 64 KiB cap so a plugin cannot swap
+/// `plugin.json` for a symlink, FIFO, device, or oversized file.
+pub fn read_jailed_manifest_text(
+    plugins_dir: str,
+    dir_name: str,
+) -> Option<str> needs { std.sys.Fs, storage.SafeFs } {
+    if plugins_dir.len() == 0u64 || !is_safe_plugin_name(dir_name) {
+        return .None
+    }
+    let root_jail = match storage.SafePath.new(plugins_dir) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    let opened = match root_jail.open("${dir_name}/plugin.json") {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let data = match opened.read_all(MAX_MANIFEST_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            opened.close()
+            return .None
+        }
+    }
+    opened.close()
+    try {
+        .Some(std.bytes.to_str(data.view_of())?.clone())
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_manifest_name(plugins_dir: str, dir_name: str) -> str needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(text) = read_jailed_manifest_text(plugins_dir, dir_name) else {
+        return ""
+    }
+    let parsed = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "name" && values[i] is .Str(s) && s.len() > 0u64 {
+                return s.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn plugin_dir_has_content(dir: str) -> bool needs { std.sys.Fs } {
+    let has_json = (try std.sys.Fs.exists("${dir}/plugin.json")) is .Ok(true)
+    let has_main = (try std.sys.Fs.exists("${dir}/main.py")) is .Ok(true)
+    has_json || has_main
+}
+
+priv struct PluginDirCacheState {
+    priv dir_mtime_ns: i64,
+    priv valid: bool,
+    priv by_name: std.Map<str, str>,
+    priv by_dir: std.Map<str, str>,
+    priv names: Vec<str>,
+    priv rebuild_count: u64,
+}
+
+/// Shareable in-memory plugin manifest index keyed by manifest `name` and directory name.
+/// Invalidated explicitly via `invalidate()` or automatically when `plugins_dir`'s `mtime`
+/// changes, avoiding a full directory + manifest scan on every HTTP asset GET.
+/// Release every reference with `.release()`.
+pub struct PluginDirCache {
+    pub plugins_dir: str,
+    priv inner: std.sync.Shared<std.sync.Mutex<PluginDirCacheState>>,
+}
+
+pub fn PluginDirCache.new(plugins_dir: str) -> PluginDirCache {
+    PluginDirCache {
+        plugins_dir: plugins_dir.clone(),
+        inner: std.sync.Shared.new<std.sync.Mutex<PluginDirCacheState>>(
+            std.sync.Mutex.new<PluginDirCacheState>(PluginDirCacheState {
+                dir_mtime_ns: 0i64,
+                valid: false,
+                by_name: std.Map.new<str, str>(),
+                by_dir: std.Map.new<str, str>(),
+                names: Vec.new<str>(),
+                rebuild_count: 0u64,
+            }),
+        ),
+    }
+}
+
+pub fn PluginDirCache.share(cache: PluginDirCache) -> PluginDirCache {
+    PluginDirCache {
+        plugins_dir: cache.plugins_dir.clone(),
+        inner: std.sync.Shared.share<std.sync.Mutex<PluginDirCacheState>>(cache.inner),
+    }
+}
+
+pub fn PluginDirCache.release(move cache: PluginDirCache) {
+    let PluginDirCache { plugins_dir: _, inner } = move cache
+    std.sync.Shared.release_mutex<PluginDirCacheState>(move inner)
+}
+
+pub fn PluginDirCache.invalidate(cache: PluginDirCache) {
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, ()>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| {
+            std.sync.Mutex.with<PluginDirCacheState, ()>(m, |mut st: PluginDirCacheState| {
+                st.valid = false
+            })
+        },
+    )
+}
+
+pub fn PluginDirCache.rebuild_count(cache: PluginDirCache) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, u64>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| -> u64 {
+            std.sync.Mutex.with<PluginDirCacheState, u64>(m, |mut st: PluginDirCacheState| -> u64 {
+                st.rebuild_count
+            })
+        },
+    )
+}
+
+priv fn plugins_dir_mtime_ns(plugins_dir: str) -> Option<i64> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(plugins_dir)) {
+        .Ok(st) => {
+            if st.kind is .Dir { .Some(st.modified.ns) } else { .None }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn scan_plugin_index(
+    plugins_dir: str,
+) -> (std.Map<str, str>, std.Map<str, str>, Vec<str>) needs { std.sys.Fs, storage.SafeFs } {
+    let next_by_name = std.Map.new<str, str>()
+    let next_by_dir = std.Map.new<str, str>()
+    let next_names = Vec.new<str>()
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return (next_by_name, next_by_dir, next_names),
+    }
+    for entry in entries {
+        let ename = entry.name.clone()
+        if ename.len() == 0u64 || ename.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
+            continue
+        }
+        let path = "${plugins_dir}/${ename}"
+        if !plugin_dir_has_content(path) {
+            continue
+        }
+        if !next_by_dir.contains(ename.clone()) {
+            next_by_dir.insert(ename.clone(), ename.clone())
+        }
+        let mname = read_manifest_name(plugins_dir, ename.clone())
+        if mname.len() > 0u64 {
+            if !next_by_name.contains(mname.clone()) {
+                next_by_name.insert(mname.clone(), ename.clone())
+            }
+            next_names.push(mname)
+        } else {
+            next_names.push(ename)
+        }
+    }
+    (next_by_name, next_by_dir, next_names)
+}
+
+priv fn cache_is_fresh(m: std.sync.Mutex<PluginDirCacheState>, mtime: i64) -> bool {
+    std.sync.Mutex.with<PluginDirCacheState, bool>(m, |mut st: PluginDirCacheState| -> bool {
+        st.valid && st.dir_mtime_ns == mtime
+    })
+}
+
+priv fn cache_store_index(
+    m: std.sync.Mutex<PluginDirCacheState>,
+    next_by_name: std.Map<str, str>,
+    next_by_dir: std.Map<str, str>,
+    next_names: Vec<str>,
+    mtime: i64,
+) {
+    std.sync.Mutex.with<PluginDirCacheState, ()>(m, |mut st: PluginDirCacheState| {
+        st.by_name = next_by_name.clone()
+        st.by_dir = next_by_dir.clone()
+        st.names = next_names.clone()
+        st.dir_mtime_ns = mtime
+        st.valid = true
+        st.rebuild_count = st.rebuild_count + 1u64
+    })
+}
+
+priv fn cache_lookup_dir(
+    m: std.sync.Mutex<PluginDirCacheState>,
+    plugin_id: str,
+) -> Option<str> {
+    std.sync.Mutex.with<PluginDirCacheState, Option<str>>(m, |mut st: PluginDirCacheState| -> Option<str> {
+        let by_name: Option<str> = try {
+            .Some(st.by_name.get(plugin_id.clone())?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if by_name is .Some(_) {
+            return by_name
+        }
+        try {
+            .Some(st.by_dir.get(plugin_id.clone())?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    })
+}
+
+priv fn PluginDirCache.refresh_if_needed(cache: PluginDirCache) needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(mtime) = plugins_dir_mtime_ns(cache.plugins_dir.clone()) else {
+        std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, ()>(
+            cache.inner,
+            |m: std.sync.Mutex<PluginDirCacheState>| {
+                std.sync.Mutex.with<PluginDirCacheState, ()>(m, |mut st: PluginDirCacheState| {
+                    st.by_name = std.Map.new<str, str>()
+                    st.by_dir = std.Map.new<str, str>()
+                    st.names = Vec.new<str>()
+                    st.valid = false
+                })
+            },
+        )
+        return
+    }
+    let fresh = std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, bool>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| -> bool {
+            cache_is_fresh(m, mtime)
+        },
+    )
+    if fresh {
+        return
+    }
+    let (next_by_name, next_by_dir, next_names) = scan_plugin_index(cache.plugins_dir.clone())
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, ()>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| {
+            cache_store_index(m, next_by_name, next_by_dir, next_names, mtime)
+        },
+    )
+}
+
+pub fn PluginDirCache.resolve_dir(
+    cache: PluginDirCache,
+    plugin_id: str,
+) -> Option<str> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(plugin_id) {
+        return .None
+    }
+    cache.refresh_if_needed()
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, Option<str>>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| -> Option<str> {
+            cache_lookup_dir(m, plugin_id)
+        },
+    )
+}
+
+pub fn PluginDirCache.plugin_names(
+    cache: PluginDirCache,
+) -> Vec<str> needs { std.sys.Fs, storage.SafeFs } {
+    cache.refresh_if_needed()
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, Vec<str>>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| -> Vec<str> {
+            std.sync.Mutex.with<PluginDirCacheState, Vec<str>>(m, |mut st: PluginDirCacheState| -> Vec<str> {
+                st.names.clone()
+            })
+        },
+    )
+}
+
+/// Resolves a plugin by manifest `name` first, then by directory name. Returns
+/// `(directory_name, canonical_plugin_path)`.
+priv fn find_plugin_dir(plugins_dir: str, plugin_id: str) -> Option<(str, str)> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(plugin_id) {
+        return .None
+    }
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let by_name_dir: Option<str> = .None
+    let by_name_path: Option<str> = .None
+    let by_dir_name: Option<str> = .None
+    let by_dir_path: Option<str> = .None
+    for entry in entries {
+        let ename = entry.name.clone()
+        if ename.len() == 0u64 || ename.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
+            continue
+        }
+        let path = "${plugins_dir}/${ename}"
+        if !plugin_dir_has_content(path) {
+            continue
+        }
+        if ename == plugin_id && by_dir_name is .None {
+            by_dir_name = .Some(ename.clone())
+            by_dir_path = .Some(path.clone())
+        }
+        let mname = read_manifest_name(plugins_dir, ename.clone())
+        if mname == plugin_id && by_name_dir is .None {
+            by_name_dir = .Some(ename.clone())
+            by_name_path = .Some(path.clone())
+        }
+    }
+    match (by_name_dir, by_name_path) {
+        (.Some(d), .Some(p)) => return .Some((d, p)),
+        _ => {}
+    }
+    match (by_dir_name, by_dir_path) {
+        (.Some(d), .Some(p)) => .Some((d, p)),
+        _ => .None,
+    }
+}
+
+pub fn load_static_file(
+    frontend_dir: Option<str>,
+    root: gateway_http.StaticRoot,
+    rel_path: str,
+) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(base) = frontend_dir else {
+        return .None
+    }
+    if base.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    match root {
+        .Frontend => load_jailed_file(base, clean_rel),
+        .Static => load_jailed_file(base, "static/${clean_rel}"),
+        .Locales => load_jailed_file(base, "locales/${clean_rel}"),
+    }
+}
+
+priv fn load_plugin_scope_with_dir(
+    plugins_dir: str,
+    data_dir: str,
+    dir_name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(dir_name) {
+        return .None
+    }
+    // Always anchor `SafePath` at the canonical `plugins_dir` (or `data_dir`), never at a
+    // plugin-controlled subroot (`dist`, `assets`, `<data_dir>/<name>`), so symlinked subroots
+    // are rejected by `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+    match scope {
+        .FrontendBundle => load_jailed_file(plugins_dir, "${dir_name}/dist/index.js"),
+        .Dist => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_file(plugins_dir, "${dir_name}/dist/${clean_rel}")
+        }
+        .Assets => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_file(plugins_dir, "${dir_name}/assets/${clean_rel}")
+        }
+        .Data => {
+            if data_dir.len() == 0u64 {
+                return .None
+            }
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_file(data_dir, "${dir_name}/${clean_rel}")
+        }
+        .Relative => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            let dist_opt = load_jailed_file(plugins_dir, "${dir_name}/dist/${clean_rel}")
+            match dist_opt {
+                .Some(asset) => .Some(asset),
+                .None => load_jailed_file(plugins_dir, "${dir_name}/assets/${clean_rel}"),
+            }
+        }
+    }
+}
+
+pub fn load_plugin_scope_file(
+    plugins_dir: str,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some((dir_name, _plugin_path)) = find_plugin_dir(plugins_dir, name) else {
+        return .None
+    }
+    load_plugin_scope_with_dir(plugins_dir, data_dir, dir_name, scope, rel_path)
+}
+
+pub fn load_plugin_scope_file_cached(
+    cache: PluginDirCache,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some(dir_name) = cache.resolve_dir(name) else {
+        return .None
+    }
+    load_plugin_scope_with_dir(cache.plugins_dir.clone(), data_dir, dir_name, scope, rel_path)
+}
+
+/// Lists discovered plugin names (manifest `name`, falling back to directory name).
+pub fn discover_plugin_names(plugins_dir: str) -> Vec<str> needs { std.sys.Fs, storage.SafeFs } {
+    let out = Vec.new<str>()
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return out,
+    }
+    for entry in entries {
+        let ename = entry.name.clone()
+        if ename.len() == 0u64 || ename.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
+            continue
+        }
+        let path = "${plugins_dir}/${ename}"
+        if !plugin_dir_has_content(path) {
+            continue
+        }
+        let mname = read_manifest_name(plugins_dir, ename.clone())
+        if mname.len() > 0u64 {
+            out.push(mname)
+        } else {
+            out.push(ename)
+        }
+    }
+    out
+}
+
+/// Cached `PluginAssetLoader` layer using `PluginDirCache` to avoid re-scanning `plugins_dir`
+/// on every asset GET.
+pub layer FsGatewayAssetsCached(
+    cache: PluginDirCache,
+    frontend_dir: Option<str>,
+    data_dir: str,
+): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_scope_file_cached(cache, data_dir, name, .Relative, rel_path)
+    }
+
+    fn load_static(root: gateway_http.StaticRoot, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_static_file(frontend_dir, root, rel_path)
+    }
+
+    fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_scope_file_cached(cache, data_dir, name, scope, rel_path)
+    }
+
+    fn plugin_names() -> Vec<str> {
+        cache.plugin_names()
+    }
+}
+
+/// Full `PluginAssetLoader` layer jailed to the configured plugin, frontend and data roots.
+pub layer FsGatewayAssets(
+    plugins_dir: str,
+    frontend_dir: Option<str>,
+    data_dir: str,
+): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_scope_file(plugins_dir, data_dir, name, .Relative, rel_path)
+    }
+
+    fn load_static(root: gateway_http.StaticRoot, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_static_file(frontend_dir, root, rel_path)
+    }
+
+    fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_scope_file(plugins_dir, data_dir, name, scope, rel_path)
+    }
+
+    fn plugin_names() -> Vec<str> {
+        discover_plugin_names(plugins_dir)
+    }
+}
+
+/// Backward-compatible plugin-only loader (`frontend_dir = None`, no plugin data root).
+pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
+        load_plugin_asset(plugins_dir, name, rel_path)
+    }
+
+    fn load_static(_root: gateway_http.StaticRoot, _rel_path: str) -> Option<gateway_http.AssetBody> {
+        .None
+    }
+
+    fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
+        match scope {
+            .Dist => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                load_plugin_asset(plugins_dir, name, "dist/${clean_rel}")
+            }
+            .Assets => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                load_plugin_asset(plugins_dir, name, "assets/${clean_rel}")
+            }
+            .FrontendBundle => load_plugin_asset(plugins_dir, name, "dist/index.js"),
+            .Relative => load_plugin_asset(plugins_dir, name, rel_path),
+            .Data => .None,
+        }
+    }
+
+    fn plugin_names() -> Vec<str> {
+        discover_plugin_names(plugins_dir)
+    }
+}

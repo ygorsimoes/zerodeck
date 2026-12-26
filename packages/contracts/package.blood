@@ -1,0 +1,25 @@
+Package {
+    name: "contracts"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    batches: [
+        Batch {
+            name: "lib"
+            include: [
+                "packages/contracts/wire.blood"
+                "packages/contracts/routes.blood"
+                "packages/contracts/limits.blood"
+                "packages/contracts/plugin.blood"
+                "packages/contracts/error.blood"
+                "packages/contracts/version.blood"
+            ]
+        }
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["packages/contracts/*_tests.blood"]
+        }
+    ]
+}

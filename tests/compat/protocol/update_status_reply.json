@@ -1,0 +1,21 @@
+{
+  "installed": {
+    "version": "1.2.3",
+    "build_id": "build-1",
+    "safe_mode": true,
+    "python_host_ready": true
+  },
+  "update": {
+    "schema": 1,
+    "checked_at": 1700000000,
+    "channel": "stable",
+    "outcome": "available",
+    "available": {
+      "version": "0.2.0",
+      "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "channel": "stable"
+    },
+    "valid_until": 1700086400,
+    "failure": null
+  }
+}

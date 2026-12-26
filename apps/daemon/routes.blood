@@ -1,0 +1,460 @@
+/// Contract-backed WebSocket route table and argument parsers for the daemon.
+///
+/// The 25 route names mirror `packages/contracts/routes.blood::WS_ROUTES` one-for-one.
+/// Argument validation mirrors `crates/zerodeck-server/src/ws/args.rs` (error messages included).
+namespace daemon
+
+/// Exact 25 WS route names from `packages/contracts/routes.blood`, in declaration order.
+pub const WS_ROUTE_NAMES: [str; 25] = [
+    "utilities/ping"
+    "utilities/filepicker"
+    "loader/get_plugins"
+    "loader/call_plugin_method"
+    "loader/call_legacy_plugin_method"
+    "loader/reload_plugin"
+    "loader/install_plugin"
+    "utilities/install_plugin"
+    "loader/uninstall_plugin"
+    "loader/enable_plugin"
+    "loader/disable_plugin"
+    "loader/set_plugin_order"
+    "loader/get_settings"
+    "loader/set_setting"
+    "zerodeck/health"
+    "zerodeck/update_status"
+    "zerodeck/system/status"
+    "zerodeck/system/check"
+    "zerodeck/system/plan"
+    "zerodeck/system/authorize"
+    "zerodeck/system/apply"
+    "zerodeck/system/operation"
+    "zerodeck/system/cancel"
+    "zerodeck/cef/confirm"
+    "zerodeck/cef/heartbeat"
+]
+
+/// True when `name` is one of the 25 frozen contract WS routes.
+pub fn is_known_ws_route(name: str) -> bool {
+    for candidate in WS_ROUTE_NAMES {
+        if candidate == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `args` JSON into an argument array.
+pub fn parse_args_array(args_json: str) -> Result<Vec<std.json.Value>, str> {
+    let parsed = match (try std.json.Value.parse(args_json)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid args JSON"),
+    }
+    let .List(items) = parsed else {
+        return .Err("args must be a JSON array")
+    }
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    .Ok(out)
+}
+
+priv fn find_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                found = .Some(values[i].clone())
+            }
+        }
+    }
+    found
+}
+
+priv fn opt_string_field(val: Option<std.json.Value>, label: str) -> Result<Option<str>, str> {
+    match val {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v is .Null {
+                .Ok(.None)
+            } else if v is .Str(s) {
+                .Ok(.Some(s.clone()))
+            } else {
+                .Err("`${label}` must be a string")
+            }
+        }
+    }
+}
+
+pub fn opt_bool_field(val: Option<std.json.Value>, default: bool, label: str) -> Result<bool, str> {
+    match val {
+        .None => .Ok(default),
+        .Some(v) => {
+            if v is .Null {
+                .Ok(default)
+            } else if v is .Bool(b) {
+                .Ok(b)
+            } else {
+                .Err("`${label}` must be a boolean")
+            }
+        }
+    }
+}
+
+pub fn opt_usize_field(val: Option<std.json.Value>, default: u64, label: str) -> Result<u64, str> {
+    match val {
+        .None => .Ok(default),
+        .Some(v) => {
+            if v is .Null {
+                .Ok(default)
+            } else if v is .Number(_) {
+                match v.as_u64() {
+                    .Some(n) => .Ok(n),
+                    .None => .Err("`${label}` must be a non-negative integer"),
+                }
+            } else {
+                .Err("`${label}` must be a non-negative integer")
+            }
+        }
+    }
+}
+
+pub fn opt_string_vec_field(val: Option<std.json.Value>, label: str) -> Result<Vec<str>, str> {
+    match val {
+        .None => .Ok(Vec.new<str>()),
+        .Some(v) => {
+            if v is .Null {
+                .Ok(Vec.new<str>())
+            } else if v is .List(items) {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0u64..items.len() {
+                    if items[i].clone() is .Str(s) {
+                        out.push(s.clone())
+                    } else {
+                        return .Err("`${label}` elements must be strings")
+                    }
+                }
+                .Ok(out)
+            } else {
+                .Err("`${label}` must be an array of strings")
+            }
+        }
+    }
+}
+
+/// Parses `utilities/filepicker` arguments exactly like `ws/args.rs::parse_filepicker_query`.
+pub fn parse_filepicker_query(args_json: str) -> Result<inventory.FilePickerQuery, str> {
+    let args = parse_args_array(args_json)?
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        let path = opt_string_field(find_field(obj.clone(), "path"), "path")?
+        let include_files = opt_bool_field(find_field(obj.clone(), "include_files"), true, "include_files")?
+        let include_folders = opt_bool_field(find_field(obj.clone(), "include_folders"), true, "include_folders")?
+        let filter = opt_string_field(find_field(obj.clone(), "filter"), "filter")?
+        let extensions = opt_string_vec_field(find_field(obj.clone(), "extensions"), "extensions")?
+        let show_hidden = opt_bool_field(find_field(obj.clone(), "show_hidden"), false, "show_hidden")?
+        let max_entries = opt_usize_field(
+            find_field(obj.clone(), "max_entries"),
+            inventory.DEFAULT_FILEPICKER_MAX_ENTRIES,
+            "max_entries",
+        )?
+        return .Ok(inventory.FilePickerQuery {
+            path,
+            include_files,
+            include_folders,
+            filter,
+            extensions,
+            show_hidden,
+            max_entries,
+        })
+    }
+    let path = opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "path")?
+    let include_files = opt_bool_field(if args.len() > 1u64 { .Some(args[1u64].clone()) } else { .None }, true, "include_files")?
+    let filter = opt_string_field(if args.len() > 2u64 { .Some(args[2u64].clone()) } else { .None }, "filter")?
+    let extensions = opt_string_vec_field(if args.len() > 3u64 { .Some(args[3u64].clone()) } else { .None }, "extensions")?
+    let show_hidden = opt_bool_field(if args.len() > 4u64 { .Some(args[4u64].clone()) } else { .None }, false, "show_hidden")?
+    let max_entries = opt_usize_field(
+        if args.len() > 5u64 { .Some(args[5u64].clone()) } else { .None },
+        inventory.DEFAULT_FILEPICKER_MAX_ENTRIES,
+        "max_entries",
+    )?
+    let include_folders = opt_bool_field(if args.len() > 6u64 { .Some(args[6u64].clone()) } else { .None }, true, "include_folders")?
+    .Ok(inventory.FilePickerQuery {
+        path,
+        include_files,
+        include_folders,
+        filter,
+        extensions,
+        show_hidden,
+        max_entries,
+    })
+}
+
+/// Parsed install source kind/request from `parse_install_request`.
+@derive(Eq)
+pub struct InstallRequest {
+    pub url_or_path: str,
+    pub is_remote: bool,
+    pub expected_name: Option<str>,
+    pub expected_version: Option<str>,
+    pub sha256: Option<str>,
+    pub install_type: str,
+    pub user_confirmed: bool,
+    pub directory_hint: Option<str>,
+}
+
+priv fn parse_install_type_hint(val: Option<std.json.Value>) -> Result<str, str> {
+    match val {
+        .None => .Ok("any")
+        .Some(v) => {
+            if v is .Null {
+                .Ok("any")
+            } else if v is .Str(s) {
+                let low = std.text.lower(s.clone()).trim().clone()
+                if low == "remote" {
+                    .Ok("remote")
+                } else if low == "local" {
+                    .Ok("local")
+                } else {
+                    .Err("unsupported install_type `${low}`")
+                }
+            } else if v is .Number(_) {
+                match v.as_u64() {
+                    .Some(n) => {
+                        if n <= 2u64 {
+                            .Ok("any")
+                        } else {
+                            .Err("unsupported Decky InstallType code `${n}`")
+                        }
+                    }
+                    .None => .Err("unsupported Decky InstallType code `${std.json.encode(v.clone())}`"),
+                }
+            } else {
+                .Err("invalid install_type value `${std.json.encode(v.clone())}`")
+            }
+        }
+    }
+}
+
+fn contains_nul(raw: str) -> bool {
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `loader/install_plugin` / `utilities/install_plugin` arguments (object or positional).
+pub fn parse_install_request(args_json: str) -> Result<InstallRequest, str> {
+    let args = parse_args_array(args_json)?
+    let url_or_path: Option<str> = .None
+    let expected_name: Option<str> = .None
+    let expected_version: Option<str> = .None
+    let sha256: Option<str> = .None
+    let install_type_val: Option<std.json.Value> = .None
+    let user_confirmed: bool = false
+    let dir_hint: Option<str> = .None
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        let mut_url = find_field(obj.clone(), "url_or_path")
+        if mut_url is .None {
+            mut_url = find_field(obj.clone(), "url")
+        }
+        if mut_url is .None {
+            mut_url = find_field(obj.clone(), "artifact")
+        }
+        if mut_url is .None {
+            mut_url = find_field(obj.clone(), "path")
+        }
+        let .Some(u) = opt_string_field(mut_url, "url_or_path")? else {
+            return .Err("missing `url_or_path` argument")
+        }
+        url_or_path = .Some(u)
+        expected_name = opt_string_field(find_field(obj.clone(), "name"), "name")?
+        expected_version = opt_string_field(find_field(obj.clone(), "version"), "version")?
+        let mut_hash = find_field(obj.clone(), "sha256")
+        if mut_hash is .None {
+            mut_hash = find_field(obj.clone(), "hash")
+        }
+        sha256 = opt_string_field(mut_hash, "sha256")?
+        install_type_val = find_field(obj.clone(), "install_type")
+        user_confirmed = opt_bool_field(find_field(obj.clone(), "user_confirmed"), false, "user_confirmed")?
+        let mut_dir = find_field(obj.clone(), "directory")
+        if mut_dir is .None {
+            mut_dir = find_field(obj.clone(), "directory_hint")
+        }
+        dir_hint = opt_string_field(mut_dir, "directory")?
+    } else {
+        let .Some(u) = opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "url_or_path")? else {
+            return .Err("missing `url_or_path` argument")
+        }
+        url_or_path = .Some(u)
+        expected_name = opt_string_field(if args.len() > 1u64 { .Some(args[1u64].clone()) } else { .None }, "name")?
+        expected_version = opt_string_field(if args.len() > 2u64 { .Some(args[2u64].clone()) } else { .None }, "version")?
+        sha256 = opt_string_field(if args.len() > 3u64 { .Some(args[3u64].clone()) } else { .None }, "sha256")?
+        install_type_val = if args.len() > 4u64 { .Some(args[4u64].clone()) } else { .None }
+        user_confirmed = opt_bool_field(if args.len() > 5u64 { .Some(args[5u64].clone()) } else { .None }, false, "user_confirmed")?
+        dir_hint = opt_string_field(if args.len() > 6u64 { .Some(args[6u64].clone()) } else { .None }, "directory")?
+    }
+    let hint = parse_install_type_hint(install_type_val)?
+    let .Some(url_raw) = url_or_path else {
+        return .Err("missing `url_or_path` argument")
+    }
+    let raw = url_raw.trim().clone()
+    if raw.len() == 0u64 || contains_nul(raw) {
+        return .Err("install source must not be empty or contain null bytes")
+    }
+    let is_remote = false
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        if hint == "local" {
+            return .Err("remote HTTP(S) URL cannot be used with `local` install_type")
+        }
+        is_remote = true
+    } else if raw.starts_with("file://") {
+        if hint == "remote" {
+            return .Err("file:// URI cannot be used with `remote` install_type")
+        }
+    } else if raw.contains("://") {
+        let idx = raw.find("://") ?? 0u64
+        let scheme = raw[0u64..idx]
+        if scheme.len() > 1u64 {
+            return .Err("unsupported install URI scheme `${scheme}`")
+        }
+        return .Err("malformed install URI `${raw}`")
+    } else {
+        if hint == "remote" {
+            return .Err("local filesystem path cannot be used with `remote` install_type")
+        }
+    }
+    .Ok(InstallRequest {
+        url_or_path: raw,
+        is_remote,
+        expected_name,
+        expected_version,
+        sha256,
+        install_type: hint,
+        user_confirmed,
+        directory_hint: dir_hint,
+    })
+}
+
+/// Parses `loader/reload_plugin`, `loader/enable_plugin`, `loader/disable_plugin` plugin name arg.
+pub fn parse_plugin_name_arg(args_json: str) -> Result<str, str> {
+    let args = parse_args_array(args_json)?
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        let mut_raw = find_field(obj.clone(), "plugin_name")
+        if mut_raw is .None {
+            mut_raw = find_field(obj.clone(), "name")
+        }
+        let name_opt = opt_string_field(mut_raw, "plugin_name")?
+        let .Some(name) = name_opt else {
+            return .Err("missing plugin_name argument")
+        }
+        if name.len() == 0u64 {
+            return .Err("missing plugin_name argument")
+        }
+        return .Ok(name)
+    }
+    let name_opt = opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "plugin_name")?
+    let .Some(name) = name_opt else {
+        return .Err("missing plugin_name argument")
+    }
+    if name.len() == 0u64 {
+        return .Err("missing plugin_name argument")
+    }
+    .Ok(name)
+}
+
+pub fn parse_uninstall_args(args_json: str) -> Result<(str, bool), str> {
+    let args = parse_args_array(args_json)?
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        let mut_raw = find_field(obj.clone(), "plugin_name")
+        if mut_raw is .None {
+            mut_raw = find_field(obj.clone(), "name")
+        }
+        let name_opt = opt_string_field(mut_raw, "plugin_name")?
+        let .Some(name) = name_opt else {
+            return .Err("missing plugin_name argument")
+        }
+        if name.len() == 0u64 {
+            return .Err("missing plugin_name argument")
+        }
+        let purge = opt_bool_field(find_field(obj.clone(), "purge_data"), false, "purge_data")?
+        return .Ok((name, purge))
+    }
+    let name_opt = opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "plugin_name")?
+    let .Some(name) = name_opt else {
+        return .Err("missing plugin_name argument")
+    }
+    if name.len() == 0u64 {
+        return .Err("missing plugin_name argument")
+    }
+    let purge = opt_bool_field(if args.len() > 1u64 { .Some(args[1u64].clone()) } else { .None }, false, "purge_data")?
+    .Ok((name, purge))
+}
+
+pub fn parse_plugin_order_args(args_json: str) -> Result<Vec<str>, str> {
+    let args = parse_args_array(args_json)?
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        let mut_val = find_field(obj.clone(), "plugin_order")
+        if mut_val is .None {
+            mut_val = find_field(obj.clone(), "pluginOrder")
+        }
+        if mut_val is .None {
+            mut_val = find_field(obj.clone(), "order")
+        }
+        let .Some(v) = mut_val else {
+            return .Err("missing plugin_order argument")
+        }
+        return opt_string_vec_field(.Some(v), "plugin_order")
+    }
+    let .Some(first) = (if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }) else {
+        return .Err("missing plugin_order argument")
+    }
+    if first is .Null {
+        return .Err("`plugin_order` must be an array of strings")
+    }
+    opt_string_vec_field(.Some(first), "plugin_order")
+}
+
+pub fn parse_get_settings_key(args_json: str) -> Result<Option<str>, str> {
+    let args = parse_args_array(args_json)?
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        return opt_string_field(find_field(obj, "key"), "key")
+    }
+    opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "key")
+}
+
+pub fn parse_set_setting_args(args_json: str) -> Result<(str, std.json.Value), str> {
+    let args = parse_args_array(args_json)?
+    if args.len() == 1u64 && args[0u64] is .Object { .. } {
+        let obj = args[0u64].clone()
+        let key_opt = opt_string_field(find_field(obj.clone(), "key"), "key")?
+        let .Some(key) = key_opt else {
+            return .Err("missing setting key")
+        }
+        if key.len() == 0u64 {
+            return .Err("missing setting key")
+        }
+        let .Some(val) = find_field(obj, "value") else {
+            return .Err("missing setting value")
+        }
+        return .Ok((key, val))
+    }
+    let key_opt = opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "key")?
+    let .Some(key) = key_opt else {
+        return .Err("missing setting key")
+    }
+    if key.len() == 0u64 {
+        return .Err("missing setting key")
+    }
+    let .Some(val) = (if args.len() > 1u64 { .Some(args[1u64].clone()) } else { .None }) else {
+        return .Err("missing setting value")
+    }
+    .Ok((key, val))
+}

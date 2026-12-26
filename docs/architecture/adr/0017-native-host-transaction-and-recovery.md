@@ -1,5 +1,7 @@
 # 0017 — Native host transaction and independent recovery journal
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The old `bootstrap.sh` combined archive verification, file installation, service changes and

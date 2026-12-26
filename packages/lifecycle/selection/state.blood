@@ -1,0 +1,154 @@
+/// Selection-state predicates and pure validation helpers.
+namespace selection
+
+// --- Pure helper utilities ---
+
+/// Creates an empty v2 `SelectionState` (`state.rs:116-133`).
+pub fn empty_selection_state() -> SelectionState {
+    SelectionState {
+        schema: UPDATE_STATE_SCHEMA,
+        confirmed: .None,
+        rollback_target: .None,
+        rollback_selection: .None,
+        rollback_data_schema: CURRENT_DATA_SCHEMA,
+        host: .None,
+        preview: .None,
+        pending: .None,
+        quarantined: Vec.new<str>(),
+        last_committed_tx: .None,
+    }
+}
+
+/// Returns the active confirmed generation (`select_generation`, `state.rs:137-142`).
+pub fn select_generation(state: SelectionState) -> Option<ConfirmedGeneration> {
+    state.confirmed.clone()
+}
+
+/// Whether `switch <channel>` is an offline no-op because the confirmed generation already
+/// follows `channel` (`tests/preview_switch.rs:285-315`).
+pub fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channel) -> bool {
+    match state.preview {
+        .Some(_) => return false,
+        .None => {}
+    }
+    match state.confirmed {
+        .Some(c) => match c.selection {
+            .Follow { channel: active } => active == channel,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Automatic upgrades refuse a pinned selection (`ADR 0018`, `tests/preview_switch.rs:356-380`).
+pub fn can_auto_upgrade(state: SelectionState) -> bool {
+    match state.confirmed {
+        .Some(c) => match c.selection {
+            .Pinned { .. } => false,
+            _ => true,
+        },
+        .None => true,
+    }
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false
+    }
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates `<tag>/<asset>` with no traversal or special bytes (`catalog.rs:733-745`).
+priv fn is_safe_target(target: str) -> bool {
+    let slash_idx = 0u64
+    let slashes = 0u64
+    for i in 0u64..target.len() {
+        if target.byte(i) == 47u8 {
+            slash_idx = i
+            slashes = slashes + 1u64
+        }
+    }
+    if slashes != 1u64 {
+        return false
+    }
+    let left = slice_str(target, 0u64, slash_idx)
+    let right = slice_str(target, slash_idx + 1u64, target.len())
+    is_safe_segment(left) && is_safe_segment(right)
+}
+
+priv fn str_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    let max_div10 = 1844674407370955161u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > max_div10 || (val == max_div10 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}

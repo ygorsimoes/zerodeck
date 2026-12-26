@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "transaction_id": "not-a-uuid",
+  "phase": "mutating",
+  "created_at": 1,
+  "backups": []
+}

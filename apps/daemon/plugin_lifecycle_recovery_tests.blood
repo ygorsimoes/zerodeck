@@ -1,0 +1,220 @@
+/// Wave-4 P1-07 fault-injection / crash-point recovery tests for the pure journal state machine
+/// and the daemon startup reconciler (`notes/validation-w4-lifecycle.md`).
+namespace daemon
+
+priv fn lcr_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn lcr_plugin_tree(base: str, directory: str, version: str, install_id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(base.clone())?
+    lcr_write("${base}/plugin.json", "{\"name\":\"${directory}\",\"author\":\"Validation\",\"api_version\":1,\"flags\":[]}")?
+    lcr_write("${base}/package.json", "{\"version\":\"${version}\",\"type\":\"module\"}")?
+    if install_id.len() > 0u64 {
+        lcr_write("${base}/${plugins.INSTALL_ID_FILE}", "${install_id}\n")?
+    }
+}
+
+priv fn lcr_write_journal(plugins_dir: str, journal: plugins.InstallJournal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${plugins_dir}/${plugins.journal_file_name(journal.directory.clone())}"
+    std.sys.Fs.write(path, plugins.journal_to_bytes(journal))?
+}
+
+priv fn lcr_version_of(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_text("${dir}/package.json")?.clone()
+        match (try std.json.Value.parse(raw)) {
+            .Ok(v) => match v.get_view("version") {
+                .Some(x) => x.as_str() ?? "".clone(),
+                .None => "".clone(),
+            }
+            .Err(_) => "".clone(),
+        }
+    } catch {
+        _ => "".clone(),
+    }
+}
+
+priv fn lcr_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path.clone())) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+test "P1-07 recovery converges for each crash point of a replacement journal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p107-crashpoints")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let plugins_dir = "${root}/plugins"
+
+        // Scenario 1: prepared journal after parking the target, before moving the candidate.
+        let s1 = "${root}/s1"
+        let pd1 = "${s1}/plugins"
+        let backup1 = "${pd1}/.CaseOne.previous-0001"
+        lcr_plugin_tree(backup1.clone(), "CaseOne", "1.0.0", "old-id")?
+        let j1 = match plugins.begin("CaseOne".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseOne.previous-0001".clone()), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        lcr_write_journal(pd1.clone(), j1)?
+        match reconcile_plugin_installations(pd1.clone()) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("prepared parked recovery failed: ${err}"); return }
+        }
+        assert lcr_version_of("${pd1}/CaseOne") == "1.0.0"
+        assert !lcr_exists("${pd1}/${plugins.journal_file_name("CaseOne".clone())}")
+        assert !lcr_exists(backup1.clone())
+
+        // Scenario 2: published candidate in place beside parked previous tree.
+        let s2 = "${root}/s2"
+        let pd2 = "${s2}/plugins"
+        let target2 = "${pd2}/CaseTwo"
+        let backup2 = "${pd2}/.CaseTwo.previous-0002"
+        lcr_plugin_tree(target2.clone(), "CaseTwo", "2.0.0", "new-id")?
+        lcr_plugin_tree(backup2.clone(), "CaseTwo", "1.0.0", "old-id")?
+        let j2prep = match plugins.begin("CaseTwo".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseTwo.previous-0002".clone()), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        let j2 = match plugins.on_published(j2prep) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        lcr_write_journal(pd2.clone(), j2)?
+        match reconcile_plugin_installations(pd2.clone()) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("published rollback recovery failed: ${err}"); return }
+        }
+        assert lcr_version_of(target2.clone()) == "1.0.0"
+        assert !lcr_exists(backup2.clone())
+        assert !lcr_exists("${pd2}/${plugins.journal_file_name("CaseTwo".clone())}")
+
+        // Scenario 3: published journal, candidate already removed, parked tree still present.
+        let s3 = "${root}/s3"
+        let pd3 = "${s3}/plugins"
+        let backup3 = "${pd3}/.CaseThree.previous-0003"
+        lcr_plugin_tree(backup3.clone(), "CaseThree", "1.0.0", "old-id")?
+        let j3prep = match plugins.begin("CaseThree".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseThree.previous-0003".clone()), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        let j3 = match plugins.on_published(j3prep) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        lcr_write_journal(pd3.clone(), j3)?
+        match reconcile_plugin_installations(pd3.clone()) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("missing candidate restore recovery failed: ${err}"); return }
+        }
+        assert lcr_version_of("${pd3}/CaseThree") == "1.0.0"
+        assert !lcr_exists(backup3.clone())
+
+        // Scenario 4: restored previous tree with stale published journal kept during crash.
+        let s4 = "${root}/s4"
+        let pd4 = "${s4}/plugins"
+        let target4 = "${pd4}/CaseFour"
+        lcr_plugin_tree(target4.clone(), "CaseFour", "1.0.0", "old-id")?
+        let j4prep = match plugins.begin("CaseFour".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseFour.previous-0004".clone()), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        let j4 = match plugins.on_published(j4prep) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        lcr_write_journal(pd4.clone(), j4)?
+        match reconcile_plugin_installations(pd4.clone()) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("stale published restored recovery failed: ${err}"); return }
+        }
+        assert lcr_version_of(target4.clone()) == "1.0.0"
+        assert !lcr_exists("${pd4}/${plugins.journal_file_name("CaseFour".clone())}")
+
+        // Scenario 5: confirmed journal with leftover backup tree cleans up without touching target.
+        let s5 = "${root}/s5"
+        let pd5 = "${s5}/plugins"
+        let target5 = "${pd5}/CaseFive"
+        let backup5 = "${pd5}/.CaseFive.previous-0005"
+        lcr_plugin_tree(target5.clone(), "CaseFive", "2.0.0", "new-id")?
+        lcr_plugin_tree(backup5.clone(), "CaseFive", "1.0.0", "old-id")?
+        let j5prep = match plugins.begin("CaseFive".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseFive.previous-0005".clone()), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        let j5pub = match plugins.on_published(j5prep) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        let j5 = match plugins.on_confirmed(j5pub) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        lcr_write_journal(pd5.clone(), j5)?
+        match reconcile_plugin_installations(pd5.clone()) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("confirmed cleanup recovery failed: ${err}"); return }
+        }
+        assert lcr_version_of(target5.clone()) == "2.0.0"
+        assert !lcr_exists(backup5.clone())
+        assert !lcr_exists("${pd5}/${plugins.journal_file_name("CaseFive".clone())}")
+    }
+}
+
+test "P1-07 legacy unreferenced parked trees preserve target and multiple backups deterministically" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p107-legacy-layouts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let plugins_dir = "${root}/plugins"
+        std.sys.Fs.make_dir_all(plugins_dir.clone())?
+
+        // Target present with one parked backup: preserve both rather than guessing.
+        lcr_plugin_tree("${plugins_dir}/Beside", "Beside", "2.0.0", "new-id")?
+        lcr_plugin_tree("${plugins_dir}/.Beside.previous-0001", "Beside", "1.0.0", "old-id")?
+        // Target missing with two backups: leave both for an administrator.
+        lcr_plugin_tree("${plugins_dir}/.Many.previous-0001", "Many", "1.0.0", "id-a")?
+        lcr_plugin_tree("${plugins_dir}/.Many.previous-0002", "Many", "1.1.0", "id-b")?
+
+        match reconcile_plugin_installations(plugins_dir.clone()) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("legacy preserve reconciliation failed: ${err}"); return }
+        }
+        assert lcr_version_of("${plugins_dir}/Beside") == "2.0.0"
+        assert lcr_exists("${plugins_dir}/.Beside.previous-0001")
+        assert !lcr_exists("${plugins_dir}/Many")
+        assert lcr_exists("${plugins_dir}/.Many.previous-0001")
+        assert lcr_exists("${plugins_dir}/.Many.previous-0002")
+    }
+}
+
+test "P1-07 restore_pending_trees reports failure when parked backup vanished and keeps journal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p107-restore-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let plugins_dir = "${root}/plugins"
+        let target = "${plugins_dir}/FailPlug"
+        let backup = "${plugins_dir}/.FailPlug.previous-missing"
+        let journal_path = "${plugins_dir}/${plugins.journal_file_name("FailPlug".clone())}"
+        lcr_plugin_tree(target.clone(), "FailPlug", "2.0.0", "new-id")?
+        let j = match plugins.begin("FailPlug".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".FailPlug.previous-missing".clone()), true) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        lcr_write_journal(plugins_dir.clone(), j.clone())?
+        let pending = PendingReplacement {
+            directory: "FailPlug".clone(),
+            target_path: target.clone(),
+            backup_path: backup.clone(),
+            journal_path: journal_path.clone(),
+            staging_root: "${plugins_dir}/.zerodeck-install-fail.extract-staging".clone(),
+            replaced: true,
+            journal: j,
+        }
+        assert !restore_pending_trees(pending)
+        assert lcr_exists(journal_path)
+    }
+}

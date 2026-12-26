@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "transaction_id": "00000000-0000-4000-8000-000000000014",
+  "phase": "mutating",
+  "created_at": 1,
+  "backups": [
+    {
+      "path": "/home/../escape/update.json",
+      "backup": "/home/.zerodeck/state/recovery/00000000-0000-4000-8000-000000000014/0.backup",
+      "mode": 384
+    }
+  ]
+}

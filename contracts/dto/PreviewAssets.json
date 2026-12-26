@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "name": "PreviewAssets",
+  "source": "crates/zerodeck-protocol/src/preview.rs",
+  "kind": "struct",
+  "doc": [
+    "Full-scope asset set."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "managed",
+      "name": "managed",
+      "type": "PreviewAsset",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed generation archive."
+      ]
+    },
+    {
+      "rust_name": "manual",
+      "name": "manual",
+      "type": "PreviewAsset",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Manual archive (controller, units, installer, recover)."
+      ]
+    },
+    {
+      "rust_name": "installer",
+      "name": "installer",
+      "type": "PreviewAsset",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Rust installer asset."
+      ]
+    },
+    {
+      "rust_name": "recover",
+      "name": "recover",
+      "type": "PreviewAsset",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Independent recovery binary asset."
+      ]
+    },
+    {
+      "rust_name": "units",
+      "name": "units",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Deterministic units digest from the manual archive."
+      ]
+    }
+  ]
+}

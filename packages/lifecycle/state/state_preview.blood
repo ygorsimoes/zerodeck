@@ -1,0 +1,325 @@
+/// Strict durable PreviewSession validation and decoders.
+namespace state
+
+const PREVIEW_ARCHIVE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+priv fn valid_safe_preview_asset_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_preview_units_digest(value: str) -> bool {
+    if value.is_empty() || value.len() > 200u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_commit_sha(value: str) -> bool {
+    if value.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_preview_build_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 200u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_anchor_host_backup(value: str) -> bool {
+    if value.is_empty() || value.len() > 4096u64 {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_preview_asset(value: std.json.Value, field: str) -> Result<PreviewAsset, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    reject_duplicate_keys(value.clone())?
+    let name = req_str(value.clone(), "name")?
+    let digest = req_str(value.clone(), "digest")?
+    let size = req_u64(value.clone(), "size")?
+    if !valid_safe_preview_asset_name(name.clone())
+        || !valid_generation_id(digest.clone())
+        || size == 0u64
+        || size > PREVIEW_ARCHIVE_MAX_BYTES
+    {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(PreviewAsset { name, digest, size })
+}
+
+priv fn parse_preview_assets(value: std.json.Value) -> Result<PreviewAssets, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "assets" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let .Some(managed_v) = value.get_view("managed") else {
+        return .Err(.MissingField { field: "managed" })
+    }
+    let .Some(manual_v) = value.get_view("manual") else {
+        return .Err(.MissingField { field: "manual" })
+    }
+    let .Some(installer_v) = value.get_view("installer") else {
+        return .Err(.MissingField { field: "installer" })
+    }
+    let .Some(recover_v) = value.get_view("recover") else {
+        return .Err(.MissingField { field: "recover" })
+    }
+    let managed = parse_preview_asset(managed_v, "managed")?
+    let manual = parse_preview_asset(manual_v, "manual")?
+    let installer = parse_preview_asset(installer_v, "installer")?
+    let recover = parse_preview_asset(recover_v, "recover")?
+    let units = req_str(value, "units")?
+    if !valid_preview_units_digest(units.clone()) {
+        return .Err(.InvalidField { field: "units" })
+    }
+    .Ok(PreviewAssets { managed, manual, installer, recover, units })
+}
+
+priv fn parse_opt_preview_assets(value: std.json.Value, field: str) -> Result<Option<PreviewAssets>, StateError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            .Ok(.Some(parse_preview_assets(v)?))
+        }
+    }
+}
+
+priv fn parse_preview_scope(raw: str) -> Option<PreviewScope> {
+    if raw == "managed" {
+        .Some(.Managed)
+    } else if raw == "full" {
+        .Some(.Full)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_preview_session_value(value: std.json.Value) -> Result<PreviewSession, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "preview" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let schema = req_u32(value.clone(), "schema")?
+    if schema != PREVIEW_SESSION_SCHEMA {
+        return .Err(.InvalidField { field: "schema" })
+    }
+    let pr = req_u64(value.clone(), "pr")?
+    if pr == 0u64 {
+        return .Err(.InvalidField { field: "pr" })
+    }
+    let tested_sha = req_str(value.clone(), "tested_sha")?
+    if !valid_commit_sha(tested_sha.clone()) {
+        return .Err(.InvalidField { field: "tested_sha" })
+    }
+    let scope_raw = req_str(value.clone(), "scope")?
+    let .Some(scope) = parse_preview_scope(scope_raw.clone()) else {
+        return .Err(.InvalidField { field: "scope" })
+    }
+    let version = req_str(value.clone(), "version")?
+    validate_version_field(version.clone(), "version")?
+    let build_id = req_str(value.clone(), "build_id")?
+    if !valid_preview_build_id(build_id.clone()) {
+        return .Err(.InvalidField { field: "build_id" })
+    }
+    let digest = req_generation(value.clone(), "digest")?
+    let assets = parse_opt_preview_assets(value.clone(), "assets")?
+    let anchor = parse_opt_confirmed(value.clone(), "anchor")?
+    let anchor_host = parse_opt_host(value.clone(), "anchor_host")?
+    let anchor_host_backup = opt_str_value(value.clone(), "anchor_host_backup")?
+    let previous_preview = opt_generation(value.clone(), "previous_preview")?
+    let entered_at = req_u64(value.clone(), "entered_at")?
+    let expires = req_u64(value.clone(), "expires")?
+    if expires <= entered_at {
+        return .Err(.InvalidField { field: "expires" })
+    }
+    if scope is .Full && assets.is_none() {
+        return .Err(.InvalidField { field: "assets" })
+    }
+    match assets.clone() {
+        .Some(a) => {
+            if a.managed.digest != digest.as_str() {
+                return .Err(.InvalidField { field: "assets" })
+            }
+        }
+        .None => {}
+    }
+    match anchor.clone() {
+        .Some(a) => {
+            if a.generation == digest {
+                return .Err(.InvalidField { field: "anchor" })
+            }
+        }
+        .None => {}
+    }
+    match previous_preview.clone() {
+        .Some(prev) => {
+            if prev == digest {
+                return .Err(.InvalidField { field: "previous_preview" })
+            }
+        }
+        .None => {}
+    }
+    match anchor_host_backup.clone() {
+        .Some(path) => {
+            if !valid_anchor_host_backup(path) {
+                return .Err(.InvalidField { field: "anchor_host_backup" })
+            }
+        }
+        .None => {}
+    }
+    .Ok(PreviewSession {
+        schema,
+        pr,
+        tested_sha,
+        scope,
+        version,
+        build_id,
+        digest,
+        assets,
+        anchor,
+        anchor_host,
+        anchor_host_backup,
+        previous_preview,
+        entered_at,
+        expires,
+    })
+}
+
+priv fn parse_opt_preview(value: std.json.Value, field: str) -> Result<Option<PreviewSession>, StateError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            .Ok(.Some(parse_preview_session_value(v)?))
+        }
+    }
+}
+
+// --- v1 migration (`state.rs:278-430`) ---
+
+priv fn parse_v1_preview_value(value: std.json.Value) -> Result<PreviewSession, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "preview" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let pr = req_u64(value.clone(), "pr")?
+    if pr == 0u64 {
+        return .Err(.InvalidField { field: "pr" })
+    }
+    let tested_sha = req_str(value.clone(), "tested_sha")?
+    if !valid_commit_sha(tested_sha.clone()) {
+        return .Err(.InvalidField { field: "tested_sha" })
+    }
+    let scope_raw = req_str(value.clone(), "scope")?
+    let .Some(scope) = parse_preview_scope(scope_raw.clone()) else {
+        return .Err(.InvalidField { field: "scope" })
+    }
+    let version = req_str(value.clone(), "version")?
+    validate_version_field(version.clone(), "version")?
+    let build_id = req_str(value.clone(), "build_id")?
+    if !valid_preview_build_id(build_id.clone()) {
+        return .Err(.InvalidField { field: "build_id" })
+    }
+    let digest = req_generation(value.clone(), "digest")?
+    let anchor_generation = opt_generation(value.clone(), "anchor")?
+    let anchor_channel: Option<Channel> = match opt_str_value(value.clone(), "anchor_channel")? {
+        .None => Option.None,
+        .Some(raw) => {
+            let .Some(ch) = parse_channel_value(raw.clone()) else {
+                return .Err(.InvalidField { field: "anchor_channel" })
+            }
+            .Some(ch)
+        }
+    }
+    let previous_preview = opt_generation(value.clone(), "previous_preview")?
+    let entered_at = req_u64(value.clone(), "entered_at")?
+    let expires = req_u64(value.clone(), "expires")?
+    if expires <= entered_at {
+        return .Err(.InvalidField { field: "expires" })
+    }
+    let anchor: Option<ConfirmedGeneration> = match anchor_generation {
+        .Some(generation) => {
+            let selection = match anchor_channel {
+                .Some(channel) => Selection.Follow { channel },
+                .None => Selection.Unknown,
+            }
+            .Some(ConfirmedGeneration {
+                generation,
+                selection,
+                data_schema: CURRENT_DATA_SCHEMA,
+            })
+        }
+        .None => .None,
+    }
+    .Ok(PreviewSession {
+        schema: PREVIEW_SESSION_SCHEMA,
+        pr,
+        tested_sha,
+        scope,
+        version,
+        build_id,
+        digest,
+        assets: .None,
+        anchor,
+        anchor_host: .None,
+        anchor_host_backup: .None,
+        previous_preview,
+        entered_at,
+        expires,
+    })
+}
+
+priv fn parse_opt_v1_preview(value: std.json.Value, field: str) -> Result<Option<PreviewSession>, StateError> {
+    match value.get_view(field.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            .Ok(.Some(parse_v1_preview_value(v)?))
+        }
+    }
+}

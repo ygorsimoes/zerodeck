@@ -1,0 +1,133 @@
+/// Local RFC 6234 / FIPS 180-4 SHA-256 used by release and host-install digests.
+///
+/// Production packages must not depend on `std.crypto` (see `tools/check-graph.sh`); this
+/// self-contained implementation keeps hashing inside the audited dependency graph with no
+/// cryptography provider or FFI dependency.
+namespace archives
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+@overflow(wrap)
+priv fn sha256_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn sha256_process_block(mut h: [u32; 8], block: [u8; 64]) {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0u64..16u64 {
+        let j = i * 4u64
+        w[i] = (block[j].to_u32() << 24u32)
+            | (block[j + 1u64].to_u32() << 16u32)
+            | (block[j + 2u64].to_u32() << 8u32)
+            | block[j + 3u64].to_u32()
+    }
+    for i in 16u64..64u64 {
+        let s0 = sha256_rotr(w[i - 15u64], 7u32) ^ sha256_rotr(w[i - 15u64], 18u32)
+            ^ (w[i - 15u64] >> 3u32)
+        let s1 = sha256_rotr(w[i - 2u64], 17u32) ^ sha256_rotr(w[i - 2u64], 19u32)
+            ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+
+    let a: u32 = h[0u64]
+    let b: u32 = h[1u64]
+    let c: u32 = h[2u64]
+    let d: u32 = h[3u64]
+    let e: u32 = h[4u64]
+    let f: u32 = h[5u64]
+    let g: u32 = h[6u64]
+    let hh: u32 = h[7u64]
+    for i in 0u64..64u64 {
+        let s1 = sha256_rotr(e, 6u32) ^ sha256_rotr(e, 11u32) ^ sha256_rotr(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xffff_ffffu32) & g)
+        let temp1 = hh + s1 + ch + SHA256_K[i] + w[i]
+        let s0 = sha256_rotr(a, 2u32) ^ sha256_rotr(a, 13u32) ^ sha256_rotr(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+    h[0u64] = h[0u64] + a
+    h[1u64] = h[1u64] + b
+    h[2u64] = h[2u64] + c
+    h[3u64] = h[3u64] + d
+    h[4u64] = h[4u64] + e
+    h[5u64] = h[5u64] + f
+    h[6u64] = h[6u64] + g
+    h[7u64] = h[7u64] + hh
+}
+
+/// SHA-256 digest of `data` as 32 big-endian bytes (FIPS 180-4).
+@overflow(wrap)
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let h: [u32; 8] = [
+        0x6a09e667u32,
+        0xbb67ae85u32,
+        0x3c6ef372u32,
+        0xa54ff53au32,
+        0x510e527fu32,
+        0x9b05688cu32,
+        0x1f83d9abu32,
+        0x5be0cd19u32,
+    ]
+    let bit_len: u64 = data.len * 8u64
+    let rem: u64 = (data.len + 1u64) % 64u64
+    let pad_zeros: u64 = if rem <= 56u64 { 56u64 - rem } else { 120u64 - rem }
+    let total: u64 = data.len + 1u64 + pad_zeros + 8u64
+    let msg = std.bytes.Bytes.with_capacity(total)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    for _i in 0u64..pad_zeros {
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_be(bit_len)
+    let bytes: [u8] = msg.view_of()
+    let blocks: u64 = total / 64u64
+    for b in 0u64..blocks {
+        let off: u64 = b * 64u64
+        let block: [u8; 64] = [0u8; 64]
+        for j in 0u64..64u64 {
+            block[j] = bytes[off + j]
+        }
+        sha256_process_block(mut h, block)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..8u64 {
+        let word: u32 = h[i]
+        let base: u64 = i * 4u64
+        out[base] = (word >> 24u32).to_u8()
+        out[base + 1u64] = (word >> 16u32).to_u8()
+        out[base + 2u64] = (word >> 8u32).to_u8()
+        out[base + 3u64] = word.to_u8()
+    }
+    out
+}
+
+/// SHA-256 digest of `data` as 64 lowercase hex characters.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(sha256(data))
+}

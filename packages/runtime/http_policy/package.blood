@@ -1,0 +1,10 @@
+/// Pure HTTP loopback/auth helper predicates shared by `gateway_http` and `gateway_fetch`.
+///
+/// Mirrors `crates/zerodeck-server/src/auth.rs` without depending on `pkg/http`, sockets, or
+/// capabilities (`caps: []`).
+Package {
+    name: "http_policy"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+}

@@ -1,0 +1,87 @@
+/// ASCII and host normalization helpers shared by policy parsing.
+namespace network_policy
+
+// ---------------------------------------------------------------------------
+// ASCII helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if to_ascii_lower(a.byte(i)) != to_ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = to_ascii_lower(s.byte(i))
+        out.push_byte(b)
+    }
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi && is_ascii_ws(s.byte(lo)) {
+        lo = lo + 1u64
+    }
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) {
+        hi = hi - 1u64
+    }
+    s[lo..hi].clone()
+}
+
+/// Normalizes a domain or IP literal: ASCII lowercase with trailing dots stripped.
+pub fn normalize_host(host: str) -> str {
+    let end = host.len()
+    while end > 0u64 && host.byte(end - 1u64) == 46u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let out = std.text.with_capacity(end)
+    for i in 0u64..end {
+        out.push_byte(to_ascii_lower(host.byte(i)))
+    }
+    out
+}
+
+/// True when `normalized` (lowercase, trailing dots stripped) is `localhost` or `*.localhost`.
+pub fn is_localhost_domain(host: str) -> bool {
+    let norm = normalize_host(host)
+    norm == "localhost" || norm.ends_with(".localhost")
+}

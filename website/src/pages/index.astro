@@ -9,13 +9,13 @@ const downloadPage = `${BASE_PATH}/download/`;
 const changelogPage = `${BASE_PATH}/changelog/`;
 const installCommand = `curl -fsSL ${INSTALLER_URL} | bash`;
 
-const facts = ['Pre-alpha', 'MIT License', 'Rust 1.100', 'Decky-compatible'];
+const facts = ['Pre-alpha', 'MIT License', 'Blood 0.0.22', 'Decky-compatible'];
 
 const features = [
   {
     title: 'Native core',
     description:
-      'One Rust daemon on tokio and axum — no bundled interpreter in the core.',
+      'One Blood daemon built on `std` and `pkg/http` — no bundled interpreter in the core.',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>`,
   },
   {
@@ -59,7 +59,7 @@ const steps = [
   },
   {
     number: '02',
-    title: 'Run Decky plugins on a Rust core',
+    title: 'Run Decky plugins on a Blood core',
     description:
       'Existing plugin manifests, ESM and legacy frontend bundles, and Python backends run in supervised workers.',
   },
@@ -104,7 +104,7 @@ const steps = [
       <div class="relative z-10 mx-auto max-w-4xl text-center">
         <p class="zd-badge">
           <span class="zd-badge-dot" aria-hidden="true"></span>
-          Native Rust plugin loader for Steam Deck
+          Native Blood plugin loader for Steam Deck
         </p>
         <h1
           class="mt-6 text-balance text-[2.5rem] font-bold leading-[1.05] tracking-[-0.04em] text-fd-foreground sm:text-6xl lg:text-7xl"
@@ -277,7 +277,7 @@ const steps = [
                 >.
               </span>
               <span class="text-xs text-fd-muted-foreground">
-                The installer asks for sudo once and shows the plan first.
+                The installer asks for sudo once, shows the plan and waits for confirmation first.
               </span>
               <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
             </div>
@@ -300,7 +300,7 @@ const steps = [
           A smaller core, with the guardrails built in.
         </h2>
         <p class="mt-4 text-pretty text-fd-muted-foreground">
-          Runs Decky plugins on a native Rust core, without copying Decky Loader code.
+          Runs Decky plugins on a native Blood core, without copying Decky Loader code.
         </p>
       </div>
       <ul class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -453,12 +453,12 @@ const steps = [
     background:
       radial-gradient(
         40rem 22rem at 50% 24%,
-        color-mix(in oklab, var(--zd-accent) 22%, transparent),
+        color-mix(in oklab, var(--zd-accent) 16%, transparent),
         transparent 70%
       ),
       radial-gradient(
         26rem 18rem at 84% 8%,
-        color-mix(in oklab, var(--zd-accent) 11%, transparent),
+        color-mix(in oklab, var(--zd-accent) 8%, transparent),
         transparent 72%
       );
     filter: blur(2px);

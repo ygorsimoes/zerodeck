@@ -1,0 +1,420 @@
+/// Interactive `zerodeck dashboard` / `tui` adapter.
+///
+/// Terminal I/O (raw mode, alternate screen, key decoding) lives here; layout and decisions live
+/// in the pure `terminal` package. The adapter only draws frames and serializes controller queries
+/// (the same unprivileged status/doctor/logs reads and privileged QAM/action paths as Rust).
+namespace zerodeck_cli
+
+const ALT_ENTER: str = "\x1b[?1049h\x1b[?25l"
+const ALT_LEAVE: str = "\x1b[?25h\x1b[?1049l\x1b[0m"
+const CURSOR_HOME: str = "\x1b[H"
+const QUERY_TIMEOUT_NS: u64 = 5000000000u64
+
+fn dash_write(s: str) -> Result<(), str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s.clone())
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err("cannot write dashboard: ${err}"),
+    }
+}
+
+fn dash_write_ignore(s: str) needs { std.sys.Stdio } {
+    let _ = dash_write(s)
+}
+
+fn dash_word_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(1i32)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    match size {
+        .Some(ws) => {
+            let cols: u64 = if ws.cols >= 20u16 { ws.cols.to_u64() } else { 80u64 }
+            let rows: u64 = if ws.rows >= 6u16 { ws.rows.to_u64() } else { 24u64 }
+            (cols, rows)
+        }
+        .None => (80u64, 24u64),
+    }
+}
+
+fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let res: Result<std.sys.TtyMode, std.sys.IoError> = try {
+        .Ok(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(mode) => .Ok(mode),
+        .Err(err) => .Err("cannot enable raw mode: ${err}"),
+    }
+}
+
+fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Tty.restore(fd, mode)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    let _ = res
+    let _ = std.os.into_raw(move fd)
+}
+
+fn dash_exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { .. } => 1u8,
+        .Unknown => 1u8,
+    }
+}
+
+fn dash_command_failure(output: std.sys.Output) -> str {
+    let detail: str = if output.stderr.trim().len > 0u64 {
+        output.stderr.trim().clone()
+    } else if output.stdout.trim().len > 0u64 {
+        output.stdout.trim().clone()
+    } else {
+        let code = dash_exit_code(output.status)
+        "exit code ${code}"
+    }
+    terminal.take_scalars(detail, 500u64)
+}
+
+/// Builds the exact controller command for `args`, using `sudo` when `privileged` and non-root.
+fn dash_controller_command(ctx: terminal.CommandContext, args: Vec<str>, privileged: bool) -> std.sys.Command {
+    let use_sudo: bool = privileged && ctx.euid != 0u32
+    let program: str = if use_sudo { "sudo" } else { ctx.controller.clone() }
+    let c: std.sys.Command = std.sys.command(program)
+    if use_sudo {
+        if ctx.no_color {
+            std.sys.arg(mut c, "--preserve-env=NO_COLOR")
+        }
+        std.sys.arg(mut c, ctx.controller.clone())
+    }
+    for arg in args {
+        std.sys.arg(mut c, arg.clone())
+    }
+    std.sys.arg(mut c, "--root")
+    std.sys.arg(mut c, ctx.root.clone())
+    c
+}
+
+fn dash_run_query(ctx: terminal.CommandContext, args: Vec<str>, privileged: bool) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let c: std.sys.Command = dash_controller_command(ctx, args, privileged)
+    std.sys.timeout(mut c, QUERY_TIMEOUT_NS)
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(c)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(output) => .Ok(output),
+        .Err(err) => .Err("cannot run ${ctx.controller}: ${err}"),
+    }
+}
+
+fn dash_args(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+fn dash_load_status(ctx: terminal.CommandContext) -> terminal.Load<terminal.StatusView> needs { std.sys.Process } {
+    let args = dash_args(["status".clone(), "--json".clone()])
+    match dash_run_query(ctx, args, false) {
+        .Ok(output) => {
+            if dash_exit_code(output.status) != 0u8 {
+                return .Failed(dash_command_failure(output))
+            }
+            match terminal.parse_status(output.stdout) {
+                .Ok(status) => .Ready(status),
+                .Err(err) => .Failed(err),
+            }
+        }
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_load_doctor(ctx: terminal.CommandContext) -> terminal.Load<terminal.DoctorView> needs { std.sys.Process } {
+    let args = dash_args(["doctor".clone(), "--json".clone()])
+    match dash_run_query(ctx, args, false) {
+        .Ok(output) => {
+            let parsed = terminal.parse_doctor(output.stdout.clone())
+            match parsed {
+                .Ok(report) => .Ready(report),
+                .Err(parse_err) => {
+                    if dash_exit_code(output.status) != 0u8 {
+                        .Failed(dash_command_failure(output))
+                    } else {
+                        .Failed(parse_err)
+                    }
+                }
+            }
+        }
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_load_logs(ctx: terminal.CommandContext) -> terminal.Load<str> needs { std.sys.Process } {
+    let args = dash_args(["logs".clone(), "--lines".clone(), "200".clone()])
+    match dash_run_query(ctx, args, false) {
+        .Ok(output) => {
+            if dash_exit_code(output.status) != 0u8 {
+                return .Failed(dash_command_failure(output))
+            }
+            .Ready(output.stdout.clone())
+        }
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_load_qam(ctx: terminal.CommandContext) -> terminal.Load<terminal.QamView> needs { std.sys.Process } {
+    let args = dash_args(["qam".clone(), "status".clone(), "--json".clone()])
+    match dash_run_query(ctx, args, true) {
+        .Ok(output) => {
+            if dash_exit_code(output.status) != 0u8 {
+                return .Failed(dash_command_failure(output))
+            }
+            if output.stdout.trim().len == 0u64 {
+                return .Failed("qam status returned no JSON".clone())
+            }
+            match terminal.parse_qam(output.stdout) {
+                .Ok(qam) => .Ready(qam),
+                .Err(err) => .Failed(err),
+            }
+        }
+        .Err(err) => .Failed(err),
+    }
+}
+
+fn dash_execute_action(ctx: terminal.CommandContext, action: terminal.Action) -> Result<(), str> needs { std.sys.Process } {
+    let args = action.args()
+    let c: std.sys.Command = dash_controller_command(ctx, args, true)
+    c.stdout = std.sys.Stream.Inherit
+    c.stderr = std.sys.Stream.Inherit
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(c)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(output) => {
+            let code = dash_exit_code(output.status)
+            if code == 0u8 {
+                .Ok(())
+            } else {
+                .Err(dash_command_failure(output))
+            }
+        }
+        .Err(err) => .Err("cannot run ${ctx.controller}: ${err}"),
+    }
+}
+
+fn dash_theme(flags: GlobalFlags) -> terminal.Theme needs { std.sys.Env } {
+    let no_color: bool = flags.no_color
+    let env_no_color: bool = match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => v.len > 0u64,
+        .None => false,
+    }
+    if no_color || env_no_color {
+        terminal.Theme.monochrome()
+    } else {
+        terminal.Theme.color()
+    }
+}
+
+fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+    dash_restore_raw(mode)
+    dash_write_ignore(ALT_LEAVE)
+}
+
+fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.Stdio } {
+    match dash_enter_raw() {
+        .Ok(mode) => {
+            dash_write_ignore(CURSOR_HOME)
+            dash_write_ignore(ALT_ENTER)
+            .Some(mode)
+        }
+        .Err(_) => .None,
+    }
+}
+
+fn dash_apply_status_load(
+    mut machine: terminal.Machine,
+    ctx: terminal.CommandContext,
+    reload: terminal.ReloadTargets,
+) needs { std.sys.Process } {
+    if reload.status {
+        let load = dash_load_status(ctx.clone())
+        let generation = machine.status_generation()
+        let _ = machine.apply_update(.Status { generation, load })
+    }
+    if reload.doctor {
+        let load = dash_load_doctor(ctx.clone())
+        let generation = machine.status_generation()
+        let _ = machine.apply_update(.Doctor { generation, load })
+    }
+    if reload.logs {
+        let load = dash_load_logs(ctx.clone())
+        let generation = machine.logs_generation()
+        let _ = machine.apply_update(.Logs { generation, load })
+    }
+}
+
+fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { std.sys.Stdio } {
+    let frame = terminal.render_ansi(machine.clone(), ctx)
+    dash_write_ignore(CURSOR_HOME)
+    dash_write_ignore(frame)
+}
+
+/// Runs the interactive dashboard loop. The caller already verified stdin/stdout are terminals.
+pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env
+} {
+    if !env.stdin_tty || !env.stdout_tty {
+        return ExecOutcome {
+            exit_code: 1u8,
+            stdout: "".clone(),
+            stderr: "".clone(),
+            error_message: .Some(NOT_A_TERMINAL_MESSAGE.clone()),
+        }
+    }
+    let ctx = terminal.CommandContext {
+        controller: flags.controller.clone(),
+        root: flags.root.clone(),
+        euid: env.euid,
+        no_color: flags.no_color,
+    }
+    let (cols, rows) = dash_word_size()
+    let machine = terminal.Machine.with_theme_size(dash_theme(flags.clone()), cols, rows)
+    let saved_mode: std.sys.TtyMode = match dash_enter_raw() {
+        .Ok(mode) => mode,
+        .Err(err) => {
+            return ExecOutcome {
+                exit_code: 1u8,
+                stdout: "".clone(),
+                stderr: "".clone(),
+                error_message: .Some(err),
+            }
+        }
+    }
+    let entered: bool = match dash_write(ALT_ENTER) {
+        .Ok(()) => true,
+        .Err(err) => {
+            dash_restore_raw(saved_mode)
+            return ExecOutcome {
+                exit_code: 1u8,
+                stdout: "".clone(),
+                stderr: "".clone(),
+                error_message: .Some(err),
+            }
+        }
+    }
+    let _ = entered
+    // First paint with loading states before any controller query can block it.
+    dash_draw(machine, ctx)
+    let start = machine.start_effects()
+    dash_apply_status_load(mut machine, ctx, start.reload)
+    dash_draw(machine, ctx)
+
+    let decoder = terminal.KeyDecoder.new()
+    let mode_ref = saved_mode
+    let active_mode = mode_ref
+    let quit = false
+    while !quit {
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            err => .Err(err)
+        }
+        let n: u64 = match read_res {
+            .Ok(count) => count,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let keys = decoder.feed(buf.view_of())
+        for key in keys {
+            let effect = machine.handle_event(.Key(key))
+            if effect.quit {
+                quit = true
+                break
+            }
+            if effect.reload.status || effect.reload.doctor || effect.reload.logs {
+                dash_apply_status_load(mut machine, ctx, effect.reload)
+            }
+            if effect.load_qam {
+                dash_suspend(active_mode)
+                let load = dash_load_qam(ctx.clone())
+                let _ = machine.apply_update(.Qam { load })
+                match dash_resume() {
+                    .Some(new_mode) => active_mode = new_mode,
+                    .None => {
+                        quit = true
+                        break
+                    }
+                }
+            }
+            match effect.action {
+                .Some(action) => {
+                    dash_suspend(active_mode)
+                    let cmd_text = terminal.action_invocation(ctx.clone(), action)
+                    dash_write_ignore("Running: ${cmd_text}\n")
+                    match dash_execute_action(ctx.clone(), action) {
+                        .Ok(()) => machine.set_message("Action completed.")
+                        .Err(err) => machine.set_error("Action failed: ${err}"),
+                    }
+                    if action is .QamOff | .QamAuto | .QamOn {
+                        machine.set_qam(.NeedsAuthorization)
+                    }
+                    match dash_resume() {
+                        .Some(new_mode) => active_mode = new_mode,
+                        .None => {
+                            quit = true
+                            break
+                        }
+                    }
+                    let refresh = machine.refresh_effects()
+                    dash_apply_status_load(mut machine, ctx, refresh.reload)
+                }
+                .None => {}
+            }
+            if machine.should_quit() {
+                quit = true
+                break
+            }
+            dash_draw(machine, ctx)
+        }
+        if quit || machine.should_quit() {
+            break
+        }
+        // Detect terminal size changes between key reads and inject a pure Resize event.
+        let (new_cols, new_rows) = dash_word_size()
+        if new_cols != machine.width() || new_rows != machine.height() {
+            let resize = machine.handle_event(.Resize { width: new_cols, height: new_rows })
+            if resize.redraw {
+                dash_draw(machine, ctx)
+            }
+        }
+    }
+    dash_restore_raw(active_mode)
+    dash_write_ignore(ALT_LEAVE)
+    ExecOutcome {
+        exit_code: 0u8,
+        stdout: "".clone(),
+        stderr: "".clone(),
+        error_message: .None,
+    }
+}

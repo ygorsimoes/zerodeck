@@ -1,0 +1,425 @@
+/// Verified restore archive extraction and homebrew replacement.
+namespace controller
+
+linear struct OpsVerifiedArchive {
+    fd: std.os.Fd,
+    size: u64,
+    sha256: str,
+}
+
+fn ops_tar_read_entry_bounded(mut reader: archives.TarReader, max_bytes: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let part = Vec.new<u8>()
+    loop {
+        part.clear()
+        let next: Result<Option<u64>, str> = try {
+            .Ok(reader.next_data(mut part, OPS_BACKUP_CHUNK_BYTES)?)
+        } catch {
+            _ => .Err("backup archive entry is truncated".clone())
+        }
+        match next {
+            .Ok(.Some(n)) => {
+                if n > max_bytes || data.len() > max_bytes - n {
+                    return .Err(op_fail("the backup manifest is too large"))
+                }
+                data.push_bytes(part.view_of())
+            }
+            .Ok(.None) => break,
+            .Err(msg) => return .Err(op_fail(msg)),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move data))
+}
+
+fn ops_restore_stream_file(
+    mut reader: archives.TarReader,
+    dest: str,
+    file_mode: u32,
+    total_in: u64,
+) -> Result<(u64, str), OpError> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest.clone()), .ReadWriteCreateNew, file_mode)?)
+    } catch {
+        err => .Err(err)
+    }
+    let out_fd = match opened {
+        .Ok(f) => f,
+        .Err(err) => return .Err(op_fail("cannot create staged file '${dest}': ${err.kind}")),
+    }
+    let hasher = hash.Sha256.new()
+    let part = Vec.new<u8>()
+    let size = 0u64
+    let total = total_in
+    let stream_err: Option<OpError> = .None
+    loop {
+        part.clear()
+        let next: Result<Option<u64>, str> = try {
+            .Ok(reader.next_data(mut part, OPS_BACKUP_CHUNK_BYTES)?)
+        } catch {
+            _ => .Err("backup archive entry is truncated".clone())
+        }
+        match next {
+            .Ok(.Some(n)) => {
+                if n > backup.MAX_BACKUP_BYTES || total > backup.MAX_BACKUP_BYTES - n {
+                    stream_err = .Some(op_fail("the archive exceeds the 268435456-byte limit"))
+                    break
+                }
+                match ops_write_all_at(out_fd, size, part.view_of()) {
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        stream_err = .Some(err)
+                        break
+                    }
+                }
+                hasher = hasher.update(part.view_of())
+                size = size + n
+                total = total + n
+            }
+            .Ok(.None) => break,
+            .Err(msg) => {
+                stream_err = .Some(op_fail(msg))
+                break
+            }
+        }
+    }
+    if stream_err is .Some(err) {
+        std.sys.Fs.close_quiet(move out_fd)
+        return .Err(err)
+    }
+    match ops_apply_fd_mode(out_fd, file_mode, dest.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move out_fd)
+            return .Err(err)
+        }
+    }
+    let synced: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.sync(out_fd, .Stable)?)
+    } catch {
+        err => .Err(err)
+    }
+    std.sys.Fs.close_quiet(move out_fd)
+    match synced {
+        .Ok(()) => .Ok((size, hasher.hex())),
+        .Err(err) => .Err(op_fail("cannot sync staged file '${dest}': ${err.kind}")),
+    }
+}
+
+fn ops_open_and_verify_archive(archive: str, expected_norm: str) -> Result<OpsVerifiedArchive, OpError> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(archive.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        err => .Err(err)
+    }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Err(op_fail("backup archive not found: ${archive}"))
+            }
+            return .Err(op_fail("refusing to open backup archive '${archive}' (symlinks and non-regular files are rejected): ${err.kind}"))
+        }
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        err => .Err(err)
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(op_fail("cannot inspect backup archive '${archive}': ${err.kind}"))
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(op_fail("backup archive '${archive}' is not a regular file"))
+    }
+    let size = st.len
+    if size > backup.MAX_BACKUP_BYTES {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(op_fail("backup archive exceeds the 268435456-byte limit"))
+    }
+    let hasher = hash.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(OPS_BACKUP_CHUNK_BYTES)
+    let off = 0u64
+    while off < size {
+        let rem = size - off
+        let want = if rem < OPS_BACKUP_CHUNK_BYTES { rem } else { OPS_BACKUP_CHUNK_BYTES }
+        buf.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(fd, off, want, mut buf)?)
+        } catch {
+            err => .Err(err)
+        }
+        match read_res {
+            .Ok(0u64) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err(op_fail("backup archive changed while verifying '${archive}'"))
+            }
+            .Ok(n) => {
+                hasher = hasher.update(buf.view_of())
+                off = off + n
+            }
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err(op_fail("cannot read backup archive '${archive}': ${err.kind}"))
+            }
+        }
+    }
+    buf.clear()
+    let extra_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_at(fd, size, 1u64, mut buf)?)
+    } catch {
+        err => .Err(err)
+    }
+    if extra_res is .Ok(n) && n > 0u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(op_fail("backup archive changed while verifying '${archive}'"))
+    }
+    let actual = hasher.hex()
+    if actual != expected_norm {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(op_fail("backup digest mismatch: expected ${expected_norm}, found ${actual}"))
+    }
+    .Ok(OpsVerifiedArchive { fd, size, sha256: actual })
+}
+
+@derive(Eq)
+struct OpsRestoreOutcome {
+    replaced: Vec<str>,
+}
+
+fn ops_restore_from_fd(
+    homebrew: str,
+    staging: str,
+    tx_id: str,
+    move archive_fd: std.os.Fd,
+    expected_sha: str,
+    archive_bytes: u64,
+    actual_sha: str,
+) -> Result<OpsRestoreOutcome, OpError> needs { std.sys.Fs } {
+    let reader_open: Result<archives.TarReader, str> = try {
+        .Ok(archives.TarReader.from_fd(move archive_fd, ops_backup_tar_limits())?)
+    } catch {
+        _ => .Err("the backup archive is not a valid TAR/gzip archive".clone())
+    }
+    let reader = match reader_open {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(op_fail(msg)),
+    }
+    defer archives.TarReader.close(move reader)
+    let manifest_bytes: Option<Vec<u8>> = .None
+    let file_entries = Vec.new<backup.FileEntry>()
+    let total = 0u64
+    loop {
+        let next_entry: Result<Option<archives.TarEntry>, str> = try {
+            .Ok(reader.next_entry()?)
+        } catch {
+            archives.TarError.LinkRejected { name } => .Err("backup archive contains a forbidden link: ${name}"),
+            archives.TarError.InsecureMode { path, .. } => .Err("backup archive entry has an unsafe mode: ${path}"),
+            archives.TarError.TooManyEntries { count, max } => .Err("backup archive exceeds the entry limit (${count} > ${max})"),
+            archives.TarError.EntryTooLarge { path, .. } => .Err("backup archive entry is too large: ${path}"),
+            archives.TarError.TotalTooLarge { .. } => .Err("the archive exceeds the 268435456-byte limit"),
+            _ => .Err("the backup archive is corrupt or unsafe".clone()),
+        }
+        let entry = match next_entry {
+            .Ok(.Some(e)) => e,
+            .Ok(.None) => break,
+            .Err(msg) => return .Err(op_fail(msg)),
+        }
+        if entry.path == "manifest.json" {
+            if !(entry.kind is .File) {
+                return .Err(op_fail("the manifest must be a regular file"))
+            }
+            if manifest_bytes is .Some(_) {
+                return .Err(op_fail("the archive has more than one manifest.json"))
+            }
+            if entry.size > backup.MAX_MANIFEST_BYTES {
+                return .Err(op_fail("the backup manifest is too large"))
+            }
+            let data = ops_tar_read_entry_bounded(mut reader, backup.MAX_MANIFEST_BYTES)?
+            manifest_bytes = .Some(data)
+            continue
+        }
+        if !backup.is_valid_relative_path(entry.path.clone()) || backup.is_forbidden_path(entry.path.clone()) {
+            return .Err(op_fail("archive contains an unsafe path: ${entry.path}"))
+        }
+        let top = backup.path_root(entry.path.clone())
+        if top != "settings" && top != "data" {
+            return .Err(op_fail("archive entry is outside settings/ or data/: ${entry.path}"))
+        }
+        let dest = host.path_join(staging.clone(), entry.path.clone())
+        if entry.kind is .Directory {
+            let dir_mode = ops_backup_safe_mode(entry.mode, true)
+            let created = host_fs.create_dir_mode(dest.clone(), dir_mode)
+            match created {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            }
+            continue
+        }
+        let parent = host.path_parent(dest.clone())
+        if parent != "." && parent != "/" && parent != host.path_parent(parent.clone()) {
+            match host_fs.create_dir_mode(parent.clone(), 0o700u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            }
+        }
+        let file_mode = ops_backup_safe_mode(entry.mode, false)
+        let (size, sha256) = ops_restore_stream_file(mut reader, dest.clone(), file_mode, total)?
+        total = total + size
+        file_entries.push(backup.FileEntry {
+            path: entry.path.clone(),
+            sha256,
+            size,
+            mode: file_mode,
+        })
+    }
+    let .Some(manifest_raw) = manifest_bytes else {
+        return .Err(op_fail("the archive has no manifest.json"))
+    }
+    let manifest = match backup.parse(manifest_raw.view_of(), backup.MAX_MANIFEST_BYTES) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(op_fail("invalid backup manifest (${backup.BackupError.code(err)})")),
+    }
+    let staged_roots: Vec<str> = []
+    for root in ["settings", "data"] {
+        let staged_path: str = host.path_join(staging.clone(), root.clone())
+        let exists: bool = try { std.sys.Fs.exists(staged_path)? } catch { _ => false }
+        if exists {
+            staged_roots.push(root.clone())
+        }
+    }
+    let plan = match backup.plan_restore(
+        manifest.clone(),
+        file_entries,
+        staged_roots,
+        expected_sha.clone(),
+        actual_sha.clone(),
+        archive_bytes,
+        tx_id.clone(),
+    ) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(op_fail("restore plan rejected (${backup.BackupError.code(err)})")),
+    }
+    if !backup.RestorePlan.validates_before_mutating(plan.clone()) {
+        return .Err(op_fail("restore plan violates validation-before-mutation ordering"))
+    }
+    // Preflight every target and previous-artifact path before touching any destination.
+    let apply_roots = Vec.new<str>()
+    for rp in plan.root_plans.clone() {
+        match rp.action {
+            .Replace { .. } => apply_roots.push(rp.root.clone()),
+            .RecreateEmpty => apply_roots.push(rp.root.clone()),
+            .Remove => apply_roots.push(rp.root.clone()),
+            .PreserveWithWarning { .. } => {}
+        }
+    }
+    let tx = tx_id.clone()
+    for root in apply_roots.clone() {
+        let target = host.path_join(homebrew.clone(), root.clone())
+        match doc_lstat_opt(target.clone()) {
+            .Some(st) => {
+                if st.kind is .Symlink || !(st.kind is .Dir) {
+                    return .Err(op_fail("restore target '${target}' is not a directory"))
+                }
+            }
+            .None => {}
+        }
+        let previous_rel = backup.previous_artifact_name(root.clone(), tx.clone())
+        let previous = host.path_join(homebrew.clone(), previous_rel)
+        if doc_lstat_opt(previous.clone()) is .Some(_) {
+            return .Err(op_fail("stale restore artifact exists at '${previous}'"))
+        }
+    }
+    let applied = Vec.new<OpsRestoreApplied>()
+    let replaced = Vec.new<str>()
+    for rp in plan.root_plans.clone() {
+        let root = rp.root.clone()
+        if rp.action is .PreserveWithWarning { .. } {
+            continue
+        }
+        let target = host.path_join(homebrew.clone(), root.clone())
+        let previous_rel = backup.previous_artifact_name(root.clone(), tx.clone())
+        let previous = host.path_join(homebrew.clone(), previous_rel)
+        let had_previous = doc_lstat_opt(target.clone()) is .Some(_)
+        if had_previous {
+            match ops_rename_quiet(target.clone(), previous.clone()) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    ops_restore_rollback(homebrew.clone(), applied.clone())
+                    return .Err(err)
+                }
+            }
+        }
+        let installed = false
+        match rp.action {
+            .Remove => {}
+            .Replace { .. } => {
+                let staged_root = host.path_join(staging.clone(), root.clone())
+                match ops_rename_quiet(staged_root, target.clone()) {
+                    .Ok(()) => installed = true,
+                    .Err(err) => {
+                        if had_previous {
+                            let _ = ops_rename_quiet(previous.clone(), target.clone())
+                        }
+                        ops_restore_rollback(homebrew.clone(), applied.clone())
+                        return .Err(err)
+                    }
+                }
+            }
+            .RecreateEmpty => {
+                let staged_root = host.path_join(staging.clone(), root.clone())
+                match host_fs.create_dir_mode(staged_root.clone(), 0o755u32) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        if had_previous {
+                            let _ = ops_rename_quiet(previous.clone(), target.clone())
+                        }
+                        ops_restore_rollback(homebrew.clone(), applied.clone())
+                        return .Err(op_fail(host_fs.HostFsError.message(err)))
+                    }
+                }
+                match ops_rename_quiet(staged_root, target.clone()) {
+                    .Ok(()) => installed = true,
+                    .Err(err) => {
+                        if had_previous {
+                            let _ = ops_rename_quiet(previous.clone(), target.clone())
+                        }
+                        ops_restore_rollback(homebrew.clone(), applied.clone())
+                        return .Err(err)
+                    }
+                }
+            }
+            .PreserveWithWarning { .. } => {}
+        }
+        applied.push(OpsRestoreApplied {
+            root: root.clone(),
+            target,
+            previous,
+            had_previous,
+            installed,
+        })
+        replaced.push(root)
+    }
+    let confirm_path = host.path_join(homebrew.clone(), plan.confirm_marker.clone())
+    let marker_bytes = std.bytes.of_str(tx_id.clone())
+    match host_fs.write_file_durable(confirm_path.clone(), marker_bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => {}
+        .Err(err) => {
+            ops_restore_rollback(homebrew.clone(), applied.clone())
+            return .Err(op_fail("could not write restore confirmation marker: ${host_fs.HostFsError.message(err)}"))
+        }
+    }
+    for item in applied.clone() {
+        if item.had_previous {
+            let _ = ops_remove_tree_quiet(item.previous.clone())
+        }
+    }
+    let _ = ops_remove_path_if_exists(confirm_path)
+    ops_sync_dir_quiet(homebrew.clone())
+    replaced.sort()
+    .Ok(OpsRestoreOutcome { replaced })
+}

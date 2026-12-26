@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "name": "CefFailure",
+  "source": "crates/zerodeck-protocol/src/cef.rs",
+  "kind": "struct",
+  "doc": [
+    "Bounded, machine-readable failure kept for diagnosis and persisted across a restart."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "code",
+      "name": "code",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Stable reason code for the failure (`bootstrap_failed`, `attach_failed`, ...)."
+      ]
+    },
+    {
+      "rust_name": "reason",
+      "name": "reason",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Sanitized, bounded explanation."
+      ]
+    },
+    {
+      "rust_name": "count",
+      "name": "count",
+      "type": "usize",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Failures inside the rolling window when this one was recorded."
+      ]
+    },
+    {
+      "rust_name": "at",
+      "name": "at",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix timestamp, for operator context only."
+      ]
+    }
+  ]
+}

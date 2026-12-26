@@ -1,0 +1,322 @@
+/// Pure debug hot-reload watcher decisions: ignore filtering, event classification,
+/// debounce deadlines, due ordering, sweep gating, and snapshot diffing.
+///
+/// Rewritten in Blood from `crates/zerodeck-core/src/watcher.rs`.
+/// Zero I/O (`caps: []`); the inotify/timer adapter belongs in the platform layer.
+namespace inventory
+
+// `crates/zerodeck-core/src/watcher.rs:16-21`.
+pub const DEBOUNCE_DELAY_MS: u64 = 300u64
+pub const LINUX_SWEEP_INTERVAL_MS: u64 = 2000u64
+pub const NON_LINUX_SWEEP_INTERVAL_MS: u64 = 500u64
+
+/// Which plugin surface changed (`watcher.rs:110-114`).
+@derive(Copy, Eq)
+pub enum DirtyScope {
+    Backend,
+    Frontend,
+}
+
+/// Directory scope of a registered watch descriptor (`watcher.rs:505-510`).
+@derive(Copy, Eq)
+pub enum WatchScope {
+    PluginRoot,
+    PyModules,
+    Dist,
+}
+
+/// Abstract filesystem event kind matching Linux `inotify` masks (`watcher.rs:692-763`).
+@derive(Copy, Eq)
+pub enum WatchEventKind {
+    ModifyOrCreate,
+    DeleteOrMovedFrom,
+    DeleteOrMoveSelf,
+    QueueOverflow,
+    Ignored,
+}
+
+/// Decision emitted by `classify_event` for the platform watcher adapter.
+@derive(Eq)
+pub enum EventDecision {
+    Noop,
+    RemoveWatch,
+    ResyncAllAndScan,
+    MarkDirty { scope: DirtyScope, resync_watches: bool, invalidate_child: Option<str> },
+    InvalidateSubtree { dirty_scope: Option<DirtyScope>, resync_watches: bool },
+}
+
+/// Pending debounced reload entry (`watcher.rs:119,198-233`).
+@derive(Eq)
+pub struct PendingDirty {
+    pub directory: str,
+    pub scope: DirtyScope,
+    pub deadline_ms: u64,
+}
+
+/// Flush item emitted by `take_due`.
+@derive(Eq)
+pub struct DueReload {
+    pub directory: str,
+    pub scope: DirtyScope,
+}
+
+/// Abstract file stamp for mtime/size sweep snapshots (`watcher.rs:94-100`).
+@derive(Eq)
+pub struct FileStamp {
+    pub rel_path: str,
+    pub len: u64,
+    pub modified_ms: Option<u64>,
+}
+
+/// Pure ignore filter matching `watcher.rs:424-430`: dotfiles, `__pycache__`, and `.pyc`.
+pub fn is_ignored_name(name: str) -> bool {
+    if name.starts_with(".") || name == "__pycache__" {
+        return true
+    }
+    if name.len() >= 4u64 {
+        let tail = name[(name.len() - 4u64)..name.len()].clone()
+        // Case-insensitive ".pyc"
+        if tail.byte(0u64) == 46u8 {
+            let b1 = tail.byte(1u64)
+            let b2 = tail.byte(2u64)
+            let b3 = tail.byte(3u64)
+            let p = b1 == 112u8 || b1 == 80u8
+            let y = b2 == 121u8 || b2 == 89u8
+            let c = b3 == 99u8 || b3 == 67u8
+            if p && y && c {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Classifies one raw watcher event into a pure adapter action (`watcher.rs:692-763`).
+pub fn classify_event(
+    scope: WatchScope,
+    kind: WatchEventKind,
+    name: Option<str>,
+    is_dir: bool,
+) -> EventDecision {
+    match kind {
+        .QueueOverflow => return .ResyncAllAndScan,
+        .Ignored => return .RemoveWatch,
+        .DeleteOrMoveSelf => {
+            let dirty: Option<DirtyScope> = match scope {
+                .PluginRoot => .None,
+                .PyModules => .Some(.Backend),
+                .Dist => .Some(.Frontend),
+            }
+            return .InvalidateSubtree { dirty_scope: dirty, resync_watches: true }
+        }
+        .ModifyOrCreate | .DeleteOrMovedFrom => {}
+    }
+
+    match name {
+        .Some(n) => {
+            if is_ignored_name(n) {
+                return .Noop
+            }
+        }
+        .None => {}
+    }
+
+    match scope {
+        .PluginRoot => {
+            let .Some(n) = name else {
+                return .Noop
+            }
+            if n == "main.py" || n == "plugin.json" || n == "package.json" {
+                return .MarkDirty {
+                    scope: .Backend,
+                    resync_watches: false,
+                    invalidate_child: .None,
+                }
+            }
+            if n == "py_modules" {
+                let inv: Option<str> = match kind {
+                    .DeleteOrMovedFrom => .Some("py_modules"),
+                    _ => .None,
+                }
+                return .MarkDirty {
+                    scope: .Backend,
+                    resync_watches: true,
+                    invalidate_child: inv,
+                }
+            }
+            if n == "dist" {
+                let inv: Option<str> = match kind {
+                    .DeleteOrMovedFrom => .Some("dist"),
+                    _ => .None,
+                }
+                return .MarkDirty {
+                    scope: .Frontend,
+                    resync_watches: true,
+                    invalidate_child: inv,
+                }
+            }
+            .Noop
+        }
+        .PyModules => .MarkDirty {
+            scope: .Backend,
+            resync_watches: is_dir,
+            invalidate_child: .None,
+        },
+        .Dist => .MarkDirty {
+            scope: .Frontend,
+            resync_watches: is_dir,
+            invalidate_child: .None,
+        },
+    }
+}
+
+/// Records or resets the 300 ms debounce deadline for `(directory, scope)` (`watcher.rs:198-206`).
+pub fn mark_dirty(
+    pending: Vec<PendingDirty>,
+    directory: str,
+    scope: DirtyScope,
+    now_ms: u64,
+) -> Vec<PendingDirty> {
+    let deadline = now_ms + DEBOUNCE_DELAY_MS
+    let out = Vec.with_capacity<PendingDirty>(pending.len() + 1u64)
+    let updated = false
+    for item in pending {
+        if item.directory == directory && item.scope == scope {
+            out.push(PendingDirty {
+                directory: directory.clone(),
+                scope,
+                deadline_ms: deadline,
+            })
+            updated = true
+        } else {
+            out.push(item.clone())
+        }
+    }
+    if !updated {
+        out.push(PendingDirty { directory: directory.clone(), scope, deadline_ms: deadline })
+    }
+    out
+}
+
+/// Removes pending debounce entries for directories no longer tracked (`watcher.rs:144-146`).
+pub fn retain_tracked(pending: Vec<PendingDirty>, tracked_dirs: Vec<str>) -> Vec<PendingDirty> {
+    let tracked = std.Set.new<str>()
+    for dir in tracked_dirs {
+        let _ = tracked.insert(dir.clone())
+    }
+    let out = Vec.with_capacity<PendingDirty>(pending.len())
+    for item in pending {
+        if tracked.contains_str(item.directory) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Returns the earliest pending debounce deadline (`watcher.rs:208-210`).
+pub fn next_deadline(pending: Vec<PendingDirty>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for item in pending {
+        best = match best {
+            .None => .Some(item.deadline_ms),
+            .Some(cur) => {
+                if item.deadline_ms < cur {
+                    .Some(item.deadline_ms)
+                } else {
+                    .Some(cur)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn w_str_less(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn w_scope_order(scope: DirtyScope) -> u8 {
+    match scope {
+        .Backend => 0u8,
+        .Frontend => 1u8,
+    }
+}
+
+/// Extracts all due entries (`deadline_ms <= now_ms`), sorted by `(directory, Backend < Frontend)`
+/// so backend reloads settle before frontend notifications (`watcher.rs:212-233`).
+/// Returns `(due, remaining)`.
+pub fn take_due(pending: Vec<PendingDirty>, now_ms: u64) -> (Vec<DueReload>, Vec<PendingDirty>) {
+    let due = Vec.new<DueReload>()
+    let remaining = Vec.new<PendingDirty>()
+    for item in pending {
+        if item.deadline_ms <= now_ms {
+            due.push(DueReload { directory: item.directory.clone(), scope: item.scope })
+        } else {
+            remaining.push(item.clone())
+        }
+    }
+    due.sort_by(|a: DueReload, b: DueReload| -> std.Ordering {
+        match std.text.cmp(a.directory, b.directory) {
+            std.Ordering.Equal => {
+                let ao = w_scope_order(a.scope)
+                let bo = w_scope_order(b.scope)
+                if ao < bo { std.Ordering.Less } else if ao > bo { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+            ord => ord,
+        }
+    })
+    (due, remaining)
+}
+
+/// Skips sweep timer ticks when no debug plugins are tracked (`watcher.rs:300-303`).
+pub fn should_run_sweep(
+    tracked_count: u64,
+    last_sweep_ms: u64,
+    now_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    if tracked_count == 0u64 {
+        return false
+    }
+    if now_ms < last_sweep_ms {
+        return false
+    }
+    (now_ms - last_sweep_ms) >= interval_ms
+}
+
+/// Reloads are allowed only for enabled `"debug"` plugins outside safe mode (`manager.rs:1136-1143`, ADR 0003).
+pub fn should_trigger_reload(safe_mode: bool, is_debug: bool, disabled: bool) -> bool {
+    !safe_mode && is_debug && !disabled
+}
+
+/// Returns true when two file-stamp snapshots differ (triggering a rescan/reload) (`watcher.rs:155-172`).
+pub fn snapshot_changed(prev: Vec<FileStamp>, next: Vec<FileStamp>) -> bool {
+    if prev.len() != next.len() {
+        return true
+    }
+    // Index by path once (first occurrence wins, matching the old nested loop); the old code
+    // cloned `next` for every `prev` entry and was O(n^2).
+    let by_path = std.Map.new<str, FileStamp>()
+    for n in next {
+        if !by_path.contains_str(n.rel_path) {
+            by_path.insert(n.rel_path.clone(), n.clone())
+        }
+    }
+    for p in prev {
+        let .Some(stamp) = by_path.get_view_str(p.rel_path) else {
+            return true
+        }
+        if p.len != stamp.len || p.modified_ms != stamp.modified_ms {
+            return true
+        }
+    }
+    false
+}

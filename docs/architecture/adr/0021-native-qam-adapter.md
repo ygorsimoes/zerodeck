@@ -1,5 +1,7 @@
 # 0021 — The native QAM adapter is a reversible contract over Steam's UI
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 ZeroDeck's current panel is a React tree mounted into the page document. The native Quick Access

@@ -1,0 +1,39 @@
+/// `tls_native`: narrow OpenSSL 3 client TLS boundary over caller-owned OS socket descriptors.
+///
+/// Why this package exists: `pkg/tls` and `std.crypto` are forbidden in the production graph
+/// (`tools/check-graph.sh`) because Blood's bundled cryptography is early pre-alpha and unaudited.
+/// `gateway_fetch` opens the TCP socket through `std.sys.Net.connect` strictly against a
+/// `network_policy`-pinned IP address, verifies it is a real host descriptor via
+/// `std.sys.Net.native_fd`, and hands that descriptor to `tls_native` with the original hostname
+/// for SNI (omitted for IP literals per RFC 6066) and mandatory certificate/hostname verification.
+///
+/// `tls_native.c` binds via a custom `BIO_METHOD` using `recv`/`send(..., MSG_NOSIGNAL)` with
+/// `BIO_NOCLOSE` semantics: Blood retains exclusive ownership of `std.os.Fd` and closes it via
+/// `std.sys.Net.close_quiet`. There is zero `dlsym`, zero hidden DNS resolution, and zero
+/// option to disable peer verification.
+Package {
+    name: "tls_native"
+    src: "."
+    version: "0.1.7"
+    caps: [.Net, .Clock]
+    test_caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "zc_tls_connect_fd",
+            "zc_tls_write",
+            "zc_tls_read",
+            "zc_tls_handshake_step",
+            "zc_tls_read_step",
+            "zc_tls_write_step",
+            "zc_tls_shutdown",
+            "zc_tls_close",
+            "zc_tls_peer_fingerprint",
+            "zc_tls_alpn",
+        ]
+        linux: Link {
+            c_sources: ["tls_native.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

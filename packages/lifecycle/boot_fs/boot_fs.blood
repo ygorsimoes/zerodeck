@@ -1,0 +1,285 @@
+/// Per-boot recovery marker adapter ported from `crates/zerodeck-updater/src/boot.rs`.
+///
+/// systemd orders `zerodeck-recovery.service` before `zerodeck.service`, but ordering alone does
+/// not stop the daemon when recovery failed. The launcher (`exec-current`) therefore refuses to
+/// exec a generation unless disk reconciliation completed for the current kernel boot.
+///
+/// Always fails closed when the kernel `boot_id` cannot be read or is empty, and refuses unknown
+/// marker schemas without overwriting the file.
+namespace boot_fs
+
+pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+pub const MAX_BOOT_MARKER_BYTES: u64 = 4096u64
+pub const MAX_BOOT_ID_BYTES: u64 = 256u64
+pub const MARKER_FILE_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
+
+priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
+
+@derive(Eq)
+pub enum BootError {
+    BootRecoveryRequired,
+    BootIdUnavailable { path: str },
+    UnsupportedSchema { schema: u64 },
+    MalformedMarker { path: str },
+    OverLimit { path: str, size: u64, max: u64 },
+    Io { path: str, kind: std.sys.IoKind },
+    TempCollision { path: str },
+}
+
+pub fn marker_path(root: str) -> str {
+    std.path.join(root, BOOT_MARKER_FILE)
+}
+
+priv fn read_limited(path: str, max_bytes: u64)
+    -> Result<Option<Vec<u8>>, BootError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind == .NotFound {
+                return .Ok(.None)
+            }
+            return .Err(.Io { path: p, kind })
+        }
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+    }
+    if st.kind != .File {
+        return .Err(.Io { path: path.clone(), kind: .Invalid })
+    }
+    if st.len > max_bytes {
+        return .Err(.OverLimit { path: path.clone(), size: st.len, max: max_bytes })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let total: u64 = 0u64
+    loop {
+        let want: u64 = if total > max_bytes { 0u64 } else { (max_bytes - total) + 1u64 }
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut out, want)?
+        } catch {
+            std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+        }
+        if n == 0u64 {
+            break
+        }
+        total = total + n
+        if total > max_bytes {
+            return .Err(.OverLimit { path: path.clone(), size: total, max: max_bytes })
+        }
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn open_unique_temp(path: str, mode: u32)
+    -> Result<(str, std.os.Fd), BootError> needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed("boot-recovery.json")
+    let attempt: u64 = 0u64
+    while attempt < MAX_TEMP_ATTEMPTS {
+        let candidate: str = "${path}.tmp-${pid}-${seed}-${attempt}"
+        let candidate_os: std.path.OsPath = std.path.OsPath.from_str(candidate)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(candidate_os, .ReadWriteCreateNew, mode)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened {
+            .Ok(fd) => return .Ok((candidate, fd)),
+            .Err(err) => {
+                if err.kind == .Exists {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(.Io { path: err.path, kind: err.kind })
+                }
+            }
+        }
+    }
+    .Err(.TempCollision { path: path.clone() })
+}
+
+priv fn write_private_atomic(path: str, bytes: [u8])
+    -> Result<(), BootError> needs { std.sys.Fs } {
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => return .Err(.Io { path: path.clone(), kind: .Invalid }),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+    }
+
+    let (tmp_path, fd) = open_unique_temp(path, MARKER_FILE_MODE)?
+    let tmp_os: std.path.OsPath = std.path.OsPath.from_str(tmp_path)
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(.Io { path: err.path, kind: err.kind })
+    }
+    if close_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(.Io { path: err.path, kind: err.kind })
+    }
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename_os(tmp_os, target_os)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if rename_res is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        return .Err(.Io { path: err.path, kind: err.kind })
+    }
+    let parent_os: std.path.OsPath = std.path.OsPath.from_str(parent)
+    try {
+        std.sys.Fs.sync_dir_os(parent_os)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return .Err(.Io { path: p, kind }),
+    }
+    .Ok(())
+}
+
+/// Reads the kernel boot id from `path` (bounded to `MAX_BOOT_ID_BYTES`). Fails closed when the
+/// file is missing, empty, non-UTF-8, or unreadable.
+pub fn read_boot_id_from(path: str) -> Result<str, BootError> needs { std.sys.Fs } {
+    // Kernel procfs files report st.len == 0 on stat_fd, so read with `read_some_max` directly.
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let total: u64 = 0u64
+    loop {
+        let want: u64 = if total > MAX_BOOT_ID_BYTES { 0u64 } else { (MAX_BOOT_ID_BYTES - total) + 1u64 }
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut out, want)?
+        } catch {
+            std.sys.IoError { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
+        }
+        if n == 0u64 {
+            break
+        }
+        total = total + n
+        if total > MAX_BOOT_ID_BYTES {
+            return .Err(.BootIdUnavailable { path: path.clone() })
+        }
+    }
+    let raw: str = try {
+        std.text.from_utf8(std.bytes.Bytes.into_vec(move out))?
+    } catch {
+        std.Malformed { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
+    }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() {
+        return .Err(.BootIdUnavailable { path: path.clone() })
+    }
+    .Ok(trimmed)
+}
+
+pub fn read_boot_id() -> Result<str, BootError> needs { std.sys.Fs } {
+    read_boot_id_from(BOOT_ID_PATH)
+}
+
+/// Reads the optional `state/boot-recovery.json` marker. Refuses unknown/future schemas without
+/// modifying the file.
+pub fn read_marker(root: str) -> Result<Option<str>, BootError> needs { std.sys.Fs } {
+    let path: str = marker_path(root)
+    let .Some(bytes) = read_limited(path.clone(), MAX_BOOT_MARKER_BYTES)? else {
+        return .Ok(.None)
+    }
+    let text: str = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err(.MalformedMarker { path }),
+    }
+    // Single pure parser shared with `host/boot` (`exec-current`).
+    match host.parse_boot_marker(text) {
+        .Ok(marker) => .Ok(.Some(marker.boot_id)),
+        .Err(reason) => match reason {
+            .MarkerSchemaUnsupported { schema } => .Err(.UnsupportedSchema { schema: schema.to_u64() }),
+            _ => .Err(.MalformedMarker { path }),
+        },
+    }
+}
+
+/// Records `boot_id` atomically in `state/boot-recovery.json` (schema v1, mode `0o644`).
+pub fn record_boot_id(root: str, boot_id: str) -> Result<(), BootError> needs { std.sys.Fs } {
+    let trimmed: str = boot_id.trim().clone()
+    if trimmed.is_empty() {
+        return .Err(.BootIdUnavailable { path: "boot_id" })
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(BOOT_MARKER_SCHEMA.to_u64())
+    w.key("boot_id")
+    w.str(trimmed)
+    w.end_object()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+    out.push_str(w.finish())
+    out.push_byte(10u8)
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    write_private_atomic(marker_path(root), bytes.view_of())
+}
+
+pub fn record_with_boot_id_path(root: str, boot_id_path: str)
+    -> Result<(), BootError> needs { std.sys.Fs } {
+    let boot_id: str = read_boot_id_from(boot_id_path)?
+    record_boot_id(root, boot_id)
+}
+
+pub fn record(root: str) -> Result<(), BootError> needs { std.sys.Fs } {
+    record_with_boot_id_path(root, BOOT_ID_PATH)
+}
+
+/// Verifies that disk recovery completed for the boot id stored at `boot_id_path`.
+pub fn verify_with_boot_id_path(root: str, boot_id_path: str)
+    -> Result<(), BootError> needs { std.sys.Fs } {
+    let boot_id: str = read_boot_id_from(boot_id_path)?
+    match read_marker(root)? {
+        .Some(recorded) => {
+            if recorded == boot_id {
+                .Ok(())
+            } else {
+                .Err(.BootRecoveryRequired)
+            }
+        }
+        .None => .Err(.BootRecoveryRequired),
+    }
+}
+
+pub fn verify(root: str) -> Result<(), BootError> needs { std.sys.Fs } {
+    verify_with_boot_id_path(root, BOOT_ID_PATH)
+}
+
+/// Explicit gate for `exec-current`: refuses to launch a generation without a matching marker for
+/// the current kernel boot.
+pub fn require_exec_current(root: str, boot_id_path: str)
+    -> Result<(), BootError> needs { std.sys.Fs } {
+    verify_with_boot_id_path(root, boot_id_path)
+}

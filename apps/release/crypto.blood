@@ -1,0 +1,243 @@
+/// Key loading, detached Ed25519 signing and trusted-root verification for release documents.
+///
+/// The private key is read only through a 0600-or-stricter descriptor (`O_NOFOLLOW`), and all
+/// Ed25519 operations delegate to the isolated `trust_crypto` package. Verification operates on
+/// exact wire bytes before any JSON parsing or reserialization.
+namespace release
+
+pub const MAX_KEY_BYTES: u64 = 4096u64
+pub const MAX_SIGNATURE_BYTES: u64 = 1024u64
+pub const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
+
+/// Reads a private key file and rejects regular-file violations, wide permissions and invalid
+/// encodings.
+pub fn read_private_key_secure(path: str) -> Result<[u8; 32], str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err("cannot open private key ${path}: ${err.kind}"),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            return .Err("cannot stat private key ${path}: ${err.kind}")
+        },
+    }
+    if !(st.kind is .File) {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err("private key ${path} is not a regular file")
+    }
+    let mode: u32 = st.mode.to_u32() & 0o7777u32
+    if (mode & 0o077u32) != 0u32 || (mode & 0o400u32) == 0u32 {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err("private key ${path} has insecure mode ${mode}; require 0600 or stricter")
+    }
+    if st.len > MAX_KEY_BYTES {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err("private key ${path} is too large")
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_BYTES)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            return .Err("cannot read private key ${path}: ${err.kind}")
+        },
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        err => return .Err("cannot close private key ${path}: ${err.kind}"),
+    }
+    match trust_crypto.parse_private_key(bytes.view_of()) {
+        .Some(seed) => .Ok(seed),
+        .None => .Err("private key ${path} is not a valid Ed25519 seed"),
+    }
+}
+
+/// Signs exact bytes with a 32-byte seed and returns lowercase hex.
+pub fn sign_bytes_hex(seed: [u8; 32], document_bytes: [u8]) -> Result<str, str> needs { trust_crypto.SodiumHost } {
+    let sig: [u8; 64] = match trust_crypto.sign(seed, document_bytes) {
+        .Some(s) => s,
+        .None => return .Err("Ed25519 signing rejected the seed"),
+    }
+    .Ok(std.enc.hex_str(sig))
+}
+
+/// Signs the exact bytes of `document` with `key_path` and writes `<output or document.sig>`
+/// containing the lowercase hex signature and a trailing newline. Returns the signature path.
+pub fn sign_document_file(
+    document: str,
+    key_path: str,
+    output: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let seed: [u8; 32] = read_private_key_secure(key_path)?
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(document, 16_777_216u64)?
+    } catch {
+        err => return .Err("cannot read document ${document}: ${err.kind}"),
+    }
+    let hex_sig: str = sign_bytes_hex(seed, doc_bytes.view_of())?
+    std.mem.volatile_zero(mut seed)
+    let sig_path: str = match output {
+        .Some(p) => p.clone(),
+        .None => "${document}.sig",
+    }
+    let parent: str = parent_dir(sig_path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    let line: str = "${hex_sig}\n"
+    let bytes: [u8] = line
+    try {
+        std.sys.Fs.write_durable(sig_path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write signature ${sig_path}: ${err.kind}"),
+    }
+    .Ok(sig_path)
+}
+
+/// Parses a detached signature file or hex string into exactly 64 bytes.
+pub fn parse_signature_hex(raw: str) -> Result<Vec<u8>, str> {
+    let trimmed: str = raw.trim().clone()
+    let decoded: Vec<u8> = try {
+        std.enc.hex_decode_vec(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Err("signature is not valid hexadecimal"),
+    }
+    if decoded.len() != 64u64 {
+        return .Err("signature is not 64 bytes")
+    }
+    .Ok(decoded)
+}
+
+/// Loads a `{keys: [hex...]}` trusted-root document, rejecting empty/malformed keys.
+pub fn load_trusted_root(path: str) -> Result<Vec<[u8; 32]>, str> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRUSTED_ROOT_BYTES)?
+    } catch {
+        err => return .Err("cannot read trusted root ${path}: ${err.kind}"),
+    }
+    let text: str = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("trusted root ${path} is not UTF-8"),
+    }
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("trusted root ${path} is not valid JSON"),
+    }
+    let keys_val: std.json.Value = match (try { doc.get("keys")? } catch {
+        std.NotFound { .. } => return .Err("trusted root ${path} has no keys list"),
+    }) {
+        value => value,
+    }
+    let count: u64 = keys_val.len()
+    if count == 0u64 {
+        return .Err("trusted root ${path} lists no key")
+    }
+    let keys: Vec<[u8; 32]> = []
+    let idx: u64 = 0u64
+    while idx < count {
+        let item: std.json.Value = match keys_val.at_view(idx) {
+            .Some(v) => v.to_owned(),
+            .None => return .Err("trusted root ${path} has a malformed key"),
+        }
+        let hex: str = match item.as_str() {
+            .Some(s) => s,
+            .None => return .Err("trusted root ${path} has a non-string key"),
+        }
+        let raw: Vec<u8> = try {
+            std.enc.hex_decode_vec(hex)?
+        } catch {
+            std.Malformed { .. } => return .Err("trusted root ${path} has an invalid key hex"),
+        }
+        if raw.len() != 32u64 {
+            return .Err("trusted root ${path} has a key that is not 32 bytes")
+        }
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            key[i] = raw[i]
+        }
+        keys.push(key)
+        idx = idx + 1u64
+    }
+    .Ok(keys)
+}
+
+/// Verifies a detached signature over exact bytes against any key in `trusted`.
+///
+/// Returns `.Ok(())` only when at least one pinned key verifies the exact bytes; malformed
+/// signature lengths and unverifiable signatures fail closed.
+pub fn verify_detached_bytes(
+    document_bytes: [u8],
+    signature_hex: str,
+    trusted: Vec<[u8; 32]>,
+) -> Result<(), str> needs { trust_crypto.SodiumHost } {
+    let sig: Vec<u8> = parse_signature_hex(signature_hex)?
+    if trusted.len() == 0u64 {
+        return .Err("trusted root lists no key")
+    }
+    for key in trusted {
+        if trust_crypto.verify(document_bytes, sig.view_of(), key) == .Valid {
+            return .Ok(())
+        }
+    }
+    .Err("no trusted key verifies the document")
+}
+
+/// Reads a signature file and verifies it against exact document bytes and trusted-root keys.
+pub fn verify_document_file(
+    document: str,
+    signature: str,
+    trusted_root: str,
+) -> Result<(), str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(document, 16_777_216u64)?
+    } catch {
+        err => return .Err("cannot read document ${document}: ${err.kind}"),
+    }
+    let sig_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(signature, MAX_SIGNATURE_BYTES)?
+    } catch {
+        err => return .Err("cannot read signature ${signature}: ${err.kind}"),
+    }
+    let sig_text: str = try {
+        std.bytes.to_str(sig_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("signature ${signature} is not UTF-8"),
+    }
+    let keys: Vec<[u8; 32]> = load_trusted_root(trusted_root)?
+    verify_detached_bytes(doc_bytes.view_of(), sig_text, keys)
+}
+
+/// Reads and verifies a detached signature file against an explicit key list.
+pub fn verify_document_with_keys(
+    document: str,
+    signature: str,
+    keys: Vec<[u8; 32]>,
+) -> Result<(), str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let doc_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(document, 16_777_216u64)?
+    } catch {
+        err => return .Err("cannot read document ${document}: ${err.kind}"),
+    }
+    let sig_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(signature, MAX_SIGNATURE_BYTES)?
+    } catch {
+        err => return .Err("cannot read signature ${signature}: ${err.kind}"),
+    }
+    let sig_text: str = try {
+        std.bytes.to_str(sig_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("signature ${signature} is not UTF-8"),
+    }
+    verify_detached_bytes(doc_bytes.view_of(), sig_text, keys)
+}

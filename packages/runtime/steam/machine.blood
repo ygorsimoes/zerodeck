@@ -1,0 +1,166 @@
+/// Pure deterministic CEF supervision state machine and wire-facing status.
+///
+/// Ported from `crates/zerodeck-cef/src/state.rs`, `crates/zerodeck-cef/src/tab.rs`,
+/// `crates/zerodeck-cef/src/error.rs`, and `crates/zerodeck-protocol/src/cef.rs`,
+/// following the event -> behavior contract in `docs/migration/zerodeck-blood-analysis.md` §5.4
+/// and ADR 0008 (`docs/architecture/adr/0008-cef-runtime-diagnostics.md`).
+///
+/// Pure domain package (`caps: []`, no `needs`, no sockets, no RNG, no real clock).
+/// Time is always passed explicitly as monotonic `now_ns: u64`.
+namespace steam
+
+/// Deterministic CEF supervision state machine (`crates/zerodeck-cef/src/state.rs:220-239`).
+@derive(Eq)
+pub struct CefMachine {
+    instance: str,
+    timing: CefTiming,
+    phase: Phase,
+    reason: Option<str>,
+    reason_code: Option<CefReasonCode>,
+    attempt: Option<InjectionAttempt>,
+    attempt_seq: u64,
+    qam_ready: bool,
+    qam: QamStatus,
+    qam_mode: QamModeState,
+    client: CefClientStatus,
+    has_next_probe: bool,
+    next_probe_at_ns: u64,
+    failures: Vec<u64>,
+    has_next_retry: bool,
+    next_retry_at_ns: u64,
+    next_discovery_at_ns: u64,
+    has_confirm_deadline: bool,
+    confirm_deadline_ns: u64,
+    has_last_heartbeat: bool,
+    last_heartbeat_ns: u64,
+    injection_in_flight: bool,
+    last_failure: Option<CefFailure>,
+}
+
+/// Creates a new `CefMachine` in `WaitingForSteam` (or `Disabled` when `enabled == false`)
+/// (`crates/zerodeck-cef/src/state.rs:242-267`) with the configured initial QAM mode.
+pub fn CefMachine.new(
+    instance: str,
+    timing: CefTiming,
+    enabled: bool,
+    initial_qam_mode: QamMode,
+    now_ns: u64,
+) -> CefMachine {
+    CefMachine {
+        instance: instance.clone(),
+        timing,
+        phase: if enabled { .WaitingForSteam } else { .Disabled },
+        reason: .None,
+        reason_code: .None,
+        attempt: .None,
+        attempt_seq: 0u64,
+        qam_ready: false,
+        qam: QamStatus.default(),
+        qam_mode: QamModeState.new(initial_qam_mode),
+        client: CefClientStatus.default(),
+        has_next_probe: false,
+        next_probe_at_ns: 0u64,
+        failures: Vec.new<u64>(),
+        has_next_retry: false,
+        next_retry_at_ns: 0u64,
+        next_discovery_at_ns: now_ns,
+        has_confirm_deadline: false,
+        confirm_deadline_ns: 0u64,
+        has_last_heartbeat: false,
+        last_heartbeat_ns: 0u64,
+        injection_in_flight: false,
+        last_failure: .None,
+    }
+}
+
+/// Generates a deterministic, unique attempt id for this machine instance (no RNG needed).
+fn CefMachine.fresh_attempt(
+    mut m: CefMachine,
+    context: str,
+    websocket_url: str,
+) -> InjectionAttempt {
+    m.attempt_seq = m.attempt_seq + 1u64
+    InjectionAttempt {
+        instance: m.instance.clone(),
+        context: context.clone(),
+        attempt: "${m.instance}-attempt-${m.attempt_seq}",
+        websocket_url: websocket_url.clone(),
+    }
+}
+
+fn CefMachine.current_attempt_id(m: CefMachine) -> Option<str> {
+    match m.attempt {
+        .Some(att) => .Some(att.attempt.clone()),
+        .None => .None,
+    }
+}
+
+pub fn CefMachine.phase(m: CefMachine) -> Phase {
+    m.phase
+}
+
+/// Current status snapshot (`crates/zerodeck-cef/src/state.rs:269-286`).
+pub fn CefMachine.status(m: CefMachine, now_ns: u64) -> CefStatus {
+    let retry_in_ms: Option<u64> = if m.has_next_retry {
+        .Some(sat_sub(m.next_retry_at_ns, now_ns) / 1_000_000u64)
+    } else {
+        .None
+    }
+    let attempt_id: Option<str> = match m.attempt {
+        .Some(att) => .Some(att.attempt.clone()),
+        .None => .None,
+    }
+    let context_id: Option<str> = match m.attempt {
+        .Some(att) => .Some(att.context.clone()),
+        .None => .None,
+    }
+    let reason_code_str: Option<str> = match m.reason_code {
+        .Some(code) => .Some(code.as_str()),
+        .None => .None,
+    }
+    CefStatus {
+        state: m.phase.as_str(),
+        reason: m.reason.clone(),
+        reason_code: reason_code_str,
+        attempt: attempt_id,
+        context: context_id,
+        qam_ready: m.qam_ready,
+        qam: m.qam.clone(),
+        consecutive_failures: m.failures.len(),
+        retry_in_ms,
+        client: m.client.clone(),
+        last_failure: m.last_failure.clone(),
+    }
+}
+
+/// Requested vs confirmed native QAM mode snapshot
+/// (`crates/zerodeck-cef/src/supervisor.rs:176-193`).
+pub fn CefMachine.qam_mode_snapshot(m: CefMachine) -> QamModeSnapshot {
+    m.qam_mode.snapshot(m.phase == .Active, m.current_attempt_id())
+}
+
+/// Updates requested mode without restarting (`crates/zerodeck-cef/src/supervisor.rs:152-160`).
+/// Returns `true` when the mode value changed.
+pub fn CefMachine.set_qam_mode(mut m: CefMachine, mode: QamMode) -> bool {
+    m.qam_mode.set_mode(mode)
+}
+
+/// Records the mode that will be embedded in the next outgoing injection
+/// (`crates/zerodeck-cef/src/supervisor.rs:222-231`).
+pub fn CefMachine.prepare_qam_mode(mut m: CefMachine, attempt: str) -> QamMode {
+    m.qam_mode.prepare_injection(attempt)
+}
+
+/// Applies a stale-checked live source read for the QAM mode
+/// (`crates/zerodeck-cef/src/supervisor.rs:197-220`).
+pub fn CefMachine.apply_qam_mode_source(
+    mut m: CefMachine,
+    observed_version: u64,
+    raw: str,
+) -> bool {
+    m.qam_mode.apply_source_read(observed_version, raw)
+}
+
+pub fn CefMachine.qam_mode_version(m: CefMachine) -> u64 {
+    m.qam_mode.version()
+}

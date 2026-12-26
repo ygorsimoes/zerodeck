@@ -1,0 +1,269 @@
+/// Release version markers and local lockfile synchronization.
+///
+/// Clean-room Blood port of `crates/zerodeck-release/src/versions.rs`, the `bump_version` marker
+/// rules of `crates/zerodeck-release/src/release.rs:1684-1820`, and the `VERSION` single-source-of-
+/// truth check from `tools/check-version.sh`. All manifests (`Cargo.toml`, `pyproject.toml`,
+/// `package.json`, `Dockerfile`, `Cargo.lock`, `fuzz/Cargo.lock`) are read and updated purely as
+/// text — zero Cargo invocations.
+namespace release
+
+/// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`
+/// (`versions.rs:220-245`): `alpha` -> `a`, `beta` -> `b`, `rc` -> `rc`.
+pub fn python_version(value: str) -> str {
+    let dash: u64 = std.bytes.find_byte(value, 0u64, value.len, 45u8)
+    if dash >= value.len {
+        return value.clone()
+    }
+    let base: str = value[0u64..dash]
+    let rest: str = value[dash + 1u64..value.len]
+    let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len, 46u8)
+    if dot >= rest.len {
+        return value.clone()
+    }
+    let label: str = rest[0u64..dot]
+    let number: str = rest[dot + 1u64..rest.len]
+    let pep_label: str = if label == "alpha" {
+        "a"
+    } else if label == "beta" {
+        "b"
+    } else {
+        label
+    }
+    "${base}${pep_label}${number}"
+}
+
+priv fn strip_quotes(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.len >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len - 1u64) == 34u8 {
+        s[1u64..s.len - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_comment(line: str) -> str {
+    let hash: u64 = std.bytes.find_byte(line, 0u64, line.len, 35u8)
+    if hash < line.len {
+        line[0u64..hash].trim()
+    } else {
+        line.trim()
+    }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        if i == text.len || text.byte(i) == 10u8 {
+            let end: u64 = i
+            if end > start && text.byte(end - 1u64) == 13u8 {
+                end -= 1u64
+            }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines
+}
+
+priv fn find_substr(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len == 0u64 {
+        return .Some(from)
+    }
+    if from >= haystack.len || needle.len > haystack.len - from {
+        return .None
+    }
+    let limit: u64 = haystack.len - needle.len
+    let i: u64 = from
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn extract_quoted_value(raw: str, key: str) -> Option<str> {
+    let needle: str = "${key} = \""
+    let .Some(pos) = find_substr(raw, needle, 0u64) else {
+        return .None
+    }
+    let start: u64 = pos + needle.len
+    let end: u64 = std.bytes.find_byte(raw, start, raw.len, 34u8)
+    if end >= raw.len {
+        return .None
+    }
+    .Some(raw[start..end].clone())
+}
+
+priv fn split_once_char(s: str, ch: u8) -> Option<(str, str)> {
+    let pos: u64 = std.bytes.find_byte(s, 0u64, s.len, ch)
+    if pos >= s.len {
+        return .None
+    }
+    .Some((s[0u64..pos].clone(), s[pos + 1u64..s.len].clone()))
+}
+
+priv fn extract_toml_key(text: str, section: str, key: str) -> Option<str> {
+    let target: str = "[${section}]"
+    let in_section: bool = false
+    for line in split_lines(text) {
+        let clean: str = strip_comment(line)
+        if clean.len == 0u64 {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            in_section = clean == target
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        if split_once_char(clean, 61u8) is .Some(pair) {
+            if pair.0.trim() == key {
+                return .Some(pair.1.trim())
+            }
+        }
+    }
+    .None
+}
+
+/// Parses and validates a `VERSION` file's contents (single source of truth).
+pub fn parse_version_file(text: str) -> Result<str, str> {
+    let v: str = text.trim()
+    if v.len == 0u64 {
+        return .Err("VERSION file is empty")
+    }
+    if !is_valid_semver(v) {
+        return .Err("VERSION is invalid SemVer: '${v}'")
+    }
+    .Ok(v)
+}
+
+/// Reads `[workspace.package].version` from `Cargo.toml` text.
+pub fn parse_cargo_workspace_version(text: str) -> Result<str, str> {
+    let .Some(raw) = extract_toml_key(text, "workspace.package", "version") else {
+        return .Err("Cargo.toml has no [workspace.package].version")
+    }
+    let v: str = strip_quotes(raw)
+    if v.len == 0u64 {
+        return .Err("Cargo.toml has an empty [workspace.package].version")
+    }
+    if !is_valid_semver(v) {
+        return .Err("Cargo.toml [workspace.package].version is invalid SemVer: '${v}'")
+    }
+    .Ok(v)
+}
+
+/// Checks `[workspace.dependencies]` path entries in `Cargo.toml` text against `expected`.
+pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    let in_deps: bool = false
+    for line in split_lines(text) {
+        let clean: str = strip_comment(line)
+        if clean.len == 0u64 {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            in_deps = clean == "[workspace.dependencies]"
+            continue
+        }
+        if !in_deps {
+            continue
+        }
+        if split_once_char(clean, 61u8) is .Some(pair) {
+            let name: str = pair.0.trim()
+            let raw: str = pair.1.trim()
+            if find_substr(raw, "path", 0u64) is .None {
+                continue
+            }
+            let declared = extract_quoted_value(raw, "version")
+            match declared {
+                .Some(v) => {
+                    if v != expected {
+                        problems.push("Cargo.toml workspace dependency ${name} is '${v}', expected '${expected}'")
+                    }
+                }
+                .None => {
+                    problems.push("Cargo.toml workspace dependency ${name} has no version, expected '${expected}'")
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Reads `[project].version` from `hosts/python/pyproject.toml` text.
+pub fn parse_pyproject_version(text: str) -> Result<str, str> {
+    let .Some(raw) = extract_toml_key(text, "project", "version") else {
+        return .Err("hosts/python/pyproject.toml has no [project].version")
+    }
+    let v: str = strip_quotes(raw)
+    if v.len == 0u64 {
+        return .Err("hosts/python/pyproject.toml has an empty version")
+    }
+    .Ok(v)
+}
+
+/// Reads top-level `"version"` from `frontend/package.json` text via `std.json.Value`.
+pub fn parse_package_json_version(text: str) -> Result<str, str> {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("frontend/package.json is not valid JSON"),
+    }
+    let val: std.json.Value = match doc.get_view("version") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("frontend/package.json has no version field"),
+    }
+    match val {
+        std.json.Value.Str(s) => {
+            if s.len == 0u64 {
+                .Err("frontend/package.json has an empty version")
+            } else {
+                .Ok(s.clone())
+            }
+        }
+        _ => .Err("frontend/package.json version must be a string"),
+    }
+}
+
+/// Reads `ARG VERSION=...` from `Dockerfile` text.
+pub fn parse_dockerfile_version(text: str) -> Option<str> {
+    for line in split_lines(text) {
+        if line.starts_with("ARG VERSION=") {
+            return .Some(line[12u64..line.len].trim())
+        }
+    }
+    .None
+}
+
+/// Extracts `(name, version, uses_workspace)` from a crate `Cargo.toml`'s `[package]` section.
+pub struct CrateManifestInfo {
+    pub name: Option<str>,
+    pub version: Option<str>,
+    pub version_workspace: bool,
+}
+
+pub fn parse_crate_manifest(text: str) -> CrateManifestInfo {
+    let name: Option<str> = extract_toml_key(text, "package", "name").map(|move s| strip_quotes(s))
+    let vw_raw: Option<str> = extract_toml_key(text, "package", "version.workspace")
+    let version_workspace: bool = match vw_raw {
+        .Some(v) => v.trim() == "true",
+        .None => false,
+    }
+    let version: Option<str> = extract_toml_key(text, "package", "version").map(|move s| strip_quotes(s))
+    CrateManifestInfo { name, version, version_workspace }
+}

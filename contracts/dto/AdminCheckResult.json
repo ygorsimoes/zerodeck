@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "name": "AdminCheckResult",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Result of one signed catalog check."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "update",
+      "name": "update",
+      "type": "UpdateStatus",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Persisted update check."
+      ]
+    },
+    {
+      "rust_name": "operation",
+      "name": "operation",
+      "type": "AdminOperation",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Operation created for the check, when one was persisted."
+      ]
+    }
+  ]
+}

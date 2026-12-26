@@ -1,0 +1,410 @@
+/// Dashboard state machine: navigation, scrolling, refresh generations, QAM/action gates.
+namespace terminal
+
+pub const LOG_PAGE: u64 = 10u64
+pub const MAX_LOGS_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Interactive dashboard state; all fields are pure data.
+pub struct Machine {
+    pub theme: Theme,
+    pub width: u64,
+    pub height: u64,
+    pub tab: Tab,
+    pub status: Load<StatusView>,
+    pub doctor: Load<DoctorView>,
+    pub qam: Load<QamView>,
+    pub logs: Load<str>,
+    pub plugins: Vec<PluginHealthView>,
+    pub logs_scroll: u64,
+    pub action_selected: u64,
+    pub confirm_action: Option<Action>,
+    pub help_open: bool,
+    pub message: Option<str>,
+    pub error: Option<str>,
+    pub should_quit: bool,
+    pub logs_requested: bool,
+    pub status_generation: u64,
+    pub logs_generation: u64,
+    pub refresh_count: u64,
+    pub ticks: u64,
+    pub now_unix: u64,
+}
+
+/// Brand-colored dashboard with default 80×24 geometry and initial loading states.
+pub fn Machine.new() -> Machine {
+    Machine.with_theme_size(Theme.color(), 80u64, 24u64)
+}
+
+pub fn Machine.with_theme_size(theme: Theme, width: u64, height: u64) -> Machine {
+    Machine {
+        theme,
+        width: if width == 0u64 { 1u64 } else { width },
+        height: if height == 0u64 { 1u64 } else { height },
+        tab: .Dashboard,
+        status: .Loading,
+        doctor: .Loading,
+        qam: .NeedsAuthorization,
+        logs: .Loading,
+        plugins: Vec.new<PluginHealthView>(),
+        logs_scroll: 0u64,
+        action_selected: 0u64,
+        confirm_action: .None,
+        help_open: false,
+        message: .None,
+        error: .None,
+        should_quit: false,
+        logs_requested: false,
+        status_generation: 1u64,
+        logs_generation: 0u64,
+        refresh_count: 0u64,
+        ticks: 0u64,
+        now_unix: 0u64,
+    }
+}
+
+pub fn Machine.tab(m: Machine) -> Tab { m.tab }
+pub fn Machine.status(m: Machine) -> Load<StatusView> { m.status.clone() }
+pub fn Machine.doctor(m: Machine) -> Load<DoctorView> { m.doctor.clone() }
+pub fn Machine.qam(m: Machine) -> Load<QamView> { m.qam.clone() }
+pub fn Machine.logs(m: Machine) -> Load<str> { m.logs.clone() }
+pub fn Machine.logs_scroll(m: Machine) -> u64 { m.logs_scroll }
+pub fn Machine.action_selected(m: Machine) -> u64 { m.action_selected }
+pub fn Machine.confirm_action(m: Machine) -> Option<Action> { m.confirm_action }
+pub fn Machine.help_open(m: Machine) -> bool { m.help_open }
+pub fn Machine.message(m: Machine) -> Option<str> { m.message.clone() }
+pub fn Machine.error(m: Machine) -> Option<str> { m.error.clone() }
+pub fn Machine.should_quit(m: Machine) -> bool { m.should_quit }
+pub fn Machine.theme(m: Machine) -> Theme { m.theme }
+pub fn Machine.width(m: Machine) -> u64 { m.width }
+pub fn Machine.height(m: Machine) -> u64 { m.height }
+pub fn Machine.refresh_count(m: Machine) -> u64 { m.refresh_count }
+pub fn Machine.status_generation(m: Machine) -> u64 { m.status_generation }
+pub fn Machine.logs_generation(m: Machine) -> u64 { m.logs_generation }
+pub fn Machine.ticks(m: Machine) -> u64 { m.ticks }
+pub fn Machine.plugins(m: Machine) -> Vec<PluginHealthView> { m.plugins.clone() }
+
+pub fn Machine.set_status(mut m: Machine, load: Load<StatusView>) {
+    m.status = load.clone()
+}
+
+pub fn Machine.set_doctor(mut m: Machine, load: Load<DoctorView>) {
+    m.doctor = load.clone()
+}
+
+pub fn Machine.set_qam(mut m: Machine, load: Load<QamView>) {
+    m.qam = load.clone()
+}
+
+pub fn Machine.set_logs(mut m: Machine, load: Load<str>) {
+    m.logs = load.clone()
+    m.logs_scroll = 0u64
+}
+
+pub fn Machine.set_plugins(mut m: Machine, plugins: Vec<PluginHealthView>) {
+    m.plugins = plugins.clone()
+}
+
+pub fn Machine.set_message(mut m: Machine, message: str) {
+    m.message = .Some(message.clone())
+    m.error = .None
+}
+
+pub fn Machine.set_error(mut m: Machine, error: str) {
+    m.error = .Some(error.clone())
+    m.message = .None
+}
+
+pub fn Machine.clear_notice(mut m: Machine) {
+    m.message = .None
+    m.error = .None
+}
+
+pub fn Machine.selected_action(m: Machine) -> Option<Action> {
+    let all = Action.all()
+    if m.action_selected < 9u64 {
+        .Some(all[m.action_selected])
+    } else {
+        .None
+    }
+}
+
+fn sub_floor(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn Machine.logs_viewport_height(m: Machine) -> u64 {
+    let main_h = sub_floor(m.height, 5u64)
+    let inner_h = sub_floor(main_h, 2u64)
+    if inner_h < 1u64 { 1u64 } else { inner_h }
+}
+
+pub fn Machine.logs_line_count(m: Machine) -> u64 {
+    let logs = m.logs.clone()
+    match logs {
+        .Ready(value) => std.text.lines(value).len(),
+        .Loading | .NeedsAuthorization | .Failed(_) => 0u64,
+    }
+}
+
+pub fn Machine.max_logs_scroll(m: Machine) -> u64 {
+    sub_floor(m.logs_line_count(), m.logs_viewport_height())
+}
+
+/// Effects requested for the first frame: paint loading states and load status + diagnostics.
+pub fn Machine.start_effects(m: Machine) -> Effect {
+    Effect {
+        redraw: true,
+        reload: ReloadTargets { status: true, doctor: true, logs: false },
+        load_qam: false,
+        action: .None,
+        quit: false,
+    }
+}
+
+/// Requests a full refresh: resets loads, bumps refresh counters/generations and reloads.
+pub fn Machine.refresh_effects(mut m: Machine) -> Effect {
+    m.refresh_count = m.refresh_count + 1u64
+    m.status_generation = m.status_generation + 1u64
+    m.status = .Loading
+    m.doctor = .Loading
+    let reload_logs: bool = m.tab == .Logs
+    if reload_logs {
+        m.logs_generation = m.logs_generation + 1u64
+        m.logs = .Loading
+        m.logs_requested = true
+    } else {
+        m.logs_requested = false
+        m.logs = .Loading
+    }
+    Effect {
+        redraw: true,
+        reload: ReloadTargets { status: true, doctor: true, logs: reload_logs },
+        load_qam: false,
+        action: .None,
+        quit: false,
+    }
+}
+
+/// Applies one backend result, discarding stale generations.
+pub fn Machine.apply_update(mut m: Machine, update: Update) -> bool {
+    match update {
+        .Status { generation, load } => {
+            if generation != m.status_generation {
+                return false
+            }
+            m.status = load.clone()
+            true
+        }
+        .Doctor { generation, load } => {
+            if generation != m.status_generation {
+                return false
+            }
+            m.doctor = load.clone()
+            true
+        }
+        .Logs { generation, load } => {
+            if generation != m.logs_generation {
+                return false
+            }
+            m.logs = load.clone()
+            m.logs_scroll = 0u64
+            true
+        }
+        .Qam { load } => {
+            m.qam = load.clone()
+            true
+        }
+    }
+}
+
+pub fn Machine.clear_error(mut m: Machine) {
+    m.error = .None
+}
+
+fn ensure_logs_tab_loaded(mut m: Machine, mut fx: Effect) {
+    if m.tab == .Logs && !m.logs_requested {
+        m.logs_requested = true
+        m.logs_generation = m.logs_generation + 1u64
+        m.logs = .Loading
+        m.logs_scroll = 0u64
+        fx.reload.logs = true
+        fx.redraw = true
+    }
+}
+
+/// Handles one terminal/tick/resize event and returns the resulting decision.
+pub fn Machine.handle_event(mut m: Machine, event: Event) -> Effect {
+    match event {
+        .Resize { width, height } => {
+            m.width = if width == 0u64 { 1u64 } else { width }
+            m.height = if height == 0u64 { 1u64 } else { height }
+            if m.tab == .Logs {
+                let max = m.max_logs_scroll()
+                if m.logs_scroll > max {
+                    m.logs_scroll = max
+                }
+            }
+            Effect {
+                redraw: true,
+                reload: ReloadTargets { status: false, doctor: false, logs: false },
+                load_qam: false,
+                action: .None,
+                quit: false,
+            }
+        }
+        .Tick { now } => {
+            m.now_unix = now
+            m.ticks = m.ticks + 1u64
+            let fx = Effect.none()
+            fx.redraw = true
+            fx
+        }
+        .Key(key) => m.handle_key(key),
+    }
+}
+
+pub fn Machine.handle_key(mut m: Machine, key: Key) -> Effect {
+    let fx = Effect.none()
+    fx.redraw = true
+    if key == .CtrlC {
+        m.should_quit = true
+        fx.quit = true
+        return fx
+    }
+    if m.help_open {
+        match key {
+            .Esc | .Char(63u8) => {
+                m.help_open = false
+                return fx
+            }
+            .Char(113u8) => {
+                m.should_quit = true
+                fx.quit = true
+                return fx
+            }
+            _ => return fx,
+        }
+    }
+    match m.confirm_action {
+        .Some(action) => {
+            match key {
+                .Enter | .Char(121u8) | .Char(89u8) => {
+                    m.confirm_action = .None
+                    fx.action = .Some(action)
+                    return fx
+                }
+                .Esc | .Char(110u8) | .Char(78u8) => {
+                    m.confirm_action = .None
+                    m.set_message("Action cancelled: ${action.label()}")
+                    return fx
+                }
+                _ => return fx,
+            }
+        }
+        .None => {}
+    }
+    match key {
+        .Char(113u8) => {
+            m.should_quit = true
+            fx.quit = true
+            return fx
+        }
+        .Char(63u8) => {
+            m.help_open = true
+            return fx
+        }
+        .Char(114u8) => {
+            let refresh = m.refresh_effects()
+            fx.reload = refresh.reload
+            m.set_message("Reloading data...")
+            return fx
+        }
+        .Tab | .Right => {
+            m.tab = m.tab.next()
+            ensure_logs_tab_loaded(mut m, mut fx)
+            return fx
+        }
+        .BackTab | .Left => {
+            m.tab = m.tab.previous()
+            ensure_logs_tab_loaded(mut m, mut fx)
+            return fx
+        }
+        .Esc => {
+            m.clear_notice()
+            return fx
+        }
+        _ => {}
+    }
+    match m.tab {
+        .Actions => handle_actions_key(mut m, key, mut fx),
+        .Logs => handle_logs_key(mut m, key, fx),
+        .Qam => handle_qam_key(mut m, key, mut fx),
+        .Dashboard | .Diagnostic => fx,
+    }
+}
+
+fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
+    match key {
+        .Up | .Char(107u8) => {
+            if m.action_selected > 0u64 { m.action_selected = m.action_selected - 1u64 }
+        }
+        .Down | .Char(106u8) => {
+            if m.action_selected < 8u64 { m.action_selected = m.action_selected + 1u64 }
+        }
+        .Home => m.action_selected = 0u64,
+        .End => m.action_selected = 8u64,
+        .Enter => {
+            let selected = m.selected_action()
+            match selected {
+                .Some(action) => {
+                    m.clear_notice()
+                    if action.privileged() || action.destructive() {
+                        m.confirm_action = .Some(action)
+                    } else {
+                        fx.action = .Some(action)
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    fx
+}
+
+fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
+    if key == .Enter && !m.qam.is_loading() {
+        m.clear_notice()
+        m.qam = .Loading
+        fx.load_qam = true
+    }
+    fx
+}
+
+fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
+    let max = m.max_logs_scroll()
+    if m.logs_scroll > max { m.logs_scroll = max }
+    match key {
+        .Up | .Char(107u8) => m.scroll_logs_up(1u64),
+        .Down | .Char(106u8) => m.scroll_logs_down(1u64, max),
+        .PageUp => m.scroll_logs_up(LOG_PAGE),
+        .PageDown => m.scroll_logs_down(LOG_PAGE, max),
+        .Home => m.logs_scroll = 0u64,
+        .End => m.logs_scroll = max,
+        _ => {}
+    }
+    fx
+}
+
+fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
+    if m.logs_scroll > amount {
+        m.logs_scroll = m.logs_scroll - amount
+    } else {
+        m.logs_scroll = 0u64
+    }
+}
+
+fn Machine.scroll_logs_down(mut m: Machine, amount: u64, max: u64) {
+    let next = m.logs_scroll + amount
+    m.logs_scroll = if next > max { max } else { next }
+}

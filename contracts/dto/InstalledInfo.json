@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "name": "InstalledInfo",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "struct",
+  "doc": [
+    "Installed loader identity reported alongside the last update check."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "version",
+      "name": "version",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Running loader version."
+      ]
+    },
+    {
+      "rust_name": "build_id",
+      "name": "build_id",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Running loader build identity."
+      ]
+    },
+    {
+      "rust_name": "safe_mode",
+      "name": "safe_mode",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the daemon started without executing plugins."
+      ]
+    },
+    {
+      "rust_name": "python_host_ready",
+      "name": "python_host_ready",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the Python plugin host was importable at startup."
+      ]
+    }
+  ]
+}

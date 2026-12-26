@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "name": "PlannedTarget",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Exact destination resolved from the signed catalog."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "version",
+      "name": "version",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Target version."
+      ]
+    },
+    {
+      "rust_name": "channel",
+      "name": "channel",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Target channel."
+      ]
+    },
+    {
+      "rust_name": "digest",
+      "name": "digest",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive digest."
+      ]
+    },
+    {
+      "rust_name": "host_digest",
+      "name": "host_digest",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Privileged host/controller archive digest, when the target replaces it."
+      ]
+    },
+    {
+      "rust_name": "preview",
+      "name": "preview",
+      "type": "PreviewIdentity",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Preview identity, when the target is a preview."
+      ]
+    }
+  ]
+}

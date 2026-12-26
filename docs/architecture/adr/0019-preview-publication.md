@@ -1,5 +1,7 @@
 # 0019 — Manual preview publication and signed index
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 Preview support existed in the client, but publication was ad hoc. A preview must never execute PR

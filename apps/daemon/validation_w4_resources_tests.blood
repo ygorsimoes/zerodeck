@@ -1,0 +1,208 @@
+/// Independent Wave-4 validation regressions for P1-10 (orphaned admin child processes on
+/// timeout) and §5 item 8 (unbounded `pending_events` accumulation during blocking HTTP RPC).
+///
+/// Expected to FAIL on `refactor/zerodeck-blood` HEAD (`71a3562`).
+namespace daemon
+
+priv fn w4_pid_is_alive(pid: i32) -> bool needs { std.sys.Fs } {
+    if pid <= 0i32 {
+        return false
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/${pid}/status")
+    let .Some(text) = text_opt else {
+        return false
+    }
+    // Treat zombie ('Z') as already dead/exited even before wait().
+    if text.contains("State:\tZ") {
+        return false
+    }
+    true
+}
+
+priv fn w4_kill_quiet(pid: i32) needs { std.sys.Process } {
+    if pid <= 0i32 {
+        return
+    }
+    let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)?; () } catch { _ => () }
+}
+
+priv fn w4_parse_pid(raw: str) -> i32 {
+    let trimmed = raw.trim().clone()
+    let val: i64 = try { std.num.parse_i64(trimmed)? } catch { _ => -1i64 }
+    val.to_i32()
+}
+
+test "P1-10 admin command timeout must terminate the detached child process" {
+    provide { std.sys.Host, storage.SafeFsHost, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p110")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("${root}/state")?
+        let pid_file = "${root}/child.pid"
+        let fake_ctl = "${root}/fake-ctl.sh"
+        let script = "#!/bin/sh\necho $$$$ > \"${pid_file}\"\nsleep 30\n"
+        std.sys.Fs.write(fake_ctl.clone(), std.bytes.of_str(script))?
+        chmod_path(fake_ctl.clone(), 0o755u32)
+
+        let coord = CallCoordinator.new()
+        coord.admin_available = true
+        coord.update_root = root.clone()
+        coord.controller_path = fake_ctl
+        coord.admin_authorization = "cli-only".clone()
+
+        let key = replay.DedupKey {
+            scope: .Session("w4-admin".clone()),
+            id: 1u64,
+            route: "zerodeck/system/check".clone(),
+            args_key: "[]".clone(),
+        }
+        let subs = Vec.new<u64>()
+        subs.push(77u64)
+        coord.pending.push(PendingCall {
+            ipc_id: "admin-1".clone(),
+            plugin_name: ADMIN_PLUGIN_NAME.clone(),
+            method_name: "zerodeck/system/check".clone(),
+            args_json: "[]".clone(),
+            key,
+            subscribers: subs,
+            legacy: false,
+        })
+
+        let t0: u64 = 1_000_000_000_000u64
+        match start_admin_route(mut coord, "zerodeck/system/check", "[]", "admin-1", t0) {
+            .Ok(.None) => {}
+            .Ok(.Some(_)) => {
+                std.test.fail_msg("expected async admin job")
+                return
+            }
+            .Err((n, m)) => {
+                std.test.fail_msg("start_admin_route failed: ${n}: ${m}")
+                return
+            }
+        }
+
+        // Wait until the detached child has recorded its own PID.
+        let pid: i32 = -1i32
+        let wait_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < wait_deadline {
+            let text_opt: Option<str> = try std.sys.Fs.read_text(pid_file.clone())
+            if text_opt is .Some(t) {
+                let parsed = w4_parse_pid(t)
+                if parsed > 0i32 {
+                    pid = parsed
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        if pid <= 0i32 {
+            std.test.fail_msg("fake controller did not write its PID before timeout")
+            return
+        }
+        defer w4_kill_quiet(pid)
+
+        // Advance past ADMIN_COMMAND_DEADLINE_NS (10 s) to trigger timeout cleanup.
+        let outs = step_admin_jobs(mut coord, t0 + 11_000_000_000u64)
+        assert outs.len() == 1u64
+        assert outs[0].text.contains("timed out")
+        assert coord.admin_jobs.len() == 0u64
+
+        // Give the OS a moment in case a signal was sent asynchronously.
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        let still_alive = w4_pid_is_alive(pid)
+        if still_alive {
+            std.test.fail_msg("P1-10 REPRODUCED: admin child pid=${pid} remained alive after timeout error was sent to WS client")
+        }
+    }
+}
+
+test "W4-PERF-8 blocking HTTP plugin RPC must not accumulate pending_events without draining" {
+    provide { std.sys.Host, processes.SpawnHost } {
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => { std.test.fail_msg("pair_nonblocking sock failed"); return }
+        }
+        let parent_fd = pair.0
+        let peer_fd = pair.1
+        let sink_out = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move parent_fd)
+                std.sys.Net.close_quiet(move peer_fd)
+                std.test.fail_msg("pair_nonblocking out failed")
+                return
+            }
+        }
+        let sink_out_r = sink_out.0
+        let sink_out_w = sink_out.1
+        let sink_err = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move parent_fd)
+                std.sys.Net.close_quiet(move peer_fd)
+                std.sys.Net.close_quiet(move sink_out_r)
+                std.sys.Net.close_quiet(move sink_out_w)
+                std.test.fail_msg("pair_nonblocking err failed")
+                return
+            }
+        }
+        let sink_err_r = sink_err.0
+        let sink_err_w = sink_err.1
+        defer std.sys.Net.close_quiet(move peer_fd)
+        defer std.sys.Net.close_quiet(move sink_out_w)
+        defer std.sys.Net.close_quiet(move sink_err_w)
+
+        let plugin = DiscoveredPlugin {
+            name: "Emitter",
+            dir: "/var/tmp/emitter",
+            entrypoint: "/var/tmp/emitter/main.py",
+            version: .Some("1.0.0"),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+        }
+        let workers = Vec.new_linear<PluginWorker>()
+        workers.push_linear(PluginWorker {
+            info: plugin.clone(),
+            pid: 0i32,
+            generation: "gen-1",
+            state: "running",
+            sock: parent_fd,
+            out_fd: sink_out_r,
+            err_fd: sink_err_r,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.with_capacity(4096u64),
+            tx_off: 0u64,
+            dead: false,
+        })
+
+        // Emit 50 plugin events (type: 2) followed by the RPC reply (type: 1, id: "1").
+        let batch = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 50u64 {
+            batch.push_str("{\"type\":2,\"event\":\"spam\",\"args\":[${i}]}\n")
+            i = i + 1u64
+        }
+        batch.push_str("{\"type\":1,\"id\":\"1\",\"success\":true,\"result\":42}\n")
+        let _ = try std.sys.Net.send(peer_fd, std.bytes.to_str(batch.view_of()) ?? "")
+
+        let coord = CallCoordinator.new()
+        coord.plugins.push(plugin)
+
+        let reply = backend_call_plugin_locked(
+            mut coord,
+            mut workers,
+            "Emitter".clone(),
+            "ping".clone(),
+            .None,
+            .Some(false),
+        )
+        let queued_events = workers.items[0].pending_events.len()
+        stop_all_workers(move workers)
+        assert reply.status == 200u16
+        if queued_events > 0u64 {
+            std.test.fail_msg("W4-PERF-8 REPRODUCED: backend_call_plugin_locked left ${queued_events} undrained events in worker.pending_events")
+        }
+    }
+}

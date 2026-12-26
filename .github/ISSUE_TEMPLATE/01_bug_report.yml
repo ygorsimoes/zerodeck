@@ -18,13 +18,13 @@ body:
       label: "🧩 Affected Component"
       description: "Which part of the monorepo is affected?"
       options:
-        - "🦀 Rust Daemon (zerodeckd / core / server / platform)"
-        - "🔌 Plugin Host & IPC (zerodeck-plugin-host / zerodeck_py_host)"
-        - "🎮 Frontend & CEF Bridge (frontend / zerodeck-cef)"
-        - "📡 WebSocket Protocol (zerodeck-protocol / WSRouter)"
+        - "🩸 Blood Daemon (`apps/daemon`, `packages/runtime/*`, `packages/lifecycle/*`, `packages/platform/*`)"
+        - "🔌 Plugin Host & IPC (`hosts/python`, `packages/runtime/plugins`)"
+        - "🎮 Frontend & CEF Bridge (`frontend`, `packages/runtime/cef_cdp`, `packages/runtime/steam*`)"
+        - "📡 WebSocket Protocol (`packages/contracts`, `packages/runtime/ws_session`)"
         - "🐳 Docker / Compose"
         - "⚙️ CI / Build / Tooling"
-        - "📦 Installer / Release / Updater"
+        - "📦 Installer / Release / Updater (`apps/installer`, `apps/release`, `apps/signer`)"
     validations:
       required: true
 
@@ -76,8 +76,8 @@ body:
     id: toolchain_versions
     attributes:
       label: "🛠️ Runtime / Toolchain Versions (if relevant)"
-      description: "Docker and `just` versions (`docker version`, `just --version`); for native runs, also Rust, Python, Node.js and pnpm."
-      placeholder: "e.g. Docker 29.9.3, Compose v5.7.1, just 1.59.0 (native: Rust 1.100.0, Python 3.12, Node 26, pnpm 12.16.1)"
+      description: "Docker and `just` versions (`docker version`, `just --version`); for native runs, also Blood 0.0.22, Python, Node.js and pnpm."
+      placeholder: "e.g. Docker 29.9.3, Compose v5.7.1, just 1.59.0 (native: Blood 0.0.22, Python 3.12, Node 26, pnpm 12.16.1)"
 
   - type: textarea
     id: logs

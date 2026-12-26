@@ -64,7 +64,19 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Inspect the draft or published candidate
         id: candidate
         env:
@@ -155,7 +167,19 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Verify the checked-out commit
         env:
           EXPECTED_SHA: ${{ github.sha }}
@@ -220,9 +244,6 @@ jobs:
           repository="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REF=ghcr.io/${repository}@${DIGEST}" >>"${GITHUB_ENV}"
           echo "IMAGE_DIGEST=${DIGEST}" >>"${GITHUB_ENV}"
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
-        with:
-          tool: just@1.59.0
       - name: Package and validate both release assets by OCI digest
         id: package
         env:
@@ -357,7 +378,19 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Confirm the immutable-release policy with the narrow admin token
         env:
           GH_TOKEN: ${{ secrets.PAT_ADM_READ }}
@@ -459,7 +492,6 @@ jobs:
   aliases:
     name: Tag the published image by digest
     needs: [prepare, build, publish]
-    # See channels: the skipped build/qualify jobs must not suppress the post-publish aliases.
     if: always() && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -474,6 +506,16 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -503,7 +545,19 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Enforce the requested operation's postconditions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

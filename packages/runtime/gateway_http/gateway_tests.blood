@@ -1,0 +1,1036 @@
+/// Loopback tests for `gateway_http` (no external network, no TLS).
+///
+/// Covers `/healthz`, `/readyz` auth & payload parity, `/auth/token` headers, 404/405 closed
+/// routing, CORS & preflight for `https://steamloopback.host`, `Host` DNS-rebinding guard, path
+/// traversal rejection, pure Blood constant-time token comparison, log redaction, RFC 6455
+/// upgrade handshake, and a ping + close exchange driving `ws_session.Session` over `http.Duplex`.
+namespace gateway_http
+
+const TEST_WAIT_BUDGET_NS: u64 = 10_000_000_000u64
+
+fn test_config() -> GatewayConfig {
+    GatewayConfig {
+        version: "1.2.3",
+        build_id: "build-abc",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "invocation-test",
+        auth_token: "super-secret-token-xyz",
+    }
+}
+
+fn body_as_str(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.bytes.to_str(b.view_of()) ?? "",
+        .Empty => "",
+        .SizedEmpty(_) => "",
+    }
+}
+
+test "healthz returns 200 ok json without auth token" {
+    provide { GatewayApp(test_config()) } {
+        let resp = http.call(.Get, "/healthz")
+        assert resp.status == 200u16
+        assert resp.content_type == "application/json"
+        assert body_as_str(resp) == r#"{"status":"ok"}"#
+    }
+}
+
+test "auth token returns configured token and capabilities without auth" {
+    let cfg = test_config()
+    provide { GatewayApp(cfg) } {
+        let resp = http.call(.Get, "/auth/token", "Origin: https://steamloopback.host")
+        assert resp.status == 200u16
+        assert body_as_str(resp) == "super-secret-token-xyz"
+        assert resp.header(CAPABILITIES_HEADER) == .Some(CAPABILITIES_VALUE)
+        assert resp.header("Access-Control-Expose-Headers") == .Some(CAPABILITIES_HEADER)
+        assert resp.header("Access-Control-Allow-Origin") == .Some(STEAM_ORIGIN)
+        assert resp.header("Access-Control-Allow-Credentials") == .Some("true")
+    }
+}
+
+test "readyz enforces X-Decky-Auth header only and rejects query auth" {
+    let cfg = test_config()
+    provide { GatewayApp(cfg) } {
+        // Missing token -> 403.
+        let unauth = http.call(.Get, "/readyz")
+        assert unauth.status == 403u16
+
+        // Wrong token -> 403.
+        let wrong_hdr = http.call(.Get, "/readyz", "X-Decky-Auth: wrong-token")
+        assert wrong_hdr.status == 403u16
+
+        let wrong_q = http.call(.Get, "/readyz?auth=wrong-token")
+        assert wrong_q.status == 403u16
+
+        // Valid ?auth= query param on /readyz MUST be rejected with 403.
+        let ok_q_denied = http.call(.Get, "/readyz?auth=super-secret-token-xyz")
+        assert ok_q_denied.status == 403u16
+
+        // Valid X-Decky-Auth header -> 200 with exact readiness JSON.
+        let ok_hdr = http.call(.Get, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert ok_hdr.status == 200u16
+        assert ok_hdr.content_type == "application/json"
+        let text = body_as_str(ok_hdr)
+        assert text == r#"{"version":"1.2.3","build_id":"build-abc","python_host_ready":true,"safe_mode":false,"invocation_id":"invocation-test"}"#
+        assert !text.contains("super-secret-token-xyz")
+
+        // HEAD /readyz is NOT exempt without a token, and rejects ?auth=.
+        let head_unauth = http.call(.Head, "/readyz")
+        assert head_unauth.status == 403u16
+        let head_q = http.call(.Head, "/readyz?auth=super-secret-token-xyz")
+        assert head_q.status == 403u16
+        let head_auth = http.call(.Head, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert head_auth.status == 200u16
+    }
+}
+
+layer QueryAuthProbeApp(token: str, allow_flag: bool): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/readyz", 1u32)?
+        b.add(.Get, "/ws", 2u32)?
+        b.add(.Get, "/fetch", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match authorize_request(req, token, allow_flag) {
+            .Allow => http.Response.text(200u16, "ok"),
+            .DenyForbidden => http.Response.text(403u16, "Forbidden"),
+        }
+    }
+}
+
+test "query auth is restricted strictly to /ws and /fetch" {
+    assert is_query_auth_path("/ws")
+    assert is_query_auth_path("/fetch")
+    assert !is_query_auth_path("/readyz")
+    assert !is_query_auth_path("/healthz")
+    assert !is_query_auth_path("/auth/token")
+    assert !is_query_auth_path("/ws/extra")
+    assert !is_query_auth_path("/fetch/extra")
+
+    let cfg = test_config()
+    provide { GatewayApp(cfg) } {
+        // /fetch?auth=<valid> passes CSRF auth (returns 404 since route is not yet registered).
+        let fetch_ok = http.call(.Get, "/fetch?auth=super-secret-token-xyz")
+        assert fetch_ok.status == 404u16
+
+        // /fetch?auth=<wrong> fails closed with 403.
+        let fetch_bad = http.call(.Get, "/fetch?auth=wrong-token")
+        assert fetch_bad.status == 403u16
+
+        // Unknown route with valid ?auth= fails closed with 403.
+        let other_q = http.call(.Get, "/does/not/exist?auth=super-secret-token-xyz")
+        assert other_q.status == 403u16
+    }
+
+    // Even when a caller passes allow_query_auth = true, authorize_request rejects /readyz?auth=.
+    provide { QueryAuthProbeApp("super-secret-token-xyz", true) } {
+        assert http.call(.Get, "/readyz?auth=super-secret-token-xyz").status == 403u16
+        assert http.call(.Get, "/ws?auth=super-secret-token-xyz").status == 200u16
+        assert http.call(.Get, "/fetch?auth=super-secret-token-xyz").status == 200u16
+    }
+
+    // When allow_query_auth = false, /ws and /fetch also reject ?auth=.
+    provide { QueryAuthProbeApp("super-secret-token-xyz", false) } {
+        assert http.call(.Get, "/ws?auth=super-secret-token-xyz").status == 403u16
+        assert http.call(.Get, "/fetch?auth=super-secret-token-xyz").status == 403u16
+    }
+}
+
+test "unknown routes close with 403/404 and wrong methods return 405 after auth" {
+    provide { GatewayApp(test_config()) } {
+        // Unauthenticated unknown route -> 403 (closed, matches Rust csrf_middleware).
+        let unauth_404 = http.call(.Get, "/does/not/exist")
+        assert unauth_404.status == 403u16
+
+        // Authenticated unknown route -> 404.
+        let auth_404 = http.call(.Get, "/does/not/exist", "X-Decky-Auth: super-secret-token-xyz")
+        assert auth_404.status == 404u16
+
+        // Auth runs before route/method: unauthenticated POST /readyz -> 403, not 405.
+        let post_ready_unauth = http.call(.Post, "/readyz")
+        assert post_ready_unauth.status == 403u16
+        let post_ready_by_query = http.call(.Post, "/readyz?auth=super-secret-token-xyz")
+        assert post_ready_by_query.status == 403u16
+        let post_unknown_unauth = http.call(.Post, "/does/not/exist")
+        assert post_unknown_unauth.status == 403u16
+
+        // Wrong method on known routes -> 405 with Allow header once authorized (or exempt).
+        let post_health = http.call(.Post, "/healthz")
+        assert post_health.status == 405u16
+        assert post_health.header("Allow") is .Some(_)
+
+        let post_ready = http.call(.Post, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert post_ready.status == 405u16
+        assert post_ready.header("Allow") is .Some(_)
+    }
+}
+
+test "GET/HEAD public asset prefixes are csrf-exempt without a token" {
+    assert is_csrf_exempt(.Get, "/frontend/app.js")
+    assert is_csrf_exempt(.Head, "/frontend/app.js")
+    assert is_csrf_exempt(.Get, "/static/app.css")
+    assert is_csrf_exempt(.Get, "/locales/en.json")
+    assert is_csrf_exempt(.Get, "/steam_resource/icon.svg")
+    assert is_csrf_exempt(.Get, "/plugins/load_main/Demo")
+    assert is_csrf_exempt(.Get, "/plugins/Demo/frontend_bundle")
+    assert is_csrf_exempt(.Head, "/plugins/Demo/dist/app.js")
+    assert is_csrf_exempt(.Get, "/plugins/Demo/assets/icon.svg")
+    assert is_csrf_exempt(.Get, "/plugins/Demo/data/settings.json")
+    assert is_csrf_exempt(.Get, "/healthz")
+    assert is_csrf_exempt(.Post, "/healthz")
+    assert is_csrf_exempt(.Post, "/auth/token")
+    assert !is_csrf_exempt(.Post, "/frontend/app.js")
+    assert !is_csrf_exempt(.Post, "/plugins/Demo/dist/app.js")
+    assert !is_csrf_exempt(.Get, "/plugins/Demo")
+    assert !is_csrf_exempt(.Get, "/plugins//frontend_bundle")
+    assert !is_csrf_exempt(.Get, "/frontend/../secret")
+    assert !is_csrf_exempt(.Get, "/frontend/%2e%2e/secret")
+    assert !is_csrf_exempt(.Get, "/readyz")
+    assert !is_csrf_exempt(.Get, "/ws")
+
+    provide { GatewayApp(test_config()) } {
+        // Public GET/HEAD on registered plugin asset route skip auth (404 when loader has no asset).
+        let plugin_get = http.call(.Get, "/plugins/Demo/dist/app.js")
+        assert plugin_get.status == 404u16
+        let plugin_head = http.call(.Head, "/plugins/Demo/dist/app.js")
+        assert plugin_head.status == 404u16
+        let frontend_get = http.call(.Get, "/frontend/app.js")
+        assert frontend_get.status == 404u16
+        let static_get = http.call(.Get, "/static/app.css")
+        assert static_get.status == 404u16
+        let locales_get = http.call(.Get, "/locales/en.json")
+        assert locales_get.status == 404u16
+        let steam_get = http.call(.Get, "/steam_resource/icon.svg")
+        assert steam_get.status == 404u16
+        let bundle_get = http.call(.Get, "/plugins/Demo/frontend_bundle")
+        assert bundle_get.status == 404u16
+        let load_main_get = http.call(.Get, "/plugins/load_main/Demo")
+        assert load_main_get.status == 404u16
+        // POST to a public prefix is protected (auth before route/method).
+        let plugin_post = http.call(.Post, "/plugins/Demo/dist/app.js")
+        assert plugin_post.status == 403u16
+    }
+}
+
+test "bare OPTIONS without Origin is not a 204 preflight" {
+    provide { GatewayApp(test_config()) } {
+        let bare = http.call(.Options, "/readyz")
+        assert bare.status == 405u16
+        assert bare.header("Allow") is .Some(_)
+        let bare_health = http.call(.Options, "/healthz")
+        assert bare_health.status == 405u16
+        let bare_unknown = http.call(.Options, "/does/not/exist")
+        assert bare_unknown.status == 404u16
+
+        // Unsafe traversal tokens are rejected before CORS preflight handling.
+        let unsafe_preflight = http.call(
+            .Options,
+            "/healthz/../auth/token",
+            "Origin: https://steamloopback.host",
+        )
+        assert unsafe_preflight.status == 403u16
+    }
+}
+
+test "CORS allows only steamloopback.host and handles OPTIONS preflight without token" {
+    provide { GatewayApp(test_config()) } {
+        // Allowed origin preflight -> 204 with CORS headers.
+        let ok_pre = http.call(
+            .Options,
+            "/readyz",
+            "Origin: https://steamloopback.host\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: X-Decky-Auth",
+        )
+        assert ok_pre.status == 204u16
+        assert ok_pre.header("Access-Control-Allow-Origin") == .Some(STEAM_ORIGIN)
+        assert ok_pre.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert ok_pre.header("Access-Control-Allow-Headers") is .Some(_)
+        assert ok_pre.header("Access-Control-Allow-Methods") is .Some(_)
+        assert ok_pre.header("Vary") == .Some("Origin")
+
+        // Disallowed origin preflight -> 204 with NO ACAO header.
+        let bad_pre = http.call(.Options, "/readyz", "Origin: https://evil.example")
+        assert bad_pre.status == 204u16
+        assert bad_pre.header("Access-Control-Allow-Origin") is .None
+
+        // Disallowed origin on GET /healthz -> no ACAO header.
+        let bad_get = http.call(.Get, "/healthz", "Origin: https://evil.example")
+        assert bad_get.status == 200u16
+        assert bad_get.header("Access-Control-Allow-Origin") is .None
+    }
+}
+
+test "host guard allows loopback hosts and rejects DNS rebinding" {
+    provide { GatewayApp(test_config()) } {
+        for good in ["127.0.0.1:1337", "127.0.0.1", "localhost:1337", "LOCALHOST:8080", "[::1]:1337", "[::1]"] {
+            let hdr = "Host: "
+            hdr.push(good)
+            let resp = http.call(.Get, "/healthz", hdr)
+            assert resp.status == 200u16
+        }
+        for bad in ["attacker.example:1337", "192.168.1.20:1337", "localhost.attacker.example", "127.0.0.1.nip.io"] {
+            let hdr = "Host: "
+            hdr.push(bad)
+            let resp = http.call(.Get, "/healthz", hdr)
+            assert resp.status == 403u16
+        }
+    }
+}
+
+test "traversal tokens are rejected with 403" {
+    provide { GatewayApp(test_config()) } {
+        for path in [
+            "/healthz/../auth/token",
+            "/readyz/%2e%2e/auth/token",
+            "/healthz/%2E%2e/x",
+            "/healthz/%5cfoo",
+            "/healthz/%00bad",
+        ] {
+            let resp = http.call(.Get, path)
+            assert resp.status == 403u16
+        }
+    }
+}
+
+test "tokens_match is exact and log redaction hides auth token" {
+    assert tokens_match("abc-123", "abc-123")
+    assert !tokens_match("abc-123", "abc-124")
+    assert !tokens_match("abc-123", "abc-1234")
+    assert !tokens_match("", "abc")
+    assert tokens_match("", "")
+
+    let redacted = redacted_target("/ws?foo=1&auth=super-secret-token-xyz&bar=2")
+    assert redacted == "/ws?foo=1&auth=[redacted]&bar=2"
+    assert !redacted.contains("super-secret-token-xyz")
+
+    let log_line = format_request_log(.Get, "/readyz?auth=super-secret-token-xyz", 200u16)
+    assert log_line == "GET /readyz?auth=[redacted] -> 200"
+    assert !log_line.contains("super-secret-token-xyz")
+}
+
+test "ws upgrade handshake validates RFC 6455 headers and auth via call_stream" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    provide { std.sys.Host, GatewayStreamApp(test_config()) } {
+        // Missing auth -> 403.
+        let unauth_req = http.TestReq.get("/ws")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+        let unauth_res = http.call_stream(unauth_req, http.Config {})
+        assert unauth_res.status == 403u16
+
+        // Invalid key -> 400.
+        let bad_key_req = http.TestReq.get("/ws?auth=super-secret-token-xyz")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "not-a-valid-key")
+        let bad_key_res = http.call_stream(bad_key_req, http.Config {})
+        assert bad_key_res.status == 400u16
+
+        // Invalid session query parameter -> 400 InvalidSession before upgrading.
+        let bad_session_req = http.TestReq.get("/ws?auth=super-secret-token-xyz&session=bad!session")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+        let bad_session_res = http.call_stream(bad_session_req, http.Config {})
+        assert bad_session_res.status == 400u16
+        assert bad_session_res.body_text()? == "InvalidSession"
+
+        let empty_session_req = http.TestReq.get("/ws?auth=super-secret-token-xyz&session=")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+        let empty_session_res = http.call_stream(empty_session_req, http.Config {})
+        assert empty_session_res.status == 400u16
+        assert empty_session_res.body_text()? == "InvalidSession"
+
+        // Valid upgrade with RFC 6455 §1.3 test vector -> 101 Switching Protocols.
+        let ok_req = http.TestReq.get("/ws?auth=super-secret-token-xyz&session=valid-session-1")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+        let ok_res = http.call_stream(ok_req, http.Config {})
+        assert ok_res.status == 101u16
+        let saw_accept = false
+        for pair in ok_res.headers {
+            if eq_ascii_ci(pair.0, "sec-websocket-accept") {
+                assert pair.1 == expected_accept
+                saw_accept = true
+            }
+        }
+        assert saw_accept
+    }
+}
+
+test "ws duplex bridge handles ping and close handshake against ws_session" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move client_fd) }
+
+        let duplex = http.Duplex.from_fd(
+            http.ConnId { slot: 1u32, gen: 1u32 },
+            move server_fd,
+            std.bytes.Bytes.new(),
+        )
+        let session = ws_session.Session.new(ws_session.Config.default())
+        let mask = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+        // Client sends masked Ping("hi").
+        let .Ok(ping_frame) = ws_session.encode_masked_frame(.Ping, true, mask, "hi") else {
+            duplex.close()
+            assert false
+            return
+        }
+        let sent_ping = (try std.sys.Net.send_vectored2(client_fd, ping_frame.view_of(), b"")) is .Ok(_)
+        assert sent_ping
+
+        let rx_buf = std.bytes.Bytes.new()
+        let (duplex2, ping_res) = pump_ws_step(move duplex, mut session, 1_000u64, mut rx_buf, DEFAULT_WS_READ_BYTES)
+        match ping_res {
+            .Progressed { events, write_status: .Sent } => {
+                assert events.len() == 1u64
+                match events[0u64] {
+                    .Ping { payload } => assert std.bytes.eq(payload.view_of(), "hi"),
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // Verify server wrote unmasked Pong("hi") to the socket.
+        let client_rx = std.bytes.Bytes.new()
+        let got_pong: u64 = match (try std.sys.Net.recv_upto(client_fd, mut client_rx, 64u64)) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        assert got_pong == 4u64
+        let pong_bytes = client_rx.view_of()
+        assert pong_bytes[0u64] == 0x8Au8
+        assert pong_bytes[1u64] == 2u8
+        assert std.bytes.eq(pong_bytes[2u64..4u64], "hi")
+
+        // Client sends masked Close(1000, "bye").
+        let close_payload = std.bytes.Bytes.new()
+        close_payload.push_u16_be(ws_session.CLOSE_NORMAL)
+        close_payload.push_str("bye")
+        let .Ok(close_frame) = ws_session.encode_masked_frame(.Close, true, mask, close_payload.view_of()) else {
+            duplex2.close()
+            assert false
+            return
+        }
+        let sent_close = (try std.sys.Net.send_vectored2(client_fd, close_frame.view_of(), b"")) is .Ok(_)
+        assert sent_close
+
+        let (duplex3, close_res) = pump_ws_step(move duplex2, mut session, 2_000u64, mut rx_buf, DEFAULT_WS_READ_BYTES)
+        duplex3.close()
+        match close_res {
+            .Closed { events } => {
+                assert events.len() == 1u64
+                match events[0u64] {
+                    .Close { code, reason } => {
+                        assert code == ws_session.CLOSE_NORMAL
+                        assert reason == "bye"
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert session.state() == .Closed
+
+        // Verify server echoed unmasked Close(1000, "bye").
+        let close_rx = std.bytes.Bytes.new()
+        let got_close: u64 = match (try std.sys.Net.recv_upto(client_fd, mut close_rx, 64u64)) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        assert got_close == 7u64
+        let cbytes = close_rx.view_of()
+        assert cbytes[0u64] == 0x88u8
+        assert cbytes[1u64] == 5u8
+        assert cbytes[2u64] == 0x03u8
+        assert cbytes[3u64] == 0xE8u8
+        assert std.bytes.eq(cbytes[4u64..7u64], "bye")
+    }
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+fn make_ws_upgrade_bytes(path_and_query: str, key: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET ")
+    b.push_str(path_and_query)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+    b.push_str(key)
+    b.push_str("\r\n\r\n")
+    b
+}
+
+fn send_all_nb(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn recv_available(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut buf, max_bytes)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+fn make_close_frame(mask: [u8; 4], code: u16, reason: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    let .Ok(frame) = ws_session.encode_masked_frame(.Close, true, mask, payload.view_of()) else {
+        return Vec.new<u8>()
+    }
+    frame
+}
+
+fn test_now(ms: u64) -> http.Now {
+    http.Now { ms, date: http.date_header(std.time.Timestamp { ns: ms.to_i64() * 1_000_000i64 }) }
+}
+
+test "ws_loop enforces ping and idle-close deadlines and drains pipelined bytes" {
+    provide { std.sys.Host } {
+        let cfg = ws_session.Config {
+            max_message_bytes: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+            max_frame_payload: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+            max_executing: 4u64,
+            max_awaiting: 4u64,
+            ping_interval_ns: 1000u64,
+            pong_timeout_ns: 500u64,
+            awaiting_timeout_ns: 5000u64,
+            max_queued_bytes: ws_session.DEFAULT_MAX_QUEUED_BYTES,
+            require_mask: true,
+        }
+        let ws_loop = WsLoop.open(cfg, DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+
+        let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move client_fd) }
+
+        let mask = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let .Ok(pipe_ping) = ws_session.encode_masked_frame(.Ping, true, mask, "early") else {
+            std.sys.Net.close_quiet(move server_fd)
+            assert false
+            return
+        }
+        let pre_buf = std.bytes.Bytes.from_vec(move pipe_ping)
+        let duplex = http.Duplex.from_fd(http.ConnId { slot: 1u32, gen: 1u32 }, move server_fd, move pre_buf)
+
+        // Adopt at t = 100 -> pipelined ping drained immediately and pong sent; next ping at 1100.
+        let tok = ws_loop.adopt_duplex(move duplex, 100u64)?
+        assert ws_loop.active_count() == 1u64
+        assert ws_loop.next_deadline_ns() == .Some(1100u64)
+        assert !ws_loop.is_watching_write(tok)
+        assert ws_loop.total_bytes_in() > 0u64
+
+        let c_rx = std.bytes.Bytes.new()
+        let got_pong = recv_available(client_fd, mut c_rx, 64u64)
+        assert got_pong == 7u64
+        assert c_rx.view_of()[0u64] == 0x8Au8
+        assert std.bytes.eq(c_rx.view_of()[2u64..7u64], "early")
+
+        // Advance to t = 1100 -> deadline triggers server Ping frame; pong deadline = 1600.
+        let r1 = ws_loop.step_at(1100u64, .Some(0u64))?
+        assert r1.pings_sent == 1u64
+        assert ws_loop.total_pings_sent() == 1u64
+        assert ws_loop.next_deadline_ns() == .Some(1600u64)
+
+        c_rx.clear()
+        let got_srv_ping = recv_available(client_fd, mut c_rx, 64u64)
+        assert got_srv_ping == 2u64
+        assert c_rx.view_of()[0u64] == 0x89u8
+        assert c_rx.view_of()[1u64] == 0u8
+
+        // Advance past pong timeout (t = 1600) with no Pong -> CloseIdle sent, conn closed & deregistered.
+        let r2 = ws_loop.step_at(1600u64, .Some(0u64))?
+        assert r2.close_idle == 1u64
+        assert r2.closed.len() == 1u64
+        assert r2.closed[0u64].reason == .IdleTimeout
+        assert r2.closed[0u64].token.raw == tok.raw
+        assert ws_loop.active_count() == 0u64
+        assert ws_loop.total_closed() == 1u64
+        assert ws_loop.total_bytes_out() > 0u64
+
+        c_rx.clear()
+        let got_close = recv_available(client_fd, mut c_rx, 64u64)
+        assert got_close >= 4u64
+        assert c_rx.view_of()[0u64] == 0x88u8
+        assert c_rx.view_of()[2u64] == 0x03u8
+        assert c_rx.view_of()[3u64] == 0xE9u8 // 1001 Going Away
+    }
+}
+
+test "loopback server multiplexes two simultaneous WS clients with ping/pong and mid-session close" {
+    let gw_cfg = test_config()
+    let ws_cfg = ws_session.Config {
+        max_message_bytes: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+        max_frame_payload: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+        max_executing: 4u64,
+        max_awaiting: 4u64,
+        ping_interval_ns: 40_000_000u64,    // 40 ms so real Poller deadline fires fast
+        pong_timeout_ns: 500_000_000u64,    // 500 ms
+        awaiting_timeout_ns: 1_000_000_000u64,
+        max_queued_bytes: ws_session.DEFAULT_MAX_QUEUED_BYTES,
+        require_mask: true,
+    }
+    let key1 = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept1 = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let key2 = "x3JJHMbDL1EzLkh9GBhXDw=="
+    let accept2 = "HSmrc0sMlYUkAGmm5OPpG2HaGWk="
+    let mask = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let queue_for_app = queue.share()
+        defer queue_for_app.release()
+
+        let ws_loop = WsLoop.open(ws_cfg, DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+
+        let reactor = http.Reactor.open(http.Config {}, lraw, 16u64)?
+        let transport = http.SocketTransport { listener: lraw }
+        defer reactor.close_sockets(transport)
+
+        // Open two simultaneous loopback TCP clients and send HTTP/1.1 WS upgrade requests.
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+
+        let req1 = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz", key1)
+        let req2 = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz", key2)
+        assert send_all_nb(c1, req1.view_of())
+        assert send_all_nb(c2, req2.view_of())
+
+        provide { GatewayStreamAppWithQueue(gw_cfg, queue_for_app) } {
+            let router = http.compile_stream_app()?
+            // Pump reactor until both clients are detached into WsLoop.
+            let deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while ws_loop.active_count() < 2u64 && std.sys.Clock.now() < deadline {
+                let now_ns = std.sys.Clock.now()
+                let now_ms = now_ns / 1_000_000u64
+                let _ = reactor.wait_capped(now_ms, 20u64)?
+                reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
+                let _ = queue.drain_into(mut ws_loop, now_ns)
+            }
+        }
+        assert ws_loop.active_count() == 2u64
+
+        // Verify both clients received HTTP 101 with valid RFC 6455 Sec-WebSocket-Accept.
+        let c1_rx = std.bytes.Bytes.new()
+        let c2_rx = std.bytes.Bytes.new()
+        let rx_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while (find_header_end(c1_rx.view_of()) is .None || find_header_end(c2_rx.view_of()) is .None)
+            && std.sys.Clock.now() < rx_deadline {
+            let _ = recv_available(c1, mut c1_rx, 1024u64)
+            let _ = recv_available(c2, mut c2_rx, 1024u64)
+        }
+        let .Some(h1_end) = find_header_end(c1_rx.view_of()) else { assert false; return }
+        let .Some(h2_end) = find_header_end(c2_rx.view_of()) else { assert false; return }
+        let h1 = std.bytes.to_str(c1_rx.view_range(0u64, h1_end)) ?? ""
+        let h2 = std.bytes.to_str(c2_rx.view_range(0u64, h2_end)) ?? ""
+        assert h1.starts_with("HTTP/1.1 101 ")
+        assert h1.contains(accept1)
+        assert h2.starts_with("HTTP/1.1 101 ")
+        assert h2.contains(accept2)
+
+        // Client 1 sends masked Ping("c1-a"); Client 2 sends masked Ping("c2-a").
+        let .Ok(p1) = ws_session.encode_masked_frame(.Ping, true, mask, "c1-a") else { assert false; return }
+        let .Ok(p2) = ws_session.encode_masked_frame(.Ping, true, mask, "c2-a") else { assert false; return }
+        assert send_all_nb(c1, p1.view_of())
+        assert send_all_nb(c2, p2.view_of())
+
+        let c1_pong_a = std.bytes.Bytes.new()
+        let c2_pong_a = std.bytes.Bytes.new()
+        let ping_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while (c1_pong_a.len() < 6u64 || c2_pong_a.len() < 6u64) && std.sys.Clock.now() < ping_deadline {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            let _ = recv_available(c1, mut c1_pong_a, 64u64)
+            let _ = recv_available(c2, mut c2_pong_a, 64u64)
+        }
+        assert std.bytes.eq(c1_pong_a.view_of()[0u64..6u64], [0x8Au8, 4u8, 99u8, 49u8, 45u8, 97u8])
+        assert std.bytes.eq(c2_pong_a.view_of()[0u64..6u64], [0x8Au8, 4u8, 99u8, 50u8, 45u8, 97u8])
+
+        // Client 2 closes mid-session with Close(1000, "mid").
+        let close2 = make_close_frame(mask, ws_session.CLOSE_NORMAL, "mid")
+        assert send_all_nb(c2, close2.view_of())
+
+        let c2_close_rx = std.bytes.Bytes.new()
+        let c2_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while ws_loop.active_count() > 1u64 && std.sys.Clock.now() < c2_deadline {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        }
+        assert ws_loop.active_count() == 1u64
+        assert ws_loop.total_closed() == 1u64
+        let c2_rx_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c2_close_rx.len() < 7u64 && std.sys.Clock.now() < c2_rx_deadline {
+            let _ = recv_available(c2, mut c2_close_rx, 64u64)
+        }
+        assert c2_close_rx.len() == 7u64
+        assert c2_close_rx.view_of()[0u64] == 0x88u8
+        assert std.bytes.eq(c2_close_rx.view_of()[4u64..7u64], "mid")
+
+        // Wait for the real Poller deadline (40 ms ping_interval_ns) to fire server Ping on Client 1.
+        let c1_srv_ping = std.bytes.Bytes.new()
+        let dl_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while ws_loop.total_pings_sent() == 0u64 && std.sys.Clock.now() < dl_deadline {
+            let _ = ws_loop.step(.Some(100_000_000u64))?
+        }
+        assert ws_loop.total_pings_sent() >= 1u64
+        let p_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c1_srv_ping.len() < 2u64 && std.sys.Clock.now() < p_deadline {
+            let _ = recv_available(c1, mut c1_srv_ping, 64u64)
+            let _ = ws_loop.step(.Some(1_000_000u64))?
+        }
+        assert c1_srv_ping.len() == 2u64
+        assert c1_srv_ping.view_of()[0u64] == 0x89u8
+
+        // Client 1 answers server Ping with masked Pong, then sends another Ping after Client 2 closed.
+        let .Ok(c1_pong) = ws_session.encode_masked_frame(.Pong, true, mask, b"") else { assert false; return }
+        let .Ok(c1_p2) = ws_session.encode_masked_frame(.Ping, true, mask, "still-up") else { assert false; return }
+        assert send_all_nb(c1, c1_pong.view_of())
+        assert send_all_nb(c1, c1_p2.view_of())
+
+        let c1_pong2 = std.bytes.Bytes.new()
+        let pong2_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while c1_pong2.len() < 10u64 && std.sys.Clock.now() < pong2_deadline {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+            let _ = recv_available(c1, mut c1_pong2, 64u64)
+        }
+        assert c1_pong2.len() == 10u64
+        assert c1_pong2.view_of()[0u64] == 0x8Au8
+        assert std.bytes.eq(c1_pong2.view_of()[2u64..10u64], "still-up")
+
+        // Finally Client 1 closes cleanly; byte counters reflect both sessions.
+        let close1 = make_close_frame(mask, ws_session.CLOSE_NORMAL, "done")
+        assert send_all_nb(c1, close1.view_of())
+        let end_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+        while ws_loop.active_count() > 0u64 && std.sys.Clock.now() < end_deadline {
+            let _ = ws_loop.step(.Some(20_000_000u64))?
+        }
+        assert ws_loop.active_count() == 0u64
+        assert ws_loop.total_closed() == 2u64
+        assert ws_loop.total_bytes_in() > 0u64
+        assert ws_loop.total_bytes_out() > 0u64
+    }
+}
+
+test "GatewayStreamAppWithQueue records validated query session into WsLoop.session_of" {
+    let gw_cfg = GatewayConfig {
+        version: "0.1.7",
+        build_id: "test",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "inv-q",
+        auth_token: "super-secret-token-xyz",
+    }
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    provide { std.sys.Host } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+
+        let queue = WsDetachQueue.new()
+        let queue_for_app = queue.share()
+        defer queue.release()
+        defer queue_for_app.release()
+
+        let ws_loop = WsLoop.open(ws_session.Config.default(), DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+
+        let reactor = http.Reactor.open(http.Config {}, lraw, 8u64)?
+        let transport = http.SocketTransport { listener: lraw }
+        defer reactor.close_sockets(transport)
+
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c) }
+        std.sys.Net.set_nonblocking(c, true)?
+
+        let req = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz&session=sess-queue-1", key)
+        assert send_all_nb(c, req.view_of())
+
+        provide { GatewayStreamAppWithQueue(gw_cfg, queue_for_app) } {
+            let router = http.compile_stream_app()?
+            let deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while ws_loop.active_count() < 1u64 && std.sys.Clock.now() < deadline {
+                let now_ns = std.sys.Clock.now()
+                let now_ms = now_ns / 1_000_000u64
+                let _ = reactor.wait_capped(now_ms, 20u64)?
+                reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
+                let _ = queue.drain_into(mut ws_loop, now_ns)
+            }
+        }
+        assert ws_loop.active_count() == 1u64
+        assert ws_loop.session_of(std.sys.Token { raw: 1u64 }) == .Some("sess-queue-1")
+    }
+}
+
+priv fn decode_chunked_total_bytes(wire: [u8]) -> Option<u64> {
+    let decoder = http.ChunkedDecoder.new()
+    let scratch = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < wire.len() {
+        scratch.clear()
+        let consumed = match (try decoder.feed(wire[pos..wire.len()], mut scratch)) {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        total = total + scratch.len()
+        if decoder.is_done() {
+            return .Some(total)
+        }
+        if consumed == 0u64 {
+            return .None
+        }
+        pos = pos + consumed
+    }
+    if decoder.is_done() { .Some(total) } else { .None }
+}
+
+priv fn set_done_flag(flag: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.with<std.sync.Mutex<bool>, ()>(flag, |m: std.sync.Mutex<bool>| {
+        mutex_set_true(m)
+    })
+}
+
+priv fn mutex_set_true(m: std.sync.Mutex<bool>) {
+    std.sync.Mutex.with<bool, ()>(m, |mut d: bool| { d = true })
+}
+
+priv fn read_done_flag(flag: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<bool>, bool>(flag, |m: std.sync.Mutex<bool>| -> bool {
+        mutex_read_bool(m)
+    })
+}
+
+priv fn mutex_read_bool(m: std.sync.Mutex<bool>) -> bool {
+    std.sync.Mutex.with<bool, bool>(m, |mut d: bool| -> bool { d })
+}
+
+test "GatewayServer Date header uses wall-clock time instead of monotonic uptime" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        let srv_cfg = GatewayServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            max_conns: 8u64,
+            drain_ms: 1000u64,
+            tick_ms: 5u64,
+        }
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server = GatewayServer.open(srv_cfg, test_config(), queue)?
+        defer server.close()
+        let port = server.port()
+        let c = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let _ = try std.sys.Net.send(c, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let rx = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < deadline && find_header_end(rx.view_of()) is .None {
+            let _ = try server.step()
+            let _ = recv_available(c, mut rx, 4096u64)
+        }
+        std.sys.Net.close_quiet(move c)
+        let .Some(end) = find_header_end(rx.view_of()) else {
+            assert false
+            return
+        }
+        let head = std.bytes.to_str(rx.view_range(0u64, end)) ?? ""
+        let date_line = ""
+        for line in head.split("\r\n") {
+            if line.starts_with("Date: ") {
+                date_line = line[6u64..line.len()].trim().clone()
+            }
+        }
+        assert date_line.len() > 0u64
+        assert !head.contains("1970")
+        let parsed = match http.parse_date(date_line.clone()) {
+            .Some(ts) => ts,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let now_ns = std.time.wall_ns()
+        let diff = if parsed.ns > now_ns { parsed.ns - now_ns } else { now_ns - parsed.ns }
+        assert diff < 300_000_000_000i64
+    }
+}
+
+test "GatewayServer streams >16 MiB /fetch response and handles a slow client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        let up_l = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move up_l) }
+        let up_port = std.sys.Net.local_port(up_l)?
+
+        let total_size: u64 = 17u64 * 1024u64 * 1024u64 // 17 MiB > old 16 MiB cap
+        let block_size: u64 = 64u64 * 1024u64
+        let block_buf = std.bytes.Bytes.with_capacity(block_size)
+        block_buf.resize(block_size, 0x7Au8) // 'z'
+        let block = block_buf.into_vec()
+
+        let gw_cfg = GatewayConfig {
+            version: "0.1.7",
+            build_id: "test-stream",
+            python_host_ready: true,
+            safe_mode: false,
+            invocation_id: "inv-stream",
+            auth_token: "stream-tok",
+            fetch_config: .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])),
+        }
+        let srv_cfg = GatewayServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            max_conns: 16u64,
+            drain_ms: 2000u64,
+            tick_ms: 5u64,
+        }
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server_opt: Option<GatewayServer> = try {
+            let s = GatewayServer.open(srv_cfg, gw_cfg, queue)?
+            .Some(move s)
+        } catch {
+            _ => .None
+        }
+        let .Some(server) = move server_opt else {
+            assert false
+            return
+        }
+        let srv_port = server.port()
+
+        let done_flag = std.sync.Shared.new<std.sync.Mutex<bool>>(std.sync.Mutex.new<bool>(false))
+        defer std.sync.Shared.release_mutex<bool>(move done_flag)
+
+        scope {
+            let up_task = fork {
+                if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
+                    let req_buf = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${total_size}\r\nConnection: close\r\n\r\n"
+                    let _ = try std.sys.Net.send(conn, head)
+                    let sent: u64 = 0u64
+                    while sent < total_size {
+                        let _ = try std.sys.Net.send(conn, block.view_of())
+                        sent = sent + block_size
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let client_task = fork {
+                let df = std.sync.Shared.share<std.sync.Mutex<bool>>(done_flag)
+                let res: (bool, u64, std.bytes.Bytes) = (false, 0u64, std.bytes.Bytes.new())
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_port), .None)) is .Ok(c) {
+                    let req = "GET /fetch?auth=stream-tok&fetch_url=http%3A%2F%2F127.0.0.1%3A${up_port}%2Fbig HTTP/1.1\r\nHost: 127.0.0.1:${srv_port}\r\nConnection: close\r\n\r\n"
+                    let _ = try std.sys.Net.send(c, req)
+                    let rx = std.bytes.Bytes.new()
+                    let head_end: u64 = 0u64
+                    let got_head = false
+                    let paused_once = false
+                    let scratch = std.bytes.Bytes.with_capacity(16384u64)
+                    loop {
+                        scratch.clear()
+                        match (try std.sys.Net.recv_upto(c, mut scratch, 16384u64)) {
+                            .Ok(0u64) | .Err(_) => break,
+                            .Ok(_) => {
+                                rx.push_bytes(scratch.view_of())
+                                if !got_head {
+                                    if find_header_end(rx.view_of()) is .Some(end) {
+                                        head_end = end
+                                        got_head = true
+                                    }
+                                } else if !paused_once && rx.len() > head_end + 256u64 * 1024u64 {
+                                    // Simulate a slow client pausing mid-stream to exercise backpressure.
+                                    paused_once = true
+                                    std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000i64 })
+                                }
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move c)
+                    res = (got_head, head_end, rx)
+                }
+                set_done_flag(df)
+                std.sync.Shared.release_mutex<bool>(move df)
+                res
+            }
+
+            let deadline = std.sys.Clock.now() + 20_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                if (try server.step()) is .Err(_) {
+                    break
+                }
+                if read_done_flag(done_flag) {
+                    break
+                }
+            }
+            let (got_head, head_end, rx) = std.tasks.Task.join_ok<(bool, u64, std.bytes.Bytes)>(move client_task)
+            let _ = std.tasks.Task.join_ok<()>(move up_task)
+            server.close()
+
+            assert got_head
+            let head_str = std.bytes.to_str(rx.view_range(0u64, head_end)) ?? ""
+            assert head_str.starts_with("HTTP/1.1 200 OK\r\n")
+            assert std.text.lower(head_str).contains("transfer-encoding: chunked")
+            let decoded_total = decode_chunked_total_bytes(rx.view_range(head_end, rx.len()))
+            assert decoded_total == .Some(total_size)
+        }
+    }
+}

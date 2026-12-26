@@ -1,0 +1,111 @@
+/// Explicit release pin selection constrained by the monotonic trust floor.
+namespace selection
+
+// --- Release selection (`choose`) ---
+
+priv fn find_descriptor(descriptors: Vec<DescriptorEntry>, tag: str) -> Option<DescriptorEntry> {
+    for d in descriptors {
+        if d.tag == tag {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn choose_pin(
+    descriptors: Vec<DescriptorEntry>,
+    pin: PinTarget,
+    current_version: str,
+    backend: BackendContext,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> ChooseResult {
+    // Explicit pin overrides channel selection (never consults channel_releases),
+    // but NEVER bypasses the monotonic trust floor (`ADR 0018`, `trust.accept`).
+    let .Some(desc) = find_descriptor(descriptors, pin.tag) else {
+        return .Reason(.PinNotFound { tag: pin.tag.clone() })
+    }
+    if !pin.version.is_empty() && pin.version != desc.version {
+        return .Reason(.PinIdentityMismatch {
+            tag: pin.tag.clone(),
+            field: "version",
+            expected: pin.version.clone(),
+            actual: desc.version.clone(),
+        })
+    }
+    if !pin.build_id.is_empty() && pin.build_id != desc.build_id {
+        return .Reason(.PinIdentityMismatch {
+            tag: pin.tag.clone(),
+            field: "build_id",
+            expected: pin.build_id.clone(),
+            actual: desc.build_id.clone(),
+        })
+    }
+    if is_blank(desc.build_id) {
+        return .Reason(.InvalidBuildId)
+    }
+    if !is_safe_target(desc.target) {
+        return .Reason(.UnsafeTarget { target: desc.target.clone() })
+    }
+    if !is_valid_sha256(desc.digest) {
+        return .Reason(.InvalidDigest { value: desc.digest.clone() })
+    }
+    let .Some(cand_ver) = parse_semver(desc.version) else {
+        return .Reason(.InvalidVersion { field: "version", value: desc.version.clone() })
+    }
+    if str_contains(backend.quarantined, desc.digest) {
+        return .Reason(.Quarantined { digest: desc.digest.clone() })
+    }
+    if !current_version.is_empty() {
+        let .Some(inst_ver) = parse_semver(current_version) else {
+            return .Reason(.InvalidVersion { field: "current_version", value: current_version.clone() })
+        }
+        if cmp_semver(cand_ver, inst_ver) == 0i32 {
+            match backend.installed_digest {
+                .Some(inst_dig) => {
+                    if inst_dig != desc.digest {
+                        return .Reason(.VersionConflict {
+                            version: desc.version.clone(),
+                            installed_digest: inst_dig.clone(),
+                            candidate_digest: desc.digest.clone(),
+                        })
+                    }
+                    return .Reason(.AlreadyInstalled { version: desc.version.clone(), digest: desc.digest.clone() })
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let cand = trust.TrustCandidate.ExactDescriptor {
+        tag: desc.tag.clone(),
+        sequence: desc.sequence,
+        expires_ns: desc.expires_ns,
+        version: desc.version.clone(),
+        min_updater: desc.min_updater.clone(),
+        updater_version: backend.updater_version.clone(),
+        trusted_root: desc.trusted_root.clone(),
+        pinned: true,
+    }
+    match trust.accept(floor, cand, now_ns) {
+        .Accept(next_floor) => .Target(.PinnedRelease {
+            tag: desc.tag,
+            version: desc.version,
+            digest: desc.digest,
+            size: desc.size,
+            build_id: desc.build_id,
+            min_updater: desc.min_updater,
+            target: desc.target,
+            sequence: desc.sequence,
+            next_floor,
+        }),
+        .Reject(reason) => match reason {
+            trust.RejectReason.UpdaterTooOld { required, current } => .Reason(.UpdaterTooOld {
+                release_version: desc.version.clone(),
+                required: required.clone(),
+                current: current.clone(),
+            }),
+            _ => .Reason(.TrustRejected { reason: reason.clone() }),
+        },
+    }
+}

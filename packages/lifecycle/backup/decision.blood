@@ -1,0 +1,317 @@
+/// Pure restore decision and stale-artifact recovery rules.
+///
+/// Rewritten in Blood from `crates/zerodeck-updater/src/backup.rs:297,365-435,647-755` and
+/// `docs/architecture/adr/0004-backup-and-restore.md`. No I/O (`caps: []`).
+///
+/// Core invariants:
+/// - Stale artifacts from any interrupted restore MUST be resolved before starting a new restore.
+/// - An explicit `.restore-abort-<tx>` marker ALWAYS beats `.restore-confirm-<tx>`.
+/// - A schema 1 backup missing a root tree preserves the installed root with a warning.
+/// - `state/trust.json` is never restored (checked against `is_forbidden_path`).
+/// - Applying a restore decision twice produces the exact same tree state (idempotent).
+namespace backup
+
+/// Explicit list of paths that restore must never overwrite or delete
+/// (`crates/zerodeck-updater/src/journal.rs:6`, `crates/zerodeck-recover/src/main.rs:4-6`, ADR 0017).
+pub fn forbidden_paths() -> Vec<str> {
+    let list = Vec.with_capacity<str>(1u64)
+    list.push("state/trust.json")
+    list
+}
+
+/// Observed on-disk markers for one prior restore transaction (`backup.rs:652-694`).
+@derive(Eq)
+pub struct TxMarkers {
+    pub tx_id: str,
+    pub has_confirm: bool,
+    pub has_abort: bool,
+    pub parked_roots: Vec<str>,
+    pub rollback_roots: Vec<str>,
+    pub has_temp_artifacts: bool,
+}
+
+/// Resolution required for one stale transaction (`backup.rs:696-733`).
+@derive(Copy, Eq)
+pub enum ArtifactResolution {
+    /// Confirmed and not aborted: discard parked previous trees and markers.
+    CommitAndCleanup,
+    /// Aborted (even if confirm marker is present) or unconfirmed with parked/rollback trees:
+    /// restore parked previous trees before any new restore.
+    RollbackAndCleanup,
+    /// Only staging/tmp/marker leftovers exist: delete them.
+    CleanupOnly,
+    /// No leftover artifacts for this transaction.
+    Nothing,
+}
+
+/// Paired transaction id and its recovery action.
+@derive(Eq)
+pub struct TxResolution {
+    pub tx_id: str,
+    pub resolution: ArtifactResolution,
+}
+
+/// Resolves markers for one interrupted transaction (`backup.rs:696-713`).
+///
+/// Abort marker ALWAYS wins over confirmation marker, whether written before or after confirm.
+pub fn resolve_tx_markers(markers: TxMarkers) -> ArtifactResolution {
+    let has_parked = !markers.parked_roots.is_empty()
+    let has_rollback = !markers.rollback_roots.is_empty()
+    let confirmed = markers.has_confirm && !markers.has_abort
+
+    if has_parked {
+        if confirmed {
+            return .CommitAndCleanup
+        }
+        return .RollbackAndCleanup
+    }
+    if has_rollback {
+        return .RollbackAndCleanup
+    }
+    if markers.has_confirm || markers.has_abort || markers.has_temp_artifacts {
+        return .CleanupOnly
+    }
+    .Nothing
+}
+
+/// Observed state for one backup-covered root passed into `decide`.
+@derive(Eq)
+pub struct RootMarker {
+    pub root: str,
+    pub has_entries: bool,
+    pub currently_exists: bool,
+}
+
+/// Full marker snapshot fed into `decide` before starting a restore.
+@derive(Eq)
+pub struct Markers {
+    pub stale: Vec<TxMarkers>,
+    pub roots: Vec<RootMarker>,
+    pub requested_paths: Vec<str>,
+    pub next_tx_id: str,
+}
+
+/// Action chosen for a single root by `decide`.
+@derive(Copy, Eq)
+pub enum RootDecisionKind {
+    Replace,
+    RecreateEmpty,
+    Remove,
+    PreserveWithWarning,
+    NoChange,
+}
+
+/// Per-root decision returned inside `RestoreAction::Apply`.
+@derive(Eq)
+pub struct RootDecision {
+    pub root: str,
+    pub kind: RootDecisionKind,
+}
+
+/// Pure top-level restore decision.
+@derive(Eq)
+pub enum RestoreAction {
+    /// Abandoned artifacts exist: recover them BEFORE accepting a new restore (`backup.rs:297`).
+    ResolveStaleFirst { resolutions: Vec<TxResolution> },
+    /// Ready to apply the validated decisions atomically.
+    Apply {
+        decisions: Vec<RootDecision>,
+        warnings: Vec<str>,
+        untouched_roots: Vec<str>,
+        confirm_marker: str,
+        abort_marker: str,
+    },
+    /// Nothing needs to be mutated (e.g., all covered roots are absent and already absent, or
+    /// schema 1 omitted every covered root).
+    NoOp {
+        warnings: Vec<str>,
+        untouched_roots: Vec<str>,
+    },
+    /// Manifest or target path violates safety rules (including `state/trust.json`).
+    Reject { error: BackupError },
+}
+
+priv fn find_root_marker(markers: Vec<RootMarker>, root: str) -> RootMarker {
+    for m in markers {
+        if m.root == root {
+            return m.clone()
+        }
+    }
+    RootMarker {
+        root: root.clone(),
+        has_entries: false,
+        currently_exists: false,
+    }
+}
+
+priv fn contains_str(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Decides what restore must do given observed directory markers and a parsed manifest.
+///
+/// Order of checks:
+/// 1. Resolve abandoned artifacts first (abort beats confirm).
+/// 2. Reject any requested path targeting forbidden trust state (`state/trust.json`).
+/// 3. Validate manifest schema and covered roots.
+/// 4. Compute per-root decisions (v2 exact state; v1 missing tree = preserve + warning).
+pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
+    let resolutions = Vec.new<TxResolution>()
+    for stale_tx in markers.stale {
+        let res = resolve_tx_markers(stale_tx)
+        if res != .Nothing {
+            resolutions.push(TxResolution {
+                tx_id: stale_tx.tx_id.clone(),
+                resolution: res,
+            })
+        }
+    }
+    if !resolutions.is_empty() {
+        return .ResolveStaleFirst { resolutions }
+    }
+
+    for path in markers.requested_paths {
+        if is_forbidden_path(path) {
+            return .Reject { error: .ForbiddenPath { path: path.clone() } }
+        }
+    }
+
+    match validate_manifest(manifest) {
+        .Err(err) => return .Reject { error: err },
+        .Ok(_) => {}
+    }
+
+    let untouched_roots = Vec.new<str>()
+    if !contains_str(manifest.roots, ROOT_SETTINGS) {
+        untouched_roots.push(ROOT_SETTINGS.clone())
+    }
+    if !contains_str(manifest.roots, ROOT_DATA) {
+        untouched_roots.push(ROOT_DATA.clone())
+    }
+
+    let decisions = Vec.new<RootDecision>()
+    let warnings = Vec.new<str>()
+    let any_mutation = false
+
+    if manifest.schema == BACKUP_SCHEMA {
+        for root in manifest.roots {
+            let rm = find_root_marker(markers.roots, root)
+            let mut_entry = match find_root_entry_pub(manifest.root_states, root) {
+                .Some(e) => e,
+                .None => return .Reject { error: .MissingRootState { root: root.clone() } },
+            }
+            match mut_entry.state {
+                .Absent => {
+                    if rm.has_entries {
+                        return .Reject { error: .UnexpectedContents { root: root.clone(), state: .Absent } }
+                    }
+                    if rm.currently_exists {
+                        decisions.push(RootDecision { root: root.clone(), kind: .Remove })
+                        any_mutation = true
+                    } else {
+                        // Already absent: idempotent no-op (`backup.rs:480-493`).
+                        decisions.push(RootDecision { root: root.clone(), kind: .NoChange })
+                    }
+                }
+                .Empty => {
+                    if rm.has_entries {
+                        return .Reject { error: .UnexpectedContents { root: root.clone(), state: .Empty } }
+                    }
+                    decisions.push(RootDecision { root: root.clone(), kind: .RecreateEmpty })
+                    any_mutation = true
+                }
+                .Present => {
+                    if !rm.has_entries {
+                        return .Reject { error: .MissingContents { root: root.clone() } }
+                    }
+                    decisions.push(RootDecision { root: root.clone(), kind: .Replace })
+                    any_mutation = true
+                }
+            }
+        }
+    } else {
+        // Schema 1: missing data for a covered root is ambiguous -> preserve + warning.
+        for root in manifest.roots {
+            let rm = find_root_marker(markers.roots, root)
+            if rm.has_entries {
+                decisions.push(RootDecision { root: root.clone(), kind: .Replace })
+                any_mutation = true
+            } else {
+                let warning = "legacy backup does not record whether `$root` was absent or empty; preserving the existing `$root` tree"
+                warnings.push(warning)
+                decisions.push(RootDecision { root: root.clone(), kind: .PreserveWithWarning })
+            }
+        }
+    }
+
+    if !any_mutation {
+        return .NoOp { warnings, untouched_roots }
+    }
+
+    .Apply {
+        decisions,
+        warnings,
+        untouched_roots,
+        confirm_marker: confirm_marker_name(markers.next_tx_id),
+        abort_marker: abort_marker_name(markers.next_tx_id),
+    }
+}
+
+priv fn find_root_entry_pub(entries: Vec<RootEntry>, root: str) -> Option<RootEntry> {
+    for entry in entries {
+        if entry.root == root {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Abstract tree state for simulating idempotence of restore decisions in pure tests.
+@derive(Copy, Eq)
+pub enum SimRootState {
+    Absent,
+    Empty,
+    PresentNew,
+    PresentOld,
+}
+
+/// Simulated two-root (`settings`, `data`) homebrew tree plus `trust.json` sentinel.
+@derive(Copy, Eq)
+pub struct SimTree {
+    pub settings: SimRootState,
+    pub data: SimRootState,
+    pub trust_preserved: bool,
+}
+
+priv fn apply_root_decision(current: SimRootState, kind: RootDecisionKind) -> SimRootState {
+    match kind {
+        .Replace => .PresentNew,
+        .RecreateEmpty => .Empty,
+        .Remove => .Absent,
+        .PreserveWithWarning => current,
+        .NoChange => current,
+    }
+}
+
+/// Applies a `RestoreAction` to a simulated tree without touching `trust_preserved`.
+pub fn apply_simulated(tree: SimTree, action: RestoreAction) -> SimTree {
+    let next = tree
+    match action {
+        .Apply { decisions, .. } => {
+            for d in decisions {
+                if d.root == ROOT_SETTINGS {
+                    next.settings = apply_root_decision(next.settings, d.kind)
+                } else if d.root == ROOT_DATA {
+                    next.data = apply_root_decision(next.data, d.kind)
+                }
+            }
+        }
+        _ => {}
+    }
+    next
+}

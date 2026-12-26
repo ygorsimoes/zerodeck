@@ -1,0 +1,842 @@
+/// Offline/loopback tests for the online installer: signed channels, injected DNS resolution,
+/// bounded streaming downloads, negative cases and the host transaction hand-off.
+namespace installer
+
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn on_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+struct OnlineRoute {
+    pub path: str,
+    pub status: u16,
+    pub location: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+fn on_route(
+    routes: Vec<OnlineRoute>,
+    path: str,
+    status: u16,
+    location: str,
+    content_type: str,
+    body: Vec<u8>,
+) -> Vec<OnlineRoute> {
+    let out: Vec<OnlineRoute> = Vec.with_capacity<OnlineRoute>(routes.len() + 1u64)
+    for item in routes {
+        out.push(item.clone())
+    }
+    out.push(OnlineRoute {
+        path: path.clone(),
+        status,
+        location: location.clone(),
+        content_type: content_type.clone(),
+        body: body.clone(),
+    })
+    out
+}
+
+fn on_reason(status: u16) -> str {
+    if status == 200u16 {
+        "OK".clone()
+    } else if status == 302u16 {
+        "Found".clone()
+    } else if status == 404u16 {
+        "Not Found".clone()
+    } else {
+        "Error".clone()
+    }
+}
+
+fn on_find_route(routes: Vec<OnlineRoute>, target: str) -> Option<OnlineRoute> {
+    for route in routes {
+        if route.path == target {
+            return .Some(route.clone())
+        }
+    }
+    .None
+}
+
+fn on_respond(fd: std.os.Fd, route: OnlineRoute) needs { std.sys.Net } {
+    let head: str = "HTTP/1.1 ${route.status} ${on_reason(route.status)}\r\nContent-Type: ${route.content_type}\r\nContent-Length: ${route.body.len()}\r\nConnection: close\r\n"
+    if route.location.len() > 0u64 {
+        std.text.push(mut head, "Location: ${route.location}\r\n")
+    }
+    std.text.push(mut head, "\r\n")
+    let hb: [u8] = head
+    let _ = try { std.sys.Net.send(fd, hb)?; () } catch { _ => () }
+    if route.body.len() > 0u64 {
+        let _ = try { std.sys.Net.send(fd, route.body.view_of())?; () } catch { _ => () }
+    }
+}
+
+fn on_serve(listener: std.os.Fd, routes: Vec<OnlineRoute>, count: u64) needs { std.sys.Net, std.sys.Fs } {
+    let served = 0u64
+    while served < count {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                let req = it_http_read(conn)
+                let first = std.text.split(req.clone(), "\r\n")[0u64].trim().clone()
+                let parts = first.split(" ")
+                let target: str = if parts.len() > 1u64 { parts[1u64].clone() } else { "".clone() }
+                match on_find_route(routes.clone(), target.trim().clone()) {
+                    .Some(route) => on_respond(conn, route),
+                    .None => it_http_respond(conn, "404 Not Found".clone(), "not found".clone()),
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Err(_) => break,
+        }
+        served = served + 1u64
+    }
+}
+
+fn on_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    match (try std.sys.Fs.read(path.clone())) {
+        .Ok(b) => b,
+        .Err(err) => {
+            std.test.fail_msg("read ${path}: ${err.kind}")
+            Vec.new<u8>()
+        }
+    }
+}
+
+fn on_write_text(path: str, text: str, mode: u32) needs { std.sys.Fs, std.test.Asserts } {
+    match host_fs.write_file_durable(path.clone(), std.bytes.of_str(text).view_of(), mode, false) {
+        .Ok(()) => {}
+        .Err(err) => std.test.fail_msg("write ${path}: ${host_fs.HostFsError.message(err)}"),
+    }
+}
+
+fn on_sign(seed: [u8; 32], text: str) -> str needs { trust_crypto.SodiumHost, std.test.Asserts } {
+    let seed_slice: [u8] = seed
+    let sig_opt = trust_crypto.sign(seed_slice, std.bytes.of_str(text).view_of())
+    let .Some(sig) = sig_opt else {
+        std.test.fail_msg("cannot sign test document")
+        return "".clone()
+    }
+    "${std.enc.hex_str(sig)}\n"
+}
+
+fn on_keys(base: str, seed: [u8; 32]) -> str needs { std.sys.Fs, trust_crypto.SodiumHost, std.test.Asserts } {
+    let seed_slice: [u8] = seed
+    let .Some(pk) = trust_crypto.public_key(seed_slice) else {
+        std.test.fail_msg("cannot derive test key")
+        return "".clone()
+    }
+    let path: str = host.path_join(base, "keys.json".clone())
+    on_write_text(path.clone(), "{\"keys\":[\"${std.enc.hex_str(pk)}\"]}\n".clone(), 0o644u32)
+    path
+}
+
+fn on_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match host_fs.lstat_optional(path.clone()) {
+        .Ok(.Some(st)) => st.len,
+        _ => 0u64,
+    }
+}
+
+fn on_channel_docs(
+    channel: str,
+    sequence: u64,
+    expires: u64,
+    version: str,
+    build_id: str,
+    tag: str,
+    manual_name: str,
+    manual_digest: str,
+    manual_size: u64,
+    managed_name: str,
+    managed_digest: str,
+    managed_size: u64,
+) -> (str, str) {
+    let manifest: str = "{\"schema\":1,\"channel\":\"${channel}\",\"sequence\":${sequence},\"expires\":${expires},\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"tag\":\"${tag}\",\"manual\":{\"name\":\"${manual_name}\",\"digest\":\"${manual_digest}\",\"size\":${manual_size}},\"managed\":{\"name\":\"${managed_name}\",\"digest\":\"${managed_digest}\",\"size\":${managed_size}}}\n"
+    let doc: str = "{\"schema\":1,\"channel\":\"${channel}\",\"sequence\":${sequence},\"expires\":${expires},\"version\":\"${version}\",\"digest\":\"${managed_digest}\",\"size\":${managed_size},\"build_id\":\"${build_id}\",\"min_updater\":\"0.1.0\",\"target\":\"${tag}/${managed_name}\"}\n"
+    (doc, manifest)
+}
+
+fn on_install_args(
+    keys: str,
+    metadata_url: str,
+    targets_url: str,
+    root: str,
+    check: bool,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("install".clone())
+    args.push("--keys".clone())
+    args.push(keys.clone())
+    args.push("--channel".clone())
+    args.push("stable".clone())
+    args.push("--metadata-url".clone())
+    args.push(metadata_url.clone())
+    args.push("--targets-url".clone())
+    args.push(targets_url.clone())
+    args.push("--root".clone())
+    args.push(root.clone())
+    args.push("--allow-http".clone())
+    args.push("--no-sudo".clone())
+    args.push("--yes".clone())
+    if check {
+        args.push("--check".clone())
+    }
+    args
+}
+
+test "online signed channel checks positive and negative cases over injected DNS loopback" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-online-channel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-online", false)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-online")?
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [7u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 5u64, 4102444800u64, "0.1.7".clone(), "build-online".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+
+        // Positive --check: signed pair validates through the injected DNS resolver.
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let metadata_url: str = "http://updates.test:${port}/channels".clone()
+        let targets_url: str = "http://updates.test:${port}/releases".clone()
+        let root: str = host.path_join(base.clone(), "check-root".clone())
+        let outcome = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 4u64) }
+            let parsed = match parse(on_install_args(keys.clone(), metadata_url.clone(), targets_url.clone(), root.clone(), true)) {
+                .Ok(p) => p,
+                .Err(err) => { std.test.fail_msg("check args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Ok(done) => {
+                assert done.exit_code == EXIT_OK
+                match done.stdout_text {
+                    .Some(text) => assert std.text.contains(text.clone(), "plan: stable 0.1.7"),
+                    .None => assert false,
+                }
+            }
+            .Err(failed) => {
+                std.test.fail_msg("positive online check failed: ${failed.mapped.detail}")
+                return
+            }
+        }
+        assert !std.sys.Fs.exists(root.clone())?
+
+        // Invalid signature: tampering the signature is rejected before any plan is accepted.
+        let (bad_listener, bad_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move bad_listener)
+        let bad_routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let bad_routes = on_route(bad_routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n".clone()))
+        let bad_meta: str = "http://updates.test:${bad_port}/channels".clone()
+        let bad_targets: str = "http://updates.test:${bad_port}/releases".clone()
+        let bad_res = scope {
+            let srv = fork { on_serve(bad_listener, bad_routes.clone(), 2u64) }
+            let parsed = match parse(on_install_args(keys.clone(), bad_meta, bad_targets, root.clone(), true)) {
+                .Ok(p) => p,
+                .Err(_) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("bad signature args rejected"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match bad_res {
+            .Err(failed) => assert failed.mapped.stage == "plan",
+            .Ok(_) => assert false,
+        }
+
+        // Expired channel document.
+        let (exp_doc, _) = on_channel_docs("stable".clone(), 5u64, 1u64, "0.1.7".clone(), "build-online".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let exp_sig: str = on_sign(seed, exp_doc.clone())
+        let (exp_listener, exp_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move exp_listener)
+        let exp_routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(exp_doc.clone()))
+        let exp_routes = on_route(exp_routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(exp_sig.clone()))
+        let exp_res = scope {
+            let srv = fork { on_serve(exp_listener, exp_routes.clone(), 2u64) }
+            let parsed = match parse(on_install_args(keys.clone(), "http://updates.test:${exp_port}/channels".clone(), "http://updates.test:${exp_port}/releases".clone(), root.clone(), true)) {
+                .Ok(p) => p,
+                .Err(_) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("expired args rejected"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match exp_res {
+            .Err(failed) => {
+                assert failed.mapped.stage == "plan"
+                assert std.text.contains(failed.mapped.detail.clone(), "expired")
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Sequence below the persisted monotonic floor.
+        let floor_root: str = host.path_join(base.clone(), "floor-root".clone())
+        on_write_text(host.path_join(host.path_join(floor_root.clone(), "state".clone()), "trust.json".clone()), "{\"schema\":1,\"channel_sequences\":{\"stable\":9},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone(), 0o600u32)
+        let (seq_listener, seq_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move seq_listener)
+        let seq_routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let seq_routes = on_route(seq_routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let seq_routes = on_route(seq_routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let seq_routes = on_route(seq_routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let seq_res = scope {
+            let srv = fork { on_serve(seq_listener, seq_routes.clone(), 4u64) }
+            let parsed = match parse(on_install_args(keys.clone(), "http://updates.test:${seq_port}/channels".clone(), "http://updates.test:${seq_port}/releases".clone(), floor_root.clone(), true)) {
+                .Ok(p) => p,
+                .Err(_) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("sequence args rejected"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match seq_res {
+            .Err(failed) => {
+                assert failed.mapped.stage == "plan"
+                assert std.text.contains(failed.mapped.detail.clone(), "sequence")
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Oversized manifest asset is rejected before any download.
+        let (huge_doc, huge_manifest) = on_channel_docs("stable".clone(), 5u64, 4102444800u64, "0.1.7".clone(), "build-online".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), MAX_INSTALL_ASSET_BYTES + 1u64)
+        let huge_doc_sig: str = on_sign(seed, huge_doc.clone())
+        let huge_manifest_sig: str = on_sign(seed, huge_manifest.clone())
+        let (huge_listener, huge_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move huge_listener)
+        let huge_routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(huge_doc.clone()))
+        let huge_routes = on_route(huge_routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(huge_doc_sig.clone()))
+        let huge_routes = on_route(huge_routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(huge_manifest.clone()))
+        let huge_routes = on_route(huge_routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(huge_manifest_sig.clone()))
+        let huge_res = scope {
+            let srv = fork { on_serve(huge_listener, huge_routes.clone(), 2u64) }
+            let parsed = match parse(on_install_args(keys.clone(), "http://updates.test:${huge_port}/channels".clone(), "http://updates.test:${huge_port}/releases".clone(), root.clone(), true)) {
+                .Ok(p) => p,
+                .Err(_) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("huge args rejected"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match huge_res {
+            .Err(failed) => {
+                assert failed.mapped.stage == "plan"
+                assert std.text.contains(failed.mapped.detail.clone(), "size")
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Unexpected redirect to a host outside the pinned allowlist.
+        let (red_listener, red_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move red_listener)
+        let red_routes = on_route([], "/channels/stable.json".clone(), 302u16, "http://evil.test:${red_port}/channels/stable.json".clone(), "text/plain".clone(), Vec.new<u8>())
+        let red_res = scope {
+            let srv = fork { on_serve(red_listener, red_routes.clone(), 1u64) }
+            let parsed = match parse(on_install_args(keys.clone(), "http://updates.test:${red_port}/channels".clone(), "http://updates.test:${red_port}/releases".clone(), root.clone(), true)) {
+                .Ok(p) => p,
+                .Err(_) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("redirect args rejected"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match red_res {
+            .Err(failed) => assert failed.mapped.stage == "plan" || failed.mapped.stage == "download",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "online download streams bounded bytes and rejects hash or size divergence" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-online-download")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let seed: [u8; 32] = [7u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let good_body: Vec<u8> = std.bytes.of_str("verified-archive-bytes")
+        let good_sha: str = sha256_hex(good_body.view_of())
+        let routes = on_route([], "/asset.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), good_body.clone())
+        let routes = on_route(routes, "/tampered.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), std.bytes.of_str("tampered-archive-bytes").clone())
+        let routes = on_route(routes, "/too-big.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), std.bytes.of_str("0123456789".clone()))
+
+        let parsed = match parse(on_install_args(keys.clone(), "http://updates.test:${port}/channels".clone(), "http://updates.test:${port}/releases".clone(), host.path_join(base.clone(), "root".clone()), true)) {
+            .Ok(.Install(c)) => c,
+            _ => { std.test.fail_msg("download context args rejected"); return },
+        }
+        let work: str = host.path_join(base.clone(), "work".clone())
+        match host_fs.create_dir_mode(work.clone(), 0o700u32) {
+            .Ok(()) => {}
+            .Err(err) => { std.test.fail_msg("work dir: ${host_fs.HostFsError.message(err)}"); return },
+        }
+        let ctx = match online_context(parsed, work.clone(), host_fs.now_secs()) {
+            .Ok(c) => c,
+            .Err(mapped) => { std.test.fail_msg("context failed: ${mapped.detail}"); return },
+        }
+        let scope_res = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 3u64) }
+            let dest_good: str = host.path_join(work.clone(), "good.tar".clone())
+            let ok = online_fetch_to_file(ctx.clone(), "http://updates.test:${port}/asset.tar".clone(), dest_good.clone(), good_body.len(), good_sha.clone())
+            let dest_bad: str = host.path_join(work.clone(), "bad.tar".clone())
+            let bad = online_fetch_to_file(ctx.clone(), "http://updates.test:${port}/tampered.tar".clone(), dest_bad.clone(), std.bytes.of_str("tampered-archive-bytes").clone().len(), good_sha.clone())
+            let dest_big: str = host.path_join(work.clone(), "big.tar".clone())
+            let big = online_fetch_to_file(ctx.clone(), "http://updates.test:${port}/too-big.tar".clone(), dest_big.clone(), 4u64, good_sha.clone())
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            (ok, bad, big, dest_good, dest_bad, dest_big)
+        }
+        let (ok, bad, big, dest_good, dest_bad, dest_big) = scope_res
+        match ok {
+            .Ok(()) => {}
+            .Err(mapped) => { std.test.fail_msg("valid download failed: ${mapped.detail}"); return },
+        }
+        let got: Vec<u8> = on_read_bytes(dest_good.clone())
+        assert got == good_body
+        assert sha256_hex(got.view_of()) == good_sha
+        match bad {
+            .Err(mapped) => assert mapped.code == "INTEGRITY_MISMATCH",
+            .Ok(()) => assert false,
+        }
+        assert !std.sys.Fs.exists(dest_bad.clone())?
+        match big {
+            .Err(mapped) => assert mapped.code == "DOWNLOAD_TOO_LARGE" || mapped.code == "INTEGRITY_MISMATCH",
+            .Ok(()) => assert false,
+        }
+        assert !std.sys.Fs.exists(dest_big.clone())?
+    }
+}
+
+test "online install installs signed channel through host and persists monotonic sequence" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            on_test_skip("requires root privileges")
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-online-install")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-online", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-online")?
+        let manual_bytes: Vec<u8> = on_read_bytes(manual.clone())
+        let managed_bytes: Vec<u8> = on_read_bytes(managed.clone())
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [7u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 5u64, 4102444800u64, "0.1.7".clone(), "build-online".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+        let fake = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let root: str = host.path_join(base.clone(), "root".clone())
+        let controller: str = host.path_join(base.clone(), "controller".clone())
+        let systemd_dir: str = host.path_join(base.clone(), "systemd".clone())
+        let config_dir: str = host.path_join(base.clone(), "config".clone())
+        let keep_dir: str = host.path_join(base.clone(), "keep".clone())
+        let data_dir: str = host.path_join(base.clone(), "data".clone())
+
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/releases/v0.1.7/manual.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), manual_bytes.clone())
+        let routes = on_route(routes, "/releases/v0.1.7/managed.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), managed_bytes.clone())
+        let (ready_listener, ready_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move ready_listener)
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+            "--metadata-url".clone(), "http://updates.test:${port}/channels".clone(),
+            "--targets-url".clone(), "http://updates.test:${port}/releases".clone(),
+            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
+            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
+            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
+            "--systemctl".clone(), fake.clone(),
+            "--ready-url".clone(), "http://127.0.0.1:${ready_port}".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 6u64) }
+            let ready = fork { it_serve_readyz(ready_listener, "tok".clone(), "0.1.7".clone(), "build-online".clone(), "inv-new".clone(), 2u64) }
+            let parsed = match parse(args) {
+                .Ok(p) => p,
+                .Err(err) => { std.test.fail_msg("online install args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); let _ = std.tasks.Task.join_ok<()>(move ready); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            let _ = std.tasks.Task.join_ok<()>(move ready)
+            res
+        }
+        match outcome {
+            .Ok(done) => assert done.exit_code == EXIT_OK,
+            .Err(failed) => {
+                std.test.fail_msg("online install failed: ${failed.mapped.stage} ${failed.mapped.code}: ${failed.mapped.detail}")
+                return
+            }
+        }
+        assert std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
+        assert std.sys.Fs.exists(host_fs.marker_path(root.clone()))?
+        let trust_path: str = host.path_join(host.path_join(root.clone(), "state".clone()), "trust.json".clone())
+        assert std.sys.Fs.exists(trust_path.clone())?
+        let trust_bytes: Vec<u8> = on_read_bytes(trust_path.clone())
+        let trust_state = match trust.parse(trust_bytes.view_of(), trust.MAX_TRUST_BYTES) {
+            .Ok(s) => s,
+            .Err(reason) => { std.test.fail_msg("trust state malformed: ${trust.RejectReason.code(reason)}"); return },
+        }
+        assert trust.channel_floor(trust_state.clone(), trust.Channel.Stable) == 5u64
+        let trust_st = match host_fs.lstat_optional(trust_path.clone()) {
+            .Ok(.Some(st)) => st,
+            _ => { std.test.fail_msg("trust stat failed"); return },
+        }
+        assert (trust_st.mode.to_u32() & 0o777u32) == 0o600u32
+    }
+}
+
+test "online install rejects archive digest mismatch before host mutation" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            on_test_skip("requires root privileges")
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-online-hash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-online", false)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-online")?
+        let managed_bytes: Vec<u8> = on_read_bytes(managed.clone())
+        let tampered_manual: Vec<u8> = std.bytes.of_str("this-is-not-the-signed-manual-archive").clone()
+        let manual_size: u64 = tampered_manual.len()
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [7u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 5u64, 4102444800u64, "0.1.7".clone(), "build-online".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+        let fake = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let root: str = host.path_join(base.clone(), "root".clone())
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/releases/v0.1.7/manual.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), tampered_manual.clone())
+        let routes = on_route(routes, "/releases/v0.1.7/managed.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), managed_bytes.clone())
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+            "--metadata-url".clone(), "http://updates.test:${port}/channels".clone(),
+            "--targets-url".clone(), "http://updates.test:${port}/releases".clone(),
+            "--root".clone(), root.clone(), "--systemctl".clone(), fake.clone(),
+            "--ready-url".clone(), "http://127.0.0.1:9".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 5u64) }
+            let parsed = match parse(args) {
+                .Ok(p) => p,
+                .Err(err) => { std.test.fail_msg("hash mismatch args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Err(failed) => {
+                assert failed.mapped.code == "INTEGRITY_MISMATCH"
+                assert failed.mapped.stage == "integrity"
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
+        assert !std.sys.Fs.exists(host.path_join(root.clone(), "state".clone()))?
+    }
+}
+
+test "online exact release descriptor verifies and plans" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-online-exact")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-exact", false)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-exact")?
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [9u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let descriptor: str = "{\"schema\":1,\"tag\":\"v0.1.7\",\"version\":\"0.1.7\",\"build_id\":\"build-exact\",\"source_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expires\":4102444800,\"sequence\":3,\"manual\":{\"name\":\"manual.tar\",\"digest\":\"${manual_sha}\",\"size\":${manual_size}},\"managed\":{\"name\":\"managed.tar\",\"digest\":\"${managed_sha}\",\"size\":${managed_size}},\"installer\":{\"name\":\"install.sh\",\"digest\":\"${manual_sha}\",\"size\":10},\"launcher\":{\"name\":\"ZeroDeck-Install.desktop\",\"digest\":\"${manual_sha}\",\"size\":10},\"helper\":{\"name\":\"zerodeck-install-linux-x86_64\",\"digest\":\"${manual_sha}\",\"size\":10}}\n"
+        let descriptor_sig: str = on_sign(seed, descriptor.clone())
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/releases/v0.1.7/install-release.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(descriptor.clone()))
+        let routes = on_route(routes, "/channels/releases/v0.1.7/install-release.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(descriptor_sig.clone()))
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--version".clone(), "v0.1.7".clone(),
+            "--metadata-url".clone(), "http://127.0.0.1:${port}/channels".clone(),
+            "--targets-url".clone(), "http://127.0.0.1:${port}/releases".clone(),
+            "--root".clone(), host.path_join(base.clone(), "root".clone()), "--check".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 2u64) }
+            let parsed = match parse(args) {
+                .Ok(p) => p,
+                .Err(err) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("exact args rejected: ${err.message}"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Ok(done) => {
+                assert done.exit_code == EXIT_OK
+                match done.stdout_text {
+                    .Some(text) => assert std.text.contains(text.clone(), "plan: stable 0.1.7 -> v0.1.7"),
+                    .None => assert false,
+                }
+            }
+            .Err(failed) => std.test.fail_msg("exact descriptor plan failed: ${failed.mapped.detail}"),
+        }
+    }
+}
+
+fn on_preview_index(channel: str, revoked: bool, tag: str, digest: str, size: u64) -> str {
+    let revocations: str = if revoked { "\"7/${digest}\"".clone() } else { "".clone() }
+    let _ = channel
+    "{\"schema\":1,\"sequence\":2,\"expires\":4102444800,\"revocations\":[${revocations}],\"entries\":[{\"pr\":7,\"tag\":\"${tag}\",\"releaseId\":1,\"scope\":\"managed\",\"testedSha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"digest\":\"${digest}\",\"size\":${size},\"managed\":\"managed.tar\",\"descriptor\":\"descriptor.json\",\"descriptorSignature\":\"descriptor.json.sig\",\"expires\":4102444800}]}\n"
+}
+
+test "online preview rejects revoked preview index entries" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-online-preview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-preview", false)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-preview")?
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [11u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 5u64, 4102444800u64, "0.1.7".clone(), "build-preview".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+        let preview_keys_path: str = keys.clone()
+        let index: str = on_preview_index("stable".clone(), true, "preview-pr-7-run-1-attempt-1".clone(), managed_sha.clone(), managed_size)
+        let index_sig: str = on_sign(seed, index.clone())
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/previews.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(index.clone()))
+        let routes = on_route(routes, "/previews.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(index_sig.clone()))
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_PREVIEW_ROOT".clone(), preview_keys_path.clone()),
+            ("ZERODECK_PREVIEW_INDEX_URL".clone(), "http://127.0.0.1:${port}/previews.json".clone()),
+            ("ZERODECK_PREVIEW_TARGETS_URL".clone(), "http://127.0.0.1:${port}/preview-targets".clone()),
+        ])?
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--pr".clone(), "7".clone(),
+            "--metadata-url".clone(), "http://127.0.0.1:${port}/channels".clone(),
+            "--targets-url".clone(), "http://127.0.0.1:${port}/releases".clone(),
+            "--root".clone(), host.path_join(base.clone(), "root".clone()), "--check".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome: Result<Done, Failed> = provide { std.sys.Env.Fixed(move env_map) } {
+            scope {
+                let srv = fork { on_serve(listener, routes.clone(), 6u64) }
+                let parsed = match parse(args) {
+                    .Ok(p) => p,
+                    .Err(err) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("preview args rejected: ${err.message}"); return },
+                }
+                let res = execute(parsed)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                res
+            }
+        }
+        match outcome {
+            .Err(failed) => {
+                assert failed.mapped.stage == "plan"
+                assert std.text.contains(failed.mapped.detail.clone(), "revoked")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+fn on_run_cmd(program: str, args: [str]) -> i32 needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(out) = out_opt else { return -1i32 }
+    match out.status {
+        .Code { code } => code.to_i32(),
+        _ => -1i32,
+    }
+}
+
+fn on_wait_port(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
+    let i = 0u64
+    while i < attempts {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        if text_opt is .Some(raw) {
+            let p_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+            if p_opt is .Some(p) {
+                if p > 0u64 && p <= 65535u64 {
+                    return .Some(p.to_u16())
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+        i = i + 1u64
+    }
+    .None
+}
+
+test "online download rejects an untrusted TLS certificate" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-online-tls")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let seed: [u8; 32] = [7u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let cert: str = host.path_join(base.clone(), "cert.pem".clone())
+        let key: str = host.path_join(base.clone(), "key.pem".clone())
+        let port_file: str = host.path_join(base.clone(), "port".clone())
+        let rc: i32 = on_run_cmd(
+            "openssl".clone(),
+            [
+                "req".clone(), "-x509".clone(), "-newkey".clone(), "rsa:2048".clone(), "-nodes".clone(),
+                "-keyout".clone(), key.clone(), "-out".clone(), cert.clone(), "-days".clone(), "1".clone(),
+                "-subj".clone(), "/CN=localhost".clone(),
+                "-addext".clone(), "subjectAltName=DNS:localhost,IP:127.0.0.1".clone(),
+            ],
+        )
+        if rc != 0i32 {
+            std.test.fail_msg("openssl certificate fixture failed: ${rc}")
+            return
+        }
+        let py_script: str = "import socket, ssl, sys\ncert, key, port_file = sys.argv[1], sys.argv[2], sys.argv[3]\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', 0))\ns.listen(4)\nopen(port_file, 'w').write(str(s.getsockname()[1]))\nctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\nctx.load_cert_chain(certfile=cert, keyfile=key)\ntry:\n    conn, _ = s.accept()\n    try:\n        wrapped = ctx.wrap_socket(conn, server_side=True)\n        wrapped.close()\n    except Exception:\n        pass\nfinally:\n    s.close()\n"
+        let outcome = scope {
+            let srv = fork {
+                let _ = on_run_cmd("python3".clone(), ["-c".clone(), py_script.clone(), cert.clone(), key.clone(), port_file.clone()])
+            }
+            let port_opt: Option<u16> = on_wait_port(port_file.clone(), 150u64)
+            let .Some(port) = port_opt else {
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                std.test.fail_msg("TLS fixture did not publish a port")
+                return
+            }
+            let args: Vec<str> = [
+                "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+                "--metadata-url".clone(), "https://127.0.0.1:${port}/channels".clone(),
+                "--targets-url".clone(), "https://127.0.0.1:${port}/releases".clone(),
+                "--root".clone(), host.path_join(base.clone(), "root".clone()), "--check".clone(),
+                "--yes".clone(), "--no-sudo".clone(),
+            ]
+            let parsed = match parse(args) {
+                .Ok(p) => p,
+                .Err(err) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("TLS args rejected: ${err.message}"); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Err(failed) => {
+                assert failed.mapped.code == "DOWNLOAD_NETWORK"
+                assert std.text.contains(failed.mapped.detail.clone(), "certificate") || std.text.contains(failed.mapped.detail.clone(), "TLS")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "online preview verifies signed index and descriptor" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-online-preview-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-preview-ok", false)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-preview-ok")?
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [11u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 5u64, 4102444800u64, "0.1.7".clone(), "build-preview-ok".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+        let index: str = on_preview_index("stable".clone(), false, "preview-pr-7-run-1-attempt-1".clone(), managed_sha.clone(), managed_size)
+        let index_sig: str = on_sign(seed, index.clone())
+        let descriptor: str = "{\"schema\":1,\"pr\":7,\"head_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"tested_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"base_sha\":\"dddddddddddddddddddddddddddddddddddddddd\",\"run_id\":1,\"run_attempt\":1,\"artifact_id\":1,\"scope\":\"managed\",\"version\":\"0.1.7\",\"build_id\":\"build-preview-ok\",\"digest\":\"${managed_sha}\",\"size\":${managed_size},\"expires\":4102444800}\n"
+        let descriptor_sig: str = on_sign(seed, descriptor.clone())
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/previews.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(index.clone()))
+        let routes = on_route(routes, "/previews.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(index_sig.clone()))
+        let routes = on_route(routes, "/preview-targets/preview-pr-7-run-1-attempt-1/descriptor.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(descriptor.clone()))
+        let routes = on_route(routes, "/preview-targets/preview-pr-7-run-1-attempt-1/descriptor.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(descriptor_sig.clone()))
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_PREVIEW_ROOT".clone(), keys.clone()),
+            ("ZERODECK_PREVIEW_INDEX_URL".clone(), "http://127.0.0.1:${port}/previews.json".clone()),
+            ("ZERODECK_PREVIEW_TARGETS_URL".clone(), "http://127.0.0.1:${port}/preview-targets".clone()),
+        ])?
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--pr".clone(), "7".clone(),
+            "--metadata-url".clone(), "http://127.0.0.1:${port}/channels".clone(),
+            "--targets-url".clone(), "http://127.0.0.1:${port}/releases".clone(),
+            "--root".clone(), host.path_join(base.clone(), "root".clone()), "--check".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome: Result<Done, Failed> = provide { std.sys.Env.Fixed(move env_map) } {
+            scope {
+                let srv = fork { on_serve(listener, routes.clone(), 8u64) }
+                let parsed = match parse(args) {
+                    .Ok(p) => p,
+                    .Err(err) => { let _ = std.tasks.Task.join_ok<()>(move srv); std.test.fail_msg("preview ok args rejected: ${err.message}"); return },
+                }
+                let res = execute(parsed)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                res
+            }
+        }
+        match outcome {
+            .Ok(done) => {
+                assert done.exit_code == EXIT_OK
+                match done.stdout_text {
+                    .Some(text) => {
+                        assert std.text.contains(text.clone(), "plan: stable 0.1.7")
+                        assert std.text.contains(text.clone(), "preview: PR #7 managed preview 0.1.7")
+                    }
+                    .None => assert false,
+                }
+            }
+            .Err(failed) => std.test.fail_msg("preview check failed: ${failed.mapped.detail}"),
+        }
+    }
+}

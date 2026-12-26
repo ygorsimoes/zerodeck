@@ -1,0 +1,266 @@
+/// Pure per-connection WebSocket session state machine.
+///
+/// Owns RFC 6455 message reassembly, byte retention accounting, two call queues
+/// (`executing` / `awaiting`) with FIFO promotion, keepalive deadlines, and close handshake.
+///
+/// No sockets, no threads, no real clock, no `needs` (`caps: []`). The gateway socket adapter
+/// feeds raw bytes and calls `poll(now_ns)` with a monotonic timestamp.
+///
+/// Note: the cross-connection global call cap (`ws_max_in_flight_calls_global = 256`,
+/// `crates/zerodeck-server/src/state.rs:111`) is enforced above individual sessions.
+namespace ws_session
+
+// Default limits and their Rust sources:
+
+// `crates/zerodeck-server/src/state.rs:95` (`ws_max_message_bytes: 16 * 1024 * 1024`),
+// applied to both message and frame size in `crates/zerodeck-server/src/ws/mod.rs:33-35`.
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+// `crates/zerodeck-server/src/state.rs:109` (`ws_max_in_flight_calls: 64`),
+// `crates/zerodeck-server/src/ws/socket.rs:121`.
+pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
+
+// `crates/zerodeck-server/src/state.rs:110` (`ws_max_queued_calls: 1024`),
+// `crates/zerodeck-server/src/ws/socket.rs:122`.
+pub const DEFAULT_MAX_AWAITING: u64 = 1024u64
+
+// `crates/zerodeck-server/src/state.rs:94` (`ws_ping_interval: Duration::from_secs(30)`),
+// `crates/zerodeck-server/src/ws/socket.rs:116`.
+pub const DEFAULT_PING_INTERVAL_NS: u64 = 30_000_000_000u64
+
+// `crates/zerodeck-server/src/ws/socket.rs:163-171`: client must answer ping before the next
+// ping tick (30 s). Made explicit so tests/adapters can tune it independently.
+pub const DEFAULT_PONG_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+// `crates/zerodeck-server/src/state.rs:112` (`rpc_timeout: Duration::from_secs(60)`),
+// `crates/zerodeck-server/src/ws/socket.rs:289-302`.
+pub const DEFAULT_AWAITING_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+// Byte-retention ceiling introduced for the Blood migration
+// (`docs/migration/zerodeck-blood-analysis.md` §5.4).
+pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+// Error frame name preserved from `crates/zerodeck-server/src/ws/socket.rs:251`.
+pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+
+// Wire discriminators matching `crates/zerodeck-protocol/src/ws.rs:9-18`.
+pub const WS_MSG_ERROR: i16 = -1i16
+pub const WS_MSG_CALL: i16 = 0i16
+pub const WS_MSG_REPLY: i16 = 1i16
+pub const WS_MSG_DISCARD: i16 = 2i16
+pub const WS_MSG_RECEIVED_RESPONSE: i16 = 3i16
+pub const WS_MSG_FULL_SYNC: i16 = 4i16
+pub const WS_MSG_EVENT: i16 = 5i16
+
+/// Wire discriminators for `/ws` messages (`crates/zerodeck-protocol/src/ws.rs:9-18`).
+@derive(Copy, Eq)
+pub enum WsMessageType {
+    Error,
+    Call,
+    Reply,
+    Discard,
+    ReceivedResponse,
+    FullSync,
+    Event,
+}
+
+/// Returns the signed integer wire code (`-1/0/1/2/3/4/5`).
+pub fn WsMessageType.as_i16(t: WsMessageType) -> i16 {
+    match t {
+        .Error => WS_MSG_ERROR,
+        .Call => WS_MSG_CALL,
+        .Reply => WS_MSG_REPLY,
+        .Discard => WS_MSG_DISCARD,
+        .ReceivedResponse => WS_MSG_RECEIVED_RESPONSE,
+        .FullSync => WS_MSG_FULL_SYNC,
+        .Event => WS_MSG_EVENT,
+    }
+}
+
+/// Parses an integer wire code into a `WsMessageType`.
+pub fn WsMessageType.from_i64(code: i64) -> Option<WsMessageType> {
+    match code {
+        -1i64 => .Some(.Error),
+        0i64 => .Some(.Call),
+        1i64 => .Some(.Reply),
+        2i64 => .Some(.Discard),
+        3i64 => .Some(.ReceivedResponse),
+        4i64 => .Some(.FullSync),
+        5i64 => .Some(.Event),
+        _ => .None,
+    }
+}
+
+/// Configuration for one WebSocket session.
+@derive(Eq)
+pub struct Config {
+    pub max_message_bytes: u64,
+    pub max_frame_payload: u64,
+    pub max_executing: u64,
+    pub max_awaiting: u64,
+    pub ping_interval_ns: u64,
+    pub pong_timeout_ns: u64,
+    pub awaiting_timeout_ns: u64,
+    pub max_queued_bytes: u64,
+    pub require_mask: bool,
+}
+
+/// Production defaults aligned with `crates/zerodeck-server/src/state.rs`.
+pub fn Config.default() -> Config {
+    Config {
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_frame_payload: DEFAULT_MAX_MESSAGE_BYTES,
+        max_executing: DEFAULT_MAX_EXECUTING,
+        max_awaiting: DEFAULT_MAX_AWAITING,
+        ping_interval_ns: DEFAULT_PING_INTERVAL_NS,
+        pong_timeout_ns: DEFAULT_PONG_TIMEOUT_NS,
+        awaiting_timeout_ns: DEFAULT_AWAITING_TIMEOUT_NS,
+        max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
+        require_mask: true,
+    }
+}
+
+/// Lifecycle state of the session.
+@derive(Copy, Eq)
+pub enum SessionState {
+    Open,
+    Closing,
+    Closed,
+}
+
+/// Protocol violation categories emitted by `Session.feed`.
+@derive(Copy, Eq)
+pub enum ProtocolErrorKind {
+    Frame { err: FrameError },
+    UnexpectedContinuation,
+    ExpectedContinuation,
+    InvalidUtf8,
+    MessageTooBig { length: u64, max: u64 },
+}
+
+/// Returns the RFC 6455 close code associated with a session protocol error.
+pub fn ProtocolErrorKind.close_code(kind: ProtocolErrorKind) -> u16 {
+    match kind {
+        .Frame { err } => err.close_code(),
+        .UnexpectedContinuation | .ExpectedContinuation => CLOSE_PROTOCOL_ERROR,
+        .InvalidUtf8 => CLOSE_INVALID_PAYLOAD,
+        .MessageTooBig { .. } => CLOSE_MESSAGE_TOO_BIG,
+    }
+}
+
+/// Events produced by `Session.feed`.
+pub enum Event {
+    Message { text: str },
+    Binary { data: Vec<u8> },
+    Ping { payload: Vec<u8> },
+    Pong { payload: Vec<u8> },
+    Close { code: u16, reason: str },
+    ProtocolError { kind: ProtocolErrorKind, close_code: u16 },
+}
+
+/// Result of feeding a raw byte slice into the session.
+pub struct Outcome {
+    pub events: Vec<Event>,
+    /// Encoded frames the socket adapter should send right away (pong replies, close echoes,
+    /// protocol-error close frames).
+    pub outbound: Vec<Vec<u8>>,
+}
+
+/// Why `Session.begin_call` refused a call.
+@derive(Copy, Eq)
+pub enum RejectReason {
+    /// Both `executing` and `awaiting` queues are full (`TooManyPendingCalls`).
+    TooManyPendingCalls,
+    /// Admitting `args_bytes` would exceed `max_queued_bytes`.
+    TooManyQueued,
+    /// Session is closing or closed.
+    Closed,
+}
+
+/// Canonical wire error name for a rejection reason.
+pub fn RejectReason.error_name(r: RejectReason) -> str {
+    match r {
+        .TooManyPendingCalls => ERR_TOO_MANY_PENDING_CALLS,
+        .TooManyQueued => "TooManyQueuedBytes",
+        .Closed => "WorkerStopped",
+    }
+}
+
+/// Result of `Session.begin_call`.
+@derive(Copy, Eq)
+pub enum BeginResult {
+    /// Call was admitted. `leader` is true when it entered `executing` immediately, false when
+    /// it was queued in `awaiting` (it will be promoted on a subsequent `finish`).
+    Admit { leader: bool },
+    /// A call with the same `id` is already executing or awaiting; join its outcome.
+    Join,
+    /// Call was rejected without changing keepalive scheduling.
+    Reject { reason: RejectReason },
+}
+
+/// Result of `Session.finish`.
+@derive(Copy, Eq)
+pub struct FinishResult {
+    /// True if `id` was found in `executing`.
+    pub found: bool,
+    /// Oldest awaiting call id promoted into `executing`, if any.
+    pub promoted: Option<u64>,
+    /// True if `out_bytes` fit the retained-byte ceiling and is now retained until release.
+    pub retained_output: bool,
+    /// Number of joined waiters for `id` released when the call finished.
+    pub joined_released: u64,
+}
+
+/// Time-driven actions returned by `Session.poll(now_ns)`.
+pub enum Action {
+    SendPing { frame: Vec<u8> },
+    CloseIdle { code: u16, frame: Vec<u8> },
+    ExpireAwaiting { ids: Vec<u64> },
+}
+
+/// Internal record for an executing or awaiting call.
+struct CallEntry {
+    id: u64,
+    route: str,
+    args_bytes: u64,
+    deadline_ns: u64,
+}
+
+/// Internal record for a completed reply whose bytes remain retained until delivery/discard.
+@derive(Copy, Eq)
+struct OutputEntry {
+    id: u64,
+    bytes: u64,
+}
+
+/// Active fragmented message being reassembled.
+@derive(Copy, Eq)
+enum FragKind {
+    None,
+    Text,
+    Binary,
+}
+
+/// Pure per-connection WebSocket session state machine.
+pub struct Session {
+    config: Config,
+    state: SessionState,
+    decoder: FrameDecoder,
+    frag_kind: FragKind,
+    frag_buf: std.bytes.Bytes,
+    // Keepalive timers (anchored on first call carrying `now_ns`).
+    clock_started: bool,
+    next_ping_at_ns: u64,
+    awaiting_pong: bool,
+    pong_deadline_ns: u64,
+    // Call queues.
+    executing: Vec<CallEntry>,
+    awaiting: Vec<CallEntry>,
+    join_waiters: Vec<CallEntry>,
+    retained_outputs: Vec<OutputEntry>,
+    // Exact retained byte accounting (all retained bytes count at admission).
+    executing_bytes: u64,
+    awaiting_bytes: u64,
+    joining_bytes: u64,
+    output_bytes: u64,
+}

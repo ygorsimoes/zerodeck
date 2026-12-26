@@ -1,0 +1,63 @@
+/// Rolling failure accounting and deterministic jitter backoff.
+namespace steam
+
+// --- Internal failure accounting & deterministic jitter backoff ---
+
+/// Records a failure inside the rolling `failure_window_ns` and transitions to `Backoff`
+/// or `SafeMode` (`crates/zerodeck-cef/src/state.rs:749-784`).
+fn CefMachine.record_failure(mut m: CefMachine, reason: str, code: CefReasonCode, now_ns: u64) {
+    let safe_mode_reason = "repeated bootstrap failures; last: ${reason}"
+    let kept = Vec.with_capacity<u64>(m.failures.len() + 1u64)
+    for ts in m.failures.view_of() {
+        if sat_sub(now_ns, ts) <= m.timing.failure_window_ns {
+            kept.push(ts)
+        }
+    }
+    kept.push(now_ns)
+    m.failures = move kept
+
+    m.attempt = .None
+    m.qam_ready = false
+    m.qam = QamStatus.default()
+    m.has_confirm_deadline = false
+    m.has_last_heartbeat = false
+    m.injection_in_flight = false
+    m.reason = .Some(reason.clone())
+    m.reason_code = .Some(code)
+    m.last_failure = .Some(CefFailure {
+        code: code.as_str(),
+        reason: bound_opt_str(.Some(reason.clone()), MAX_DIAGNOSTIC_CHARS),
+        count: m.failures.len(),
+        // Pure machine derives timestamp strictly from injected `now_ns`.
+        at_s: now_ns / 1_000_000_000u64,
+    })
+
+    let threshold = if m.timing.failures_before_safe_mode < 1u64 {
+        1u64
+    } else {
+        m.timing.failures_before_safe_mode
+    }
+    if m.failures.len() >= threshold {
+        m.enter_safe_mode(safe_mode_reason)
+        return
+    }
+
+    m.phase = .Backoff
+    m.has_next_retry = true
+    m.next_retry_at_ns = sat_add(now_ns, m.backoff_delay_ns(m.failures.len()))
+}
+
+/// Deterministic exponential backoff capped at `retry_max_ns` with 1/8 jitter
+/// (`crates/zerodeck-cef/src/state.rs:786-800`).
+fn CefMachine.backoff_delay_ns(m: CefMachine, failures: u64) -> u64 {
+    let raw_exp = if failures == 0u64 { 0u64 } else { failures - 1u64 }
+    let exp = if raw_exp > 5u64 { 5u64 } else { raw_exp }
+    let factor = 1u64 << exp
+    let scaled = min_u64(sat_mul(m.timing.retry_base_ns, factor), m.timing.retry_max_ns)
+    let base_ms = scaled / 1_000_000u64
+    let span = if base_ms / 8u64 > 1u64 { base_ms / 8u64 } else { 1u64 }
+    let offset = (exp * 2_654_435_761u64) % span
+    let millis = sat_add(sat_sub(base_ms, span / 2u64), offset)
+    let clamped_ms = if millis < 1u64 { 1u64 } else { millis }
+    min_u64(clamped_ms * 1_000_000u64, m.timing.retry_max_ns)
+}

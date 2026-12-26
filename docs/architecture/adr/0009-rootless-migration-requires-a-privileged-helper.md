@@ -1,5 +1,7 @@
 # 0009 — Rootless operation is a privileged-helper change, not a `User=` edit
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The managed daemon currently starts as root because its `ExecStart` is

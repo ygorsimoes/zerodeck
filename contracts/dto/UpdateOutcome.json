@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "name": "UpdateOutcome",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "string_enum",
+  "doc": [
+    "How the last check ended."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "UpToDate",
+      "name": "up_to_date",
+      "doc": [
+        "The installed generation is the newest eligible release."
+      ]
+    },
+    {
+      "rust_name": "Available",
+      "name": "available",
+      "doc": [
+        "A newer eligible release is published on the checked channel."
+      ]
+    },
+    {
+      "rust_name": "Failed",
+      "name": "failed",
+      "doc": [
+        "The check could not verify or select a release."
+      ]
+    }
+  ]
+}

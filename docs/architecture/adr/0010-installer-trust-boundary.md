@@ -1,5 +1,7 @@
 # 0010 — Installer trust boundary and shared install planning
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The Steam Deck installer verifies a signed install manifest, downloads two archives and hands the

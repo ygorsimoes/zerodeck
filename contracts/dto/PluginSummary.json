@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "name": "PluginSummary",
+  "source": "crates/zerodeck-protocol/src/plugin.rs",
+  "kind": "struct",
+  "doc": [
+    "One plugin entry returned by `loader/get_plugins` and `loader/plugins_changed`."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "name",
+      "name": "name",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Manifest name."
+      ]
+    },
+    {
+      "rust_name": "version",
+      "name": "version",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Optional package version."
+      ]
+    },
+    {
+      "rust_name": "load_type",
+      "name": "load_type",
+      "type": "PluginLoadType",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Frontend bundle loading mode (0 legacy IIFE, 1 ES module v1)."
+      ]
+    },
+    {
+      "rust_name": "disabled",
+      "name": "disabled",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the plugin is disabled in `loader.json` (the persisted user preference)."
+      ]
+    },
+    {
+      "rust_name": "loadable",
+      "name": "loadable",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Effective permission to load this plugin's frontend/backend code now. False in safe mode",
+        "even when `disabled` is false; safe mode never changes the persisted preference."
+      ]
+    },
+    {
+      "rust_name": "passive",
+      "name": "passive",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the plugin has no backend worker."
+      ]
+    },
+    {
+      "rust_name": "state",
+      "name": "state",
+      "type": "PluginState",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Current worker state. A missing state defaults to `Stopped`, never `Running`."
+      ]
+    },
+    {
+      "rust_name": "failure_reason",
+      "name": "failure_reason",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Why a worker failed or was refused by launch policy."
+      ]
+    },
+    {
+      "rust_name": "revision",
+      "name": "revision",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Installed artifact identity used to bust frontend caches."
+      ]
+    }
+  ]
+}

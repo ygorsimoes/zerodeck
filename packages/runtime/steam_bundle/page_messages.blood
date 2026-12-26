@@ -1,0 +1,189 @@
+/// Legacy vs structured page confirmation and bootstrap report parsing.
+namespace steam_bundle
+
+// --- Legacy vs structured confirmation & bootstrap report parsing ---
+
+/// Distinguishes legacy (`qam_ready` only) from structured (`qam` object present) page messages
+/// (`crates/zerodeck-cef/src/state.rs:86-92`).
+@derive(Copy, Eq)
+pub enum ConfirmationFormat {
+    Legacy,
+    Structured,
+}
+
+/// Parsed page confirmation or heartbeat with explicit legacy/structured classification.
+@derive(Eq)
+pub struct ParsedConfirmation {
+    pub confirmation: steam.CefConfirmation,
+    pub format: ConfirmationFormat,
+}
+
+/// Unified typed page message delivered to the CEF supervisor.
+@derive(Eq)
+pub enum PageMessage {
+    Confirmation { parsed: ParsedConfirmation },
+    Heartbeat { parsed: ParsedConfirmation },
+    Bootstrap { report: steam.BootstrapReport },
+}
+
+priv fn parse_qam_surface(raw: str) -> steam.QamSurface {
+    match raw {
+        "native" => .Native,
+        "overlay" => .Overlay,
+        _ => .None,
+    }
+}
+
+priv fn parse_qam_phase(raw: str) -> steam.QamPhase {
+    match raw {
+        "prepared" => .Prepared,
+        "ready" => .Ready,
+        "degraded" => .Degraded,
+        "failed" => .Failed,
+        _ => .Waiting,
+    }
+}
+
+priv fn parse_qam_status(obj: std.json.Value) -> Result<steam.QamStatus, steam.CefError> {
+    if !obj.is_object() {
+        return .Err(.CdpResponse { detail: "qam status must be a JSON object" })
+    }
+    let surface: steam.QamSurface = match obj.get_view("surface") {
+        .Some(v) => parse_qam_surface(v.as_str() ?? "none"),
+        .None => steam.QamSurface.None,
+    }
+    let phase: steam.QamPhase = match obj.get_view("phase") {
+        .Some(v) => parse_qam_phase(v.as_str() ?? "waiting"),
+        .None => steam.QamPhase.Waiting,
+    }
+    let registered = match obj.get_view("registered") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let mounted = match obj.get_view("mounted") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let visible = match obj.get_view("visible") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let reason: Option<str> = match obj.get_view("reason") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(steam.bound_str(s, MAX_DIAGNOSTIC_CHARS)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    .Ok(steam.QamStatus { surface, phase, registered, mounted, visible, reason })
+}
+
+priv fn require_non_empty_str(obj: std.json.Value, field: str) -> Result<str, steam.CefError> {
+    let .Some(v) = obj.get_view(field) else {
+        return .Err(.CdpResponse { detail: "missing required field: ${field}" })
+    }
+    let .Some(s) = v.as_str() else {
+        return .Err(.CdpResponse { detail: "field must be a string: ${field}" })
+    }
+    if s.is_empty() {
+        return .Err(.CdpResponse { detail: "field must not be empty: ${field}" })
+    }
+    .Ok(s.clone())
+}
+
+/// Parses a `zerodeck/cef/confirm` or `zerodeck/cef/heartbeat` JSON payload and classifies it
+/// as `Legacy` (no `qam` object) or `Structured` (`qam` object present).
+pub fn parse_confirmation_json(raw: [u8]) -> Result<ParsedConfirmation, steam.CefError> {
+    let root = parse_json_value(raw)?
+    if !root.is_object() {
+        return .Err(.CdpResponse { detail: "confirmation must be a JSON object" })
+    }
+    let instance = require_non_empty_str(root, "instance")?
+    let context = require_non_empty_str(root, "context")?
+    let attempt = require_non_empty_str(root, "attempt")?
+    let qam_ready = match root.get_view("qam_ready") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let (qam, format): (Option<steam.QamStatus>, ConfirmationFormat) = match root.get_view("qam") {
+        .Some(qv) => {
+            if qv.is_null() {
+                (.None, .Legacy)
+            } else {
+                (.Some(parse_qam_status(qv)?), .Structured)
+            }
+        }
+        .None => (.None, .Legacy),
+    }
+    .Ok(ParsedConfirmation {
+        confirmation: steam.CefConfirmation { instance, context, attempt, qam_ready, qam },
+        format,
+    })
+}
+
+/// Parses a `POST /cef/bootstrap` report JSON payload
+/// (`crates/zerodeck-cef/src/state.rs:28-43`, `crates/zerodeck-server/src/routes/mod.rs:190-211`).
+pub fn parse_bootstrap_report_json(raw: [u8]) -> Result<steam.BootstrapReport, steam.CefError> {
+    let root = parse_json_value(raw)?
+    if !root.is_object() {
+        return .Err(.CdpResponse { detail: "bootstrap report must be a JSON object" })
+    }
+    let instance = require_non_empty_str(root, "instance")?
+    let context = require_non_empty_str(root, "context")?
+    let attempt = require_non_empty_str(root, "attempt")?
+    let outcome_str = require_non_empty_str(root, "outcome")?
+    let outcome: steam.BootstrapOutcome = match outcome_str {
+        "ready" => .Ready,
+        "incompatible" => .Incompatible,
+        "failed" => .Failed,
+        _ => return .Err(.CdpResponse { detail: "unknown bootstrap outcome: ${outcome_str}" }),
+    }
+    let strategy: Option<str> = match root.get_view("strategy") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(steam.bound_str(s, MAX_DIAGNOSTIC_CHARS)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let reason: Option<str> = match root.get_view("reason") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(steam.bound_str(s, MAX_DIAGNOSTIC_CHARS)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    .Ok(steam.BootstrapReport { instance, context, attempt, outcome, strategy, reason })
+}
+
+/// Decodes a page message by route/kind (`"confirm"`, `"heartbeat"`, or `"bootstrap"`).
+pub fn classify_page_message(kind: str, raw: [u8]) -> Result<PageMessage, steam.CefError> {
+    match kind {
+        "confirm" => .Ok(.Confirmation { parsed: parse_confirmation_json(raw)? }),
+        "heartbeat" => .Ok(.Heartbeat { parsed: parse_confirmation_json(raw)? }),
+        "bootstrap" => .Ok(.Bootstrap { report: parse_bootstrap_report_json(raw)? }),
+        _ => .Err(.CdpResponse { detail: "unknown page message kind: ${kind}" }),
+    }
+}
+
+/// Applies a parsed confirmation strictly requiring exact `instance`, `context`, and `attempt`
+/// match. Legacy confirmations (`qam` absent) synthesize `Overlay`/`Ready` only when
+/// `qam_ready == true`; structured confirmations follow `QamStatus` directly
+/// (`crates/zerodeck-cef/src/state.rs:288-341`).
+pub fn apply_page_confirmation(
+    mut m: steam.CefMachine,
+    parsed: ParsedConfirmation,
+    now_ns: u64,
+) -> Result<ConfirmationFormat, steam.CefError> {
+    m.confirm(parsed.confirmation, now_ns)?
+    .Ok(parsed.format)
+}
+
+/// Returns `true` only when a bootstrap report should consume the rolling failure budget.
+/// `Incompatible` (e.g. unsupported `esm` runtime) never consumes budget or triggers safe mode
+/// (ADR 0008, `frontend/src/bootstrap.ts:201-214`).
+pub fn should_consume_failure_budget(report: steam.BootstrapReport) -> bool {
+    match report.outcome {
+        .Failed => true,
+        .Ready | .Incompatible => false,
+    }
+}

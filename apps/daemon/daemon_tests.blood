@@ -1,0 +1,456 @@
+/// Unit and dispatcher tests for `apps/daemon` (`zerodeckd`).
+namespace daemon
+
+test "parse_port accepts valid ports and rejects out-of-range or non-numeric input" {
+    assert parse_port("0") == .Some(0u16)
+    assert parse_port("1337") == .Some(1337u16)
+    assert parse_port("65535") == .Some(65535u16)
+    assert parse_port("") is .None
+    assert parse_port("65536") is .None
+    assert parse_port("13a7") is .None
+    assert parse_port("-1") is .None
+}
+
+test "healthcheck maps wildcard binds to loopback probe hosts and headers" {
+    assert healthcheck_probe_host("0.0.0.0") == "127.0.0.1"
+    assert healthcheck_probe_host("::") == "::1"
+    assert healthcheck_probe_host("[::]") == "::1"
+    assert healthcheck_probe_host("127.0.0.1") == "127.0.0.1"
+    assert healthcheck_probe_host("::1") == "::1"
+    assert healthcheck_probe_host("[::1]") == "::1"
+    assert healthcheck_probe_host("localhost") == "localhost"
+    assert healthcheck_host_header("0.0.0.0", 1337u16) == "127.0.0.1:1337"
+    assert healthcheck_host_header("::", 1337u16) == "[::1]:1337"
+    assert healthcheck_host_header("::1", 1337u16) == "[::1]:1337"
+    assert healthcheck_host_header("localhost", 1337u16) == "localhost:1337"
+}
+
+test "generate_auth_token produces distinct 64-char hex tokens" {
+    provide { std.sys.Host, gateway_fetch.DisabledFetchTls } {
+        let t1 = generate_auth_token()?
+        let t2 = generate_auth_token()?
+        assert t1.len() == 64u64
+        assert t2.len() == 64u64
+        assert t1 != t2
+    }
+}
+
+test "load_plugin_asset serves files inside jail and blocks traversal" {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-assets")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let plugins_dir = td.path()
+        let plugin_dir = "${plugins_dir}/ci-echo"
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.write("${plugin_dir}/index.js", std.bytes.of_str("console.log('ok')"))?
+        std.sys.Fs.write("${plugins_dir}/secret.txt", std.bytes.of_str("nope"))?
+
+        let ok = load_plugin_asset(plugins_dir, "ci-echo", "index.js")
+        assert ok is .Some(_)
+        if ok is .Some(asset) {
+            assert asset.content_type == "text/javascript; charset=utf-8"
+            let text = std.bytes.to_str(asset.body.view_of()) ?? ""
+            assert text == "console.log('ok')"
+        }
+
+        assert load_plugin_asset(plugins_dir, "ci-echo", "../secret.txt") is .None
+        assert load_plugin_asset(plugins_dir, "../etc", "passwd") is .None
+        assert load_plugin_asset(plugins_dir, "ci-echo", "missing.js") is .None
+    }
+}
+
+test "load_plugin_scope_file blocks symlinked dist, assets, and data subroots and absolute rel paths" {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-jail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let data_dir = "${root}/data"
+        let plugin_dir = "${plugins_dir}/evil"
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir(data_dir)?
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str("{\"name\":\"evil\"}"))?
+        std.sys.Fs.symlink("/etc", "${plugin_dir}/dist")?
+        std.sys.Fs.symlink("/etc", "${plugin_dir}/assets")?
+        std.sys.Fs.symlink("/etc", "${data_dir}/evil")?
+
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Dist, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Assets, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Data, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Relative, "passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .FrontendBundle, "") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Dist, "/etc/passwd") is .None
+        assert load_plugin_scope_file(plugins_dir, data_dir, "evil", .Dist, "../plugin.json") is .None
+    }
+}
+
+test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM" {
+    provide { processes.SpawnHost, std.sys.Host } {
+        let req = processes.SpawnRequest.new("/bin/sh")
+        req.arg("-c")
+        req.arg("trap '' TERM; printf READY; sleep 30")
+        let spawned = req.spawn()?
+        let out_fd = std.os.from_raw(spawned.out_fd)
+        let err_fd = std.os.from_raw(spawned.err_fd)
+        let ready = std.bytes.Bytes.with_capacity(16u64)
+        let _ = try std.sys.Fs.read_some_max(out_fd, mut ready, 16u64)
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move out_fd)
+                std.sys.Net.close_quiet(move err_fd)
+                let _ = try processes.wait_kill_timeout(spawned.pid, 9i32, 1000u64)
+                fail err
+            }
+        }
+        let (sock_a, sock_b) = move pair
+        std.sys.Net.close_quiet(move sock_b)
+        let w = PluginWorker {
+            info: DiscoveredPlugin {
+                name: "stubborn",
+                dir: "/tmp",
+                entrypoint: "/tmp/main.py",
+                version: .None,
+                api_version: 1i64,
+                passive: false,
+                root_flag: false,
+            },
+            pid: spawned.pid,
+            generation: "gen-stubborn-1",
+            state: "running",
+            sock: sock_a,
+            out_fd,
+            err_fd,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            dead: false,
+        }
+        let start = std.sys.Clock.now()
+        let code = w.stop()
+        let elapsed_ns = std.sys.Clock.now() - start
+        assert code == 137i32
+        assert elapsed_ns < 5_000_000_000u64
+    }
+}
+
+test "all 25 WS routes dispatch cleanly without panic" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    let coord = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("route-table-test")
+    let id: u64 = 1u64
+    for r in contracts.routes.WS_ROUTES {
+        let act = coord.handle_call(
+            1000u64,
+            1u64,
+            scope.clone(),
+            replay.WS_CODE_CALL,
+            ParsedCall { id, route: r.name.clone(), args_json: "[]" },
+            "[]",
+            "[]",
+        )
+        match act {
+            .SendNow { frame: .Error { name, message, .. } } => {
+                assert name != "RouteNotFoundError"
+                assert !message.contains("not implemented in this vertical slice")
+            }
+            .InvokePlugin { .. } => assert false,
+            .InstallPlugin { .. } => assert false,
+            .SendNow { frame: .Reply { .. } } => {}
+            .SendNow { frame: .Discard { .. } } => assert false,
+            .Joined => assert false,
+            .Queued => assert false,
+        }
+        id = id + 1u64
+    }
+
+    // Unknown route fails closed with RouteNotFoundError.
+    let unknown = coord.handle_call(
+        1000u64,
+        1u64,
+        scope,
+        replay.WS_CODE_CALL,
+        ParsedCall { id: 999u64, route: "nonexistent/route", args_json: "[]" },
+        "[]",
+        "[]",
+    )
+    assert unknown is .SendNow { frame: .Error { name: "RouteNotFoundError", .. } }
+
+    }
+}
+
+test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC is indeterminate" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
+    let scope = replay.SyncScope.Session("id41-session")
+
+    // Call 1 occupies the single execution permit.
+    let act1 = coord.handle_call(
+        1_000u64,
+        10u64,
+        scope.clone(),
+        replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"first\"]" },
+        "[]",
+        "[]",
+    )
+    let ipc1 = match act1 {
+        .InvokePlugin { ipc_id, .. } => ipc_id,
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    // Call ID 41 is admitted into ReplayCache as InFlight with has_permit = false
+    // (simulating admission before permit acquisition).
+    let key41 = match replay.make_dedup_key(
+        scope.clone(),
+        41u64,
+        "loader/call_plugin_method",
+        "[\"ci-echo\",\"echo\",\"mutate-41\"]",
+    ) {
+        .Ok(k) => k,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let admit41 = replay.admit(
+        mut coord.cache,
+        2_000u64,
+        scope.clone(),
+        replay.WS_CODE_CALL,
+        41u64,
+        "loader/call_plugin_method",
+        "[\"ci-echo\",\"echo\",\"mutate-41\"]",
+    )
+    assert admit41 is .Leader { replay_safe: false, .. }
+    let subs41 = Vec.new<u64>()
+    subs41.push(10u64)
+    coord.pending.push(PendingCall {
+        ipc_id: "41",
+        plugin_name: "ci-echo",
+        method_name: "echo",
+        args_json: "[\"mutate-41\"]",
+        key: key41.clone(),
+        subscribers: subs41,
+    })
+    assert coord.cache.get(key41.clone()) is .Some(.InFlight { has_permit: false, .. })
+
+    // Connection 10 drops BEFORE ID 41 acquires a permit.
+    coord.on_disconnect(10u64)
+    assert coord.cache.get(key41.clone()) is .Some(.InFlight { has_permit: false, .. })
+
+    // Connection 20 reconnects on the same session and sends FULL_SYNC for ID 41.
+    // Must JOIN the existing InFlight entry, never execute twice or return Indeterminate.
+    let sync1 = coord.handle_call(
+        3_000u64,
+        20u64,
+        scope.clone(),
+        replay.WS_CODE_FULL_SYNC,
+        ParsedCall { id: 41u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"mutate-41\"]" },
+        "[]",
+        "[]",
+    )
+    assert sync1 is .Joined
+
+    // Call 1 finishes, freeing the permit; ID 41 now acquires it and completes once.
+    let _ = coord.complete_ipc(
+        4_000u64,
+        "ci-echo",
+        IpcReply { ipc_id: ipc1, success: true, res_json: "\"done1\"", error_name: "", error_message: "" },
+    )
+    assert coord.cache.try_acquire_permit(key41.clone())
+    let outs41 = coord.complete_ipc(
+        5_000u64,
+        "ci-echo",
+        IpcReply { ipc_id: "41", success: true, res_json: "{\"plugin\":\"CI Echo\",\"value\":\"mutate-41\"}", error_name: "", error_message: "" },
+    )
+    assert outs41.len() == 1u64
+    assert outs41[0u64].token_raw == 20u64
+
+    // Replay before ACK still returns the cached Completed reply.
+    let replay_hit = coord.handle_call(
+        6_000u64,
+        20u64,
+        scope.clone(),
+        replay.WS_CODE_FULL_SYNC,
+        ParsedCall { id: 41u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"mutate-41\"]" },
+        "[]",
+        "[]",
+    )
+    assert replay_hit is .SendNow { frame: .Reply { id: 41u64, .. } }
+
+    // ACK (type 3) removes the Completed entry.
+    let evicted = coord.handle_ack(7_000u64, scope.clone(), 41u64)
+    assert evicted == 1u64
+
+    // Second FULL_SYNC after ACK fails closed with IndeterminateCallOutcome.
+    let sync2 = coord.handle_call(
+        8_000u64,
+        20u64,
+        scope,
+        replay.WS_CODE_FULL_SYNC,
+        ParsedCall { id: 41u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"echo\",\"mutate-41\"]" },
+        "[]",
+        "[]",
+    )
+    assert sync2 is .SendNow { frame: .Error { id: 41u64, name: "IndeterminateCallOutcome", .. } }
+
+    }
+}
+
+test "parse_ws_inbound rejects missing, non-u64, and duplicate ids via contracts.wire" {
+    // Explicit id 0 is accepted on CALL and RECEIVED_RESPONSE.
+    assert parse_ws_inbound("{\"type\":0,\"id\":0,\"route\":\"utilities/ping\"}")
+        is .Call { call: ParsedCall { id: 0u64, route: "utilities/ping", .. } }
+    assert parse_ws_inbound("{\"type\":3,\"id\":0}") is .Ack { id: 0u64 }
+
+    // Negative fixtures: CALL missing id or with non-u64 id must fail closed.
+    assert parse_ws_inbound("{\"type\":0,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":\"1\",\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":-1,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":1.5,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":true,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":null,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":0,\"id\":1,\"id\":2,\"route\":\"utilities/ping\"}") is .Invalid { .. }
+
+    // Negative fixtures: RECEIVED_RESPONSE missing id or with non-u64 id must fail closed.
+    assert parse_ws_inbound("{\"type\":3}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":\"1\"}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":-5}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":1.2}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":false}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":null}") is .Invalid { .. }
+    assert parse_ws_inbound("{\"type\":3,\"id\":1,\"id\":2}") is .Invalid { .. }
+
+    // Negative fixture: duplicate key inside FULL_SYNC call payload.
+    assert parse_ws_inbound("{\"type\":4,\"messages\":[{\"id\":1,\"id\":2,\"route\":\"utilities/ping\"}]}") is .Invalid { .. }
+}
+
+test "probe_python_host runs real import and distinguishes missing, broken, corrupt, and timed-out hosts" {
+    provide { storage.SafeFsHost, processes.SpawnHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-py-probe")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let py_bin = if (try std.sys.Fs.exists("/usr/bin/python3")) is .Ok(true) {
+            "/usr/bin/python3"
+        } else {
+            "/bin/python3"
+        }
+
+        // Missing binary.
+        assert probe_python_host_detail("${base}/no-such-python", base) is .MissingBinary
+
+        // Missing package.
+        assert probe_python_host_detail(py_bin, "${base}/empty") is .MissingPackage
+
+        // Valid package succeeds real import.
+        let good_dir = "${base}/good"
+        std.sys.Fs.make_dir_all("${good_dir}/zerodeck_py_host")?
+        std.sys.Fs.write("${good_dir}/zerodeck_py_host/__init__.py", std.bytes.of_str("READY = True\n"))?
+        assert probe_python_host_detail(py_bin, good_dir) is .Ready
+        assert probe_python_host(py_bin, good_dir)
+
+        // Corrupt package (__init__.py exists but fails to import).
+        let bad_dir = "${base}/bad"
+        std.sys.Fs.make_dir_all("${bad_dir}/zerodeck_py_host")?
+        std.sys.Fs.write("${bad_dir}/zerodeck_py_host/__init__.py", std.bytes.of_str("raise RuntimeError('corrupt host')\n"))?
+        let bad_probe = probe_python_host_detail(py_bin, bad_dir)
+        assert bad_probe is .ImportFailed { .. }
+        assert !probe_python_host(py_bin, bad_dir)
+        assert std.text.contains(bad_probe.describe(), "corrupt host")
+
+        // Syntax error inside package also fails.
+        let syn_dir = "${base}/syntax"
+        std.sys.Fs.make_dir_all("${syn_dir}/zerodeck_py_host")?
+        std.sys.Fs.write("${syn_dir}/zerodeck_py_host/__init__.py", std.bytes.of_str("def broken(:\n"))?
+        assert probe_python_host_detail(py_bin, syn_dir) is .ImportFailed { .. }
+
+        // Broken non-executable binary fails with SpawnFailed.
+        let fake_bin = "${base}/not-exec"
+        std.sys.Fs.write(fake_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let fake_fd = std.sys.Fs.open(fake_bin, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fake_fd)
+        std.sys.set_file_mode(fake_fd, 0o644u32)?
+        assert probe_python_host_detail(fake_bin, good_dir) is .SpawnFailed { .. }
+
+        // Hanging interpreter times out cleanly.
+        let hang_bin = "${base}/hang-py"
+        std.sys.Fs.write(hang_bin, std.bytes.of_str("#!/bin/sh\nsleep 30\n"))?
+        let hang_fd = std.sys.Fs.open(hang_bin, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move hang_fd)
+        std.sys.set_file_mode(hang_fd, 0o755u32)?
+        assert probe_python_host_with_timeout(hang_bin, good_dir, 200u64) is .TimedOut
+
+        // Noisy package flooding stdout/stderr (> 64 KiB) before failing must not deadlock as TimedOut.
+        let noisy_dir = "${base}/noisy"
+        std.sys.Fs.make_dir_all("${noisy_dir}/zerodeck_py_host")?
+        std.sys.Fs.write(
+            "${noisy_dir}/zerodeck_py_host/__init__.py",
+            std.bytes.of_str("import sys\nsys.stdout.write('A' * 131072)\nsys.stderr.write('B' * 131072)\nraise RuntimeError('noisy boom')\n"),
+        )?
+        let noisy_probe = probe_python_host_with_timeout(py_bin, noisy_dir, 2000u64)
+        assert noisy_probe is .ImportFailed { .. }
+        assert std.text.contains(noisy_probe.describe(), "noisy boom")
+    }
+}
+
+test "read_jailed_manifest_text rejects symlinked and oversized plugin.json" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-manifest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir("${plugins_dir}/ok")?
+        std.sys.Fs.write("${plugins_dir}/ok/plugin.json", std.bytes.of_str("{\"name\":\"ok-name\"}"))?
+        assert read_jailed_manifest_text(plugins_dir, "ok") is .Some(_)
+
+        // Symlinked plugin.json must be refused.
+        std.sys.Fs.write("${root}/outside.json", std.bytes.of_str("{\"name\":\"evil\"}"))?
+        std.sys.Fs.create_dir("${plugins_dir}/sym")?
+        std.sys.Fs.symlink("${root}/outside.json", "${plugins_dir}/sym/plugin.json")?
+        assert read_jailed_manifest_text(plugins_dir, "sym") is .None
+
+        // Oversized (> 64 KiB) plugin.json must be refused.
+        std.sys.Fs.create_dir("${plugins_dir}/big")?
+        let big = Vec.with_capacity<u8>(70000u64)
+        for _ in 0u64..70000u64 {
+            big.push(65u8)
+        }
+        std.sys.Fs.write("${plugins_dir}/big/plugin.json", big)?
+        assert read_jailed_manifest_text(plugins_dir, "big") is .None
+    }
+}
+
+test "PluginDirCache resolves by manifest name without rescanning on repeated lookups" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let plugins_dir = td.path()
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha")?
+        std.sys.Fs.write(
+            "${plugins_dir}/dir-alpha/plugin.json",
+            std.bytes.of_str("{\"name\":\"Alpha Plugin\"}"),
+        )?
+        let cache = PluginDirCache.new(plugins_dir)
+        defer cache.release()
+        assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
+        assert cache.rebuild_count() == 1u64
+        assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
+        assert cache.resolve_dir("dir-alpha") == .Some("dir-alpha")
+        assert cache.plugin_names().len() == 1u64
+        assert cache.rebuild_count() == 1u64
+
+        cache.invalidate()
+        assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
+        assert cache.rebuild_count() == 2u64
+    }
+}

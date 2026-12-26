@@ -1,0 +1,226 @@
+/// Pure administrative-operation phases and transitions.
+///
+/// Mirrors `AdminPhase` (`crates/zerodeck-protocol/src/admin.rs:87-112`) and the active set used
+/// by both the root controller (`crates/zerodeck-updater/src/admin/operation.rs:16-24`) and the
+/// daemon projection (`crates/zerodeckd/src/admin.rs:327-333`). Callers persist the returned
+/// state; nothing here reads or writes disk.
+namespace admin
+
+/// Current phase of a persisted administrative operation.
+///
+/// Variant order and spelling match the wire enum in `zerodeck-protocol/src/admin.rs:87-112`.
+@derive(Copy, Eq)
+pub enum Phase {
+    /// No operation is running.
+    Idle,
+    /// Checking the signed catalog.
+    Checking,
+    /// Downloading an archive.
+    Downloading,
+    /// Verifying signatures, digests and identity.
+    Verifying,
+    /// Activating the generation.
+    Applying,
+    /// Waiting for the daemon to become ready again.
+    Reconnecting,
+    /// Operation finished successfully.
+    Succeeded,
+    /// Operation failed.
+    Failed,
+    /// Operation was rolled back.
+    RolledBack,
+}
+
+/// Stable lowercase wire name of a phase (`zerodeck-protocol/src/admin.rs:87-112`).
+pub fn Phase.as_str(phase: Phase) -> str {
+    match phase {
+        .Idle => "idle",
+        .Checking => "checking",
+        .Downloading => "downloading",
+        .Verifying => "verifying",
+        .Applying => "applying",
+        .Reconnecting => "reconnecting",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .RolledBack => "rolled_back",
+    }
+}
+
+/// Whether a phase is live for lease purposes.
+///
+/// Exact active set from `crates/zerodeck-updater/src/admin/operation.rs:16-24` and
+/// `crates/zerodeckd/src/admin.rs:327-333`.
+pub fn is_active(phase: Phase) -> bool {
+    match phase {
+        .Checking | .Downloading | .Verifying | .Applying | .Reconnecting => true,
+        .Idle | .Succeeded | .Failed | .RolledBack => false,
+    }
+}
+
+/// Whether a phase is terminal and must never reopen.
+pub fn is_terminal(phase: Phase) -> bool {
+    match phase {
+        .Succeeded | .Failed | .RolledBack => true,
+        .Idle | .Checking | .Downloading | .Verifying | .Applying | .Reconnecting => false,
+    }
+}
+
+/// Pure persisted progress of one administrative operation.
+///
+/// Mirrors `AdminOperation` (`zerodeck-protocol/src/admin.rs:202-232`), with Unix nanoseconds and
+/// opaque string ids supplied by the caller instead of a clock or UUID generator.
+@derive(Eq)
+pub struct OperationState {
+    pub id: str,
+    pub plan_id: str,
+    pub phase: Phase,
+    pub progress: Option<u8>,
+    pub started_at_ns: u64,
+    pub finished_at_ns: Option<u64>,
+    pub error: Option<str>,
+}
+
+/// Creates a fresh operation record at `phase` (`admin/apply.rs:171-191`).
+pub fn OperationState.new(
+    id: str,
+    plan_id: str,
+    phase: Phase,
+    started_at_ns: u64,
+) -> OperationState {
+    OperationState {
+        id: id.clone(),
+        plan_id: plan_id.clone(),
+        phase,
+        progress: .None,
+        started_at_ns,
+        finished_at_ns: .None,
+        error: .None,
+    }
+}
+
+/// Inputs for one pure operation transition.
+@derive(Eq)
+pub enum OperationEvent {
+    Checking,
+    Downloading,
+    Verifying,
+    Applying,
+    Reconnecting,
+    Succeeded,
+    Failed { reason: str },
+    RolledBack,
+    Progress { percent: u8 },
+}
+
+/// Typed refusal of an invalid transition.
+@derive(Eq)
+pub enum DecisionError {
+    Terminal { phase: Phase },
+    InvalidProgress { percent: u8 },
+    MissingTerminalReason,
+}
+
+/// Stable machine-readable code for tests and status reports.
+pub fn DecisionError.code(err: DecisionError) -> str {
+    match err {
+        .Terminal { .. } => "terminal",
+        .InvalidProgress { .. } => "invalid_progress",
+        .MissingTerminalReason => "missing_terminal_reason",
+    }
+}
+
+/// Applies one event to an operation, returning a new value for the caller to persist.
+///
+/// Terminal phases never reopen; progress stays in `0..=100`; only terminal events set
+/// `finished_at_ns`, and `Succeeded` clears a previous failure reason.
+pub fn OperationState.transition(
+    op: OperationState,
+    event: OperationEvent,
+    now_ns: u64,
+) -> Result<OperationState, DecisionError> {
+    match event {
+        .Progress { percent } => {
+            if !is_active(op.phase) {
+                return .Err(.Terminal { phase: op.phase })
+            }
+            if percent > 100u8 {
+                return .Err(.InvalidProgress { percent })
+            }
+            .Ok(OperationState {
+                progress: .Some(percent),
+                ..op.clone()
+            })
+        }
+        .Failed { reason } => {
+            if is_terminal(op.phase) {
+                return .Err(.Terminal { phase: op.phase })
+            }
+            if reason.is_empty() {
+                return .Err(.MissingTerminalReason)
+            }
+            .Ok(OperationState {
+                phase: .Failed,
+                finished_at_ns: .Some(now_ns),
+                error: .Some(reason.clone()),
+                ..op.clone()
+            })
+        }
+        .Succeeded => {
+            if is_terminal(op.phase) {
+                return .Err(.Terminal { phase: op.phase })
+            }
+            .Ok(OperationState {
+                phase: .Succeeded,
+                finished_at_ns: .Some(now_ns),
+                error: .None,
+                ..op.clone()
+            })
+        }
+        .RolledBack => {
+            if is_terminal(op.phase) {
+                return .Err(.Terminal { phase: op.phase })
+            }
+            .Ok(OperationState {
+                phase: .RolledBack,
+                finished_at_ns: .Some(now_ns),
+                ..op.clone()
+            })
+        }
+        .Checking => enter_phase(op, .Checking, now_ns),
+        .Downloading => enter_phase(op, .Downloading, now_ns),
+        .Verifying => enter_phase(op, .Verifying, now_ns),
+        .Applying => enter_phase(op, .Applying, now_ns),
+        .Reconnecting => enter_phase(op, .Reconnecting, now_ns),
+    }
+}
+
+priv fn enter_phase(
+    op: OperationState,
+    phase: Phase,
+    now_ns: u64,
+) -> Result<OperationState, DecisionError> {
+    if is_terminal(op.phase) {
+        return .Err(.Terminal { phase: op.phase })
+    }
+    if op.phase == phase {
+        return .Ok(op.clone())
+    }
+    // `Idle` is the no-operation state; active phases may move between progress steps and a
+    // public-status projection may jump straight to the phase the controller reported.
+    if op.phase == .Idle && is_active(phase) {
+        return .Ok(OperationState {
+            phase,
+            started_at_ns: now_ns,
+            finished_at_ns: .None,
+            ..op.clone()
+        })
+    }
+    if is_active(op.phase) && is_active(phase) {
+        return .Ok(OperationState {
+            phase,
+            finished_at_ns: .None,
+            ..op.clone()
+        })
+    }
+    .Err(.Terminal { phase: op.phase })
+}

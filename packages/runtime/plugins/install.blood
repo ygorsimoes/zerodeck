@@ -1,0 +1,747 @@
+/// Pure transactional plugin install state machine (journal v1).
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-core/src/installer.rs`
+/// - `crates/zerodeck-core/src/manager.rs` (rollback/confirmation recovery plans, directory disambiguation)
+/// - `docs/architecture/adr/0001-confirmed-plugin-updates.md`
+///
+/// Zero I/O (`caps: []`). All filesystem observations are passed in as `DiskState`, and every
+/// mutation is returned as a typed `Action` or `RollbackPlan` for an adapter to execute.
+namespace plugins
+
+// `crates/zerodeck-core/src/installer.rs:514-517`
+pub const INSTALL_JOURNAL_PREFIX: str = ".zerodeck-install-"
+pub const INSTALL_JOURNAL_SUFFIX: str = ".json"
+pub const INSTALL_JOURNAL_SCHEMA: u32 = 1u32
+pub const INSTALL_ID_FILE: str = ".zerodeck-install-id"
+// `crates/zerodeck-core/src/discovery.rs:13`
+pub const PLUGIN_REVISION_FILE: str = ".zerodeck-revision"
+// `crates/zerodeck-core/src/installer.rs:556,600-608`
+pub const MAX_INSTALL_JOURNAL_BYTES: u64 = 65536u64 // 64 KiB
+pub const MAX_REVISION_LEN: u64 = 128u64
+pub const MAX_INSTALL_ID_LEN: u64 = 64u64
+
+/// Durable phase of a plugin install journal (`installer.rs:519-528`, ADR 0001).
+@derive(Copy, Eq)
+pub enum InstallJournalState {
+    /// Journal exists, but the swap may not have started or completed.
+    Prepared,
+    /// Candidate is in place and has not yet been confirmed by a ready worker.
+    Published,
+    /// Candidate was confirmed; only parked-tree and journal cleanup remain.
+    Confirmed,
+}
+
+/// Wire name for `InstallJournalState` (`installer.rs:520` snake_case).
+pub fn InstallJournalState.as_str(state: InstallJournalState) -> str {
+    match state {
+        .Prepared => "prepared",
+        .Published => "published",
+        .Confirmed => "confirmed",
+    }
+}
+
+priv fn parse_journal_state(raw: str) -> Option<InstallJournalState> {
+    if raw == "prepared" {
+        .Some(.Prepared)
+    } else if raw == "published" {
+        .Some(.Published)
+    } else if raw == "confirmed" {
+        .Some(.Confirmed)
+    } else {
+        .None
+    }
+}
+
+/// Durable install journal record, schema v1 (`installer.rs:530-538`).
+@derive(Eq)
+pub struct InstallJournal {
+    pub schema: u32,
+    pub directory: str,
+    pub candidate_revision: str,
+    pub install_id: str,
+    pub previous: Option<str>,
+    pub state: InstallJournalState,
+}
+
+/// Typed errors produced by the install state machine and validators.
+@derive(Eq)
+pub enum InstallError {
+    MalformedJson,
+    OverLimit { size: u64, max: u64 },
+    UnsupportedSchema { schema: u64 },
+    MissingField { field: str },
+    InvalidField { field: str },
+    InvalidState { value: str },
+    UnsafeDirectory { directory: str },
+    UnsafePreviousName { previous: str },
+    InvalidRevision,
+    InvalidInstallId,
+    MissingPreviousForExistingTarget,
+    UnexpectedPreviousForFirstInstall,
+    InvalidTransition { from: InstallJournalState, event: str },
+    InvalidSource { reason: str },
+    MissingSha256,
+    ConfirmationRequired,
+    ManifestMismatch { field: str, expected: str, actual: str },
+    InvalidDirectoryHint { hint: str },
+    InvalidFileName { name: str },
+}
+
+/// Stable machine-readable error code for tests and diagnostics.
+pub fn InstallError.code(err: InstallError) -> str {
+    match err {
+        .MalformedJson => "malformed_json",
+        .OverLimit { .. } => "over_limit",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .MissingField { .. } => "missing_field",
+        .InvalidField { .. } => "invalid_field",
+        .InvalidState { .. } => "invalid_state",
+        .UnsafeDirectory { .. } => "unsafe_directory",
+        .UnsafePreviousName { .. } => "unsafe_previous_name",
+        .InvalidRevision => "invalid_revision",
+        .InvalidInstallId => "invalid_install_id",
+        .MissingPreviousForExistingTarget => "missing_previous_for_existing_target",
+        .UnexpectedPreviousForFirstInstall => "unexpected_previous_for_first_install",
+        .InvalidTransition { .. } => "invalid_transition",
+        .InvalidSource { .. } => "invalid_source",
+        .MissingSha256 => "missing_sha256",
+        .ConfirmationRequired => "confirmation_required",
+        .ManifestMismatch { .. } => "manifest_mismatch",
+        .InvalidDirectoryHint { .. } => "invalid_directory_hint",
+        .InvalidFileName { .. } => "invalid_file_name",
+    }
+}
+
+/// Observed on-disk state for a single plugin install journal (`installer.rs:1049-1064`).
+@derive(Eq)
+pub struct DiskState {
+    pub target_exists: bool,
+    /// Contents of `.zerodeck-install-id` inside the target directory, if present and non-empty.
+    pub target_install_id: Option<str>,
+    pub previous_exists: bool,
+}
+
+/// Pure recovery action emitted by `recover(journal, disk)` (`installer.rs:1012-1127`, ADR 0001).
+@derive(Eq)
+pub enum Action {
+    /// Confirmed install: keep target, optionally remove parked tree, and remove journal.
+    /// Cleanup errors on disk are logged and retried on a later boot (never fatal).
+    CleanupConfirmed { remove_previous: bool, remove_journal: bool },
+    /// Candidate identity matches the journal beside a parked previous tree: remove candidate,
+    /// rename parked tree back into place, and remove journal.
+    RemoveTargetAndRestorePrevious,
+    /// Parked previous tree exists and target is absent: rename parked tree back, remove journal.
+    RestorePreviousAndRemoveJournal,
+    /// First install whose candidate identity matches the journal: remove candidate and journal.
+    RemoveCandidateAndJournal,
+    /// `prepared` swap never started (previous tree absent, target is not candidate):
+    /// keep target untouched and remove stale journal.
+    RemoveJournalKeepTarget,
+    /// First install in `prepared` state with no target on disk: remove stale journal.
+    RemoveJournal,
+    /// Ambiguous store: fail closed without deleting or promoting any tree.
+    FailAmbiguous { reason: str },
+}
+
+/// Recovery decision for legacy parked trees without a journal (`installer.rs:978-1007`).
+@derive(Copy, Eq)
+pub enum LegacyAction {
+    Nothing,
+    RestoreSingleBackup,
+    PreserveBesideTarget,
+    PreserveMultiple,
+}
+
+/// Pure rollback/inventory plan after a failed upgrade or failed confirmation (`manager.rs:733-793`).
+@derive(Copy, Eq)
+pub struct RollbackPlan {
+    pub stop_candidate_worker: bool,
+    pub remove_inventory_entry: bool,
+    pub restore_previous_tree: bool,
+    pub rediscover_previous: bool,
+    pub restart_previous_worker: bool,
+}
+
+/// Source kind parsed from an install request (`installer.rs:34-43`).
+@derive(Copy, Eq)
+pub enum InstallSourceKind {
+    RemoteZip,
+    LocalZip,
+}
+
+/// Returns the journal filename for `directory` (`installer.rs:540-544`).
+pub fn journal_file_name(directory: str) -> str {
+    "$INSTALL_JOURNAL_PREFIX$directory$INSTALL_JOURNAL_SUFFIX"
+}
+
+/// Returns the parked-tree name for `directory` and `token` (`installer.rs:849`).
+pub fn parked_dir_name(directory: str, token: str) -> str {
+    ".$directory.previous-$token"
+}
+
+priv fn inst_contains_bad_path_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 47u8 || b == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inst_is_single_safe_segment(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with(".") {
+        return false
+    }
+    !inst_contains_bad_path_byte(name)
+}
+
+/// Validates a v1 install journal (`installer.rs:582-624`).
+pub fn validate_journal(journal: InstallJournal) -> Result<(), InstallError> {
+    if journal.schema != INSTALL_JOURNAL_SCHEMA {
+        return .Err(.UnsupportedSchema { schema: journal.schema.to_u64() })
+    }
+    if !inst_is_single_safe_segment(journal.directory) {
+        return .Err(.UnsafeDirectory { directory: journal.directory.clone() })
+    }
+    if journal.candidate_revision.is_empty() || journal.candidate_revision.len() > MAX_REVISION_LEN {
+        return .Err(.InvalidRevision)
+    }
+    if journal.install_id.is_empty() || journal.install_id.len() > MAX_INSTALL_ID_LEN {
+        return .Err(.InvalidInstallId)
+    }
+    match journal.previous {
+        .Some(prev) => {
+            let dir = journal.directory
+            let expected_prefix = ".$dir.previous-"
+            if prev.is_empty()
+                || prev == "."
+                || prev == ".."
+                || inst_contains_bad_path_byte(prev)
+                || !prev.starts_with(expected_prefix)
+            {
+                return .Err(.UnsafePreviousName { previous: prev.clone() })
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Starts a new install transaction in state `Prepared` (`installer.rs:848-861`).
+///
+/// Enforces that replacements of an existing target carry a parked `previous_name` and that first
+/// installs omit `previous_name`.
+pub fn begin(
+    directory: str,
+    candidate_revision: str,
+    install_id: str,
+    previous_name: Option<str>,
+    existing_target: bool,
+) -> Result<InstallJournal, InstallError> {
+    if existing_target && previous_name.is_none() {
+        return .Err(.MissingPreviousForExistingTarget)
+    }
+    if !existing_target && previous_name.is_some() {
+        return .Err(.UnexpectedPreviousForFirstInstall)
+    }
+    let journal = InstallJournal {
+        schema: INSTALL_JOURNAL_SCHEMA,
+        directory: directory.clone(),
+        candidate_revision: candidate_revision.clone(),
+        install_id: install_id.clone(),
+        previous: previous_name.clone(),
+        state: .Prepared,
+    }
+    validate_journal(journal.clone())?
+    .Ok(journal)
+}
+
+/// Advances a `Prepared` journal to `Published` after the atomic swap (`installer.rs:873-880`).
+pub fn on_published(journal: InstallJournal) -> Result<InstallJournal, InstallError> {
+    validate_journal(journal.clone())?
+    if journal.state != .Prepared {
+        return .Err(.InvalidTransition { from: journal.state, event: "published" })
+    }
+    .Ok(InstallJournal {
+        schema: journal.schema,
+        directory: journal.directory.clone(),
+        candidate_revision: journal.candidate_revision.clone(),
+        install_id: journal.install_id.clone(),
+        previous: journal.previous.clone(),
+        state: .Published,
+    })
+}
+
+/// Advances a `Published` journal to `Confirmed` after readiness is proven (`installer.rs:731-743`).
+pub fn on_confirmed(journal: InstallJournal) -> Result<InstallJournal, InstallError> {
+    validate_journal(journal.clone())?
+    if journal.state != .Published {
+        return .Err(.InvalidTransition { from: journal.state, event: "confirmed" })
+    }
+    .Ok(InstallJournal {
+        schema: journal.schema,
+        directory: journal.directory.clone(),
+        candidate_revision: journal.candidate_revision.clone(),
+        install_id: journal.install_id.clone(),
+        previous: journal.previous.clone(),
+        state: .Confirmed,
+    })
+}
+
+/// Decides recovery for a durable journal and observed disk state (`installer.rs:1012-1127`, ADR 0001).
+///
+/// Core invariants:
+/// - Never delete a tree whose `.zerodeck-install-id` is missing or differs from `journal.install_id`
+///   (even when the candidate revision matches).
+/// - A `confirmed` journal only cleans up; a missing backup never invalidates a confirmed target.
+/// - A `prepared` journal whose backup is absent and whose target is not the candidate leaves the
+///   existing tree intact and removes the stale journal.
+/// - A lost backup beside an unconfirmed candidate fails closed.
+pub fn recover(journal: InstallJournal, disk: DiskState) -> Action {
+    match validate_journal(journal.clone()) {
+        .Err(err) => return .FailAmbiguous { reason: err.code() },
+        .Ok(_) => {}
+    }
+
+    match journal.state {
+        .Confirmed => {
+            // `installer.rs:1019-1033`: confirmed target stays even if backup is already gone.
+            return .CleanupConfirmed {
+                remove_previous: journal.previous.is_some() && disk.previous_exists,
+                remove_journal: true,
+            }
+        }
+        .Prepared | .Published => {}
+    }
+
+    let id_matches = match disk.target_install_id.clone() {
+        .Some(id) => id == journal.install_id,
+        .None => false,
+    }
+
+    if disk.previous_exists {
+        if journal.previous.is_none() {
+            return .FailAmbiguous {
+                reason: "parked previous tree exists for a first-install journal",
+            }
+        }
+        if disk.target_exists {
+            if id_matches {
+                return .RemoveTargetAndRestorePrevious
+            }
+            match disk.target_install_id {
+                .Some(_) => return .FailAmbiguous {
+                    reason: "target install identity does not match the unconfirmed candidate",
+                },
+                .None => return .FailAmbiguous {
+                    reason: "target has no install identity beside a parked previous tree",
+                },
+            }
+        }
+        return .RestorePreviousAndRemoveJournal
+    }
+
+    if journal.previous.is_some() {
+        // Journal expected a parked previous tree, but it is absent (`installer.rs:1087-1110`).
+        if !disk.target_exists {
+            return .FailAmbiguous {
+                reason: "the target and the parked previous tree are both missing",
+            }
+        }
+        if id_matches {
+            return .FailAmbiguous {
+                reason: "the parked previous tree is missing beside an unconfirmed candidate",
+            }
+        }
+        if journal.state == .Prepared {
+            // Swap never started; existing tree is not ours to remove.
+            return .RemoveJournalKeepTarget
+        }
+        match disk.target_install_id {
+            .Some(_) => return .RemoveJournalKeepTarget,
+            .None => return .FailAmbiguous {
+                reason: "the parked previous tree is missing and the target is not the candidate",
+            },
+        }
+    }
+
+    // First install (`previous == None`, `installer.rs:1112-1127`).
+    if disk.target_exists {
+        if id_matches {
+            return .RemoveCandidateAndJournal
+        }
+        match disk.target_install_id {
+            .Some(_) => return .FailAmbiguous {
+                reason: "target install identity does not match the unconfirmed first install",
+            },
+            .None => return .FailAmbiguous {
+                reason: "target has no install identity for an unconfirmed first install",
+            },
+        }
+    }
+    if journal.state == .Published {
+        return .FailAmbiguous {
+            reason: "the published candidate is missing and no previous tree exists",
+        }
+    }
+    .RemoveJournal
+}
+
+/// Decides recovery for legacy parked trees without a journal (`installer.rs:978-1007`).
+pub fn reconcile_legacy(target_exists: bool, parked_count: u64) -> LegacyAction {
+    if parked_count == 0u64 {
+        return .Nothing
+    }
+    if target_exists {
+        return .PreserveBesideTarget
+    }
+    if parked_count == 1u64 {
+        return .RestoreSingleBackup
+    }
+    .PreserveMultiple
+}
+
+/// Computes rollback actions when an upgrade fails after swap or confirmation fails (`manager.rs:733-793`).
+///
+/// The previous worker is restarted only if it was running before the upgrade, is non-passive,
+/// and is not disabled.
+pub fn plan_rollback(
+    had_previous: bool,
+    had_running_worker: bool,
+    previous_passive: bool,
+    previous_disabled: bool,
+) -> RollbackPlan {
+    let restart = had_previous && had_running_worker && !previous_passive && !previous_disabled
+    RollbackPlan {
+        stop_candidate_worker: true,
+        remove_inventory_entry: true,
+        restore_previous_tree: had_previous,
+        rediscover_previous: had_previous,
+        restart_previous_worker: restart,
+    }
+}
+
+/// Computes inventory/worker recovery after `PendingReplacement::confirm` fails to write the
+/// durable `confirmed` journal (`manager.rs:766-793`).
+///
+/// `PendingReplacement::confirm` already rolls back the tree via Drop when writing fails, so
+/// `restore_previous_tree` is false here; the manager stops the candidate worker, restores the
+/// inventory entry, and restarts the previous worker only if it was previously running.
+pub fn plan_failed_confirmation(
+    had_previous: bool,
+    had_running_worker: bool,
+    previous_passive: bool,
+    previous_disabled: bool,
+) -> RollbackPlan {
+    let restart = had_previous && had_running_worker && !previous_passive && !previous_disabled
+    RollbackPlan {
+        stop_candidate_worker: true,
+        remove_inventory_entry: true,
+        restore_previous_tree: false,
+        rediscover_previous: had_previous,
+        restart_previous_worker: restart,
+    }
+}
+
+/// Parses a v1 install journal from raw JSON bytes with an explicit byte limit (`installer.rs:552-580`).
+pub fn parse_journal(bytes: [u8], max_bytes: u64) -> Result<InstallJournal, InstallError> {
+    if bytes.len() > max_bytes {
+        return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
+    }
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+    let schema_v = match value.get_view("schema") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "schema" }),
+    }
+    let schema_u64 = match schema_v.as_u64() {
+        .Some(n) => n,
+        .None => return .Err(.InvalidField { field: "schema" }),
+    }
+    if schema_u64 != INSTALL_JOURNAL_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_u64 })
+    }
+    let dir_v = match value.get_view("directory") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "directory" }),
+    }
+    let directory = match dir_v.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "directory" }),
+    }
+    let rev_v = match value.get_view("candidate_revision") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "candidate_revision" }),
+    }
+    let candidate_revision = match rev_v.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "candidate_revision" }),
+    }
+    let id_v = match value.get_view("install_id") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "install_id" }),
+    }
+    let install_id = match id_v.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "install_id" }),
+    }
+    let previous: Option<str> = match value.get_view("previous") {
+        .None => .None,
+        .Some(pv) => {
+            if pv.is_null() {
+                .None
+            } else {
+                match pv.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => return .Err(.InvalidField { field: "previous" }),
+                }
+            }
+        }
+    }
+    let state_v = match value.get_view("state") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "state" }),
+    }
+    let state_raw = match state_v.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "state" }),
+    }
+    let state = match parse_journal_state(state_raw) {
+        .Some(s) => s,
+        .None => return .Err(.InvalidState { value: state_raw }),
+    }
+    let journal = InstallJournal {
+        schema: schema_u64.to_u32(),
+        directory,
+        candidate_revision,
+        install_id,
+        previous,
+        state,
+    }
+    validate_journal(journal.clone())?
+    .Ok(journal)
+}
+
+/// Deterministic compact JSON serialization for a v1 install journal (`installer.rs:530-550`).
+pub fn journal_to_bytes(journal: InstallJournal) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(journal.schema.to_u64())
+    w.key("directory")
+    w.str(journal.directory)
+    w.key("candidate_revision")
+    w.str(journal.candidate_revision)
+    w.key("install_id")
+    w.str(journal.install_id)
+    w.key("previous")
+    match journal.previous {
+        .Some(prev) => w.str(prev),
+        .None => w.null(),
+    }
+    w.key("state")
+    w.str(journal.state.as_str())
+    w.end_object()
+    let out = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+    out.push_str(w.finish())
+    out.push_byte(10u8)
+    out.into_vec()
+}
+
+priv fn inst_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn inst_is_trim_char(b: u8) -> bool {
+    b == 46u8 || b == 45u8 || b == 95u8 // '.', '-', '_'
+}
+
+/// Sanitizes an arbitrary label into a safe directory name inside `plugins/` (`installer.rs:285-315`).
+pub fn sanitize_directory_name(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dot = false
+    let prev_dash = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 46u8 {
+            if !prev_dot {
+                buf.push_byte(46u8)
+                prev_dot = true
+            }
+            prev_dash = false
+        } else if inst_is_ascii_alnum(b) || b == 95u8 {
+            buf.push_byte(b)
+            prev_dot = false
+            prev_dash = false
+        } else if !prev_dash {
+            buf.push_byte(45u8)
+            prev_dash = true
+            prev_dot = false
+        }
+    }
+    let view = buf.view_of()
+    let start = 0u64
+    let end = view.len()
+    while start < end && inst_is_trim_char(view[start]) {
+        start = start + 1u64
+    }
+    while end > start && inst_is_trim_char(view[end - 1u64]) {
+        end = end - 1u64
+    }
+    if start >= end {
+        return "plugin"
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(view[i])
+    }
+    let out_str = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return "plugin",
+    }
+    out_str
+}
+
+priv fn inst_contains_dotdot(s: str) -> bool {
+    let prev_dot = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if prev_dot {
+                return true
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    false
+}
+
+/// Validates and sanitizes an optional `directory_hint` (`installer.rs:1300-1323`).
+pub fn normalize_directory_hint(raw: Option<str>) -> Result<Option<str>, InstallError> {
+    let .Some(value) = raw else {
+        return .Ok(.None)
+    }
+    let trimmed = value.trim().clone()
+    if trimmed.is_empty() {
+        return .Ok(.None)
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with(".")
+        || inst_contains_dotdot(trimmed)
+        || inst_contains_bad_path_byte(trimmed)
+    {
+        return .Err(.InvalidDirectoryHint { hint: trimmed })
+    }
+    let sanitized = sanitize_directory_name(trimmed)
+    if sanitized.is_empty() {
+        return .Err(.InvalidDirectoryHint { hint: trimmed })
+    }
+    .Ok(.Some(sanitized))
+}
+
+/// Validates a single `remote_binary` filename inside `bin/` (`installer.rs:1749-1768`).
+pub fn validate_single_filename(name: str) -> Result<(), InstallError> {
+    if !inst_is_single_safe_segment(name) {
+        return .Err(.InvalidFileName { name: name.clone() })
+    }
+    .Ok(())
+}
+
+priv fn inst_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Picks `base`, or `base-2`, `base-3`, ... when already occupied (`manager.rs:1388-1408`).
+pub fn disambiguate_directory(base: str, occupied: Vec<str>) -> str {
+    if !inst_vec_contains(occupied.clone(), base) {
+        return base.clone()
+    }
+    let suffix: u64 = 2u64
+    loop {
+        let candidate = "$base-$suffix"
+        if !inst_vec_contains(occupied.clone(), candidate) {
+            return candidate
+        }
+        suffix = suffix + 1u64
+    }
+}
+
+/// Checks SHA-256 / confirmation policy before staging an archive (`installer.rs:1330-1375`).
+pub fn validate_source_policy(
+    kind: InstallSourceKind,
+    sha256: Option<str>,
+    user_confirmed: bool,
+    allow_unverified: bool,
+) -> Result<(), InstallError> {
+    let has_hash = match sha256 {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+    if has_hash || allow_unverified {
+        return .Ok(())
+    }
+    match kind {
+        .RemoteZip => .Err(.MissingSha256),
+        .LocalZip => {
+            if user_confirmed {
+                .Ok(())
+            } else {
+                .Err(.ConfirmationRequired)
+            }
+        }
+    }
+}
+
+/// Checks optional expected name and version against parsed manifests (`installer.rs:1656-1676`).
+/// Note: when `package.json` omits `version`, `expected_version` does not fail.
+pub fn validate_expected_manifest(
+    expected_name: Option<str>,
+    actual_name: str,
+    expected_version: Option<str>,
+    actual_version: Option<str>,
+) -> Result<(), InstallError> {
+    match expected_name {
+        .Some(exp) => {
+            if !exp.is_empty() && exp != actual_name {
+                return .Err(.ManifestMismatch {
+                    field: "name",
+                    expected: exp.clone(),
+                    actual: actual_name.clone(),
+                })
+            }
+        }
+        .None => {}
+    }
+    match (expected_version, actual_version) {
+        (.Some(exp), .Some(act)) => {
+            if !exp.is_empty() && !act.is_empty() && exp != act {
+                return .Err(.ManifestMismatch {
+                    field: "version",
+                    expected: exp.clone(),
+                    actual: act.clone(),
+                })
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}

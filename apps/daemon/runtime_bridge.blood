@@ -1,0 +1,228 @@
+/// Shared daemon runtime state bridging the main loop and the HTTP gateway backend.
+///
+/// The HTTP reactor runs handlers synchronously inside `GatewayServer.step`. The main loop parks
+/// the coordinator, worker table and watcher state in this slot before each reactor turn and
+/// takes them back afterwards, so handlers can service CEF/legacy RPC requests without any
+/// background locking or concurrent access. Asynchronous plugin jobs live beside the state so
+/// gateway-triggered turns never disturb them.
+namespace daemon
+
+/// Coordinator + live worker table + watcher state owned by the daemon runtime.
+pub struct DaemonRuntimeState {
+    pub coord: CallCoordinator,
+    pub workers: Vec<PluginWorker>,
+    pub watch: WatchRuntimeState,
+}
+
+priv struct DaemonRuntimeSlot {
+    priv states: Vec<DaemonRuntimeState>,
+    priv jobs: Vec<PluginInstallJob>,
+}
+
+/// Shareable handle to the daemon runtime slot.
+pub struct DaemonRuntime {
+    pub inner: std.sync.Shared<std.sync.Mutex<DaemonRuntimeSlot>>,
+}
+
+/// Creates a new shared runtime handle from an initialized coordinator and worker table.
+pub fn DaemonRuntime.new(move coord: CallCoordinator, move workers: Vec<PluginWorker>) -> DaemonRuntime {
+    let slot = DaemonRuntimeSlot {
+        states: Vec.new_linear<DaemonRuntimeState>(),
+        jobs: Vec.new_linear<PluginInstallJob>(),
+    }
+    slot.states.push_linear(DaemonRuntimeState {
+        coord,
+        workers,
+        watch: WatchRuntimeState.new(),
+    })
+    DaemonRuntime {
+        inner: std.sync.Shared.new<std.sync.Mutex<DaemonRuntimeSlot>>(
+            std.sync.Mutex.new<DaemonRuntimeSlot>(slot),
+        ),
+    }
+}
+
+/// Returns another reference to the same shared runtime.
+pub fn DaemonRuntime.share(rt: DaemonRuntime) -> DaemonRuntime {
+    DaemonRuntime {
+        inner: std.sync.Shared.share<std.sync.Mutex<DaemonRuntimeSlot>>(rt.inner),
+    }
+}
+
+priv fn mutex_take_runtime(m: std.sync.Mutex<DaemonRuntimeSlot>) -> Option<DaemonRuntimeState> {
+    std.sync.Mutex.with<DaemonRuntimeSlot, Option<DaemonRuntimeState>>(
+        m,
+        |mut slot: DaemonRuntimeSlot| -> Option<DaemonRuntimeState> {
+            let popped: Result<DaemonRuntimeState, std.NotFound> = try {
+                .Ok(slot.states.pop_linear()?)
+            } catch {
+                err => .Err(err)
+            }
+            match move popped {
+                .Ok(state) => .Some(state),
+                .Err(_) => .None,
+            }
+        },
+    )
+}
+
+priv fn mutex_put_runtime(m: std.sync.Mutex<DaemonRuntimeSlot>, mut pending: Option<DaemonRuntimeState>) {
+    std.sync.Mutex.with<DaemonRuntimeSlot, ()>(
+        m,
+        |mut slot: DaemonRuntimeSlot| {
+            let taken = std.mem.replace<Option<DaemonRuntimeState>>(mut pending, .None)
+            if move taken is .Some(state) {
+                slot.states.push_linear(move state)
+            }
+        },
+    )
+}
+
+priv fn mutex_take_pair(
+    m: std.sync.Mutex<DaemonRuntimeSlot>,
+) -> (Option<DaemonRuntimeState>, Vec<PluginInstallJob>) {
+    std.sync.Mutex.with<DaemonRuntimeSlot, (Option<DaemonRuntimeState>, Vec<PluginInstallJob>)>(
+        m,
+        |mut slot: DaemonRuntimeSlot| -> (Option<DaemonRuntimeState>, Vec<PluginInstallJob>) {
+            let popped: Result<DaemonRuntimeState, std.NotFound> = try {
+                .Ok(slot.states.pop_linear()?)
+            } catch {
+                err => .Err(err)
+            }
+            let state_opt: Option<DaemonRuntimeState> = match move popped {
+                .Ok(state) => .Some(move state),
+                .Err(_) => .None,
+            }
+            let jobs = std.mem.replace<Vec<PluginInstallJob>>(mut slot.jobs, Vec.new_linear<PluginInstallJob>())
+            (move state_opt, move jobs)
+        },
+    )
+}
+
+priv fn mutex_put_pair(
+    m: std.sync.Mutex<DaemonRuntimeSlot>,
+    mut pending_state: Option<DaemonRuntimeState>,
+    mut pending_jobs: Option<Vec<PluginInstallJob>>,
+) {
+    std.sync.Mutex.with<DaemonRuntimeSlot, ()>(
+        m,
+        |mut slot: DaemonRuntimeSlot| {
+            let taken = std.mem.replace<Option<DaemonRuntimeState>>(mut pending_state, .None)
+            if move taken is .Some(state) {
+                slot.states.push_linear(move state)
+            }
+            let job_batch = std.mem.replace<Option<Vec<PluginInstallJob>>>(mut pending_jobs, .None)
+            if move job_batch is .Some(jobs) {
+                for job in move jobs {
+                    slot.jobs.push_linear(move job)
+                }
+            }
+        },
+    )
+}
+
+/// Takes the runtime state out of the slot for exclusive main-loop work (leaves jobs in place).
+pub fn DaemonRuntime.take(rt: DaemonRuntime) -> Option<DaemonRuntimeState> {
+    std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, Option<DaemonRuntimeState>>(
+        rt.inner,
+        |m: std.sync.Mutex<DaemonRuntimeSlot>| -> Option<DaemonRuntimeState> {
+            mutex_take_runtime(m)
+        },
+    )
+}
+
+/// Takes both the runtime state and the asynchronous plugin jobs for the main loop.
+pub fn DaemonRuntime.take_pair(rt: DaemonRuntime) -> (Option<DaemonRuntimeState>, Vec<PluginInstallJob>) {
+    std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, (Option<DaemonRuntimeState>, Vec<PluginInstallJob>)>(
+        rt.inner,
+        |m: std.sync.Mutex<DaemonRuntimeSlot>| -> (Option<DaemonRuntimeState>, Vec<PluginInstallJob>) {
+            mutex_take_pair(m)
+        },
+    )
+}
+
+priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) {
+    if move pending is .Some(st) {
+        let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
+        for w in move workers {
+            let PluginWorker {
+                sock,
+                out_fd,
+                err_fd,
+                ..
+            } = move w
+            let _ = std.os.into_raw(move sock)
+            let _ = std.os.into_raw(move out_fd)
+            let _ = std.os.into_raw(move err_fd)
+        }
+    }
+}
+
+/// Parks the runtime state in the slot so HTTP handlers can access it during `server.step()`.
+pub fn DaemonRuntime.put(rt: DaemonRuntime, move state: DaemonRuntimeState) {
+    let pending: Option<DaemonRuntimeState> = .Some(move state)
+    std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, ()>(
+        rt.inner,
+        |m: std.sync.Mutex<DaemonRuntimeSlot>| {
+            mutex_put_runtime(m, mut pending)
+        },
+    )
+    consume_pending_state(move pending)
+}
+
+/// Parks both the runtime state and the asynchronous plugin jobs back in the slot.
+pub fn DaemonRuntime.put_pair(rt: DaemonRuntime, move state: DaemonRuntimeState, move jobs: Vec<PluginInstallJob>) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let pending_state: Option<DaemonRuntimeState> = .Some(move state)
+    let pending_jobs: Option<Vec<PluginInstallJob>> = .Some(move jobs)
+    std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, ()>(
+        rt.inner,
+        |m: std.sync.Mutex<DaemonRuntimeSlot>| {
+            mutex_put_pair(m, mut pending_state, mut pending_jobs)
+        },
+    )
+    consume_pending_state(move pending_state)
+    if move pending_jobs is .Some(jobs) {
+        dispose_plugin_install_jobs(move jobs)
+    }
+}
+
+/// Releases one runtime reference. Any leftover workers are stopped and jobs cleaned up when the
+/// last reference drops.
+pub fn DaemonRuntime.release(move rt: DaemonRuntime) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Process,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let DaemonRuntime { inner } = move rt
+    std.sync.Shared.release_with<std.sync.Mutex<DaemonRuntimeSlot>>(
+        move inner,
+        |move m: std.sync.Mutex<DaemonRuntimeSlot>| {
+            let slot = std.sync.Mutex.into_inner<DaemonRuntimeSlot>(move m)
+            let DaemonRuntimeSlot { states, jobs } = move slot
+            dispose_plugin_install_jobs(move jobs)
+            for st in move states {
+                for w in move st.workers {
+                    let _ = w.stop()
+                }
+            }
+        },
+    )
+}

@@ -1,0 +1,210 @@
+/// Pure tests for `staging.plan`: resource bounds, idle-only streaming timeout,
+/// mandatory SHA-256 fail-closed policy, and dev opt-in boundaries.
+namespace staging
+
+const DIG_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+test "release archive plan uses 512 MiB, 10k entries, 30 s idle and NO total timeout" {
+    let .Plan(p) = plan(StageRequest {
+        kind: .ReleaseArchive,
+        source: "https://releases.example.test/v0.2.0/zerodeck.managed.tar.gz",
+        declared_size: .Some(1048576u64),
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) else {
+        assert false
+        return
+    }
+    assert p.max_download_bytes == 536870912u64
+    assert p.max_extracted_bytes == .Some(536870912u64)
+    assert p.max_entries == .Some(10000u64)
+    assert p.idle_timeout_ns == .Some(30000000000u64)
+    assert p.total_timeout_ns == .None
+    assert p.connect_timeout_ns == 10000000000u64
+    assert p.digest == .Required { sha256: DIG_A }
+}
+
+test "release archive forbids missing sha256 and forbids dev override" {
+    assert plan(StageRequest {
+        kind: .ReleaseArchive,
+        source: "https://releases.example.test/v0.2.0/a.tar.gz",
+        declared_size: .Some(100u64),
+        expected_sha256: .None,
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.MissingSha256)
+
+    assert plan(StageRequest {
+        kind: .ReleaseArchive,
+        source: "https://releases.example.test/v0.2.0/a.tar.gz",
+        declared_size: .Some(100u64),
+        expected_sha256: .None,
+        allow_unverified: true,
+        user_confirmed: false,
+    }) == .Refused(.DevOverrideForbidden { kind: .ReleaseArchive })
+}
+
+test "plugin zip enforces 128 MiB download, 512 MiB extracted, 10k entries and dev opt-in" {
+    let .Plan(p) = plan(StageRequest {
+        kind: .PluginZip,
+        source: "https://plugins.example.test/plugin.zip",
+        declared_size: .Some(134217728u64),
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) else {
+        assert false
+        return
+    }
+    assert p.max_download_bytes == 134217728u64
+    assert p.max_extracted_bytes == .Some(536870912u64)
+    assert p.max_entries == .Some(10000u64)
+    assert p.idle_timeout_ns == .Some(30000000000u64)
+    assert p.total_timeout_ns == .None
+
+    assert plan(StageRequest {
+        kind: .PluginZip,
+        source: "https://plugins.example.test/plugin.zip",
+        declared_size: .Some(134217729u64),
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.OverDownloadLimit { declared: 134217729u64, limit: 134217728u64 })
+
+    assert plan(StageRequest {
+        kind: .PluginZip,
+        source: "https://plugins.example.test/plugin.zip",
+        declared_size: .None,
+        expected_sha256: .None,
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.MissingSha256)
+
+    let .Plan(dev_p) = plan(StageRequest {
+        kind: .PluginZip,
+        source: "https://plugins.example.test/plugin.zip",
+        declared_size: .None,
+        expected_sha256: .None,
+        allow_unverified: true,
+        user_confirmed: false,
+    }) else {
+        assert false
+        return
+    }
+    assert dev_p.digest == .OptionalDevOverride
+}
+
+test "remote binary enforces 256 MiB cap and optional dev override" {
+    let .Plan(p) = plan(StageRequest {
+        kind: .RemoteBinary,
+        source: "https://plugins.example.test/bin",
+        declared_size: .Some(268435456u64),
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) else {
+        assert false
+        return
+    }
+    assert p.max_download_bytes == 268435456u64
+    assert p.max_extracted_bytes == .None
+    assert p.max_entries == .None
+    assert p.total_timeout_ns == .None
+    assert p.idle_timeout_ns == .Some(30000000000u64)
+
+    assert plan(StageRequest {
+        kind: .RemoteBinary,
+        source: "https://plugins.example.test/bin",
+        declared_size: .Some(268435457u64),
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.OverDownloadLimit { declared: 268435457u64, limit: 268435456u64 })
+}
+
+test "catalog caps at 16 KiB, requires signature, and forbids dev override" {
+    let .Plan(p) = plan(StageRequest {
+        kind: .Catalog,
+        source: "https://channels.example.test/stable.json",
+        declared_size: .Some(16384u64),
+        expected_sha256: .None,
+        allow_unverified: false,
+        user_confirmed: false,
+    }) else {
+        assert false
+        return
+    }
+    assert p.max_download_bytes == 16384u64
+    assert p.digest == .SignatureRequired
+    assert p.total_timeout_ns == .Some(60000000000u64)
+
+    assert plan(StageRequest {
+        kind: .Catalog,
+        source: "https://channels.example.test/stable.json",
+        declared_size: .Some(16385u64),
+        expected_sha256: .None,
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.OverDownloadLimit { declared: 16385u64, limit: 16384u64 })
+
+    assert plan(StageRequest {
+        kind: .Catalog,
+        source: "https://channels.example.test/stable.json",
+        declared_size: .None,
+        expected_sha256: .None,
+        allow_unverified: true,
+        user_confirmed: false,
+    }) == .Refused(.DevOverrideForbidden { kind: .Catalog })
+}
+
+test "local archive requires confirmation when unhashed and rejects malformed inputs" {
+    assert plan(StageRequest {
+        kind: .LocalArchive,
+        source: "/home/deck/plugin.zip",
+        declared_size: .None,
+        expected_sha256: .None,
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.ConfirmationRequired)
+
+    let .Plan(ok) = plan(StageRequest {
+        kind: .LocalArchive,
+        source: "/home/deck/plugin.zip",
+        declared_size: .None,
+        expected_sha256: .None,
+        allow_unverified: false,
+        user_confirmed: true,
+    }) else {
+        assert false
+        return
+    }
+    assert ok.digest == .OptionalDevOverride
+
+    assert plan(StageRequest {
+        kind: .PluginZip,
+        source: "   ",
+        declared_size: .None,
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.EmptySource)
+
+    assert plan(StageRequest {
+        kind: .PluginZip,
+        source: "https://plugins.example.test/a.zip",
+        declared_size: .Some(0u64),
+        expected_sha256: .Some(DIG_A),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.ZeroSize)
+
+    assert plan(StageRequest {
+        kind: .PluginZip,
+        source: "https://plugins.example.test/a.zip",
+        declared_size: .None,
+        expected_sha256: .Some("NOT-A-SHA"),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) == .Refused(.InvalidDigest { value: "NOT-A-SHA" })
+}

@@ -1,0 +1,521 @@
+/// Independent validation regressions for wave 3 gateway/daemon findings.
+///
+/// Each test runs the real `zerodeckd` startup loop with a helper child driving real loopback
+/// HTTP/WebSocket clients. The helper waits on the daemon readiness socketpair, performs the
+/// wire assertions, writes a JSON result, and then sends SIGTERM so the daemon drains cleanly.
+namespace daemon
+
+priv const GV_ECHO_SOURCE: str = "class Plugin:\n    async def echo(self, value):\n        return {\"plugin\": \"CI Echo\", \"value\": value}\n"
+priv const GV_DEBUG_V1: str = "class Plugin:\n    async def echo(self, value):\n        return {\"version\": 1, \"value\": value}\n"
+priv const GV_DEBUG_V2: str = "class Plugin:\n    async def echo(self, value):\n        return {\"version\": 2, \"value\": value}\n# reloaded\n"
+
+priv fn gv_is_root() -> bool {
+    match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+}
+
+priv fn gv_chmod(path: str, mode: u32) needs { std.sys.Fs } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(fd) => {
+            let _ = try std.sys.set_file_mode(fd, mode)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn gv_chown_nobody(path: str) needs { std.sys.Process } {
+    if !gv_is_root() {
+        return
+    }
+    let cmd = std.sys.argv_command(["/bin/chown", "65534:65534", path.clone()])
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn gv_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    gv_chmod(root, 0o755u32)
+    let dirs: [str; 5] = [
+        "${root}/plugins",
+        "${root}/settings",
+        "${root}/data",
+        "${root}/logs",
+        "${root}/state",
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d.clone())?
+        gv_chmod(d.clone(), 0o755u32)
+        if d != "${root}/plugins" && d != "${root}/state" {
+            gv_chown_nobody(d.clone())
+        }
+    }
+}
+
+priv fn gv_write_plugin(
+    root: str,
+    dir: str,
+    name: str,
+    flags_json: str,
+    source: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    gv_prepare_root(root.clone())?
+    let plugin_dir = "${root}/plugins/${dir}"
+    std.sys.Fs.make_dir_all(plugin_dir.clone())?
+    gv_chmod("${root}/plugins", 0o755u32)
+    gv_chmod(plugin_dir.clone(), 0o755u32)
+    let manifest = "{\"name\":\"${name}\",\"author\":\"ZeroDeck Tests\",\"api_version\":1,\"flags\":${flags_json}}"
+    std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str(manifest))?
+    std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(source))?
+    gv_chmod("${plugin_dir}/plugin.json", 0o644u32)
+    gv_chmod("${plugin_dir}/main.py", 0o644u32)
+}
+
+priv fn gv_config(root: str, port: u16, update_status_path: Option<str>) -> DaemonConfig needs { std.sys.Fs } {
+    let is_root = gv_is_root()
+    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir: "${root}/plugins",
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: "gv-test",
+        invocation_id: "gv-invocation",
+        safe_mode: false,
+        check_config: false,
+        healthcheck: false,
+        frontend_dir: .None,
+        update_status_path: update_status_path.clone(),
+        host_user: .None,
+        host_uid,
+        host_gid,
+        host_groups: Vec.new<u32>(),
+        update_root: root.clone(),
+        controller_path: "${root}/bin/zerodeckctl",
+        cef_debugger_base_url: "http://127.0.0.1:18080",
+        cef_frontend_base_url: "http://127.0.0.1:1337",
+        disable_cef: false,
+    }
+}
+
+priv fn gv_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+    match (try std.sys.Net.local_port(listener)) {
+        .Ok(port) => {
+            std.sys.Net.close_quiet(move listener)
+            port
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
+
+priv fn gv_python_helper() -> str {
+    r#"import os, sys, socket, time, json, struct, signal, traceback
+port = int(sys.argv[1])
+root = sys.argv[2]
+mode = sys.argv[3]
+result_path = sys.argv[4]
+ready_fd = int(sys.argv[5])
+result = {}
+sent_term = False
+
+def http(method, path, token=None, body=b""):
+    deadline = time.monotonic() + 10.0
+    last = None
+    sock = None
+    while time.monotonic() < deadline:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        try:
+            s.connect(("127.0.0.1", port))
+            sock = s
+            break
+        except OSError as exc:
+            last = exc
+            s.close()
+            time.sleep(0.02)
+    if sock is None:
+        raise last
+    headers = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", "Connection: close"]
+    if token is not None:
+        headers.append(f"X-Decky-Auth: {token}")
+    if method == "POST" or body:
+        headers.append("Content-Type: application/json")
+        headers.append(f"Content-Length: {len(body)}")
+    req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
+    sock.sendall(req)
+    chunks = []
+    while True:
+        try:
+            data = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    sock.close()
+    raw = b"".join(chunks)
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = 0
+    if lines and len(lines[0].split(b" ")) > 1:
+        try:
+            status = int(lines[0].split(b" ")[1])
+        except ValueError:
+            status = 0
+    return status, head.decode("latin1", "replace"), payload.decode("utf-8", "replace")
+
+def token_of():
+    status, _, body = http("GET", "/auth/token")
+    if status != 200:
+        raise RuntimeError(f"auth token status {status}")
+    return body.strip()
+
+def ws_open(token):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(("127.0.0.1", port))
+    s.settimeout(0.2)
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    req = (f"GET /ws?auth={token}&session=gv-session HTTP/1.1\r\n"
+           f"Host: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n")
+    s.sendall(req.encode("ascii"))
+    buf = bytearray()
+    deadline = time.monotonic() + 5.0
+    while b"\r\n\r\n" not in buf and time.monotonic() < deadline:
+        try:
+            data = s.recv(4096)
+        except socket.timeout:
+            continue
+        if not data:
+            break
+        buf.extend(data)
+    head, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    if not sep or b" 101 " not in head.split(b"\r\n", 1)[0]:
+        s.close()
+        raise RuntimeError(f"ws upgrade failed: {head!r}")
+    return (s, bytearray(rest))
+
+def ws_send(sock, text):
+    payload = text.encode("utf-8")
+    mask = b"\x37\xfa\x21\x3d"
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack(">Q", n))
+    masked = bytes(payload[i] ^ mask[i % 4] for i in range(n))
+    sock.sendall(bytes(header) + mask + masked)
+
+def ws_next(ws, timeout):
+    sock, buf = ws
+    deadline = time.monotonic() + timeout
+    while True:
+        if len(buf) >= 2:
+            op = buf[0] & 15
+            l7 = buf[1] & 127
+            ln = 0
+            need = 2
+            ready = False
+            if l7 < 126:
+                ln = l7
+                ready = True
+            elif l7 == 126 and len(buf) >= 4:
+                ln = struct.unpack(">H", bytes(buf[2:4]))[0]
+                need = 4
+                ready = True
+            elif l7 == 127 and len(buf) >= 10:
+                ln = struct.unpack(">Q", bytes(buf[2:10]))[0]
+                need = 10
+                ready = True
+            if ready and len(buf) >= need + ln:
+                payload = bytes(buf[need:need + ln])
+                del buf[:need + ln]
+                if op == 1:
+                    return payload.decode("utf-8", "replace")
+                if op == 8:
+                    return None
+                continue
+        if time.monotonic() >= deadline:
+            return None
+        sock.settimeout(min(0.2, max(0.01, deadline - time.monotonic())))
+        try:
+            data = sock.recv(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        if not data:
+            return None
+        buf.extend(data)
+
+def ws_call(ws, rid, route, args):
+    text = json.dumps({"type": 0, "id": rid, "route": route, "args": args}, separators=(",", ":"))
+    ws_send(ws[0], text)
+    reply = ws_next(ws, 10.0)
+    return reply if reply is not None else ""
+
+try:
+    ready = os.read(ready_fd, 16)
+    if not ready.startswith(b"READY"):
+        raise RuntimeError(f"daemon readiness failed: {ready!r}")
+    token = token_of()
+    if mode == "cef":
+        sc, _, sb = http("GET", "/cef/status", token)
+        rc, _, rb = http("POST", "/cef/reset", token, b"")
+        bc, _, bb = http("POST", "/cef/bootstrap", token, b"{}")
+        result = {"status_code": sc, "status_body": sb,
+                  "reset_code": rc, "reset_body": rb,
+                  "boot_code": bc, "boot_body": bb}
+    elif mode == "legacy":
+        payload = json.dumps({"plugin_name": "ci-echo", "method_name": "echo", "args": ["hello"]}).encode("utf-8")
+        hc, _, hb = http("POST", "/methods/call_plugin_method", token, payload)
+        ws = ws_open(token)
+        ws_reply = ws_call(ws, 1, "loader/call_plugin_method", ["ci-echo", "echo", "hello"])
+        ws[0].close()
+        result = {"http_code": hc, "http_body": hb, "ws_reply": ws_reply}
+    elif mode == "update":
+        ws = ws_open(token)
+        first = ws_call(ws, 1, "zerodeck/update_status", [])
+        path = os.path.join(root, "state", "update-check.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"schema":1,"outcome":"checked","checked_at":2}')
+        second = ws_call(ws, 2, "zerodeck/update_status", [])
+        ws[0].close()
+        result = {"first": first, "second": second}
+    elif mode == "watch":
+        ws = ws_open(token)
+        before = ws_call(ws, 1, "loader/call_plugin_method", ["HotReload", "echo", "hot"])
+        path = os.path.join(root, "plugins", "hot-reload", "main.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('class Plugin:\n    async def echo(self, value):\n        return {"version": 2, "value": value}\n# reloaded\n')
+        event = ""
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not event:
+            msg = ws_next(ws, max(0.05, deadline - time.monotonic()))
+            if msg and ("zerodeck/plugin_reloaded" in msg or "zerodeck/frontend_reloaded" in msg):
+                event = msg
+        after = ws_call(ws, 2, "loader/call_plugin_method", ["HotReload", "echo", "hot"])
+        ws[0].close()
+        result = {"before": before, "event": event, "after": after}
+    else:
+        result = {"fatal": f"unknown mode {mode}"}
+except BaseException:
+    result = {"fatal": traceback.format_exc()}
+finally:
+    try:
+        with open(result_path, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+    except BaseException:
+        pass
+    try:
+        os.kill(os.getppid(), signal.SIGTERM)
+        sent_term = True
+    except BaseException:
+        pass
+"#
+}
+
+priv fn gv_run_daemon_case(
+    root: str,
+    port: u16,
+    mode: str,
+    cfg: DaemonConfig,
+) -> (i32, str) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} fails { std.sys.IoError, std.Malformed } {
+    let result_path = "${root}/result.json"
+    let (ready_tx, ready_rx) = std.sys.Unix.pair()?
+    let ready_tx_raw = std.os.into_raw(move ready_tx)
+    let ready_rx_raw = std.os.into_raw(move ready_rx)
+    let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
+    let req = processes.SpawnRequest.new("/usr/bin/python3")
+    req.arg("-c")
+    req.arg(gv_python_helper())
+    req.arg("${port}")
+    req.arg(root.clone())
+    req.arg(mode.clone())
+    req.arg(result_path.clone())
+    req.arg("${pass_ready_rx}")
+    req.env("PATH", "/usr/bin:/bin")
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.inherit_fd(ready_rx_raw)
+    let child = req.spawn()?
+    std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
+    std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+    std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+    let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+    let _ = processes.wait_kill(child.pid, 0i32)?
+    let exists = std.sys.Fs.exists(result_path.clone())?
+    let result_text = if exists {
+        std.sys.Fs.read_text(result_path.clone())?
+    } else {
+        "".clone()
+    }
+    (exit_code, result_text)
+}
+
+priv fn gv_json_parse(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn gv_json_str(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn gv_json_u64(value: std.json.Value, key: str) -> u64 {
+    match value.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn gv_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std.test.Asserts } {
+    let fatal = gv_json_str(parsed.clone(), "fatal")
+    if fatal.len() > 0u64 {
+        std.test.fail_msg("helper failed: ${fatal}")
+    }
+    if result_text.len() == 0u64 {
+        std.test.fail_msg("helper wrote no result")
+    }
+}
+
+test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-cef")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        gv_prepare_root(root.clone())?
+        let port = gv_free_port()?
+        let cfg = gv_config(root.clone(), port, .None)
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "cef".clone(), cfg)?
+        assert code == 0i32
+        let parsed = gv_json_parse(text.clone())
+        gv_assert_no_fatal(text, parsed.clone())
+        let status_code = gv_json_u64(parsed.clone(), "status_code")
+        let status_body = gv_json_str(parsed.clone(), "status_body")
+        if status_code != 200u64 || !status_body.contains("\"state\"") || !status_body.contains("\"qam\"") {
+            std.test.fail_msg("GET /cef/status returned ${status_code}: ${status_body}")
+        }
+        let reset_code = gv_json_u64(parsed.clone(), "reset_code")
+        let reset_body = gv_json_str(parsed.clone(), "reset_body")
+        if reset_code != 200u64 || !reset_body.contains("\"reset\"") || !reset_body.contains("\"status\"") {
+            std.test.fail_msg("POST /cef/reset returned ${reset_code}: ${reset_body}")
+        }
+        let boot_code = gv_json_u64(parsed.clone(), "boot_code")
+        let boot_body = gv_json_str(parsed.clone(), "boot_body")
+        if boot_code != 400u64 || boot_body.contains("CEF supervisor is not running") {
+            std.test.fail_msg("POST /cef/bootstrap returned ${boot_code}: ${boot_body}")
+        }
+    }
+}
+
+test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        gv_write_plugin(root.clone(), "ci-echo", "ci-echo", "[]", GV_ECHO_SOURCE)?
+        let port = gv_free_port()?
+        let cfg = gv_config(root.clone(), port, .None)
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "legacy".clone(), cfg)?
+        assert code == 0i32
+        let parsed = gv_json_parse(text.clone())
+        gv_assert_no_fatal(text, parsed.clone())
+        let ws_reply = gv_json_str(parsed.clone(), "ws_reply")
+        if !ws_reply.contains("CI Echo") || !ws_reply.contains("hello") {
+            std.test.fail_msg("WS loader/call_plugin_method failed: ${ws_reply}")
+        }
+        let http_code = gv_json_u64(parsed.clone(), "http_code")
+        let http_body = gv_json_str(parsed.clone(), "http_body")
+        if http_code != 200u64 || !http_body.contains("\"success\":true") || !http_body.contains("CI Echo") {
+            std.test.fail_msg("POST /methods/call_plugin_method returned ${http_code}: ${http_body}")
+        }
+    }
+}
+
+test "update_status reflects a controller snapshot written after daemon startup" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-update")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        gv_prepare_root(root.clone())?
+        let status_path = "${root}/state/update-check.json"
+        std.sys.Fs.write(status_path.clone(), std.bytes.of_str("{\"schema\":1,\"outcome\":\"never\"}"))?
+        let port = gv_free_port()?
+        let cfg = gv_config(root.clone(), port, .Some(status_path))
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "update".clone(), cfg)?
+        assert code == 0i32
+        let parsed = gv_json_parse(text.clone())
+        gv_assert_no_fatal(text, parsed.clone())
+        let first = gv_json_str(parsed.clone(), "first")
+        let second = gv_json_str(parsed.clone(), "second")
+        if !first.contains("\"outcome\":\"never\"") || !second.contains("\"outcome\":\"checked\"") || !second.contains("\"checked_at\":2") {
+            std.test.fail_msg("update_status stayed stale: first=${first} second=${second}")
+        }
+    }
+}
+
+test "debug plugin hot reload is watched and emits reload events" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-watch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        gv_write_plugin(root.clone(), "hot-reload", "HotReload", "[\"debug\"]", GV_DEBUG_V1)?
+        let port = gv_free_port()?
+        let cfg = gv_config(root.clone(), port, .None)
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "watch".clone(), cfg)?
+        assert code == 0i32
+        let parsed = gv_json_parse(text.clone())
+        gv_assert_no_fatal(text, parsed.clone())
+        let before = gv_json_str(parsed.clone(), "before")
+        let event = gv_json_str(parsed.clone(), "event")
+        let after = gv_json_str(parsed.clone(), "after")
+        if !before.contains("\"version\":1") || event.len() == 0u64 || !event.contains("HotReload") || !after.contains("\"version\":2") {
+            std.test.fail_msg("debug hot reload missing: before=${before} event=${event} after=${after}")
+        }
+    }
+}

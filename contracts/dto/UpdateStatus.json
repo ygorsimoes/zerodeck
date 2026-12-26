@@ -1,0 +1,101 @@
+{
+  "schema": 1,
+  "name": "UpdateStatus",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "struct",
+  "doc": [
+    "Durable, public-safe summary of one signed update check."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "schema",
+      "name": "schema",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Schema version of this document."
+      ]
+    },
+    {
+      "rust_name": "checked_at",
+      "name": "checked_at",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds at which the signed catalog was verified."
+      ]
+    },
+    {
+      "rust_name": "channel",
+      "name": "channel",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Channel the operator checked (`stable` or `testing`)."
+      ]
+    },
+    {
+      "rust_name": "outcome",
+      "name": "outcome",
+      "type": "UpdateOutcome",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Result of the check."
+      ]
+    },
+    {
+      "rust_name": "available",
+      "name": "available",
+      "type": "AvailableUpdate",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Eligible newer release, when the check found one."
+      ]
+    },
+    {
+      "rust_name": "valid_until",
+      "name": "valid_until",
+      "type": "u64",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds after which the verified catalog stops authorizing a release."
+      ]
+    },
+    {
+      "rust_name": "failure",
+      "name": "failure",
+      "type": "UpdateCheckFailure",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Coarse failure code, when the check itself failed."
+      ]
+    }
+  ]
+}

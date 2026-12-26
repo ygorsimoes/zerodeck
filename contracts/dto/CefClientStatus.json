@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "CefClientStatus",
+  "source": "crates/zerodeck-protocol/src/cef.rs",
+  "kind": "struct",
+  "doc": [
+    "Runtime capability reported by the injected page bootstrap."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "runtime",
+      "name": "runtime",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "`unknown`, `ready` or `incompatible`."
+      ]
+    },
+    {
+      "rust_name": "strategy",
+      "name": "strategy",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Bootstrap strategy: `globals`, `webpack`, `esm` or `unknown`."
+      ]
+    },
+    {
+      "rust_name": "reason",
+      "name": "reason",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Bounded explanation when the runtime cannot start the loader."
+      ]
+    }
+  ]
+}

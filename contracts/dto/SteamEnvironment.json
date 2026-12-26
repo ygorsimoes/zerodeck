@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "name": "SteamEnvironment",
+  "source": "crates/zerodeck-protocol/src/environment.rs",
+  "kind": "struct",
+  "doc": [
+    "Host environment relevant to Steam integration.",
+    "",
+    "The operating system and the Steam client move independently: a stable OS can run a beta client,",
+    "and a preview OS can run a stable client. The loader reports both instead of inferring one from",
+    "the other."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "os",
+      "name": "os",
+      "type": "SteamOsRelease",
+      "optional": true,
+      "nullable": true,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "`SteamOS` (or the host distribution) release, when readable."
+      ]
+    },
+    {
+      "rust_name": "client_channel",
+      "name": "client_channel",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Steam client channel read from its beta file (`stable`, `beta` or a raw value)."
+      ]
+    },
+    {
+      "rust_name": "client_running",
+      "name": "client_running",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether a Steam client PID file is present."
+      ]
+    },
+    {
+      "rust_name": "cef_marker",
+      "name": "cef_marker",
+      "type": "CefMarkerState",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether Steam's CEF remote-debugging marker is present."
+      ]
+    }
+  ]
+}

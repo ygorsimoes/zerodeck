@@ -1,0 +1,93 @@
+/// Refreshes the cached `state/update-check.json` snapshot from disk when it changes.
+namespace daemon
+
+pub const UPDATE_STATUS_MAX_BYTES: u64 = 512u64 * 1024u64
+pub const UPDATE_STATUS_TTL_NS: u64 = 1_000_000_000u64
+
+/// Configures the update-status snapshot path and loads its initial contents.
+pub fn init_update_status(mut coord: CallCoordinator, path_opt: Option<str>, now_ns: u64) needs { std.sys.Fs } {
+    coord.update_status_path = path_opt.clone()
+    coord.update_status_loaded = false
+    coord.update_status_mtime_ns = 0i64
+    coord.update_status_len = 0u64
+    coord.update_status_last_check_ns = 0u64
+    if path_opt is .Some(_) {
+        refresh_update_status_at(mut coord, now_ns, true)
+    }
+}
+
+/// Re-stats `update-check.json` and reloads the raw snapshot when mtime/size changed or the short
+/// TTL elapsed. A missing file yields `never`; an unreadable/malformed file yields `unreadable`.
+pub fn refresh_update_status_at(mut coord: CallCoordinator, now_ns: u64, force: bool) needs { std.sys.Fs } {
+    let .Some(path) = coord.update_status_path.clone() else {
+        return
+    }
+    let lstat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    let st: Option<std.sys.Stat> = match move lstat_res {
+        .Ok(stat) => .Some(stat),
+        .Err(err) => {
+            if err.kind is .NotFound {
+                .None
+            } else {
+                // Existing-but-unreadable: force unreadable outcome.
+                coord.update_status_raw = .Some("".clone())
+                coord.update_status_loaded = true
+                coord.update_status_mtime_ns = -2i64
+                coord.update_status_len = 0u64
+                coord.update_status_last_check_ns = now_ns
+                return
+            }
+        }
+    }
+    let stamp_mtime: i64 = match st {
+        .Some(stat) => if stat.kind is .File { stat.modified.ns } else { -2i64 },
+        .None => -1i64,
+    }
+    let stamp_len: u64 = match st {
+        .Some(stat) => if stat.kind is .File { stat.len } else { 0u64 },
+        .None => 0u64,
+    }
+    let ttl_due = now_ns >= coord.update_status_last_check_ns
+        && (now_ns - coord.update_status_last_check_ns) >= UPDATE_STATUS_TTL_NS
+    let changed = !coord.update_status_loaded
+        || stamp_mtime != coord.update_status_mtime_ns
+        || stamp_len != coord.update_status_len
+    if !force && !changed && !ttl_due {
+        return
+    }
+    coord.update_status_loaded = true
+    coord.update_status_last_check_ns = now_ns
+    coord.update_status_mtime_ns = stamp_mtime
+    coord.update_status_len = stamp_len
+    if stamp_mtime == -1i64 {
+        coord.update_status_raw = .None
+        return
+    }
+    if stamp_mtime == -2i64 {
+        coord.update_status_raw = .Some("".clone())
+        return
+    }
+    let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), UPDATE_STATUS_MAX_BYTES)?)
+    } catch {
+        _ => {
+            coord.update_status_raw = .Some("".clone())
+            return
+        }
+    }
+    match move bytes_res {
+        .Ok(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(text) => {
+                coord.update_status_raw = .Some(text.clone())
+            }
+            .Err(_) => {
+                coord.update_status_raw = .Some("".clone())
+            }
+        },
+        .Err(_) => {}
+    }
+}

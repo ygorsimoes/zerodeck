@@ -6,7 +6,8 @@ never gate a merge or a channel.
 
 > **Baseline at a glance:** `zerodeckd` release binary **9.5 MiB**, startup to first `/healthz`
 > **62 ms p95**, idle RSS **9.4 MiB** measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf`.
-> Treat these as a development baseline, not a device guarantee.
+> Treat these as a pre-Blood development baseline, not a device guarantee; Blood native
+> measurements are recorded in [`docs/migration/perf-review.md`](../migration/perf-review.md).
 
 ## Measured baseline
 
@@ -62,8 +63,8 @@ plugin work. A timed-out Python method still runs.
 
 ## Method
 
-- `ZERODECK_NATIVE=1 just perf` builds the release daemon on the host and runs
-  `deploy/perf/measure.sh`; running it in Docker measures the container, not the host.
+- Build the daemon natively with `blood build daemon.main -o /tmp/zd-daemon` and run
+  `deploy/perf/measure.sh /tmp/zd-daemon`; running in Docker measures the container, not the host.
 - `just perf-workload` runs the controlled fixture with a Python worker under 200 RPC calls and
   reports RPC latency percentiles, idle/peak RSS and file-descriptor counts. It does not fabricate a
   CEF panel: CEF bookkeeping is covered by the supervisor soak test, and panel rendering is only
@@ -72,10 +73,12 @@ plugin work. A timed-out Python method still runs.
   directory. It reports startup p95 over 20 runs, idle RSS, idle CPU and binary size. Cold macOS
   process starts are visible in the samples; 20 runs keep one outlier from becoming the headline.
 - Budget breaches warn by default. Set `ZERODECK_PERF_STRICT=1` to fail the run.
-- CEF bookkeeping is covered by
-  `cargo test -p zerodeck-cef one_hundred_context_changes_do_not_accumulate_attempts`.
-- CDP connection cleanup is covered on Linux by
-  `cargo test -p zerodeck-cef repeated_cdp_evaluations_do_not_leak_file_descriptors`.
+- CEF bookkeeping is covered by `packages/runtime/steam/machine_tests.blood` (`patch slot prevents
+  duplicate wrapper and restores only owned reference`, `mount slot prevents duplicate root and
+  ignores stale generation callbacks`, `repeated failures enter safe mode within the window`).
+- CDP connection cleanup and WebSocket framing are covered by `packages/runtime/cef_cdp/cdp_tests.blood`
+  (`WS client handles ping/pong, unsolicited events, fragments, and close`, `WS client enforces
+  RFC 6455 security checks, allowlist, and handshake timeout`).
 - The soak test exercises supervisor bookkeeping with a fake driver and counts descriptors; RSS
   under CEF is reported only where the fixture measures it.
 - Compare like with like: same host, release profile, empty plugin directory and no concurrent

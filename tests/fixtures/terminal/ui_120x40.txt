@@ -1,0 +1,40 @@
+ZeroDeck v—  channel: —  ● failure                                                                                      
+source: controller  ·  ZeroDeck dashboard                                                                               
+Dashboard  Diagnostic  QAM  Logs  Actions                                                                               
+                                                                                                                        
+╭─ Installation ─────────────────────────────────────────────────╮╭─ Candidate ────────────────────────────────────────╮
+│Installed version: —                                            ││Version: 0.1.8                                      │
+│Build: —                                                        ││Build: build-candidate                              │
+│Channel: —                                                      ││Channel: beta                                       │
+│Confirmed: —                                                    ││Size: 1048576 bytes                                 │
+│Active: 111111111111…111111                                     ││Digest: 333333333333…333333                         │
+│Rollback: 222222222222…222222                                   ││                                                    │
+│Pending: verifying · candidate 333333333333…333333 · was_running││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+╰────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────────╯
+╭─ Preview ──────────────────────────────────────────────────────╮╭─ Quarantine ───────────────────────────────────────╮
+│PR #7  v0.1.8-rc.1                                              ││1 quarantined item(s)                               │
+│Build: build-preview                                            ││  444444444444…444444                               │
+│Scope: managed                                                  ││                                                    │
+│Anchor: 111111111111…111111                                     │╰────────────────────────────────────────────────────╯
+│Expires: 2030-01-01 00:00:00 UTC                                │╭─ Last result / error ──────────────────────────────╮
+│Digest: 555555555555…555555                                     ││Result: upgraded to 0.1.7                           │
+│                                                                ││Error: none                                         │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+╰────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────────╯
+╭─ Last update check ──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│Controller document does not include the last update check                                                            │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+Tab/Shift-Tab/←→ tabs · ↑↓/j k select · Enter confirm · r refresh · ? help · q quit                                     

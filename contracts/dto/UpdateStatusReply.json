@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "name": "UpdateStatusReply",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "struct",
+  "doc": [
+    "Complete read-only reply of `zerodeck/update_status`."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "installed",
+      "name": "installed",
+      "type": "InstalledInfo",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Running loader identity."
+      ]
+    },
+    {
+      "rust_name": "update",
+      "name": "update",
+      "type": "UpdateCheckReport",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Last signed update check, or its absence/unreadable marker."
+      ]
+    }
+  ]
+}

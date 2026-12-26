@@ -1,0 +1,754 @@
+/// Pure CLI parser for `zerodeck-install`, matching the Rust clap contract.
+///
+/// Mirrors `crates/zerodeck-updater/src/bin/zerodeck-install.rs:30-180`:
+/// subcommands `verify`, `plan`, `install`, `host`; required/optional flags and defaults;
+/// `--dry-run` alias for `--check`; flag conflicts and requirements; and usage errors (exit 2).
+namespace installer
+
+pub const DEFAULT_CHANNEL: str = "stable"
+pub const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
+pub const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
+pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+pub const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
+pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+pub const DEFAULT_KEEP_LIST_DIR: str = "/etc/atomic-update.conf.d"
+pub const DEFAULT_DATA_DIR: str = "/home/deck/homebrew"
+pub const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
+pub const DEFAULT_SYSTEMCTL: str = "systemctl"
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERROR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Stable usage-error kinds (exit code 2).
+@derive(Copy, Eq)
+pub enum CliErrorKind {
+    Help,
+    MissingSubcommand,
+    UnknownSubcommand,
+    UnknownArgument,
+    MissingValue,
+    MissingRequired,
+    InvalidValue,
+    Conflict,
+    UnexpectedArgument,
+}
+
+@derive(Eq)
+pub struct CliError {
+    pub kind: CliErrorKind,
+    pub message: str,
+    pub usage: str,
+}
+
+pub fn CliError.exit_code(err: CliError) -> u8 {
+    match err.kind {
+        .Help => EXIT_OK,
+        _ => EXIT_USAGE,
+    }
+}
+
+@derive(Eq)
+pub struct VerifyCli {
+    pub manifest: str,
+    pub signature: str,
+    pub keys: str,
+    pub channel: str,
+    pub min_sequence: Option<u64>,
+    pub json: bool,
+    pub report_to_stderr: bool,
+}
+
+@derive(Eq)
+pub struct PlanCli {
+    pub manifest: str,
+    pub signature: str,
+    pub keys: str,
+    pub channel: str,
+    pub installed_version: Option<str>,
+    pub free_bytes: u64,
+    pub min_sequence: Option<u64>,
+    pub json: bool,
+    pub report_to_stderr: bool,
+}
+
+@derive(Eq)
+pub struct InstallCli {
+    pub channel: str,
+    pub metadata_url: str,
+    pub targets_url: str,
+    pub keys: str,
+    pub version: Option<str>,
+    pub pr: Option<u64>,
+    pub full: bool,
+    pub check: bool,
+    pub json: bool,
+    pub beta: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub no_color: bool,
+    pub yes: bool,
+    pub force_reinstall: bool,
+    pub root: str,
+    pub controller_root: str,
+    pub systemd_dir: str,
+    pub config_dir: str,
+    pub keep_list_dir: str,
+    pub data_dir: str,
+    pub ready_url: str,
+    pub systemctl: str,
+    pub allow_http: bool,
+    pub no_sudo: bool,
+    pub report_to_stderr: bool,
+    // Local verified-archive install mode (delegates to `host`).
+    pub package: Option<str>,
+    pub sha256: Option<str>,
+    pub generation: Option<str>,
+    pub generation_sha256: Option<str>,
+    pub expected_version: Option<str>,
+    pub expected_build_id: Option<str>,
+    pub manifest: Option<str>,
+    pub signature: Option<str>,
+    pub start: bool,
+    pub convert_existing_zerodeck: bool,
+}
+
+@derive(Eq)
+pub struct HostCli {
+    pub package: str,
+    pub sha256: str,
+    pub generation: str,
+    pub generation_sha256: str,
+    pub root: str,
+    pub controller_root: str,
+    pub systemd_dir: str,
+    pub config_dir: str,
+    pub keep_list_dir: str,
+    pub data_dir: str,
+    pub ready_url: str,
+    pub systemctl: str,
+    pub start: bool,
+    pub convert_existing_zerodeck: bool,
+    pub expected_version: Option<str>,
+    pub expected_build_id: Option<str>,
+    pub check: bool,
+    pub json: bool,
+    pub report_to_stderr: bool,
+}
+
+@derive(Eq)
+pub enum ParsedCli {
+    Verify(VerifyCli)
+    Plan(PlanCli)
+    Install(InstallCli)
+    Host(HostCli)
+}
+
+pub fn cli_error(kind: CliErrorKind, message: str) -> CliError {
+    CliError {
+        kind,
+        message: message.clone(),
+        usage: "Usage: zerodeck-install <verify|plan|install|host> [OPTIONS]",
+    }
+}
+
+fn split_flag(raw: str) -> (str, Option<str>) {
+    let eq = std.text.find_byte_in(raw, 0u64, raw.len(), 61u8)
+    if eq >= raw.len() {
+        (raw.clone(), Option.None)
+    } else {
+        let name = host.str_slice(raw, 0u64, eq)
+        let value = host.str_slice(raw, eq + 1u64, raw.len())
+        (name, .Some(value))
+    }
+}
+
+fn take_value(args: Vec<str>, index: u64, inline: Option<str>, flag: str) -> Result<(str, u64), CliError> {
+    match inline {
+        .Some(v) => {
+            if v.len() == 0u64 {
+                return .Err(cli_error(.MissingValue, "a value is required for `${flag}`"))
+            }
+            .Ok((v.clone(), index + 1u64))
+        }
+        .None => {
+            if index + 1u64 >= args.len() {
+                return .Err(cli_error(.MissingValue, "a value is required for `${flag}`"))
+            }
+            let v = args[index + 1u64]
+            if v.len() == 0u64 {
+                return .Err(cli_error(.MissingValue, "a value is required for `${flag}`"))
+            }
+            .Ok((v.clone(), index + 2u64))
+        }
+    }
+}
+
+fn parse_u64_value(raw: str, flag: str) -> Result<u64, CliError> {
+    let parsed = try {
+        std.num.parse_u64(raw.clone())?
+    } catch {
+        _ => return .Err(cli_error(.InvalidValue, "invalid value `${raw}` for `${flag}`: expected an integer"))
+    }
+    .Ok(parsed)
+}
+
+fn need(field: Option<str>, flag: str) -> Result<str, CliError> {
+    match field {
+        .Some(v) => .Ok(v.clone()),
+        .None => .Err(cli_error(.MissingRequired, "the following required arguments were not provided: ${flag}")),
+    }
+}
+
+pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
+    if args.len() == 0u64 {
+        return .Err(cli_error(.MissingSubcommand, "a subcommand is required: verify, plan, install or host"))
+    }
+    let first = args[0u64]
+    if first == "--help" || first == "-h" || first == "help" {
+        return .Err(cli_error(.Help, help_text()))
+    }
+    if first == "--version" || first == "-V" {
+        return .Err(cli_error(.Help, "zerodeck-install ${contracts.version.DECLARED_VERSION}"))
+    }
+    match first {
+        "verify" => parse_verify(args),
+        "plan" => parse_plan(args),
+        "install" => parse_install(args),
+        "host" => parse_host(args),
+        _ => .Err(cli_error(.UnknownSubcommand, "unexpected argument `${first}`; expected a subcommand: verify, plan, install or host")),
+    }
+}
+
+pub fn help_text() -> str {
+    "Verify and plan a signed ZeroDeck install\n\nCommands:\n  verify  Verify the detached signature and print the normalized manifest\n  plan    Verify and plan downloads/disk use without changing anything\n  install Download, verify and install a signed release\n  host    Install the host transaction (controller, units, recovery binary and one generation)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version"
+}
+
+fn parse_verify(args: Vec<str>) -> Result<ParsedCli, CliError> {
+    let manifest: Option<str> = .None
+    let signature: Option<str> = .None
+    let keys: Option<str> = .None
+    let channel = DEFAULT_CHANNEL
+    let min_sequence: Option<u64> = .None
+    let json = false
+    let report_to_stderr = false
+    let i = 1u64
+    while i < args.len() {
+        let (raw, inline) = split_flag(args[i])
+        let next: Option<str> = match inline {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        }
+        let name = raw
+        if name == "--help" || name == "-h" {
+            return .Err(cli_error(.Help, help_text()))
+        }
+        if name == "--json" {
+            json = true
+            i = i + 1u64
+            continue
+        }
+        if name == "--report-to-stderr" {
+            report_to_stderr = true
+            i = i + 1u64
+            continue
+        }
+        match name {
+            "--manifest" => {
+                let (v, ni) = take_value(args.clone(), i, next, name.clone())?
+                manifest = .Some(v)
+                i = ni
+            }
+            "--signature" => {
+                let (v, ni) = take_value(args.clone(), i, next, name.clone())?
+                signature = .Some(v)
+                i = ni
+            }
+            "--keys" => {
+                let (v, ni) = take_value(args.clone(), i, next, name.clone())?
+                keys = .Some(v)
+                i = ni
+            }
+            "--channel" => {
+                let (v, ni) = take_value(args.clone(), i, next, name.clone())?
+                channel = v
+                i = ni
+            }
+            "--min-sequence" => {
+                let (v, ni) = take_value(args.clone(), i, next, name.clone())?
+                min_sequence = .Some(parse_u64_value(v, name.clone())?)
+                i = ni
+            }
+            _ => return .Err(cli_error(.UnknownArgument, "unexpected argument `${raw}`")),
+        }
+    }
+    .Ok(.Verify(VerifyCli {
+        manifest: need(manifest, "--manifest <MANIFEST>")?,
+        signature: need(signature, "--signature <SIGNATURE>")?,
+        keys: need(keys, "--keys <KEYS>")?,
+        channel,
+        min_sequence,
+        json,
+        report_to_stderr,
+    }))
+}
+
+fn parse_plan(args: Vec<str>) -> Result<ParsedCli, CliError> {
+    let manifest: Option<str> = .None
+    let signature: Option<str> = .None
+    let keys: Option<str> = .None
+    let channel = DEFAULT_CHANNEL
+    let installed_version: Option<str> = .None
+    let free_bytes_opt: Option<u64> = .None
+    let min_sequence: Option<u64> = .None
+    let json = false
+    let report_to_stderr = false
+    let i = 1u64
+    while i < args.len() {
+        let (name, inline) = split_flag(args[i])
+        if name == "--help" || name == "-h" {
+            return .Err(cli_error(.Help, help_text()))
+        }
+        if name == "--json" {
+            json = true
+            i = i + 1u64
+            continue
+        }
+        if name == "--report-to-stderr" {
+            report_to_stderr = true
+            i = i + 1u64
+            continue
+        }
+        match name {
+            "--manifest" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                manifest = .Some(v)
+                i = ni
+            }
+            "--signature" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                signature = .Some(v)
+                i = ni
+            }
+            "--keys" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                keys = .Some(v)
+                i = ni
+            }
+            "--channel" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                channel = v
+                i = ni
+            }
+            "--installed-version" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                installed_version = .Some(v)
+                i = ni
+            }
+            "--free-bytes" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                free_bytes_opt = .Some(parse_u64_value(v, name.clone())?)
+                i = ni
+            }
+            "--min-sequence" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                min_sequence = .Some(parse_u64_value(v, name.clone())?)
+                i = ni
+            }
+            _ => return .Err(cli_error(.UnknownArgument, "unexpected argument `${args[i]}`")),
+        }
+    }
+    let free_bytes = match free_bytes_opt {
+        .Some(v) => v,
+        .None => return .Err(cli_error(.MissingRequired, "the following required arguments were not provided: --free-bytes <FREE_BYTES>")),
+    }
+    .Ok(.Plan(PlanCli {
+        manifest: need(manifest, "--manifest <MANIFEST>")?,
+        signature: need(signature, "--signature <SIGNATURE>")?,
+        keys: need(keys, "--keys <KEYS>")?,
+        channel,
+        installed_version,
+        free_bytes,
+        min_sequence,
+        json,
+        report_to_stderr,
+    }))
+}
+
+fn parse_install(args: Vec<str>) -> Result<ParsedCli, CliError> {
+    let channel_opt: Option<str> = .None
+    let metadata_url = DEFAULT_METADATA_URL
+    let targets_url = DEFAULT_TARGETS_URL
+    let keys: Option<str> = .None
+    let version: Option<str> = .None
+    let pr: Option<u64> = .None
+    let full = false
+    let check = false
+    let json = false
+    let beta = false
+    let quiet = false
+    let verbose = false
+    let no_color = false
+    let yes = false
+    let force_reinstall = false
+    let root = DEFAULT_ROOT
+    let controller_root: Option<str> = .None
+    let systemd_dir = DEFAULT_SYSTEMD_DIR
+    let config_dir = DEFAULT_CONFIG_DIR
+    let keep_list_dir = DEFAULT_KEEP_LIST_DIR
+    let data_dir = DEFAULT_DATA_DIR
+    let ready_url = DEFAULT_READY_URL
+    let systemctl = DEFAULT_SYSTEMCTL
+    let allow_http = false
+    let no_sudo = false
+    let report_to_stderr = false
+    let package: Option<str> = .None
+    let sha256: Option<str> = .None
+    let generation: Option<str> = .None
+    let generation_sha256: Option<str> = .None
+    let expected_version: Option<str> = .None
+    let expected_build_id: Option<str> = .None
+    let manifest: Option<str> = .None
+    let signature: Option<str> = .None
+    let start = false
+    let convert_existing_zerodeck = false
+    let i = 1u64
+    while i < args.len() {
+        let (name, inline) = split_flag(args[i])
+        if name == "--help" || name == "-h" {
+            return .Err(cli_error(.Help, help_text()))
+        }
+        match name {
+            "--channel" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                channel_opt = .Some(v)
+                i = ni
+            }
+            "--metadata-url" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                metadata_url = v
+                i = ni
+            }
+            "--targets-url" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                targets_url = v
+                i = ni
+            }
+            "--keys" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                keys = .Some(v)
+                i = ni
+            }
+            "--version" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                version = .Some(v)
+                i = ni
+            }
+            "--pr" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                pr = .Some(parse_u64_value(v, name.clone())?)
+                i = ni
+            }
+            "--full" => { full = true; i = i + 1u64 }
+            "--check" | "--dry-run" => { check = true; i = i + 1u64 }
+            "--json" => { json = true; i = i + 1u64 }
+            "--beta" => { beta = true; i = i + 1u64 }
+            "--quiet" => { quiet = true; i = i + 1u64 }
+            "--verbose" => { verbose = true; i = i + 1u64 }
+            "--no-color" => { no_color = true; i = i + 1u64 }
+            "--yes" => { yes = true; i = i + 1u64 }
+            "--force-reinstall" => { force_reinstall = true; i = i + 1u64 }
+            "--root" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                root = v
+                i = ni
+            }
+            "--controller-root" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                controller_root = .Some(v)
+                i = ni
+            }
+            "--systemd-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                systemd_dir = v
+                i = ni
+            }
+            "--config-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                config_dir = v
+                i = ni
+            }
+            "--keep-list-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                keep_list_dir = v
+                i = ni
+            }
+            "--data-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                data_dir = v
+                i = ni
+            }
+            "--ready-url" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                ready_url = v
+                i = ni
+            }
+            "--systemctl" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                systemctl = v
+                i = ni
+            }
+            "--allow-http" => { allow_http = true; i = i + 1u64 }
+            "--no-sudo" => { no_sudo = true; i = i + 1u64 }
+            "--report-to-stderr" => { report_to_stderr = true; i = i + 1u64 }
+            "--package" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                package = .Some(v)
+                i = ni
+            }
+            "--sha256" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                sha256 = .Some(v)
+                i = ni
+            }
+            "--generation" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                generation = .Some(v)
+                i = ni
+            }
+            "--generation-sha256" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                generation_sha256 = .Some(v)
+                i = ni
+            }
+            "--expected-version" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                expected_version = .Some(v)
+                i = ni
+            }
+            "--expected-build-id" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                expected_build_id = .Some(v)
+                i = ni
+            }
+            "--manifest" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                manifest = .Some(v)
+                i = ni
+            }
+            "--signature" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                signature = .Some(v)
+                i = ni
+            }
+            "--start" => { start = true; i = i + 1u64 }
+            "--convert-existing-zerodeck" => { convert_existing_zerodeck = true; i = i + 1u64 }
+            _ => return .Err(cli_error(.UnknownArgument, "unexpected argument `${args[i]}`")),
+        }
+    }
+    if beta && channel_opt is .Some(_) {
+        return .Err(cli_error(.Conflict, "the argument `--beta` cannot be used with `--channel`"))
+    }
+    if quiet && !yes {
+        return .Err(cli_error(.Conflict, "the argument `--quiet` requires `--yes`"))
+    }
+    if quiet && verbose {
+        return .Err(cli_error(.Conflict, "the argument `--quiet` cannot be used with `--verbose`"))
+    }
+    if quiet && check {
+        return .Err(cli_error(.Conflict, "the argument `--quiet` cannot be used with `--check`"))
+    }
+    if json && !check {
+        return .Err(cli_error(.Conflict, "the argument `--json` requires `--check`"))
+    }
+    if json && pr is .Some(_) {
+        return .Err(cli_error(.Conflict, "the argument `--json` cannot be used with `--pr`"))
+    }
+    if full && pr is .None {
+        return .Err(cli_error(.Conflict, "the argument `--full` requires `--pr`"))
+    }
+    let root_val = root
+    let controller = match controller_root {
+        .Some(v) => v,
+        .None => root_val.clone(),
+    }
+    let channel_val = if beta {
+        "beta".clone()
+    } else {
+        match channel_opt {
+            .Some(c) => c,
+            .None => DEFAULT_CHANNEL,
+        }
+    }
+    .Ok(.Install(InstallCli {
+        channel: channel_val,
+        metadata_url,
+        targets_url,
+        keys: need(keys, "--keys <KEYS>")?,
+        version,
+        pr,
+        full,
+        check,
+        json,
+        beta,
+        quiet,
+        verbose,
+        no_color,
+        yes,
+        force_reinstall,
+        root: root_val,
+        controller_root: controller,
+        systemd_dir,
+        config_dir,
+        keep_list_dir,
+        data_dir,
+        ready_url,
+        systemctl,
+        allow_http,
+        no_sudo,
+        report_to_stderr,
+        package,
+        sha256,
+        generation,
+        generation_sha256,
+        expected_version,
+        expected_build_id,
+        manifest,
+        signature,
+        start,
+        convert_existing_zerodeck,
+    }))
+}
+
+fn parse_host(args: Vec<str>) -> Result<ParsedCli, CliError> {
+    let package: Option<str> = .None
+    let sha256: Option<str> = .None
+    let generation: Option<str> = .None
+    let generation_sha256: Option<str> = .None
+    let root = DEFAULT_ROOT
+    let controller_root: Option<str> = .None
+    let systemd_dir = DEFAULT_SYSTEMD_DIR
+    let config_dir = DEFAULT_CONFIG_DIR
+    let keep_list_dir = DEFAULT_KEEP_LIST_DIR
+    let data_dir = DEFAULT_DATA_DIR
+    let ready_url = DEFAULT_READY_URL
+    let systemctl = DEFAULT_SYSTEMCTL
+    let start = false
+    let convert_existing_zerodeck = false
+    let expected_version: Option<str> = .None
+    let expected_build_id: Option<str> = .None
+    let check = false
+    let json = false
+    let report_to_stderr = false
+    let i = 1u64
+    while i < args.len() {
+        let (name, inline) = split_flag(args[i])
+        if name == "--help" || name == "-h" {
+            return .Err(cli_error(.Help, help_text()))
+        }
+        match name {
+            "--package" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                package = .Some(v)
+                i = ni
+            }
+            "--sha256" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                sha256 = .Some(v)
+                i = ni
+            }
+            "--generation" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                generation = .Some(v)
+                i = ni
+            }
+            "--generation-sha256" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                generation_sha256 = .Some(v)
+                i = ni
+            }
+            "--root" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                root = v
+                i = ni
+            }
+            "--controller-root" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                controller_root = .Some(v)
+                i = ni
+            }
+            "--systemd-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                systemd_dir = v
+                i = ni
+            }
+            "--config-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                config_dir = v
+                i = ni
+            }
+            "--keep-list-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                keep_list_dir = v
+                i = ni
+            }
+            "--data-dir" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                data_dir = v
+                i = ni
+            }
+            "--ready-url" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                ready_url = v
+                i = ni
+            }
+            "--systemctl" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                systemctl = v
+                i = ni
+            }
+            "--start" => { start = true; i = i + 1u64 }
+            "--convert-existing-zerodeck" => { convert_existing_zerodeck = true; i = i + 1u64 }
+            "--expected-version" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                expected_version = .Some(v)
+                i = ni
+            }
+            "--expected-build-id" => {
+                let (v, ni) = take_value(args.clone(), i, inline, name.clone())?
+                expected_build_id = .Some(v)
+                i = ni
+            }
+            "--check" => { check = true; i = i + 1u64 }
+            "--json" => { json = true; i = i + 1u64 }
+            "--report-to-stderr" => { report_to_stderr = true; i = i + 1u64 }
+            _ => return .Err(cli_error(.UnknownArgument, "unexpected argument `${args[i]}`")),
+        }
+    }
+    let root_val = root
+    let controller = match controller_root {
+        .Some(v) => v,
+        .None => root_val.clone(),
+    }
+    .Ok(.Host(HostCli {
+        package: need(package, "--package <PACKAGE>")?,
+        sha256: need(sha256, "--sha256 <SHA256>")?,
+        generation: need(generation, "--generation <GENERATION>")?,
+        generation_sha256: need(generation_sha256, "--generation-sha256 <GENERATION_SHA256>")?,
+        root: root_val,
+        controller_root: controller,
+        systemd_dir,
+        config_dir,
+        keep_list_dir,
+        data_dir,
+        ready_url,
+        systemctl,
+        start,
+        convert_existing_zerodeck,
+        expected_version,
+        expected_build_id,
+        check,
+        json,
+        report_to_stderr,
+    }))
+}

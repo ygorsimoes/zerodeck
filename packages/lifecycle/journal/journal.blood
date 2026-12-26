@@ -1,0 +1,482 @@
+/// Pure durable recovery-journal kernel (schema v1).
+///
+/// Reimplemented in Blood from the wire/format contract documented in
+/// `crates/zerodeck-updater/src/journal.rs` and consumed independently by
+/// `crates/zerodeck-recover/src/main.rs`. No filesystem, clock, or process capability is used
+/// here: callers read/write bytes and decide through these total functions (`caps: []`).
+///
+/// Contract notes mapped from Rust:
+/// - `JOURNAL_SCHEMA = 1` (`crates/zerodeck-updater/src/journal.rs:19`).
+/// - `MAX_JOURNAL_BYTES = 1 MiB` is explicit per call (`journal.rs:24,93`); recovery may pass a
+///   different bound without duplicating the parser.
+/// - v1 wire fields: `schema`, `transaction_id`, `phase`, `created_at`, `backups` with backup
+///   entries `{ path, backup, mode, existed, directory }` (`journal.rs:38-70`).
+/// - Transaction ids are canonical lower-case UUID text (`crates/zerodeck-recover/src/main.rs:109-115`).
+/// - The monotonic trust file `state/trust.json` is never restored (`journal.rs:6`,
+///   `crates/zerodeck-recover/src/main.rs:4-6`); this kernel rejects journals that target it.
+namespace journal
+
+// `crates/zerodeck-updater/src/journal.rs:19`.
+pub const JOURNAL_SCHEMA: u32 = 1u32
+
+// `crates/zerodeck-updater/src/journal.rs:24,93` (bound passed explicitly to `parse`).
+pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
+
+/// One file mutation target described by a journal entry (`journal.rs:146-217`).
+@derive(Eq)
+pub struct Entry {
+    pub path: str,
+    pub mode: u32,
+    pub existed: bool,
+    pub directory: bool,
+}
+
+/// One retained backup reference for a target path (`journal.rs:38-51`).
+@derive(Eq)
+pub struct BackupRef {
+    pub path: str,
+    pub backup: str,
+    pub mode: u32,
+    pub existed: bool,
+    pub directory: bool,
+}
+
+/// Lifecycle phase of a v1 recovery journal (`journal.rs:27-34`).
+///
+/// The wire values are exactly `mutating` and `committing`, matching Rust `JournalPhase`. The
+/// plugin install journal has its own schema and phases in `packages/runtime/plugins/install.blood`.
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Mutations may have started; an uncommitted journal must restore backups.
+    Mutating,
+    /// The transaction id has been committed to the new state; recovery keeps it.
+    Committing,
+}
+
+/// Parsed journal document. `entries` is the target projection of `backups`.
+@derive(Eq)
+pub struct Journal {
+    pub id: std.Uuid,
+    pub schema: u32,
+    pub entries: Vec<Entry>,
+    pub backups: Vec<BackupRef>,
+    pub phase: Phase,
+    pub created_at: u64,
+}
+
+/// Typed failures from parsing a journal (`journal.rs:93-105`, `recover/src/main.rs:101-144`).
+@derive(Eq)
+pub enum JournalError {
+    MalformedJson,
+    MissingField { field: str },
+    InvalidField { field: str },
+    InvalidUuid { value: str },
+    NonCanonicalUuid { value: str },
+    UnsupportedSchema { schema: u64 },
+    OverLimit { size: u64, max: u64 },
+    InvalidPhase { phase: str },
+    DuplicateEntry { path: str },
+    InvalidPath { path: str },
+    ForbiddenPath { path: str },
+}
+
+/// Stable machine-readable error code used by both parsers' shared corpus tests.
+pub fn JournalError.code(err: JournalError) -> str {
+    match err {
+        .MalformedJson => "malformed_json",
+        .MissingField { .. } => "missing_field",
+        .InvalidField { .. } => "invalid_field",
+        .InvalidUuid { .. } => "invalid_uuid",
+        .NonCanonicalUuid { .. } => "noncanonical_uuid",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .OverLimit { .. } => "over_limit",
+        .InvalidPhase { .. } => "invalid_phase",
+        .DuplicateEntry { .. } => "duplicate_entry",
+        .InvalidPath { .. } => "invalid_path",
+        .ForbiddenPath { .. } => "forbidden_path",
+    }
+}
+
+/// Crash-time action selected from a parsed journal and the observed commit marker.
+@derive(Copy, Eq)
+pub enum Action {
+    RestoreBackups,
+    CleanupOnly,
+    Nothing,
+}
+
+/// Input to `decide`: the parsed journal plus the optional raw `last-committed` marker text.
+pub struct State {
+    pub journal: Journal,
+    pub marker: Option<str>,
+}
+
+@derive(Copy, Eq)
+enum MarkerState {
+    Absent,
+    Matching,
+    Different,
+    Ambiguous,
+}
+
+priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, JournalError> {
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}
+
+// `crates/zerodeck-recover/src/main.rs:266-271` and `journal.rs:153-160`: absolute normalized
+// path, no parent traversal.
+priv fn valid_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_slashes_path(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == path.len() {
+        path
+    } else {
+        path[0u64..end].clone()
+    }
+}
+
+/// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
+pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
+    let norm_path = trim_trailing_slashes_path(path)
+    if norm_path == "state/trust.json" {
+        return true
+    }
+    let norm_root = trim_trailing_slashes_path(canonical_root)
+    if norm_root.is_empty() {
+        return false
+    }
+    let trust_path: str = if norm_root == "/" {
+        "/state/trust.json"
+    } else {
+        "${norm_root}/state/trust.json"
+    }
+    norm_path == trust_path
+}
+
+// `journal.rs:6` / ADR 0017: monotonic trust is never restored and therefore never journaled.
+/// Root-less fallback check when no `canonical_root` is available.
+priv fn forbidden_trust_path(path: str) -> bool {
+    let suffix = "/state/trust.json"
+    if path == "state/trust.json" {
+        return true
+    }
+    if path.len() <= suffix.len() || !path.ends_with(suffix) {
+        return false
+    }
+    let prefix: str = path[0u64..path.len() - suffix.len()].clone()
+    for part in prefix.split("/") {
+        if part == "settings" || part == "data" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn forbidden_trust_path_in_root(path: str, canonical_root: Option<str>) -> bool {
+    match canonical_root {
+        .Some(root) => is_forbidden_path_in_root(path, root),
+        .None => forbidden_trust_path(path),
+    }
+}
+
+priv fn parse_phase(text: str) -> Option<Phase> {
+    // v1 Rust journal stores only `mutating` / `committing` (`journal.rs:29-34`).
+    if text == "mutating" {
+        .Some(.Mutating)
+    } else if text == "committing" {
+        .Some(.Committing)
+    } else {
+        .None
+    }
+}
+
+/// Parses a v1 journal anchored at `canonical_root` (exact `state/trust.json` check).
+pub fn parse_in_root(bytes: [u8], max_bytes: u64, canonical_root: str) -> Result<Journal, JournalError> {
+    parse_with_root(bytes, max_bytes, .Some(canonical_root.clone()))
+}
+
+/// Parses a v1 journal from bytes, rejecting anything larger than `max_bytes` before JSON work.
+pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
+    parse_with_root(bytes, max_bytes, .None)
+}
+
+priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>) -> Result<Journal, JournalError> {
+    if bytes.len() > max_bytes {
+        return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
+    }
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+
+    let schema_view = match value.get_view("schema") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "schema" }),
+    }
+    let schema_u64 = match schema_view.as_u64() {
+        .Some(n) => n,
+        .None => return .Err(.InvalidField { field: "schema" }),
+    }
+    if schema_u64 != JOURNAL_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_u64 })
+    }
+    let schema = JOURNAL_SCHEMA
+
+    let id_view = match value.get_view("transaction_id") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "transaction_id" }),
+    }
+    let id_text = match id_view.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "transaction_id" }),
+    }
+    let trimmed = id_text.trim().clone()
+    let id = try {
+        std.Uuid.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidUuid { value: id_text }),
+    }
+    if id.text() != trimmed {
+        return .Err(.NonCanonicalUuid { value: id_text })
+    }
+
+    let phase_view = match value.get_view("phase") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "phase" }),
+    }
+    let phase_text = match phase_view.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "phase" }),
+    }
+    let phase = match parse_phase(phase_text) {
+        .Some(p) => p,
+        .None => return .Err(.InvalidPhase { phase: phase_text }),
+    }
+
+    let created_at = match value.get_view("created_at") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "created_at" }),
+        },
+        .None => return .Err(.MissingField { field: "created_at" }),
+    }
+
+    let backups_view = match value.get_view("backups") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "backups" }),
+    }
+    if !backups_view.is_array() {
+        return .Err(.InvalidField { field: "backups" })
+    }
+
+    let count = backups_view.len()
+    let entries = Vec.with_capacity<Entry>(count)
+    let backups = Vec.with_capacity<BackupRef>(count)
+    let seen = std.Set.new<str>()
+
+    for i in 0u64..count {
+        let item_opt = backups_view.at_view(i)
+        let .Some(item) = item_opt else {
+            return .Err(.MalformedJson)
+        }
+        if !item.is_object() {
+            return .Err(.InvalidField { field: "backups" })
+        }
+
+        let path_view = match item.get_view("path") {
+            .Some(v) => v,
+            .None => return .Err(.MissingField { field: "path" }),
+        }
+        let path = match path_view.as_str() {
+            .Some(s) => s,
+            .None => return .Err(.InvalidField { field: "path" }),
+        }
+        if !valid_path(path) {
+            return .Err(.InvalidPath { path })
+        }
+        if forbidden_trust_path_in_root(path, canonical_root.clone()) {
+            return .Err(.ForbiddenPath { path })
+        }
+        if seen.contains_str(path) {
+            return .Err(.DuplicateEntry { path })
+        }
+        let _ = seen.insert_str_view(path)
+
+        let backup_view = match item.get_view("backup") {
+            .Some(v) => v,
+            .None => return .Err(.MissingField { field: "backup" }),
+        }
+        let backup = match backup_view.as_str() {
+            .Some(s) => s,
+            .None => return .Err(.InvalidField { field: "backup" }),
+        }
+        if !valid_path(backup) {
+            return .Err(.InvalidPath { path: backup })
+        }
+
+        let mode_u64 = match item.get_view("mode") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n,
+                .None => return .Err(.InvalidField { field: "mode" }),
+            },
+            .None => return .Err(.MissingField { field: "mode" }),
+        }
+        if mode_u64 > 4294967295u64 {
+            return .Err(.InvalidField { field: "mode" })
+        }
+        let mode = mode_u64.to_u32()
+
+        let existed = match item.get_view("existed") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => return .Err(.InvalidField { field: "existed" }),
+            },
+            .None => true,
+        }
+        let directory = match item.get_view("directory") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => return .Err(.InvalidField { field: "directory" }),
+            },
+            .None => false,
+        }
+
+        entries.push(Entry {
+            path: path.clone(),
+            mode,
+            existed,
+            directory,
+        })
+        backups.push(BackupRef {
+            path,
+            backup,
+            mode,
+            existed,
+            directory,
+        })
+    }
+
+    .Ok(Journal {
+        id,
+        schema,
+        entries,
+        backups,
+        phase,
+        created_at,
+    })
+}
+
+/// Deterministic pretty JSON encoding matching `serde_json::to_vec_pretty` plus a trailing newline.
+///
+/// Mirrors `RecoveryJournal::write` in `crates/zerodeck-updater/src/journal.rs:110-118` byte for
+/// byte (field order, two-space indentation and lowercase `mutating`/`committing` wire names), so a
+/// journal produced here is accepted by the Rust controller and by `zerodeck-recover`.
+pub fn to_bytes(j: Journal) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(j.schema.to_u64())
+    w.key("transaction_id")
+    w.str(j.id.text())
+    w.key("phase")
+    match j.phase {
+        .Mutating => w.str("mutating"),
+        .Committing => w.str("committing"),
+    }
+    w.key("created_at")
+    w.u64(j.created_at)
+    w.key("backups")
+    w.begin_array()
+    for entry in j.backups {
+        w.begin_object()
+        w.key("path")
+        w.str(entry.path)
+        w.key("backup")
+        w.str(entry.backup)
+        w.key("mode")
+        w.u64(entry.mode.to_u64())
+        w.key("existed")
+        w.bool(entry.existed)
+        w.key("directory")
+        w.bool(entry.directory)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let compact = w.finish()
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact)?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(value) => value,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    out.into_vec()
+}
+
+// `crates/zerodeck-recover/src/main.rs:109-120`: the marker must be canonical UUID text;
+/// trim, parse, require canonical lower-case text, then compare identities.
+priv fn classify_marker(marker: Option<str>, id: std.Uuid) -> MarkerState {
+    let .Some(raw) = marker else {
+        return .Absent
+    }
+    let trimmed = raw.trim().clone()
+    let parsed = try {
+        std.Uuid.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Ambiguous,
+    }
+    if parsed.text() != trimmed {
+        return .Ambiguous
+    }
+    if parsed == id {
+        .Matching
+    } else {
+        .Different
+    }
+}
+
+/// Decides what crash recovery may do (`journal.rs:269-286`).
+///
+/// - No marker or a different valid transaction id: restore backups (`journal.rs:281-345`).
+/// - Matching canonical marker: cleanup only; the committed state is kept (`journal.rs:281-286`).
+/// - Ambiguous/non-canonical marker: do nothing (fail closed).
+pub fn decide(state: State) -> Action {
+    let marker_state = classify_marker(state.marker, state.journal.id)
+    if marker_state == .Ambiguous {
+        return .Nothing
+    }
+    if marker_state == .Matching {
+        return .CleanupOnly
+    }
+    .RestoreBackups
+}
+
+/// Idempotent reconciliation decision: repeated calls on the same state return the same action.
+pub fn reconcile(state: State) -> Action {
+    decide(state)
+}

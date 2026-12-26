@@ -1,0 +1,44 @@
+/// Parity tests ported from `crates/zerodeck-release` unit tests.
+namespace release
+
+test "parity release parse_accepts_a_valid_manifest" {
+    let valid = "{\"schema\":1,\"version\":\"0.1.0\",\"build_id\":\"v0.1.0-abc\"}"
+    match validate_release_json_text("release.json", valid) {
+        .Ok((version, build_id)) => {
+            assert version == "0.1.0"
+            assert build_id == "v0.1.0-abc"
+        },
+        .Err(err) => std.test.fail_msg("valid release.json rejected: ${err}"),
+    }
+}
+
+test "parity release parse_rejects_unknown_schema" {
+    let raw = "{\"schema\":2,\"version\":\"0.1.0\",\"build_id\":\"x\"}"
+    match validate_release_json_text("release.json", raw) {
+        .Err(err) => assert err.contains("schema 1"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "parity release parse_rejects_empty_build_id" {
+    let raw = "{\"schema\":1,\"version\":\"0.1.0\",\"build_id\":\"  \"}"
+    match validate_release_json_text("release.json", raw) {
+        .Err(err) => assert err.contains("empty build_id"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "parity util sha256_matches_a_known_vector" {
+    let bytes = std.bytes.of_str("abc")
+    assert sha256_hex(bytes.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "parity package parses_packaging_modes" {
+    assert PackageMode.parse("manual") == .Some(.Manual)
+    assert PackageMode.parse("managed") == .Some(.Managed)
+    assert PackageMode.parse("all") == .Some(.All)
+    assert PackageMode.parse("other") == .None
+    assert ArchiveMode.parse("manual") == .Ok(.Manual)
+    assert ArchiveMode.parse("managed") == .Ok(.Managed)
+    assert ArchiveMode.parse("other").is_err()
+}

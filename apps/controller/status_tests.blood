@@ -1,0 +1,279 @@
+/// Tests for controller public status snapshots against Rust-compatible golden fixtures.
+namespace controller
+
+fn st_sha(fill: str) -> state.GenerationId {
+    let text = std.text.repeat(fill.clone(), 64u64)
+    let .Some(id) = state.parse_generation_id(text) else {
+        assert false
+        return state.GenerationId { value: std.text.repeat("0".clone(), 64u64) }
+    }
+    id
+}
+
+fn st_uuid(raw: str) -> std.Uuid {
+    let parsed: Result<std.Uuid, std.Malformed> = try {
+        .Ok(std.Uuid.parse(raw.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match parsed {
+        .Ok(id) => id,
+        .Err(_) => std.Uuid.nil(),
+    }
+}
+
+fn st_fixture(name: str) -> str needs { std.sys.Fs } {
+    let path = "tests/fixtures/status/${name}"
+    let bytes = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return ""
+        }
+    }
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn st_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let res = host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false)
+    match res {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+}
+
+fn st_write_generation(root: str, id: state.GenerationId, version: str, build_id: str) needs { std.sys.Fs } {
+    let gen_dir = generation_dir(root.clone(), id)
+    let bin_dir = host.path_join(gen_dir.clone(), "bin")
+    let python_dir = host.path_join(gen_dir.clone(), "python/zerodeck_py_host")
+    let frontend_dir = host.path_join(gen_dir.clone(), "frontend")
+    let dirs = [bin_dir, python_dir, frontend_dir]
+    for d in dirs {
+        match host_fs.create_dir_mode(d, 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+    }
+    st_write(host.path_join(gen_dir.clone(), "release.json"), "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}", 0o644u32)
+    st_write(host.path_join(gen_dir.clone(), "bin/zerodeckd"), "#!/bin/sh\n", 0o755u32)
+    st_write(host.path_join(gen_dir.clone(), "frontend/index.js"), "console.log('ok')\n", 0o644u32)
+    st_write(host.path_join(gen_dir.clone(), "python/zerodeck_py_host/__init__.py"), "", 0o644u32)
+}
+
+fn st_full_state() -> state.UpdateState {
+    let a = st_sha("a".clone())
+    let b = st_sha("b".clone())
+    let c = st_sha("c".clone())
+    let d = st_sha("d".clone())
+    let e = st_sha("e".clone())
+    let st = state.empty()
+    st.confirmed = .Some(state.ConfirmedGeneration {
+        generation: b.clone(),
+        selection: .Follow { channel: .Stable },
+        data_schema: 1u32,
+    })
+    st.rollback_target = .Some(c.clone())
+    st.rollback_selection = .Some(.Unknown)
+    st.rollback_data_schema = 1u32
+    st.quarantined.push(c.clone())
+    st.quarantined.push(d.clone())
+    let pending = state.runtime_pending(
+        st_uuid("00000000-0000-4000-8000-000000000001".clone()),
+        .Some(b.clone()),
+        a.clone(),
+        .Verifying,
+    )
+    pending.was_running = true
+    pending.selection = .Follow { channel: .Stable }
+    st.pending = .Some(pending)
+    st.preview = .Some(state.PreviewSession {
+        schema: 1u32,
+        pr: 42u64,
+        tested_sha: std.text.repeat("1".clone(), 40u64),
+        scope: .Managed,
+        version: "0.1.8-preview".clone(),
+        build_id: "build-preview".clone(),
+        digest: e.clone(),
+        assets: .None,
+        anchor: .Some(state.ConfirmedGeneration {
+            generation: b.clone(),
+            selection: .Follow { channel: .Stable },
+            data_schema: 1u32,
+        }),
+        anchor_host: .None,
+        anchor_host_backup: .None,
+        previous_preview: .None,
+        entered_at: 1700000000u64,
+        expires: 1893456000u64,
+    })
+    st
+}
+
+test "public status empty fixture matches Rust bytes and sidecar modes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-empty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let st = state.empty()
+        assert write_state(root.clone(), st.clone()) is .Ok(())
+        let sidecar_path = public_status_path(root.clone())
+        let sidecar = std.sys.Fs.read_text(sidecar_path.clone())?
+        assert sidecar == st_fixture("public_empty.json".clone())
+        let expected = st_fixture("public_empty.json".clone())
+        assert public_status_text(build_public_status(root.clone(), st.clone())) == expected
+
+        let sidecar_st = std.sys.Fs.lstat(sidecar_path)?
+        assert (sidecar_st.mode.to_u32() & 0o777u32) == 0o644u32
+        let state_st = std.sys.Fs.lstat(state_path(root.clone()))?
+        assert (state_st.mode.to_u32() & 0o777u32) == 0o600u32
+    }
+}
+
+test "public status full fixture matches Rust bytes field by field" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-full")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let a = st_sha("a".clone())
+        let b = st_sha("b".clone())
+        let d = st_sha("d".clone())
+        st_write_generation(root.clone(), b.clone(), "0.1.7".clone(), "build-public".clone())
+        st_write(current_path(root.clone()), "${b.as_str()}\n", 0o600u32)
+        st_write(
+            update_check_path(root.clone()),
+            "{\"schema\":1,\"checked_at\":1700000000,\"channel\":\"stable\",\"outcome\":\"available\",\"available\":{\"version\":\"0.2.0\",\"digest\":\"${d.as_str()}\",\"channel\":\"stable\"},\"valid_until\":1700003600,\"failure\":null}",
+            0o600u32,
+        )
+        let st = st_full_state()
+        std.sys.Clock.Test.advance(std.time.seconds(1700000100i64))
+        assert write_state(root.clone(), st.clone()) is .Ok(())
+        let sidecar = std.sys.Fs.read_text(public_status_path(root.clone()))?
+        let expected = st_fixture("public_full.json".clone())
+        assert sidecar == expected
+        assert public_status_text(build_public_status(root.clone(), st.clone())) == expected
+        assert public_status_bytes(build_public_status(root.clone(), st.clone())) == std.bytes.of_str(expected)
+        let parsed = match read_public_status(root.clone()) {
+            .Some(p) => p,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert parsed.current == .Some(b.as_str())
+        assert parsed.pinned == false
+        assert parsed.quarantined == 2u64
+        assert parsed.pending == .Some(PublicPending {
+            phase: "verifying".clone(),
+            candidate: .Some(a.as_str()),
+            previous: .Some(b.as_str()),
+            was_running: true,
+        })
+        assert parsed.update == .Some(PublicUpdate {
+            checked_at: 1700000000u64,
+            channel: "stable".clone(),
+            outcome: "available".clone(),
+            available_version: .Some("0.2.0".clone()),
+            available_digest: .Some(d.as_str()),
+            valid_until: .Some(1700003600u64),
+            failure: .None,
+        })
+    }
+}
+
+test "public status pinned fixture reports pinned selection and failed check" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-pinned")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let a = st_sha("a".clone())
+        let b = st_sha("b".clone())
+        st_write_generation(root.clone(), a.clone(), "0.1.8".clone(), "build-pin".clone())
+        st_write(current_path(root.clone()), "${a.as_str()}\n", 0o600u32)
+        st_write(
+            update_check_path(root.clone()),
+            "{\"schema\":1,\"checked_at\":1700000200,\"channel\":\"testing\",\"outcome\":\"failed\",\"available\":null,\"valid_until\":null,\"failure\":\"unreachable\"}",
+            0o600u32,
+        )
+        let st = state.empty()
+        st.confirmed = .Some(state.ConfirmedGeneration {
+            generation: a.clone(),
+            selection: .Pinned { identity: state.ReleaseIdentity { version: "0.1.8".clone(), build_id: "build-pin".clone() } },
+            data_schema: 1u32,
+        })
+        st.rollback_target = .Some(b.clone())
+        st.rollback_selection = .Some(.Follow { channel: .Beta })
+        std.sys.Clock.Test.advance(std.time.seconds(1700000201i64))
+        assert write_state(root.clone(), st.clone()) is .Ok(())
+        let sidecar = std.sys.Fs.read_text(public_status_path(root.clone()))?
+        let expected = st_fixture("public_pinned.json".clone())
+        assert sidecar == expected
+        assert public_status_text(build_public_status(root.clone(), st.clone())) == expected
+        let parsed = match read_public_status(root.clone()) {
+            .Some(p) => p,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert parsed.pinned
+        assert parsed.selected_channel is .None
+        assert parsed.installed_version == .Some("0.1.8".clone())
+        assert parsed.update == .Some(PublicUpdate {
+            checked_at: 1700000200u64,
+            channel: "testing".clone(),
+            outcome: "failed".clone(),
+            available_version: .None,
+            available_digest: .None,
+            valid_until: .None,
+            failure: .Some("unreachable".clone()),
+        })
+    }
+}
+
+test "status falls back to public snapshot and unavailable JSON with exit 0" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let missing = run_cli(["--root".clone(), root.clone(), "status".clone(), "--json".clone()])
+        assert missing.exit_code == 0u8
+        assert missing.stdout == "${PUBLIC_STATUS_UNAVAILABLE_JSON}\n"
+
+        let b = st_sha("b".clone())
+        st_write_generation(root.clone(), b.clone(), "0.1.7".clone(), "build-public".clone())
+        st_write(current_path(root.clone()), "${b.as_str()}\n", 0o600u32)
+        let st = state.empty()
+        st.confirmed = .Some(state.ConfirmedGeneration {
+            generation: b.clone(),
+            selection: .Unknown,
+            data_schema: 1u32,
+        })
+        std.sys.Clock.Test.advance(std.time.seconds(5i64))
+        write_status_sidecar_best_effort(root.clone(), st.clone())
+        // Private state is absent, so status must read the public sidecar.
+        let got = run_cli(["--root".clone(), root.clone(), "status".clone(), "--json".clone()])
+        assert got.exit_code == 0u8
+        let expected = public_status_text(build_public_status(root.clone(), st.clone()))
+        assert got.stdout == expected
+        assert got.stderr == ""
+    }
+}

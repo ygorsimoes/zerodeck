@@ -1,0 +1,249 @@
+/// Confirmation, bootstrap report, heartbeat, safe mode, and reinjection transitions.
+namespace steam
+
+/// Accepts confirmation only for the exact current daemon instance, context and attempt
+/// (`crates/zerodeck-cef/src/state.rs:288-341`).
+pub fn CefMachine.confirm(
+    mut m: CefMachine,
+    confirmation: CefConfirmation,
+    now_ns: u64,
+) -> Result<(), CefError> {
+    let .Some(attempt) = m.attempt.clone() else {
+        return .Err(.StaleConfirmation)
+    }
+    if attempt.instance != confirmation.instance
+        || attempt.context != confirmation.context
+        || attempt.attempt != confirmation.attempt
+        || (m.phase != .Bootstrapping && m.phase != .Active)
+    {
+        return .Err(.StaleConfirmation)
+    }
+    m.has_last_heartbeat = true
+    m.last_heartbeat_ns = now_ns
+    let next_qam: Option<QamStatus> = match confirmation.qam {
+        .Some(q) => .Some(QamStatus.normalize(q)),
+        .None => {
+            if confirmation.qam_ready {
+                .Some(QamStatus {
+                    surface: .Overlay,
+                    phase: .Ready,
+                    registered: true,
+                    mounted: true,
+                    visible: false,
+                    reason: .None,
+                })
+            } else {
+                .None
+            }
+        }
+    }
+    if next_qam is .Some(q) {
+        m.qam = q
+    }
+    let healthy = confirmation.qam_ready
+        || m.qam.phase == .Prepared
+        || m.qam.phase == .Ready
+        || m.qam.phase == .Degraded
+        || m.qam.registered
+        || m.qam.mounted
+    if healthy {
+        m.phase = .Active
+        m.qam_ready = m.qam.mounted || confirmation.qam_ready
+        let waiting_for_native =
+            m.qam.phase == .Prepared && !m.qam.registered && !m.qam.mounted
+        if waiting_for_native {
+            m.reason = .Some("native patch installed; waiting for Steam to render the tab")
+            m.reason_code = .Some(.WaitingForQamMount)
+        } else {
+            m.reason = .None
+            m.reason_code = .None
+        }
+        m.has_confirm_deadline = false
+        if m.client.runtime != "ready" {
+            m.client.runtime = "ready"
+        }
+        m.qam_mode.record_confirmation(confirmation.attempt, true)
+    } else if m.phase == .Bootstrapping {
+        m.reason = .Some("bundle connected; waiting for QAM mount")
+        m.reason_code = .Some(.WaitingForQamMount)
+    }
+    .Ok(())
+}
+
+/// Records the runtime outcome reported by the injected bootstrap
+/// (`crates/zerodeck-cef/src/state.rs:350-412`).
+///
+/// An `Incompatible` outcome never touches the failure budget and is retried on context change
+/// or after `incompatible_probe_ns` (60 s default). Late reports cannot downgrade an active mount.
+pub fn CefMachine.report_bootstrap(
+    mut m: CefMachine,
+    report: BootstrapReport,
+    now_ns: u64,
+) -> Result<(), CefError> {
+    let .Some(attempt) = m.attempt.clone() else {
+        return .Err(.StaleConfirmation)
+    }
+    if attempt.instance != report.instance
+        || attempt.context != report.context
+        || attempt.attempt != report.attempt
+    {
+        return .Err(.StaleConfirmation)
+    }
+
+    match m.phase {
+        .Active => {
+            if report.outcome == .Ready && m.client.runtime != "ready" {
+                m.client = client_ready(report)
+            }
+            return .Ok(())
+        }
+        .Incompatible => {
+            // Duplicated incompatible reports for the same page are idempotent.
+            if report.outcome == .Incompatible && m.client == client_incompatible(report) {
+                return .Ok(())
+            }
+            return .Err(.StaleConfirmation)
+        }
+        .Bootstrapping => {}
+        _ => return .Err(.StaleConfirmation),
+    }
+
+    match report.outcome {
+        .Ready => {
+            m.client = client_ready(report)
+        }
+        .Incompatible => {
+            m.client = client_incompatible(report)
+            m.phase = .Incompatible
+            m.reason = .None
+            m.reason_code = .Some(.RuntimeIncompatible)
+            m.qam_ready = false
+            m.qam = QamStatus.default()
+            m.has_confirm_deadline = false
+            m.has_last_heartbeat = false
+            m.injection_in_flight = false
+            m.has_next_retry = false
+            m.has_next_probe = true
+            m.next_probe_at_ns = sat_add(now_ns, m.timing.incompatible_probe_ns)
+        }
+        .Failed => {
+            m.client = CefClientStatus {
+                runtime: "unknown",
+                strategy: bound_opt_str(report.strategy, MAX_DIAGNOSTIC_CHARS),
+                reason: bound_opt_str(report.reason, MAX_DIAGNOSTIC_CHARS),
+            }
+            let reason = match bound_opt_str(report.reason, MAX_DIAGNOSTIC_CHARS) {
+                .Some(r) => r,
+                .None => "frontend bootstrap failed",
+            }
+            m.record_failure(reason, .BootstrapFailed, now_ns)
+        }
+    }
+    .Ok(())
+}
+
+/// Refreshes the liveness deadline for the active or bootstrapping attempt
+/// (`crates/zerodeck-cef/src/state.rs:414-436`).
+pub fn CefMachine.heartbeat(
+    mut m: CefMachine,
+    confirmation: CefConfirmation,
+    now_ns: u64,
+) -> Result<(), CefError> {
+    let .Some(attempt) = m.attempt.clone() else {
+        return .Err(.StaleConfirmation)
+    }
+    if attempt.instance != confirmation.instance
+        || attempt.context != confirmation.context
+        || attempt.attempt != confirmation.attempt
+        || (m.phase != .Bootstrapping && m.phase != .Active)
+    {
+        return .Err(.StaleConfirmation)
+    }
+    m.has_last_heartbeat = true
+    m.last_heartbeat_ns = now_ns
+    if confirmation.qam is .Some(q) {
+        let norm = QamStatus.normalize(q)
+        m.qam_ready = norm.mounted
+        m.qam = norm
+    }
+    .Ok(())
+}
+
+/// Enters safe mode (`crates/zerodeck-cef/src/state.rs:438-460`).
+pub fn CefMachine.enter_safe_mode(mut m: CefMachine, reason: str) {
+    m.enter_safe_mode_with(reason, .None)
+}
+
+/// Enters safe mode while optionally preserving a persisted structured failure
+/// (`crates/zerodeck-cef/src/state.rs:442-460`).
+pub fn CefMachine.enter_safe_mode_with(
+    mut m: CefMachine,
+    reason: str,
+    failure: Option<CefFailure>,
+) {
+    m.phase = .SafeMode
+    if failure is .Some(f) {
+        m.last_failure = .Some(f.clone())
+    }
+    m.reason = .Some(reason.clone())
+    m.reason_code = .Some(.SafeMode)
+    m.attempt = .None
+    m.qam_ready = false
+    m.qam = QamStatus.default()
+    m.client = CefClientStatus.default()
+    m.has_next_probe = false
+    m.has_confirm_deadline = false
+    m.has_last_heartbeat = false
+    m.injection_in_flight = false
+    m.has_next_retry = false
+}
+
+/// Clears safe mode and resumes discovery (`crates/zerodeck-cef/src/state.rs:462-480`).
+pub fn CefMachine.reset_safe_mode(mut m: CefMachine, now_ns: u64) -> bool {
+    let was_safe = m.phase == .SafeMode
+    if was_safe {
+        m.phase = .WaitingForSteam
+        m.reason = .None
+        m.reason_code = .None
+        m.failures.clear()
+        m.attempt = .None
+        m.qam_ready = false
+        m.qam = QamStatus.default()
+        m.client = CefClientStatus.default()
+        m.last_failure = .None
+        m.has_next_probe = false
+        m.has_last_heartbeat = false
+        m.has_next_retry = false
+        m.next_discovery_at_ns = now_ns
+    }
+    was_safe
+}
+
+/// Records an explicit failure (`crates/zerodeck-cef/src/state.rs:482-484`).
+pub fn CefMachine.report_failure(mut m: CefMachine, reason: str, now_ns: u64) {
+    m.record_failure(reason, .BootstrapFailed, now_ns)
+}
+
+/// Re-injects the active context with a fresh attempt so a changed QAM mode reaches the page
+/// (`crates/zerodeck-cef/src/state.rs:490-514`).
+/// Only refreshes an `Active` mount; returns `false` in all other phases.
+pub fn CefMachine.force_reinject(mut m: CefMachine, now_ns: u64) -> bool {
+    if m.phase != .Active {
+        return false
+    }
+    let .Some(attempt) = m.attempt.clone() else {
+        return false
+    }
+    let next = m.fresh_attempt(attempt.context, attempt.websocket_url)
+    m.attempt = .Some(next)
+    m.phase = .Attaching
+    m.reason = .None
+    m.reason_code = .None
+    m.qam_ready = false
+    m.qam = QamStatus.default()
+    m.has_confirm_deadline = false
+    m.has_last_heartbeat = false
+    m.injection_in_flight = false
+    m.next_discovery_at_ns = now_ns
+    true
+}

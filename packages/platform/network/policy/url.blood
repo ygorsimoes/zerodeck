@@ -1,0 +1,362 @@
+/// URL parsing, canonical formatting, redirect resolution, and origin comparison.
+namespace network_policy
+
+// ---------------------------------------------------------------------------
+// URL parsing and relative redirect resolution
+// ---------------------------------------------------------------------------
+
+priv fn parse_port_str(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        val = val * 10u32 + (c - 48u8).to_u32()
+        if val > 65535u32 {
+            return .None
+        }
+    }
+    if val == 0u32 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+priv fn strip_fragment(s: str) -> str {
+    match find_opt(s, "#") {
+        .Some(pos) => s[0u64..pos].clone(),
+        .None => s.clone(),
+    }
+}
+
+/// Parses an absolute `http://` or `https://` URL.
+///
+/// Rejects empty/whitespace strings, control bytes, userinfo (`user:pass@` or `@`),
+/// non-HTTP(S) schemes, missing host, IPv6 zone IDs, non-canonical IPv4 literals, and port `0`.
+pub fn parse_url(raw: str) -> Result<Url, PolicyError> {
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() {
+        return .Err(.EmptyUrl)
+    }
+    if has_ctl_or_space(trimmed) {
+        return .Err(.InvalidUrl { detail: "whitespace or control characters in URL" })
+    }
+    let no_frag = strip_fragment(trimmed)
+    let .Some(scheme_sep) = find_opt(no_frag, "://") else {
+        // Detect schemes like `file:///etc/passwd` or `javascript:...` explicitly.
+        if find_opt(no_frag, ":") is .Some(colon) {
+            if colon > 0u64 {
+                let candidate = ascii_lower_str(no_frag[0u64..colon])
+                let is_scheme = (candidate.byte(0u64) >= 97u8 && candidate.byte(0u64) <= 122u8)
+                for i in 1u64..candidate.len() {
+                    let b = candidate.byte(i)
+                    let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+                    if !ok {
+                        is_scheme = false
+                        break
+                    }
+                }
+                if is_scheme {
+                    return .Err(.DisallowedScheme { scheme: candidate })
+                }
+            }
+        }
+        return .Err(.InvalidUrl { detail: "missing scheme separator ://" })
+    }
+    if scheme_sep == 0u64 {
+        return .Err(.InvalidUrl { detail: "empty scheme" })
+    }
+    let scheme_raw = ascii_lower_str(no_frag[0u64..scheme_sep])
+    let scheme: Scheme = match scheme_raw {
+        "http" => .Http,
+        "https" => .Https,
+        other => return .Err(.DisallowedScheme { scheme: other }),
+    }
+    let rest_start = scheme_sep + 3u64
+    let rest = no_frag[rest_start..no_frag.len()]
+
+    // Split authority from path/query.
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end]
+    if authority.is_empty() {
+        return .Err(.MissingHost)
+    }
+    if authority.contains("@") {
+        return .Err(.CredentialsInUrl)
+    }
+    if authority.contains("\\") {
+        return .Err(.InvalidUrl { detail: "backslash in authority" })
+    }
+
+    let raw_host: str = ""
+    let port: u16 = default_port(scheme)
+    let is_ip_literal: bool = false
+
+    if authority.byte(0u64) == 91u8 {
+        // Bracketed IPv6 literal `[...]` with optional `:port`.
+        let .Some(close_pos) = find_opt(authority, "]") else {
+            return .Err(.InvalidUrl { detail: "unclosed IPv6 bracket" })
+        }
+        let inner = authority[1u64..close_pos]
+        if inner.contains("%") {
+            return .Err(.InvalidUrl { detail: "IPv6 zone id is forbidden" })
+        }
+        let .Some(parsed_v6) = parse_ipv6(inner) else {
+            return .Err(.InvalidUrl { detail: "invalid IPv6 literal" })
+        }
+        raw_host = format_ip(parsed_v6)
+        is_ip_literal = true
+        let tail = authority[(close_pos + 1u64)..authority.len()]
+        if !tail.is_empty() {
+            if tail.byte(0u64) != 58u8 {
+                return .Err(.InvalidUrl { detail: "trailing characters after IPv6 literal" })
+            }
+            let .Some(p) = parse_port_str(tail[1u64..tail.len()]) else {
+                return .Err(.InvalidPort)
+            }
+            port = p
+        }
+    } else {
+        match find_opt(authority, ":") {
+            .Some(colon) => {
+                // Reject unbracketed IPv6 / multiple colons.
+                if colon + 1u64 < authority.len() && authority[(colon + 1u64)..authority.len()].contains(":") {
+                    return .Err(.InvalidUrl { detail: "unbracketed IPv6 or multiple colons" })
+                }
+                raw_host = normalize_host(authority[0u64..colon])
+                let .Some(p) = parse_port_str(authority[(colon + 1u64)..authority.len()]) else {
+                    return .Err(.InvalidPort)
+                }
+                port = p
+            }
+            .None => {
+                raw_host = normalize_host(authority)
+            }
+        }
+        if raw_host.is_empty() {
+            return .Err(.MissingHost)
+        }
+        if parse_ip(raw_host) is .Some(_) {
+            is_ip_literal = true
+        } else if looks_like_noncanonical_ipv4(raw_host) {
+            return .Err(.InvalidUrl { detail: "non-canonical IPv4 host literal" })
+        }
+    }
+
+    let raw_tail = rest[auth_end..rest.len()]
+    let path_and_query = if raw_tail.is_empty() {
+        "/"
+    } else if raw_tail.byte(0u64) == 63u8 {
+        let pq = std.text.with_capacity(raw_tail.len() + 1u64)
+        pq.push("/")
+        pq.push(raw_tail)
+        pq
+    } else {
+        raw_tail.clone()
+    }
+
+    .Ok(Url {
+        scheme,
+        host: raw_host,
+        port,
+        path_and_query,
+        is_ip_literal,
+    })
+}
+
+/// Formats `url` as a canonical string (brackets IPv6 literals, omits default port).
+pub fn format_url(url: Url) -> str {
+    let out = std.text.with_capacity(url.host.len() + url.path_and_query.len() + 24u64)
+    out.push(scheme_name(url.scheme))
+    out.push("://")
+    if url.host.contains(":") {
+        out.push("[")
+        out.push(url.host)
+        out.push("]")
+    } else {
+        out.push(url.host)
+    }
+    if url.port != default_port(url.scheme) {
+        out.push(":")
+        out.push_u64(url.port.to_u64())
+    }
+    out.push(url.path_and_query)
+    out
+}
+
+/// Formats the RFC 9110 `Host` header authority for `url` (omitting default ports).
+pub fn host_header_value(url: Url) -> str {
+    let out = std.text.with_capacity(url.host.len() + 8u64)
+    if url.host.contains(":") {
+        out.push("[")
+        out.push(url.host)
+        out.push("]")
+    } else {
+        out.push(url.host)
+    }
+    if url.port != default_port(url.scheme) {
+        out.push(":")
+        out.push_u64(url.port.to_u64())
+    }
+    out
+}
+
+/// Extracts only the path portion of `url.path_and_query` (excluding `?query`).
+priv fn url_path_only(pq: str) -> str {
+    match find_opt(pq, "?") {
+        .Some(q) => pq[0u64..q].clone(),
+        .None => pq.clone(),
+    }
+}
+
+/// Normalizes dot segments (`.` and `..`) in an absolute path starting with `/`.
+priv fn normalize_dot_segments(path: str) -> str {
+    let segs = Vec.new<str>()
+    let n = path.len()
+    let i: u64 = 0u64
+    let trailing_slash = n > 0u64 && path.byte(n - 1u64) == 47u8
+    while i < n {
+        while i < n && path.byte(i) == 47u8 {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && path.byte(i) != 47u8 {
+            i = i + 1u64
+        }
+        if start < i {
+            let seg = path[start..i]
+            if seg == "." {
+                continue
+            } else if seg == ".." {
+                if segs.len() > 0u64 {
+                    let _ = try segs.pop()
+                }
+            } else {
+                segs.push(seg.clone())
+            }
+        }
+    }
+    if segs.is_empty() {
+        return "/"
+    }
+    let out = std.text.with_capacity(path.len() + 1u64)
+    for j in 0u64..segs.len() {
+        out.push("/")
+        out.push(segs[j])
+    }
+    if trailing_slash {
+        out.push("/")
+    }
+    out
+}
+
+/// Resolves a `Location` header value relative to `current` (RFC 3986 §5.2 subset).
+pub fn resolve_redirect_url(current: Url, location: str) -> Result<Url, PolicyError> {
+    let loc = trim_ascii(location)
+    if loc.is_empty() {
+        return .Err(.InvalidRedirect { detail: "empty Location header" })
+    }
+    if has_ctl_or_space(loc) {
+        return .Err(.InvalidRedirect { detail: "whitespace or control characters in Location" })
+    }
+    let no_frag = strip_fragment(loc)
+    if no_frag.is_empty() {
+        return .Ok(Url {
+            scheme: current.scheme,
+            host: current.host.clone(),
+            port: current.port,
+            path_and_query: current.path_and_query.clone(),
+            is_ip_literal: current.is_ip_literal,
+        })
+    }
+    // Absolute URL with scheme (`http://...`, `https://...`, `file://...`, etc.).
+    if no_frag.contains("://") {
+        return parse_url(no_frag)
+    }
+    // Protocol-relative URL (`//other.example/path`).
+    if no_frag.starts_with("//") {
+        let joined = std.text.with_capacity(no_frag.len() + 8u64)
+        joined.push(scheme_name(current.scheme))
+        joined.push(":")
+        joined.push(no_frag)
+        return parse_url(joined)
+    }
+    // Non-HTTP scheme without `//` (e.g. `javascript:alert(1)`).
+    if find_opt(no_frag, ":") is .Some(colon) {
+        let first_slash = find_opt(no_frag, "/") ?? no_frag.len()
+        let first_q = find_opt(no_frag, "?") ?? no_frag.len()
+        if colon > 0u64 && colon < first_slash && colon < first_q {
+            let candidate = ascii_lower_str(no_frag[0u64..colon])
+            return .Err(.DisallowedScheme { scheme: candidate })
+        }
+    }
+    // Query-only reference (`?a=b`).
+    if no_frag.byte(0u64) == 63u8 {
+        let base_path = url_path_only(current.path_and_query)
+        let pq = std.text.with_capacity(base_path.len() + no_frag.len())
+        pq.push(base_path)
+        pq.push(no_frag)
+        return .Ok(Url {
+            scheme: current.scheme,
+            host: current.host.clone(),
+            port: current.port,
+            path_and_query: pq,
+            is_ip_literal: current.is_ip_literal,
+        })
+    }
+    // Absolute-path reference (`/next?x=1`).
+    if no_frag.byte(0u64) == 47u8 {
+        return .Ok(Url {
+            scheme: current.scheme,
+            host: current.host.clone(),
+            port: current.port,
+            path_and_query: no_frag,
+            is_ip_literal: current.is_ip_literal,
+        })
+    }
+    // Relative-path reference (`next`, `./next`, `../up`).
+    let base_path = url_path_only(current.path_and_query)
+    let last_slash: u64 = 0u64
+    for i in 0u64..base_path.len() {
+        if base_path.byte(i) == 47u8 {
+            last_slash = i
+        }
+    }
+    let dir = base_path[0u64..(last_slash + 1u64)]
+    let (rel_path, rel_query): (str, str) = match find_opt(no_frag, "?") {
+        .Some(q) => (no_frag[0u64..q].clone(), no_frag[q..no_frag.len()].clone()),
+        .None => (no_frag[0u64..no_frag.len()].clone(), ""),
+    }
+    let joined_path = std.text.with_capacity(dir.len() + rel_path.len())
+    joined_path.push(dir)
+    joined_path.push(rel_path)
+    let norm_path = normalize_dot_segments(joined_path)
+    let pq = std.text.with_capacity(norm_path.len() + rel_query.len())
+    pq.push(norm_path)
+    pq.push(rel_query)
+    .Ok(Url {
+        scheme: current.scheme,
+        host: current.host.clone(),
+        port: current.port,
+        path_and_query: pq,
+        is_ip_literal: current.is_ip_literal,
+    })
+}
+
+/// True when `a` and `b` have different scheme, normalized host, or effective port.
+pub fn is_cross_origin(a: Url, b: Url) -> bool {
+    a.scheme != b.scheme
+        || normalize_host(a.host) != normalize_host(b.host)
+        || a.port != b.port
+}

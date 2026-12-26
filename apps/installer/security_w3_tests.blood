@@ -1,0 +1,144 @@
+/// Wave 3 security validation regression tests for `apps/installer`.
+///
+/// Covers:
+/// - W3-1.2: `run_host` hashes `cli.package`/`cli.generation` in `sha256_file` (loading up to 1 GiB
+///   into RAM), re-opens the same path in `extract_archive` (`TarReader.open`), and does not even
+///   compare the computed SHA-256 digests until lines 197-202 — after both archives are extracted.
+namespace installer
+
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn w3_test_skip_installer(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+fn w3_build_managed_variant(
+    base: str,
+    name: str,
+    version: str,
+    build_id: str,
+    daemon_marker: str,
+) -> Result<(str, str), host_fs.HostFsError> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    let body = "#!/bin/sh\n# ${daemon_marker}\n"
+    append_entry(mut out, "bin/zerodeckd".clone(), false, 0o755u32, file_bytes(body))
+    append_entry(mut out, "python/zerodeck_py_host".clone(), false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
+    append_entry(mut out, "frontend/index.js".clone(), false, 0o644u32, file_bytes("console.log('ok')\n"))
+    append_entry(mut out, "release.json".clone(), false, 0o644u32, file_bytes(release_json(version, build_id)))
+    let bytes = finish_tar(move out)
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o644u32, false)?
+    .Ok((path, sha256_hex(bytes.view_of())))
+}
+
+test "W3-1.2 run_host must verify sha256 before extracting untrusted manual archive" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            w3_test_skip_installer("requires root privileges")
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-12-order")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bad_manual = td.join("corrupt-manual.tar")?
+        write_test_file(bad_manual.clone(), "NOT_A_VALID_TAR_ARCHIVE", 0o644u32)?
+        let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-w3")?
+        let fake = write_fake_systemctl(td.path(), "systemctl", false, false)?
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        let cli = match parse_host_args(
+            bad_manual, wrong_sha.clone(), managed, managed_sha,
+            td.join("root")?, td.join("controller")?, td.join("systemd")?,
+            td.join("config")?, td.join("keep")?, td.join("data")?,
+            fake, true, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        match run_host(cli) {
+            .Ok(_) => std.test.fail_msg("W3-1.2 REPRODUCED: run_host accepted corrupt archive with wrong sha256"),
+            .Err(e) => {
+                if e.code != "INTEGRITY_MISMATCH" {
+                    std.test.fail_msg("W3-1.2 REPRODUCED: run_host extracted corrupt archive before checking sha256; got stage=${e.stage} code=${e.code} detail=${e.detail}")
+                }
+            }
+        }
+    }
+}
+
+test "W3-1.2 run_host must not extract swapped managed archive after sha256_file" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            w3_test_skip_installer("requires root privileges")
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-12-toctou")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (manual, manual_sha) = build_manual_archive(td.path(), "manual.tar", "0.1.7", "build-w3", true)?
+        let (good_path, good_sha) = w3_build_managed_variant(td.path(), "good.tar", "0.1.7", "build-w3", "GOOD_DAEMON")?
+        let (evil_path, _) = w3_build_managed_variant(td.path(), "evil.tar", "0.1.7", "build-w3", "EVIL_DAEMON_SWAPPED")?
+        let target_path = td.join("managed.tar")?
+        let stop_flag = td.join("stop")?
+        let fake = write_fake_systemctl(td.path(), "systemctl", false, false)?
+        host_fs.copy_file_durable(good_path.clone(), target_path.clone(), 0o644u32, false, 1024u64 * 1024u64)?
+
+        let pid_file = td.join("swap.pid")?
+        let py_swap = "import os, shutil, sys\ngood, evil, dst, stop = sys.argv[1:5]\ntmp = dst + '.swap'\ni = 0\nwhile not os.path.exists(stop):\n    src = good if (i & 1) == 0 else evil\n    shutil.copyfile(src, tmp)\n    os.replace(tmp, dst)\n    i += 1\n"
+        let swap_py = td.join("swap.py")?
+        write_test_file(swap_py.clone(), py_swap, 0o600u32)?
+        let start_sh = "setsid /usr/bin/python3 \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" </dev/null >/dev/null 2>&1 & echo $! > \"$6\""
+        let _ = try std.sys.Process.run_status(std.sys.argv_command([
+            "/bin/sh", "-c", start_sh, "sh",
+            swap_py.clone(), good_path.clone(), evil_path.clone(), target_path.clone(), stop_flag.clone(), pid_file.clone(),
+        ]))
+        defer {
+            let _ = try std.sys.Fs.write(stop_flag.clone(), std.bytes.of_str("1"))
+            let _ = try std.sys.Process.run_status(std.sys.argv_command([
+                "/bin/sh", "-c", "if [ -f \"$1\" ]; then kill -9 $(cat \"$1\") 2>/dev/null || true; fi", "sh", pid_file.clone(),
+            ]))
+        }
+
+        let reproduced = false
+        let reproduced_at = 0u64
+        for attempt in 1u64..101u64 {
+            let iter_dir = td.join("run-${attempt}")?
+            let root = host.path_join(iter_dir.clone(), "root")
+            let cli = match parse_host_args(
+                manual.clone(), manual_sha.clone(), target_path.clone(), good_sha.clone(),
+                root.clone(),
+                host.path_join(iter_dir.clone(), "controller"),
+                host.path_join(iter_dir.clone(), "systemd"),
+                host.path_join(iter_dir.clone(), "config"),
+                host.path_join(iter_dir.clone(), "keep"),
+                host.path_join(iter_dir.clone(), "data"),
+                fake.clone(), false, .None, .None,
+            ) {
+                .Ok(c) => c,
+                .Err(_) => {
+                    std.test.fail_msg("host args parse failed")
+                    return
+                }
+            }
+            if run_host(cli) is .Ok(_) {
+                let installed_bin = host.path_join(host.path_join(host.path_join(root.clone(), "generations"), good_sha.clone()), "bin/zerodeckd")
+                let text_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(installed_bin)?)
+                } catch {
+                    _ => .None,
+                }
+                let text = text_opt ?? ""
+                if std.text.contains(text, "EVIL_DAEMON_SWAPPED") {
+                    reproduced = true
+                    reproduced_at = attempt
+                    break
+                }
+            }
+        }
+        if reproduced {
+            std.test.fail_msg("W3-1.2 REPRODUCED: run_host accepted generation_sha256=${good_sha} and installed EVIL_DAEMON_SWAPPED on attempt ${reproduced_at}")
+        }
+    }
+}

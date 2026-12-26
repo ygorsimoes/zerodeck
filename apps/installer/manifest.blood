@@ -1,0 +1,274 @@
+/// Local signed install-manifest verification for `zerodeck-install verify|plan|install`.
+namespace installer
+
+pub const INSTALL_MANIFEST_SCHEMA: u64 = 1u64
+pub const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_INSTALL_ASSET_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const MAX_TRUSTED_KEYS_BYTES: u64 = 64u64 * 1024u64
+
+@derive(Eq)
+pub struct VerifiedManifest {
+    pub schema: u64,
+    pub channel: str,
+    pub sequence: u64,
+    pub expires: u64,
+    pub version: str,
+    pub build_id: str,
+    pub tag: str,
+    pub manual_name: str,
+    pub manual_digest: str,
+    pub manual_size: u64,
+    pub managed_name: str,
+    pub managed_digest: str,
+    pub managed_size: u64,
+}
+
+fn manifest_read_file(path: str, max_bytes: u64, label: str) -> Result<Vec<u8>, MappedError> needs { std.sys.Fs } {
+    match host_fs.read_regular_bounded(path.clone(), max_bytes, false) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(err) => .Err(reject("${label} cannot be read: ${host_fs.HostFsError.message(err)}")),
+    }
+}
+
+fn manifest_hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some(c - 87u8)
+    } else {
+        .None
+    }
+}
+
+fn manifest_decode_hex(raw: str, bytes_len: u64) -> Option<Vec<u8>> {
+    let text = raw.trim().clone()
+    if text.len() != bytes_len * 2u64 {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(bytes_len)
+    let i = 0u64
+    while i < bytes_len {
+        let .Some(hi) = manifest_hex_nibble(text.byte(i * 2u64)) else { return .None }
+        let .Some(lo) = manifest_hex_nibble(text.byte(i * 2u64 + 1u64)) else { return .None }
+        out.push((hi << 4u8) | lo)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+fn manifest_lower_hex_64(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = value.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
+fn manifest_load_keys(path: str) -> Result<Vec<Vec<u8>>, MappedError> needs { std.sys.Fs } {
+    let bytes = manifest_read_file(path.clone(), MAX_TRUSTED_KEYS_BYTES, "trusted keys".clone())?
+    let value = match (try std.json.Value.parse_bytes(bytes.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(reject("trusted keys document is not valid JSON")),
+    }
+    if !value.is_object() {
+        return .Err(reject("trusted keys document must be an object"))
+    }
+    let .Some(keys_value) = value.get_view("keys") else {
+        return .Err(reject("trusted keys document: missing keys"))
+    }
+    if !keys_value.is_array() || keys_value.len() == 0u64 {
+        return .Err(reject("trusted keys document: keys must be a non-empty array"))
+    }
+    let keys = Vec.new<Vec<u8>>()
+    for i in 0u64..keys_value.len() {
+        let .Some(item) = keys_value.at_view(i) else {
+            return .Err(reject("trusted keys document is malformed"))
+        }
+        let .Some(raw) = item.as_str() else {
+            return .Err(reject("trusted keys document: key is not a string"))
+        }
+        match manifest_decode_hex(raw.clone(), 32u64) {
+            .Some(key) => keys.push(key),
+            .None => return .Err(reject("invalid trusted key: not a 32-byte hex key")),
+        }
+    }
+    .Ok(keys)
+}
+
+fn manifest_json_str(value: std.json.Value, field: str) -> Result<str, MappedError> {
+    let .Some(field_value) = value.get_view(field.clone()) else {
+        return .Err(reject("malformed install manifest: missing ${field}"))
+    }
+    let .Some(text) = field_value.as_str() else {
+        return .Err(reject("malformed install manifest: ${field} is not a string"))
+    }
+    .Ok(text.clone())
+}
+
+fn manifest_json_u64(value: std.json.Value, field: str) -> Result<u64, MappedError> {
+    let .Some(field_value) = value.get_view(field.clone()) else {
+        return .Err(reject("malformed install manifest: missing ${field}"))
+    }
+    let .Some(number) = field_value.as_u64() else {
+        return .Err(reject("malformed install manifest: ${field} is not an integer"))
+    }
+    .Ok(number)
+}
+
+fn manifest_valid_asset_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 255u64 || std.text.contains(name.clone(), "..") || std.text.contains(name.clone(), "/") {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn manifest_parse_asset(value: std.json.Value, label: str) -> Result<(str, str, u64), MappedError> {
+    let .Some(asset) = value.get_view(label.clone()) else {
+        return .Err(reject("malformed install manifest: missing ${label}"))
+    }
+    if !asset.is_object() {
+        return .Err(reject("malformed install manifest: ${label} is not an object"))
+    }
+    let name = manifest_json_str(asset.clone(), "name".clone())?
+    let digest = manifest_json_str(asset.clone(), "digest".clone())?
+    let size = manifest_json_u64(asset.clone(), "size".clone())?
+    if !manifest_valid_asset_name(name.clone()) {
+        return .Err(reject("install manifest ${label} name is not a plain file name"))
+    }
+    if !manifest_lower_hex_64(digest.clone()) {
+        return .Err(reject("install manifest ${label} digest is not a lowercase SHA-256"))
+    }
+    if size == 0u64 || size > MAX_INSTALL_ASSET_BYTES {
+        return .Err(reject("install manifest ${label} size is outside 1..=${MAX_INSTALL_ASSET_BYTES}"))
+    }
+    .Ok((name, digest, size))
+}
+
+/// Verifies a detached Ed25519 signature over exact bytes against the trusted keys file.
+pub fn verify_detached_bytes_with_keys(
+    document: [u8],
+    signature_raw: [u8],
+    keys_path: str,
+    label: str,
+) -> Result<(), MappedError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let keys = manifest_load_keys(keys_path)?
+    let sig_text = match (try std.bytes.to_str(signature_raw)) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(reject("${label} signature is not UTF-8 hex")),
+    }
+    let .Some(signature) = manifest_decode_hex(sig_text.trim().clone(), 64u64) else {
+        return .Err(reject("${label} signature is not 64 bytes of hex"))
+    }
+    for key in keys {
+        if trust_crypto.verify(document, signature.view_of(), key.view_of()) is .Valid {
+            return .Ok(())
+        }
+    }
+    .Err(reject("${label} signature is not trusted"))
+}
+
+/// Verifies a detached Ed25519 signature over the exact manifest bytes and validates every field.
+pub fn verify_manifest_files(
+    manifest_path: str,
+    signature_path: str,
+    keys_path: str,
+    channel: str,
+    now: u64,
+    min_sequence: Option<u64>,
+) -> Result<VerifiedManifest, MappedError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let document = manifest_read_file(manifest_path, MAX_INSTALL_MANIFEST_BYTES, "install manifest".clone())?
+    let signature_raw = manifest_read_file(signature_path, 1024u64, "install manifest signature".clone())?
+    let keys = manifest_load_keys(keys_path)?
+    let sig_text = match (try std.bytes.to_str(signature_raw.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(reject("install manifest signature is not UTF-8 hex")),
+    }
+    let .Some(signature) = manifest_decode_hex(sig_text.trim().clone(), 64u64) else {
+        return .Err(reject("install manifest signature is not 64 bytes of hex"))
+    }
+    let verified = false
+    for key in keys {
+        if trust_crypto.verify(document.view_of(), signature.view_of(), key.view_of()) is .Valid {
+            verified = true
+            break
+        }
+    }
+    if !verified {
+        return .Err(reject("install manifest signature is not trusted"))
+    }
+    let value = match (try std.json.Value.parse_bytes(document.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(reject("malformed install manifest: invalid JSON")),
+    }
+    if !value.is_object() {
+        return .Err(reject("malformed install manifest: not an object"))
+    }
+    let schema = manifest_json_u64(value.clone(), "schema".clone())?
+    if schema != INSTALL_MANIFEST_SCHEMA {
+        return .Err(reject("install manifest schema is ${schema}"))
+    }
+    let doc_channel = manifest_json_str(value.clone(), "channel".clone())?
+    if doc_channel != channel {
+        return .Err(reject("install manifest is for channel `${doc_channel}`, not `${channel}`"))
+    }
+    let sequence = manifest_json_u64(value.clone(), "sequence".clone())?
+    match min_sequence {
+        .Some(floor) => if sequence < floor {
+            return .Err(reject("install manifest sequence ${sequence} is below the verified floor ${floor}"))
+        },
+        .None => {}
+    }
+    let expires = manifest_json_u64(value.clone(), "expires".clone())?
+    if expires <= now {
+        return .Err(reject("install manifest is expired"))
+    }
+    let version = manifest_json_str(value.clone(), "version".clone())?
+    let build_id = manifest_json_str(value.clone(), "build_id".clone())?
+    let tag = manifest_json_str(value.clone(), "tag".clone())?
+    if host.parse_semver(version.clone()) is .None {
+        return .Err(reject("install manifest version is invalid: ${version}"))
+    }
+    if tag != "v${version}" {
+        return .Err(reject("install manifest tag does not match its version"))
+    }
+    if build_id.len() == 0u64 || build_id.len() > 200u64 || host.has_control_char(build_id.clone()) {
+        return .Err(reject("install manifest build id is empty or unsafe"))
+    }
+    let (manual_name, manual_digest, manual_size) = manifest_parse_asset(value.clone(), "manual".clone())?
+    let (managed_name, managed_digest, managed_size) = manifest_parse_asset(value.clone(), "managed".clone())?
+    .Ok(VerifiedManifest {
+        schema,
+        channel: doc_channel,
+        sequence,
+        expires,
+        version,
+        build_id,
+        tag,
+        manual_name,
+        manual_digest,
+        manual_size,
+        managed_name,
+        managed_digest,
+        managed_size,
+    })
+}
+
+pub fn manifest_sha256_file(path: str) -> Result<str, MappedError> needs { std.sys.Fs } {
+    let bytes = manifest_read_file(path, MAX_INSTALL_ASSET_BYTES, "local archive".clone())?
+    .Ok(sha256_hex(bytes.view_of()))
+}

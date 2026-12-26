@@ -1,0 +1,77 @@
+/// Semantic styles for the dashboard matching `crates/zerodeck-tui/src/theme.rs`.
+namespace terminal
+
+/// One semantic text role; every cell stores a role and the renderer maps it to ANSI.
+@derive(Copy, Eq)
+pub enum Style {
+    Normal,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+    Info,
+    Preview,
+    Muted,
+    Selection,
+    Header,
+    Border,
+    Title,
+}
+
+/// Brand palette + monochrome `NO_COLOR` fallback.
+@derive(Copy, Eq)
+pub struct Theme {
+    pub colored: bool,
+}
+
+pub const BRAND_ACCENT_R: u8 = 255u8
+pub const BRAND_ACCENT_G: u8 = 90u8
+pub const BRAND_ACCENT_B: u8 = 31u8
+
+/// Builds a theme for an explicit color decision.
+pub fn Theme.resolve(colored: bool) -> Theme {
+    Theme { colored }
+}
+
+/// Brand-colored theme.
+pub fn Theme.color() -> Theme {
+    Theme { colored: true }
+}
+
+/// Monochrome theme (`NO_COLOR`): no RGB foreground/background, attributes instead.
+pub fn Theme.monochrome() -> Theme {
+    Theme { colored: false }
+}
+
+pub fn Theme.is_colored(t: Theme) -> bool {
+    t.colored
+}
+
+/// SGR prefix for `style`. Always ends with `\x1b[0m` reset when non-empty; `Normal` is empty.
+pub fn Theme.sgr(t: Theme, style: Style) -> str {
+    if !t.colored {
+        return match style {
+            .Normal | .Ok | .Info | .Preview => "".clone()
+            .Accent | .Title | .Header => "\x1b[1m".clone()
+            .Warn | .Danger => "\x1b[1m".clone()
+            .Muted | .Border => "\x1b[2m".clone()
+            .Selection => "\x1b[7m".clone()
+        }
+    }
+    match style {
+        .Normal => "".clone(),
+        .Accent | .Title => "\x1b[1;38;2;255;90;31m".clone(),
+        .Ok => "\x1b[38;2;63;185;80m".clone(),
+        .Warn => "\x1b[1;38;2;210;153;34m".clone(),
+        .Danger => "\x1b[1;38;2;248;81;73m".clone(),
+        .Info => "\x1b[38;2;88;166;255m".clone(),
+        .Preview => "\x1b[2;38;2;188;140;255m".clone(),
+        .Muted => "\x1b[2;38;2;139;148;158m".clone(),
+        .Selection => "\x1b[1;38;2;255;255;255;48;2;48;54;61m".clone(),
+        .Header => "\x1b[1;38;2;255;255;255m".clone(),
+        .Border => "\x1b[38;2;48;54;61m".clone(),
+    }
+}
+
+/// Reset sequence emitted between style runs.
+pub const RESET: str = "\x1b[0m"

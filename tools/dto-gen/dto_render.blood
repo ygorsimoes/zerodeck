@@ -1,0 +1,231 @@
+/// Deterministic TypeScript DTO and index emission.
+namespace dto_gen
+
+// --- TypeScript emission -------------------------------------------------------
+
+priv fn is_primitive_ts(ty: str) -> bool {
+    ty == "string"
+        || ty == "Uuid"
+        || ty == "bool"
+        || ty == "u8"
+        || ty == "u16"
+        || ty == "u32"
+        || ty == "u64"
+        || ty == "i8"
+        || ty == "i16"
+        || ty == "i32"
+        || ty == "i64"
+        || ty == "usize"
+        || ty == "isize"
+        || ty == "f32"
+        || ty == "f64"
+}
+
+priv fn ts_type_and_deps(ty: str, mut deps: Vec<str>) -> str {
+    if ty.starts_with("Array<") && ty.ends_with(">") {
+        let inner = ty[6..(ty.len() - 1)].clone()
+        let mapped = ts_type_and_deps(inner, mut deps)
+        return "Array<$mapped>"
+    }
+    if ty == "string" || ty == "Uuid" {
+        return "string"
+    }
+    if ty == "bool" {
+        return "boolean"
+    }
+    if is_primitive_ts(ty) {
+        return "number"
+    }
+    push_unique_sorted(mut deps, ty.clone())
+    ty.clone()
+}
+
+priv fn push_doc_comment(mut out: std.bytes.Bytes, doc: [str]) {
+    if doc.len() == 0 {
+        return
+    }
+    out.push_str("/**\n")
+    for i in 0u64..doc.len() {
+        let line = doc[i]
+        if line.is_empty() {
+            out.push_str(" *\n")
+        } else {
+            out.push_str(" * ")
+            out.push_str(line)
+            out.push_str("\n")
+        }
+    }
+    out.push_str(" */\n")
+}
+
+priv fn find_dto_index(dtos: [DtoSpec], name: str) -> Option<u64> {
+    for i in 0u64..dtos.len() {
+        if dtos[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn expand_struct_fields(
+    dto: DtoSpec,
+    all: [DtoSpec],
+    depth: u64,
+    mut out: Vec<FieldSpec>,
+) -> Result<(), GenError> {
+    if depth > 16 {
+        return .Err(.FlattenCycle { path: dto.name.clone() })
+    }
+    // Own fields first, followed by flattened DTO fields inline (matches ts-rs output order).
+    for i in 0u64..dto.fields.len() {
+        out.push(clone_field(dto.fields[i]))
+    }
+    for i in 0u64..dto.flatten.len() {
+        let target_name = dto.flatten[i]
+        let .Some(idx) = find_dto_index(all, target_name) else {
+            return .Err(.UnknownFlattenedType { path: dto.name.clone(), target: target_name.clone() })
+        }
+        if all[idx].kind != "struct" {
+            return .Err(.UnknownFlattenedType { path: dto.name.clone(), target: target_name.clone() })
+        }
+        expand_struct_fields(all[idx], all, depth + 1, mut out)?
+    }
+    .Ok(())
+}
+
+priv fn push_fields_body(mut out: std.bytes.Bytes, fields: [FieldSpec], mut deps: Vec<str>) {
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        out.push_str("\n")
+        push_doc_comment(mut out, f.doc.view_of())
+        let mapped = ts_type_and_deps(f.ty, mut deps)
+        out.push_str(f.name)
+        if f.optional && f.nullable {
+            out.push_str("?: ")
+            out.push_str(mapped)
+            out.push_str(" | null, ")
+        } else if f.optional {
+            out.push_str("?: ")
+            out.push_str(mapped)
+            out.push_str(", ")
+        } else {
+            out.push_str(": ")
+            out.push_str(mapped)
+            out.push_str(", ")
+        }
+    }
+}
+
+priv fn bytes_to_str_unchecked(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn render_dto(dto: DtoSpec, all: [DtoSpec]) -> Result<str, GenError> {
+    let deps = Vec.new<str>()
+    let body = std.bytes.Bytes.new()
+
+    push_doc_comment(mut body, dto.doc.view_of())
+    body.push_str("export type ")
+    body.push_str(dto.name)
+    body.push_str(" = ")
+
+    if dto.kind == "struct" {
+        let expanded = Vec.new<FieldSpec>()
+        expand_struct_fields(dto, all, 0, mut expanded)?
+        body.push_str("{ ")
+        push_fields_body(mut body, expanded.view_of(), mut deps)
+        body.push_str("};\n")
+    } else if dto.kind == "string_enum" {
+        for i in 0u64..dto.variants.len() {
+            if i > 0 {
+                body.push_str(" | ")
+            }
+            body.push_str("\"")
+            body.push_str(dto.variants[i].name)
+            body.push_str("\"")
+        }
+        body.push_str(";\n")
+    } else if dto.kind == "number_enum" {
+        for i in 0u64..dto.variants.len() {
+            if i > 0 {
+                body.push_str(" | ")
+            }
+            body.push_u64(dto.variants[i].value)
+        }
+        body.push_str(";\n")
+    } else if dto.kind == "untagged_enum" {
+        for i in 0u64..dto.variants.len() {
+            if i > 0 {
+                body.push_str(" | ")
+            }
+            let mapped = ts_type_and_deps(dto.variants[i].ty, mut deps)
+            body.push_str(mapped)
+        }
+        body.push_str(";\n")
+    } else if dto.kind == "tagged_enum" {
+        let tag_name = match dto.tag {
+            .Some(t) => t,
+            .None => return .Err(.InvalidField { path: dto.name.clone(), field: "tag" }),
+        }
+        for i in 0u64..dto.variants.len() {
+            if i > 0 {
+                body.push_str(" | ")
+            }
+            let v = dto.variants[i]
+            body.push_str("{ \"")
+            body.push_str(tag_name)
+            body.push_str("\": \"")
+            body.push_str(v.name)
+            body.push_str("\"")
+            if v.fields.len() > 0 {
+                body.push_str(", ")
+                push_fields_body(mut body, v.fields.view_of(), mut deps)
+                body.push_str("}")
+            } else {
+                body.push_str(" }")
+            }
+        }
+        body.push_str(";\n")
+    } else {
+        return .Err(.UnsupportedKind { path: dto.name.clone(), kind: dto.kind.clone() })
+    }
+
+    sort_strings(mut deps)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(BIOME_IGNORE)
+    out.push_str(TS_RS_HEADER)
+    for i in 0u64..deps.len() {
+        let dep = deps[i]
+        out.push_str("import type { ")
+        out.push_str(dep)
+        out.push_str(" } from \"./")
+        out.push_str(dep)
+        out.push_str(".ts\";\n")
+    }
+    out.push_str("\n")
+    out.push_bytes(body.view_of())
+
+    .Ok(bytes_to_str_unchecked(out))
+}
+
+pub fn render_index(type_names: [str]) -> str {
+    let sorted = clone_strings(type_names)
+    sort_strings(mut sorted)
+    let out = std.bytes.Bytes.new()
+    out.push_str(BIOME_IGNORE)
+    out.push_str(INDEX_HEADER)
+    for i in 0u64..sorted.len() {
+        let name = sorted[i]
+        out.push_str("export type { ")
+        out.push_str(name)
+        out.push_str(" } from './")
+        out.push_str(name)
+        out.push_str(".ts';\n")
+    }
+    bytes_to_str_unchecked(out)
+}

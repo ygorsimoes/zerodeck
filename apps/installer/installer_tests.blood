@@ -1,0 +1,1049 @@
+/// Tests for `zerodeck-install` CLI, offline host transaction flow, and reports.
+namespace installer
+
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn it_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+fn put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    let i = 0u64
+    while i < src.len {
+        if at + i < dst.len {
+            dst[at + i] = src[i]
+        }
+        i = i + 1u64
+    }
+}
+
+fn put_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+    let i = 0u64
+    while i < width {
+        dst[at + i] = 48u8
+        i = i + 1u64
+    }
+    dst[at + width - 1u64] = 0u8
+    let digits = width - 1u64
+    let pos = digits - 1u64
+    let v = value
+    let d = 0u64
+    while d < digits {
+        let idx = pos - d
+        dst[at + idx] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+        d = d + 1u64
+    }
+}
+
+fn set_header_checksum(mut hb: [u8]) {
+    let i = 148u64
+    while i < 156u64 {
+        hb[i] = 32u8
+        i = i + 1u64
+    }
+    let sum = 0u64
+    let j = 0u64
+    while j < 512u64 {
+        sum = sum + hb[j].to_u64()
+        j = j + 1u64
+    }
+    let k = 6u64
+    let v = sum
+    while k > 0u64 {
+        k = k - 1u64
+        hb[148u64 + k] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+    }
+    hb[154u64] = 0u8
+    hb[155u64] = 32u8
+}
+
+fn make_header(name: str, size: u64, flag: u8, mode: u32) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    let nb: [u8] = name
+    put_bytes_at(mut hb, 0u64, nb)
+    put_octal(mut hb, 100u64, 8u64, mode.to_u64())
+    put_octal(mut hb, 108u64, 8u64, 0u64)
+    put_octal(mut hb, 116u64, 8u64, 0u64)
+    put_octal(mut hb, 124u64, 12u64, size)
+    put_octal(mut hb, 136u64, 12u64, 0u64)
+    hb[156u64] = flag
+    let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    put_bytes_at(mut hb, 257u64, magic)
+    set_header_checksum(mut hb)
+    std.bytes.Bytes.into_vec(move hdr)
+}
+
+fn append_entry(mut out: std.bytes.Bytes, name: str, is_dir: bool, mode: u32, data: Vec<u8>) {
+    let size = data.len()
+    let flag: u8 = if is_dir { 53u8 } else { 48u8 }
+    let header = make_header(name, size, flag, mode)
+    out.push_bytes(header.view_of())
+    out.push_bytes(data.view_of())
+    let rem = size % 512u64
+    if rem > 0u64 {
+        let pad = 512u64 - rem
+        for _i in 0u64..pad {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+fn finish_tar(move out: std.bytes.Bytes) -> Vec<u8> {
+    for _i in 0u64..1024u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn file_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+fn release_json(version: str, build_id: str) -> str {
+    "{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}\n"
+}
+
+fn units() -> Vec<str> {
+    let out = Vec.with_capacity<str>(6u64)
+    out.push("zerodeck.service")
+    out.push("zerodeck-apply.service")
+    out.push("zerodeck-admin.service")
+    out.push("zerodeck-recovery.service")
+    out.push("zerodeck-check.service")
+    out.push("zerodeck-check.timer")
+    out
+}
+
+fn write_test_file(path: str, text: str, mode: u32) -> Result<(), host_fs.HostFsError> needs { std.sys.Fs } {
+    host_fs.write_file_durable(path, file_bytes(text).view_of(), mode, false)
+}
+
+fn build_manual_archive(
+    base: str,
+    name: str,
+    version: str,
+    build_id: str,
+    include_trusted_root: bool,
+) -> Result<(str, str), host_fs.HostFsError> needs { std.sys.Fs } {
+    let wrapper = "zerodeck-v${version}-linux-x86_64"
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    append_entry(mut out, wrapper.clone(), true, 0o755u32, Vec.new<u8>())
+    append_entry(mut out, "${wrapper}/bin/zerodeckctl".clone(), false, 0o755u32, file_bytes("#!/bin/sh\n"))
+    append_entry(mut out, "${wrapper}/bin/zerodeck-install".clone(), false, 0o755u32, file_bytes("#!/bin/sh\n"))
+    append_entry(mut out, "${wrapper}/bin/zerodeck-recover".clone(), false, 0o755u32, file_bytes("#!/bin/sh\n"))
+    append_entry(mut out, "${wrapper}/bin/zerodeck".clone(), false, 0o755u32, file_bytes("#!/bin/sh\n"))
+    for unit in units() {
+        append_entry(mut out, "${wrapper}/systemd/${unit}".clone(), false, 0o644u32, file_bytes("[Unit]\n"))
+    }
+    if include_trusted_root {
+        append_entry(mut out, "${wrapper}/trusted-root.json".clone(), false, 0o644u32, file_bytes("{\"keys\":[]}\n"))
+    }
+    append_entry(mut out, "${wrapper}/release.json".clone(), false, 0o644u32, file_bytes(release_json(version.clone(), build_id)))
+    let bytes = finish_tar(move out)
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o644u32, false)?
+    .Ok((path, sha256_hex(bytes.view_of())))
+}
+
+fn build_managed_archive(
+    base: str,
+    name: str,
+    version: str,
+    build_id: str,
+) -> Result<(str, str), host_fs.HostFsError> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    append_entry(mut out, "bin/zerodeckd".clone(), false, 0o755u32, file_bytes("#!/bin/sh\n"))
+    append_entry(mut out, "python/zerodeck_py_host".clone(), false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
+    append_entry(mut out, "frontend/index.js".clone(), false, 0o644u32, file_bytes("console.log('ok')\n"))
+    append_entry(mut out, "release.json".clone(), false, 0o644u32, file_bytes(release_json(version, build_id)))
+    let bytes = finish_tar(move out)
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o644u32, false)?
+    .Ok((path, sha256_hex(bytes.view_of())))
+}
+
+fn write_fake_systemctl(base: str, name: str, active: bool, enabled: bool) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let log = host.path_join(base.clone(), "${name}.log")
+    let active_cmd = if active { "exit 0" } else { "echo inactive; exit 3" }
+    let enabled_cmd = if enabled { "exit 0" } else { "exit 1" }
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '${log}'\ncase \"$1\" in\n  is-active)\n    ${active_cmd};;\n  is-enabled)\n    ${enabled_cmd};;\n  show)\n    case \"$2\" in\n      --property=MainPID) echo 4242;;\n      --property=InvocationID) echo invocation-1;;\n      *) echo 0;;\n    esac\n    exit 0;;\n  *) exit 0;;\nesac\n"
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), file_bytes(script).view_of(), 0o755u32, false)?
+    .Ok(path)
+}
+
+fn systemctl_log(base: str, name: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let log = host.path_join(base.clone(), "${name}.log")
+    match host_fs.read_regular_bounded(log, 65536u64, false) {
+        .Ok(bytes) => {
+            let text = try {
+                std.bytes.to_str(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => "",
+            }
+            .Ok(text)
+        }
+        .Err(_) => .Ok(""),
+    }
+}
+
+fn parse_host_args(
+    manual: str,
+    manual_sha: str,
+    managed: str,
+    managed_sha: str,
+    root: str,
+    controller: str,
+    systemd: str,
+    config: str,
+    keep: str,
+    data: str,
+    systemctl: str,
+    check: bool,
+    expected_version: Option<str>,
+    expected_build: Option<str>,
+) -> Result<HostCli, CliError> {
+    let args = Vec.with_capacity<str>(32u64)
+    args.push("host")
+    args.push("--package")
+    args.push(manual.clone())
+    args.push("--sha256")
+    args.push(manual_sha.clone())
+    args.push("--generation")
+    args.push(managed.clone())
+    args.push("--generation-sha256")
+    args.push(managed_sha.clone())
+    args.push("--root")
+    args.push(root.clone())
+    args.push("--controller-root")
+    args.push(controller.clone())
+    args.push("--systemd-dir")
+    args.push(systemd.clone())
+    args.push("--config-dir")
+    args.push(config.clone())
+    args.push("--keep-list-dir")
+    args.push(keep.clone())
+    args.push("--data-dir")
+    args.push(data.clone())
+    args.push("--systemctl")
+    args.push(systemctl.clone())
+    if check {
+        args.push("--check")
+    }
+    match expected_version {
+        .Some(v) => {
+            args.push("--expected-version")
+            args.push(v.clone())
+        }
+        .None => {}
+    }
+    match expected_build {
+        .Some(v) => {
+            args.push("--expected-build-id")
+            args.push(v.clone())
+        }
+        .None => {}
+    }
+    match parse(args) {
+        .Ok(.Host(c)) => .Ok(c),
+        .Err(err) => .Err(err),
+        _ => .Err(cli_error(.UnknownArgument, "not a host command")),
+    }
+}
+
+test "CLI parser matches Rust flags, conflicts, defaults, and usage errors" {
+    let args = Vec.new<str>()
+    args.push("host")
+    args.push("--package")
+    args.push("/m.tar")
+    args.push("--sha256")
+    args.push("aaaa")
+    args.push("--generation")
+    args.push("/g.tar")
+    args.push("--generation-sha256")
+    args.push("bbbb")
+    args.push("--root")
+    args.push("/tmp/root")
+    args.push("--check")
+    match parse(args) {
+        .Ok(.Host(h)) => {
+            assert h.package == "/m.tar"
+            assert h.generation == "/g.tar"
+            assert h.root == "/tmp/root"
+            assert h.controller_root == "/tmp/root"
+            assert h.check
+            assert !h.start
+            assert h.systemctl == "systemctl"
+            assert h.ready_url == "http://127.0.0.1:1337"
+            assert h.config_dir == "/etc/zerodeck"
+            assert h.keep_list_dir == "/etc/atomic-update.conf.d"
+            assert h.data_dir == "/home/deck/homebrew"
+        }
+        _ => assert false,
+    }
+
+    let missing = Vec.new<str>()
+    missing.push("host")
+    match parse(missing) {
+        .Err(e) => {
+            assert e.kind == .MissingRequired
+            assert CliError.exit_code(e) == EXIT_USAGE
+            assert e.message.contains("--package")
+        }
+        _ => assert false,
+    }
+
+    let unknown = Vec.new<str>()
+    unknown.push("host")
+    unknown.push("--bogus")
+    match parse(unknown) {
+        .Err(e) => assert e.kind == .UnknownArgument,
+        _ => assert false,
+    }
+
+    let bad_install = Vec.new<str>()
+    bad_install.push("install")
+    bad_install.push("--keys")
+    bad_install.push("/tmp/k")
+    bad_install.push("--json")
+    match parse(bad_install) {
+        .Err(e) => {
+            assert e.kind == .Conflict
+            assert e.message.contains("--check")
+        }
+        _ => assert false,
+    }
+
+    let full = Vec.new<str>()
+    full.push("install")
+    full.push("--keys")
+    full.push("/tmp/k")
+    full.push("--full")
+    match parse(full) {
+        .Err(e) => {
+            assert e.kind == .Conflict
+            assert e.message.contains("--pr")
+        }
+        _ => assert false,
+    }
+
+    let quiet = Vec.new<str>()
+    quiet.push("install")
+    quiet.push("--keys")
+    quiet.push("/tmp/k")
+    quiet.push("--quiet")
+    match parse(quiet) {
+        .Err(e) => {
+            assert e.kind == .Conflict
+            assert e.message.contains("--yes")
+        }
+        _ => assert false,
+    }
+
+    assert should_elevate(1000u32, false, false, true)
+    assert !should_elevate(1000u32, false, true, false)
+    assert should_elevate(1000u32, false, true, true)
+    assert !should_elevate(1000u32, true, false, true)
+    assert !should_elevate(0u32, false, false, true)
+}
+
+test "report JSON keeps result, stage, error code, target and warnings" {
+    let r = Report.empty(.Failure)
+    let mapped = MappedError {
+        stage: "integrity".clone(),
+        code: "INTEGRITY_MISMATCH".clone(),
+        title: "t".clone(),
+        detail: "d".clone(),
+        next_step: "n".clone(),
+    }
+    let r2 = r.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
+    let r3 = Report {
+        result: r2.result,
+        stage: r2.stage.clone(),
+        error_code: r2.error_code.clone(),
+        version: .Some("1.0.0".clone()),
+        build_id: .Some("build-a".clone()),
+        generation: .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()),
+        recovery_result: .Some("required".clone()),
+        previous_service_ready: .Some(true),
+        warnings: {
+            let w = Vec.with_capacity<str>(2u64)
+            w.push("cleanup pending")
+            w.push("second")
+            w
+        },
+    }
+    let json = report_json(r3.clone())
+    assert std.text.contains(json.clone(), "\"result\":\"failure\"")
+    assert std.text.contains(json.clone(), "\"stage\":\"integrity\"")
+    assert std.text.contains(json.clone(), "\"error_code\":\"INTEGRITY_MISMATCH\"")
+    assert std.text.contains(json.clone(), "\"version\":\"1.0.0\"")
+    assert std.text.contains(json.clone(), "\"build_id\":\"build-a\"")
+    assert std.text.contains(json.clone(), "\"previous_service_ready\":true")
+    assert std.text.contains(json.clone(), "\"warnings\":[\"cleanup pending\",\"second\"]")
+    let file_json = report_file_json("install".clone(), r3, 12u64, 123456u64, "op-1".clone())
+    assert std.text.contains(file_json.clone(), "\"schema\":1")
+    assert std.text.contains(file_json.clone(), "\"operation_id\":\"op-1\"")
+    assert std.text.contains(file_json.clone(), "\"operation\":\"install\"")
+    assert std.text.contains(file_json.clone(), "\"result\":\"failure\"")
+    assert std.text.contains(file_json.clone(), "\"target\":{\"version\":\"1.0.0\",\"build_id\":\"build-a\"")
+    assert std.text.contains(file_json.clone(), "\"recovery\":{\"result\":\"required\"")
+    assert std.text.contains(file_json.clone(), "\"warnings\":[\"cleanup pending\",\"second\"]")
+}
+
+test "install without TTY and without --yes fails closed before any mutation" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.join("root")?
+        let args = Vec.with_capacity<str>(16u64)
+        args.push("install")
+        args.push("--keys")
+        args.push(td.join("keys.json")?)
+        args.push("--root")
+        args.push(root.clone())
+        args.push("--no-sudo")
+        let cli = match parse(args) {
+            .Ok(.Install(c)) => c,
+            _ => {
+                std.test.fail_msg("install parse failed")
+                return
+            }
+        }
+        match run_install(cli) {
+            .Ok(done) => {
+                assert done.exit_code != EXIT_OK
+                match done.stderr_text {
+                    .Some(text) => assert std.text.contains(text.clone(), "--yes"),
+                    .None => assert false,
+                }
+                assert !std.sys.Fs.exists(root.clone())?
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "host install validates pair, writes files/journal/marker, preserves foreign file, and is idempotent" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let (manual, manual_sha) = build_manual_archive(td.path(), "manual.tar", "0.1.7", "build-a", true)?
+        let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-a")?
+        let fake = write_fake_systemctl(td.path(), "systemctl", false, false)?
+
+        let root = td.join("root")?
+        host_fs.create_dir_mode(root.clone(), 0o755u32)?
+        let foreign = td.join("root/foreign.txt")?
+        write_test_file(foreign.clone(), "keep me", 0o644u32)?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+
+        let cli = match parse_host_args(
+            manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake.clone(), false, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        let outcome = match run_host(cli.clone()) {
+            .Ok(o) => o,
+            .Err(e) => {
+                std.test.fail_msg("host run failed: ${e.detail}")
+                return
+            }
+        }
+        assert outcome.changed
+        assert outcome.version == "0.1.7"
+        assert outcome.build_id == "build-a"
+        assert outcome.generation == managed_sha
+        assert std.sys.Fs.exists(host.path_join(controller.clone(), "bin/zerodeckctl"))?
+        assert (std.sys.Fs.lstat(host.path_join(controller.clone(), "bin/zerodeckctl"))?.mode.to_u32() & 0o777u32) == 0o755u32
+        assert (std.sys.Fs.lstat(host.path_join(systemd_dir.clone(), "zerodeck.service"))?.mode.to_u32() & 0o777u32) == 0o644u32
+        assert std.sys.Fs.read_text(host.path_join(config_dir.clone(), "trusted-root.json"))? == "{\"keys\":[]}\n"
+        let gen_dir = host.path_join(host.path_join(root.clone(), "generations"), managed_sha.clone())
+        assert std.sys.Fs.exists(host.path_join(gen_dir.clone(), "bin/zerodeckd"))?
+        assert std.sys.Fs.exists(host.path_join(gen_dir.clone(), "python/zerodeck_py_host"))?
+        assert std.sys.Fs.exists(host.path_join(gen_dir.clone(), "frontend/index.js"))?
+        assert std.sys.Fs.read_text(host.path_join(root.clone(), "current"))?.trim() == managed_sha
+        assert std.sys.Fs.read_text(foreign.clone())? == "keep me"
+        assert std.sys.Fs.exists(host.path_join(data_dir.clone(), "plugins"))?
+        let state_path = host.path_join(root.clone(), "state/update.json")
+        assert (std.sys.Fs.lstat(state_path.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        let state_bytes = std.sys.Fs.read(state_path.clone())?
+        let state_value = try {
+            std.json.Value.parse_bytes(state_bytes.view_of())?
+        } catch {
+            std.json.Bad { .. } => {
+                std.test.fail_msg("state/update.json is not JSON")
+                return
+            }
+        }
+        let confirmed_view = state_value.get_view("confirmed")
+        assert confirmed_view is .Some(_)
+        let confirmed = state_value.get_view("confirmed")
+        let gen_field = match confirmed {
+            .Some(cv) => match cv.get_view("generation") {
+                .Some(g) => g.as_str().unwrap_or(""),
+                .None => "",
+            },
+            .None => "",
+        }
+        assert gen_field == managed_sha
+        assert std.sys.Fs.exists(host_fs.journal_path(root.clone()))?
+        let marker_text = std.sys.Fs.read_text(host_fs.marker_path(root.clone()))?
+        assert marker_text.trim().len() == 36u64
+        assert std.sys.Fs.exists(host_fs.journal_path(root.clone()))?
+        let log1 = systemctl_log(td.path(), "systemctl")?
+        assert std.text.contains(log1.clone(), "daemon-reload")
+        assert std.text.contains(log1.clone(), "enable")
+
+        // Second run is a no-op that leaves the committed marker and files intact.
+        let second = match run_host(cli) {
+            .Ok(o) => o,
+            .Err(e) => {
+                std.test.fail_msg("second host run failed: ${e.detail}")
+                return
+            }
+        }
+        assert !second.changed
+        assert second.generation == managed_sha
+        assert std.sys.Fs.read_text(foreign.clone())? == "keep me"
+        assert std.sys.Fs.read_text(host_fs.marker_path(root.clone()))? == marker_text
+    }
+}
+
+test "host check and validation reject invalid pair, divergent identity, expected drift, and missing origin without mutating" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let (manual, manual_sha) = build_manual_archive(td.path(), "manual.tar", "0.1.7", "build-a", true)?
+        let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-a")?
+        let (managed_b, managed_b_sha) = build_managed_archive(td.path(), "managed-b.tar", "0.1.7", "build-b")?
+        let (manual_no_trust, manual_no_trust_sha) = build_manual_archive(td.path(), "manual-no-trust.tar", "0.1.7", "build-a", false)?
+        let fake = write_fake_systemctl(td.path(), "systemctl", false, false)?
+        let root = td.join("root")?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+
+        // --check validates a healthy pair without creating the root.
+        let check_cli = match parse_host_args(
+            manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake.clone(), true, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("check args parse failed")
+                return
+            }
+        }
+        let checked = match run_host(check_cli) {
+            .Ok(o) => o,
+            .Err(e) => {
+                std.test.fail_msg("check failed: ${e.detail}")
+                return
+            }
+        }
+        assert !checked.changed
+        assert !std.sys.Fs.exists(root.clone())?
+
+        // Mixed build identities fail validation before creating the root.
+        let mixed_cli = parse_host_args(
+            manual.clone(), manual_sha.clone(), managed_b.clone(), managed_b_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake.clone(), false, .None, .None,
+        ).ok().unwrap_or(check_cli.clone())
+        match run_host(mixed_cli) {
+            .Err(e) => {
+                assert e.stage == "install"
+                assert e.code == "INSTALL_FAILED"
+                assert std.text.contains(e.detail.clone(), "different releases")
+                assert !std.sys.Fs.exists(root.clone())?
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Expected version from the signed descriptor must match.
+        let expected_cli = parse_host_args(
+            manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake.clone(), false, .Some("9.9.9".clone()), .None,
+        ).ok().unwrap_or(check_cli.clone())
+        match run_host(expected_cli) {
+            .Err(e) => {
+                assert std.text.contains(e.detail.clone(), "9.9.9")
+                assert !std.sys.Fs.exists(root.clone())?
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Missing origin fails before journal/root creation.
+        let missing_origin_cli = parse_host_args(
+            td.join("does-not-exist.tar")?, manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake.clone(), false, .None, .None,
+        ).ok().unwrap_or(check_cli.clone())
+        match run_host(missing_origin_cli) {
+            .Err(e) => {
+                assert e.stage == "filesystem"
+                assert e.code == "FILESYSTEM_IO"
+                assert std.text.contains(e.detail.clone(), "does not exist")
+                assert !std.sys.Fs.exists(root.clone())?
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Manual wrapper without trusted-root.json is an invalid pair.
+        let bad_pair_cli = parse_host_args(
+            manual_no_trust, manual_no_trust_sha, managed, managed_sha,
+            root.clone(), controller, systemd_dir, config_dir, keep_dir, data_dir, fake, false, .None, .None,
+        ).ok().unwrap_or(check_cli)
+        match run_host(bad_pair_cli) {
+            .Err(e) => {
+                assert e.stage == "install"
+                assert std.text.contains(e.detail.clone(), "trusted-root")
+                assert !std.sys.Fs.exists(root)?
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+fn it_http_read(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(512u64)
+    let done = false
+    let loops = 0u64
+    while loops < 64u64 && !done {
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 1024u64)) {
+            .Ok(0u64) => break,
+            .Err(_) => break,
+            .Ok(_) => {
+                out.push_bytes(scratch.view_of())
+                let view = out.view_of()
+                if view.len >= 4u64 {
+                    let i = 3u64
+                    while i < view.len {
+                        if view[i - 3u64] == 13u8 && view[i - 2u64] == 10u8
+                            && view[i - 1u64] == 13u8 && view[i] == 10u8
+                        {
+                            done = true
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+            }
+        }
+        loops = loops + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn it_http_respond(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    resp.push_str(body)
+    let _ = try { std.sys.Net.send(fd, resp.view_of())?; () } catch { _ => () };
+}
+
+fn it_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+    let p_res = try std.sys.Net.local_port(l)
+    match p_res {
+        .Ok(p) => (move l, p),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            fail err
+        }
+    }
+}
+
+fn it_serve_readyz(
+    listener: std.os.Fd,
+    token: str,
+    version: str,
+    build_id: str,
+    invocation: str,
+    total_connections: u64,
+) needs { std.sys.Net } {
+    let served = 0u64
+    while served < total_connections {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                let req = it_http_read(conn)
+                let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
+                if std.text.contains(first.clone(), " /auth/token ") {
+                    it_http_respond(conn, "200 OK".clone(), token.clone())
+                } else if std.text.contains(first.clone(), " /readyz ") {
+                    if std.text.contains(req.clone(), "x-decky-auth: ${token}") || std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
+                        let body = "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":true,\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
+                        it_http_respond(conn, "200 OK".clone(), body)
+                    } else {
+                        it_http_respond(conn, "403 Forbidden".clone(), "forbidden".clone())
+                    }
+                } else {
+                    it_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Err(_) => break,
+        }
+        served = served + 1u64
+    }
+}
+
+fn it_stateful_systemctl(base: str, name: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let log = host.path_join(base.clone(), "${name}.log")
+    let state_file = host.path_join(base.clone(), "${name}.state")
+    host_fs.write_file_durable(state_file.clone(), file_bytes("0\n").view_of(), 0o644u32, false)?
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '${log}'\nstate='${state_file}'\ncase \"$1\" in\n  start) printf '1\\n' > \"$$state\"; exit 0 ;;\n  stop) printf '0\\n' > \"$$state\"; exit 0 ;;\n  is-active) if [ \"$(cat \"$$state\")\" = 1 ]; then exit 0; else exit 3; fi ;;\n  is-enabled) exit 0 ;;\n  show)\n    active=\"$(cat \"$$state\")\"\n    case \"$2\" in\n      --property=MainPID) if [ \"$$active\" = 1 ]; then echo 4242; else echo 0; fi ;;\n      --property=InvocationID) if [ \"$$active\" = 1 ]; then echo inv-new; else echo inv-old; fi ;;\n      *) echo 0 ;;\n    esac\n    exit 0 ;;\n  *) exit 0 ;;\nesac\n"
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), file_bytes(script).view_of(), 0o755u32, false)?
+    .Ok(path)
+}
+
+fn it_manifest_and_signature(
+    base: str,
+    manual: str,
+    manual_sha: str,
+    managed: str,
+    managed_sha: str,
+    version: str,
+    build_id: str,
+) -> Result<(str, str, str), host_fs.HostFsError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let manual_size = match host_fs.lstat_optional(manual.clone()) { .Ok(.Some(st)) => st.len, _ => 0u64 }
+    let managed_size = match host_fs.lstat_optional(managed.clone()) { .Ok(.Some(st)) => st.len, _ => 0u64 }
+    let manifest = "{\"schema\":1,\"channel\":\"stable\",\"sequence\":1,\"expires\":4102444800,\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"tag\":\"v${version}\",\"manual\":{\"name\":\"manual.tar\",\"digest\":\"${manual_sha}\",\"size\":${manual_size}},\"managed\":{\"name\":\"managed.tar\",\"digest\":\"${managed_sha}\",\"size\":${managed_size}}}"
+    let manifest_path = host.path_join(base.clone(), "install.json")
+    host_fs.write_file_durable(manifest_path.clone(), file_bytes(manifest.clone()).view_of(), 0o644u32, false)?
+    let seed: [u8; 32] = [7u8; 32]
+    let seed_slice: [u8] = seed
+    let sig_opt = trust_crypto.sign(seed_slice, std.bytes.of_str(manifest).view_of())
+    let .Some(sig) = sig_opt else {
+        return .Err(.InvalidSource { path: manifest_path.clone(), detail: "cannot sign test manifest" })
+    }
+    let sig_text = "${std.enc.hex_str(sig)}\n"
+    let sig_path = host.path_join(base.clone(), "install.json.sig")
+    host_fs.write_file_durable(sig_path.clone(), file_bytes(sig_text).view_of(), 0o644u32, false)?
+    let .Some(pk) = trust_crypto.public_key(seed_slice) else {
+        return .Err(.InvalidSource { path: manifest_path.clone(), detail: "cannot derive test key" })
+    }
+    let keys_path = host.path_join(base.clone(), "keys.json")
+    host_fs.write_file_durable(keys_path.clone(), file_bytes("{\"keys\":[\"${std.enc.hex_str(pk)}\"]}\n").view_of(), 0o644u32, false)?
+    .Ok((manifest_path, sig_path, keys_path))
+}
+
+test "local signed manifest verifies, plans and installs through the host transaction" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
+        let (manifest, signature, keys) = it_manifest_and_signature(base.clone(), manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(), "0.1.7".clone(), "build-a".clone())?
+
+        let verify_args: Vec<str> = [
+            "verify".clone(), "--manifest".clone(), manifest.clone(), "--signature".clone(), signature.clone(),
+            "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+        ]
+        match parse(verify_args) {
+            .Ok(parsed) => match execute(parsed) {
+                .Ok(done) => assert done.exit_code == EXIT_OK,
+                .Err(failed) => {
+                    std.test.fail_msg("verify failed: ${failed.mapped.detail}")
+                    return
+                }
+            },
+            .Err(_) => {
+                std.test.fail_msg("verify args rejected")
+                return
+            }
+        }
+        let plan_args: Vec<str> = [
+            "plan".clone(), "--manifest".clone(), manifest.clone(), "--signature".clone(), signature.clone(),
+            "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(), "--free-bytes".clone(), "999999999".clone(),
+        ]
+        match parse(plan_args) {
+            .Ok(parsed) => match execute(parsed) {
+                .Ok(done) => assert done.exit_code == EXIT_OK,
+                .Err(failed) => {
+                    std.test.fail_msg("plan failed: ${failed.mapped.detail}")
+                    return
+                }
+            },
+            .Err(_) => {
+                std.test.fail_msg("plan args rejected")
+                return
+            }
+        }
+
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let root = td.join("root")?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+        let install_args: Vec<str> = [
+            "install".clone(),
+            "--package".clone(), manual.clone(), "--sha256".clone(), manual_sha.clone(),
+            "--generation".clone(), managed.clone(), "--generation-sha256".clone(), managed_sha.clone(),
+            "--manifest".clone(), manifest.clone(), "--signature".clone(), signature.clone(), "--keys".clone(), keys.clone(),
+            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
+            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
+            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
+            "--systemctl".clone(), fake_systemctl.clone(), "--ready-url".clone(), "http://127.0.0.1:${port}".clone(),
+            "--yes".clone(), "--no-sudo".clone(), "--start".clone(),
+        ]
+        let outcome: Result<Done, Failed> = match parse(install_args) {
+            .Ok(parsed) => scope {
+                let srv = fork { it_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "build-a".clone(), "inv-new".clone(), 2u64) }
+                let res = execute(parsed)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                res
+            },
+            .Err(_) => {
+                std.test.fail_msg("install args rejected")
+                return
+            }
+        }
+        match outcome {
+            .Ok(done) => assert done.exit_code == EXIT_OK,
+            .Err(failed) => {
+                std.test.fail_msg("local install failed: ${failed.mapped.detail}")
+                return
+            }
+        }
+        assert std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
+        assert std.sys.Fs.exists(host.path_join(controller.clone(), "bin/zerodeckctl"))?
+        assert std.sys.Fs.exists(host_fs.marker_path(root.clone()))?
+        let log = systemctl_log(base.clone(), "systemctl".clone())?
+        assert std.text.contains(log.clone(), "start --no-block zerodeck.service")
+
+        // Online install rejects plain HTTP without explicit --allow-http before any network I/O.
+        let online_args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--root".clone(), host.path_join(base.clone(), "online-root").clone(),
+            "--metadata-url".clone(), "http://127.0.0.1:9/channels".clone(),
+            "--targets-url".clone(), "http://127.0.0.1:9/releases".clone(),
+            "--yes".clone(), "--no-sudo".clone(),
+        ]
+        match parse(online_args) {
+            .Ok(parsed) => match execute(parsed) {
+                .Err(failed) => {
+                    assert failed.mapped.stage == "plan"
+                    assert std.text.contains(failed.mapped.detail.clone(), "HTTPS is required")
+                }
+                .Ok(_) => assert false,
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "host install rolls back when authenticated readiness reports the wrong build id" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let root = td.join("root")?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+        let mut_cli = match parse_host_args(
+            manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake_systemctl.clone(), false, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        let host_cli = HostCli {
+            start: true,
+            ready_url: "http://127.0.0.1:${port}".clone(),
+            ..mut_cli
+        }
+        let outcome: Result<HostOutcome, MappedError> = scope {
+            let srv = fork { it_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "wrong-build".clone(), "inv-new".clone(), 2u64) }
+            let res = run_host(host_cli)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Err(mapped) => {
+                assert mapped.stage == "daemon_readiness"
+                assert mapped.code == "DAEMON_READINESS_FAILED"
+                assert std.text.contains(mapped.detail.clone(), "wrong-build")
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
+        assert !std.sys.Fs.exists(host.path_join(controller.clone(), "bin/zerodeckctl"))?
+        assert !std.sys.Fs.exists(host.path_join(root.clone(), "state/update.json"))?
+    }
+}
+
+test "install.sh local archive entry point delegates to host and rejects online mode" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        let cmd = std.sys.command("bash".clone())
+        std.sys.arg(mut cmd, "deploy/update/tests/install-local-e2e.sh".clone())
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Capture
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(out) => match out.status {
+                .Code { code } => if code != 0u8 {
+                    std.test.fail_msg("install.sh e2e failed (${code}): ${out.stderr}")
+                    return
+                },
+                _ => {
+                    std.test.fail_msg("install.sh e2e terminated by signal")
+                    return
+                },
+            },
+            .Err(err) => {
+                std.test.fail_msg("cannot run install.sh e2e: ${err.kind}")
+                return
+            },
+        }
+        assert true
+    }
+}
+
+
+test "host_fs check_ownership rejects a real file owned by another uid via SafeFsHost" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let file = td.join("owned.txt")?
+        host_fs.write_file_durable(file.clone(), std.bytes.of_str("x").view_of(), 0o600u32, false)?
+        // Root-owned file passes expected_uid=0 and fails expected_uid=65534.
+        assert host_fs.check_ownership(file.clone(), 0u32) is .Ok(())
+        match host_fs.check_ownership(file.clone(), 65534u32) {
+            .Err(.OwnershipViolation { kind: .NotRootOwned { uid }, .. }) => assert uid == 0u32,
+            _ => assert false,
+        }
+        // Chown to nobody (65534:65534): must be refused when expected_uid=0!
+        let chown_args = Vec.with_capacity<str>(2u64)
+        chown_args.push("65534:65534")
+        chown_args.push(file.clone())
+        let res = match host_fs.run_captured("/bin/chown", chown_args) {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.test.fail_msg("chown failed: ${host_fs.HostFsError.message(err)}")
+                return
+            }
+        }
+        assert res.status is .Code { code: 0u8 }
+        match host_fs.check_ownership(file.clone(), 0u32) {
+            .Err(.OwnershipViolation { kind: .NotRootOwned { uid }, .. }) => assert uid == 65534u32,
+            _ => assert false,
+        }
+        assert host_fs.check_ownership(file, 65534u32) is .Ok(())
+    }
+}
+
+layer LowSpaceSafeFs(free_bytes: u64): storage.SafeFs {
+    fn open_root(_path: str) -> i32 { -std.os.ENOSYS }
+    fn open_component(_dirfd: i32, _name: str, _is_last: bool) -> i32 { -std.os.ENOSYS }
+    fn lstat_owner(_path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
+        uid_out = 0u32
+        gid_out = 0u32
+        0i32
+    }
+    fn statvfs_free_bytes(_path: str, mut free_bytes_out: u64) -> i32 {
+        free_bytes_out = free_bytes
+        0i32
+    }
+}
+
+test "host install refuses when statvfs reports insufficient free disk space" {
+    provide { LowSpaceSafeFs(1024u64), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            it_test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let (manual, manual_sha) = build_manual_archive(td.path(), "manual.tar", "0.1.7", "build-space", true)?
+        let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-space")?
+        let fake = write_fake_systemctl(td.path(), "systemctl", false, false)?
+        let root = td.join("root")?
+        host_fs.create_dir_mode(root.clone(), 0o755u32)?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+
+        let cli = match parse_host_args(
+            manual, manual_sha, managed, managed_sha,
+            root.clone(), controller.clone(), systemd_dir, config_dir, keep_dir,
+            data_dir, fake, false, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        match run_host(cli) {
+            .Ok(_) => {
+                std.test.fail_msg("expected run_host to refuse with insufficient space")
+                return
+            }
+            .Err(mapped) => {
+                assert mapped.code == "INSUFFICIENT_SPACE"
+            }
+        }
+        assert !std.sys.Fs.exists(host.path_join(root, "current"))?
+        assert !std.sys.Fs.exists(host.path_join(controller, "bin/zerodeckctl"))?
+    }
+}

@@ -1,0 +1,14 @@
+/// `recover`: independent recovery binary (`zerodeck-recover`).
+///
+/// Deliberately depends ONLY on `recover_reader` (not `journal`, `journal_fs`, `boot_fs`,
+/// `controller`, or `contracts`) so a controller parser regression cannot make recovery
+/// unreadable. Supports both the standalone `zerodeck-recover` CLI and the `recover-boot`
+/// subcommand invoked by `zerodeck-recovery.service`.
+Package {
+    name: "recover"
+    version: "0.1.7"
+    entry: "recover.main"
+    caps: [.Fs, .Stdio, .Env, .Process]
+    test_caps: [.Fs]
+    deps: [Dep { name: "recover_reader" }]
+}

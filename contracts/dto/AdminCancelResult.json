@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "name": "AdminCancelResult",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Reply for cancelling an unconsumed admin plan."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "cancelled",
+      "name": "cancelled",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the plan slot was cleared by this request."
+      ]
+    }
+  ]
+}

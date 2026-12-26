@@ -1,0 +1,65 @@
+/// CLI parser for `zerodeck logs`.
+namespace zerodeck_cli
+
+fn parse_logs(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let install = false
+    let follow = false
+    let lines: u16 = DEFAULT_LOG_LINES
+    let seen_install = false
+    let seen_follow = false
+    let seen_lines = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if tok == "--" {
+            if i < tokens.len() {
+                let extra = tokens[i].clone()
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${extra}' found", .Usage))
+            }
+            break
+        }
+        if tok.starts_with("--") {
+            let (name, inline) = split_long_flag(tok)
+            match name {
+                "--install" => {
+                    if seen_install { return .Err(duplicate_arg("--install")) }
+                    reject_bool_value("--install", inline)?
+                    seen_install = true
+                    install = true
+                }
+                "--follow" => {
+                    if seen_follow { return .Err(duplicate_arg("--follow")) }
+                    reject_bool_value("--follow", inline)?
+                    seen_follow = true
+                    follow = true
+                }
+                "--lines" => {
+                    if seen_lines { return .Err(duplicate_arg("--lines")) }
+                    let (v, next_i) = take_value(tokens, i, "--lines", inline)?
+                    i = next_i
+                    seen_lines = true
+                    lines = parse_u16_strict(v, "--lines <LINES>")?
+                }
+                _ => {
+                    return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))
+                }
+            }
+            continue
+        }
+        let kind: CliErrorKind = if tok.starts_with("-") && tok.len() > 1u64 {
+            .UnknownFlag
+        } else {
+            .UnexpectedArgument
+        }
+        return .Err(CliError.new(kind, "unexpected argument '${tok}' found", .Usage))
+    }
+    if install && follow {
+        return .Err(CliError.new(
+            .Conflict,
+            "the argument '--install' cannot be used with '--follow'",
+            .Usage,
+        ))
+    }
+    .Ok(.Logs { flags: flags.clone(), install, follow, lines })
+}

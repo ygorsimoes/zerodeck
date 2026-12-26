@@ -1,0 +1,414 @@
+/// Pure tests for `selection`: channels, beta reservation, `min_updater`, pinning vs trust floor,
+/// downgrade rules, preview independence, interrupted preview switch, and offline `switch_back`.
+///
+/// Mirrors cases from:
+/// - `crates/zerodeck-updater/tests/catalog.rs`
+/// - `crates/zerodeck-updater/tests/preview_switch.rs`
+/// - `crates/zerodeck-updater/src/state.rs` (unit tests)
+namespace selection
+
+const ROOT_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const ROOT_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const DIG_A: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const DIG_B: str = "2222222222222222222222222222222222222222222222222222222222222222"
+const DIG_C: str = "3333333333333333333333333333333333333333333333333333333333333333"
+const DIG_H: str = "4444444444444444444444444444444444444444444444444444444444444444"
+const SHA_1: str = "cccccccccccccccccccccccccccccccccccccccc"
+const SHA_2: str = "dddddddddddddddddddddddddddddddddddddddd"
+
+const T0_S: u64 = 1800000000u64
+const T0_NS: u64 = 1800000000u64 * 1000000000u64
+const EXP_NS: u64 = 1800086400u64 * 1000000000u64
+const EXP_S: u64 = 1800086400u64
+
+priv fn default_backend(updater: str, allow_pre: bool, allow_down: bool) -> BackendContext {
+    BackendContext {
+        updater_version: updater.clone(),
+        installed_digest: .None,
+        quarantined: Vec.new<str>(),
+        allow_prerelease: allow_pre,
+        allow_downgrade: allow_down,
+        trusted_root: ROOT_A,
+        preview_root: ROOT_B,
+    }
+}
+
+priv fn make_entry(
+    channel: trust.Channel,
+    seq: u64,
+    version: str,
+    digest: str,
+    min_updater: str,
+) -> CatalogEntry {
+    CatalogEntry {
+        channel,
+        sequence: seq,
+        expires_ns: EXP_NS,
+        tag: "v$version",
+        version: version.clone(),
+        digest: digest.clone(),
+        size: 1234u64,
+        build_id: "build-$version",
+        min_updater: min_updater.clone(),
+        target: "v$version/zerodeck-v$version-linux-x86_64.managed.tar.gz",
+        trusted_root: ROOT_A,
+    }
+}
+
+priv fn make_desc(tag: str, seq: u64, version: str, digest: str, build_id: str, min_up: str) -> DescriptorEntry {
+    DescriptorEntry {
+        tag: tag.clone(),
+        sequence: seq,
+        expires_ns: EXP_NS,
+        version: version.clone(),
+        digest: digest.clone(),
+        size: 1234u64,
+        build_id: build_id.clone(),
+        min_updater: min_up.clone(),
+        target: "$tag/zerodeck-$tag-linux-x86_64.managed.tar.gz",
+        trusted_root: ROOT_A,
+    }
+}
+
+priv fn empty_catalog() -> CatalogSnapshot {
+    CatalogSnapshot {
+        channel_releases: Vec.new<CatalogEntry>(),
+        exact_descriptors: Vec.new<DescriptorEntry>(),
+        preview_revocations: Vec.new<str>(),
+        previews: Vec.new<PreviewEntry>(),
+    }
+}
+
+priv fn make_preview(pr: u64, rel_id: u64, scope: PreviewScope, digest: str, sha: str, expires_ns: u64) -> PreviewEntry {
+    PreviewEntry {
+        pr,
+        tag: "preview-pr-$pr-run-1-attempt-1",
+        release_id: rel_id,
+        scope,
+        tested_sha: sha.clone(),
+        version: "0.1.7",
+        build_id: "build-pr-$pr-$rel_id",
+        digest: digest.clone(),
+        size: 4096u64,
+        expires_ns,
+        index_sequence: 1u64,
+        index_expires_ns: EXP_NS,
+        preview_root: ROOT_B,
+    }
+}
+
+test "channel without release returns NoRelease" {
+    let res = choose(empty_catalog(), .Stable, .None, "0.1.0", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+    assert res == .Reason(.NoRelease { channel: .Stable })
+    let snap = record_update_check(.Stable, res, T0_S, EXP_S)
+    assert snap.outcome == .UpToDate
+    assert snap.available.is_none()
+}
+
+test "channel mismatch rejects replayed foreign channel document" {
+    let cat = empty_catalog()
+    cat.channel_releases.push(make_entry(.Stable, 1u64, "0.2.0", DIG_A, "0.1.0"))
+    let res = choose(cat, .Testing, .None, "", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+    assert res == .Reason(.ChannelMismatch { requested: .Testing, found: .Stable })
+    let snap = record_update_check(.Testing, res, T0_S, EXP_S)
+    assert snap.outcome == .Failed
+    assert snap.failure == .Some(.Rejected)
+}
+
+test "beta prerelease is reserved and rejected on stable or without opt-in" {
+    let cat = empty_catalog()
+    cat.channel_releases.push(make_entry(.Beta, 1u64, "0.4.0-beta.2", DIG_B, "0.1.0"))
+
+    // Beta without allow_prerelease -> BetaReserved.
+    assert choose(cat.clone(), .Beta, .None, "", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+        == .Reason(.BetaReserved { channel: .Beta, version: "0.4.0-beta.2" })
+
+    // Beta with allow_prerelease -> selected.
+    let .Target(.ChannelRelease { version, .. }) = choose(cat, .Beta, .None, "", default_backend("0.1.0", true, false), trust.empty_state(), T0_NS) else {
+        assert false
+        return
+    }
+    assert version == "0.4.0-beta.2"
+
+    // Stable NEVER accepts a prerelease even if allow_prerelease == true.
+    let stable_pre = empty_catalog()
+    stable_pre.channel_releases.push(make_entry(.Stable, 1u64, "0.4.0-rc.1", DIG_B, "0.1.0"))
+    assert choose(stable_pre, .Stable, .None, "", default_backend("0.1.0", true, false), trust.empty_state(), T0_NS)
+        == .Reason(.BetaReserved { channel: .Stable, version: "0.4.0-rc.1" })
+}
+
+test "min_updater newer than current returns clear UpdaterTooOld refusal" {
+    let cat = empty_catalog()
+    cat.channel_releases.push(make_entry(.Stable, 1u64, "0.4.0", DIG_A, "9.0.0"))
+    assert choose(cat, .Stable, .None, "0.1.0", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+        == .Reason(.UpdaterTooOld { release_version: "0.4.0", required: "9.0.0", current: "0.1.0" })
+}
+
+test "explicit pin overrides channel, reports missing tag, and never bypasses trust floor" {
+    let cat = empty_catalog()
+    cat.channel_releases.push(make_entry(.Stable, 5u64, "0.9.0", DIG_C, "0.1.0"))
+    cat.exact_descriptors.push(make_desc("v0.2.0", 3u64, "0.2.0", DIG_A, "build-0.2.0", "0.1.0"))
+
+    // Missing pin tag -> PinNotFound even though channel has a release.
+    let missing = PinTarget { tag: "v9.9.9", version: "9.9.9", build_id: "build-9.9.9" }
+    assert choose(cat.clone(), .Stable, .Some(missing), "0.1.0", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+        == .Reason(.PinNotFound { tag: "v9.9.9" })
+
+    // Identity mismatch on pinned tag.
+    let mismatch = PinTarget { tag: "v0.2.0", version: "0.2.0", build_id: "wrong-build" }
+    assert choose(cat.clone(), .Stable, .Some(mismatch), "0.1.0", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+        == .Reason(.PinIdentityMismatch { tag: "v0.2.0", field: "build_id", expected: "wrong-build", actual: "build-0.2.0" })
+
+    // Valid pin selects v0.2.0 instead of channel's v0.9.0 and advances descriptor floor.
+    let pin = PinTarget { tag: "v0.2.0", version: "0.2.0", build_id: "build-0.2.0" }
+    let .Target(.PinnedRelease { tag, version, next_floor, .. }) = choose(cat.clone(), .Stable, .Some(pin.clone()), "0.1.0", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS) else {
+        assert false
+        return
+    }
+    assert tag == "v0.2.0"
+    assert version == "0.2.0"
+    assert trust.descriptor_floor(next_floor.clone(), "v0.2.0") == 3u64
+    assert trust.channel_floor(next_floor.clone(), .Stable) == 0u64
+
+    // Pin below the monotonic descriptor floor MUST be rejected (pin cannot bypass floor).
+    let low_cat = empty_catalog()
+    low_cat.exact_descriptors.push(make_desc("v0.2.0", 2u64, "0.2.0", DIG_A, "build-0.2.0", "0.1.0"))
+    assert choose(low_cat, .Stable, .Some(pin), "0.1.0", default_backend("0.1.0", false, false), next_floor, T0_NS)
+        == .Reason(.TrustRejected { reason: .SequenceNotAdvancing { scope: "v0.2.0", candidate: 2u64, floor: 3u64 } })
+}
+
+test "downgrade is refused on automatic upgrade and allowed on explicit switch" {
+    let cat = empty_catalog()
+    cat.channel_releases.push(make_entry(.Stable, 2u64, "0.2.0", DIG_A, "0.1.0"))
+
+    // Automatic upgrade refuses downgrade from 0.3.0-beta.1 to 0.2.0.
+    assert choose(cat.clone(), .Stable, .None, "0.3.0-beta.1", default_backend("0.1.7", false, false), trust.empty_state(), T0_NS)
+        == .Reason(.DowngradeBlocked { candidate: "0.2.0", installed: "0.3.0-beta.1" })
+
+    // Explicit switch allows selecting lower stable release.
+    let .Target(.ChannelRelease { version, .. }) = choose(cat, .Stable, .None, "0.3.0-beta.1", default_backend("0.1.7", false, true), trust.empty_state(), T0_NS) else {
+        assert false
+        return
+    }
+    assert version == "0.2.0"
+}
+
+test "same version, digest conflict, quarantine and unsafe target" {
+    let cat = empty_catalog()
+    cat.channel_releases.push(make_entry(.Stable, 1u64, "0.2.0", DIG_A, "0.1.0"))
+
+    let same_ok = BackendContext {
+        updater_version: "0.1.0",
+        installed_digest: .Some(DIG_A),
+        quarantined: Vec.new<str>(),
+        allow_prerelease: false,
+        allow_downgrade: false,
+        trusted_root: ROOT_A,
+        preview_root: ROOT_B,
+    }
+    assert choose(cat.clone(), .Stable, .None, "0.2.0", same_ok, trust.empty_state(), T0_NS)
+        == .Reason(.AlreadyInstalled { version: "0.2.0", digest: DIG_A })
+
+    let same_conflict = BackendContext {
+        updater_version: "0.1.0",
+        installed_digest: .Some(DIG_B),
+        quarantined: Vec.new<str>(),
+        allow_prerelease: false,
+        allow_downgrade: false,
+        trusted_root: ROOT_A,
+        preview_root: ROOT_B,
+    }
+    assert choose(cat.clone(), .Stable, .None, "0.2.0", same_conflict, trust.empty_state(), T0_NS)
+        == .Reason(.VersionConflict { version: "0.2.0", installed_digest: DIG_B, candidate_digest: DIG_A })
+
+    let q_list = Vec.new<str>()
+    q_list.push(DIG_A.clone())
+    let quarantined = BackendContext {
+        updater_version: "0.1.0",
+        installed_digest: .None,
+        quarantined: q_list,
+        allow_prerelease: false,
+        allow_downgrade: false,
+        trusted_root: ROOT_A,
+        preview_root: ROOT_B,
+    }
+    assert choose(cat, .Stable, .None, "0.1.0", quarantined, trust.empty_state(), T0_NS)
+        == .Reason(.Quarantined { digest: DIG_A })
+
+    let unsafe_cat = empty_catalog()
+    let bad = make_entry(.Stable, 1u64, "0.2.0", DIG_A, "0.1.0")
+    bad.target = "../etc/passwd"
+    unsafe_cat.channel_releases.push(bad)
+    assert choose(unsafe_cat, .Stable, .None, "0.1.0", default_backend("0.1.0", false, false), trust.empty_state(), T0_NS)
+        == .Reason(.UnsafeTarget { target: "../etc/passwd" })
+}
+
+test "previews stay outside channel sequences, honor revocations and expiry" {
+    // Seed channel floor = 9 to confirm preview sequence is independent.
+    let .Accept(floor) = trust.accept(
+        trust.empty_state(),
+        trust.TrustCandidate.ChannelUpdate {
+            channel: .Stable,
+            sequence: 9u64,
+            expires_ns: EXP_NS,
+            version: "0.2.0",
+            min_updater: "0.1.0",
+            updater_version: "0.1.7",
+            trusted_root: ROOT_A,
+            installed_version: .None,
+            allow_downgrade: false,
+        },
+        T0_NS,
+    ) else {
+        assert false
+        return
+    }
+
+    let previews = Vec.new<PreviewEntry>()
+    previews.push(make_preview(7u64, 1u64, .Managed, DIG_A, SHA_1, EXP_NS))
+    previews.push(make_preview(7u64, 2u64, .Managed, DIG_B, SHA_2, EXP_NS))
+    previews.push(make_preview(7u64, 3u64, .Managed, DIG_C, SHA_2, T0_NS)) // expired
+
+    let revs = Vec.new<str>()
+    revs.push(trust.revocation_key(7u64, DIG_B)) // newest unexpired is revoked
+
+    let .Selected { entry, next_floor } = select_preview(previews, revs, 1u64, EXP_NS, ROOT_B, 7u64, floor, T0_NS) else {
+        assert false
+        return
+    }
+    assert entry.release_id == 1u64
+    assert entry.digest == DIG_A
+    assert next_floor.preview_sequence == 1u64
+    assert trust.channel_floor(next_floor, .Stable) == 9u64
+}
+
+test "interrupted preview switch leaves confirmed generation and anchor intact" {
+    let base = empty_selection_state()
+    let .State(s1) = bump(base, DIG_A, .Follow { channel: .Beta }, 1u32, "tx-1") else {
+        assert false
+        return
+    }
+    let preview = make_preview(7u64, 1u64, .Managed, DIG_B, SHA_1, EXP_NS)
+    let .State(staged) = preview_switch(s1.clone(), preview, .Some(DIG_A), .None, "tx-2", T0_S) else {
+        assert false
+        return
+    }
+    assert staged.pending.is_some()
+
+    // Interrupted activation reverts pending without disturbing confirmed generation or selection.
+    let after_revert = revert_pending(staged)
+    assert after_revert.pending.is_none()
+    assert after_revert.preview.is_none()
+    assert select_generation(after_revert) == .Some(ConfirmedGeneration {
+        generation: DIG_A,
+        selection: .Follow { channel: .Beta },
+        data_schema: 1u32,
+    })
+
+    // Baseline race check rejects stale expected_baseline.
+    assert preview_switch(s1, preview, .Some(DIG_C), .None, "tx-3", T0_S)
+        == .Error(.BaselineMismatch { expected: DIG_C, actual: DIG_A })
+}
+
+test "switch_back restores managed anchor selection and full preview host anchor offline" {
+    // Managed preview from Beta -> switch_back restores DIG_A + Follow(Beta) and clears rollback.
+    let .State(base) = bump(empty_selection_state(), DIG_A, .Follow { channel: .Beta }, 1u32, "tx-1") else {
+        assert false
+        return
+    }
+    let p_mgr = make_preview(7u64, 1u64, .Managed, DIG_B, SHA_1, EXP_NS)
+    let .State(staged_mgr) = preview_switch(base, p_mgr, .Some(DIG_A), .None, "tx-2", T0_S) else {
+        assert false
+        return
+    }
+    let in_mgr = commit_pending(staged_mgr)
+    assert in_mgr.preview.is_some()
+    assert in_mgr.rollback_target == .Some(DIG_A)
+
+    let .State(restored_mgr) = switch_back(in_mgr) else {
+        assert false
+        return
+    }
+    assert restored_mgr.preview.is_none()
+    assert restored_mgr.rollback_target.is_none()
+    assert select_generation(restored_mgr) == .Some(ConfirmedGeneration {
+        generation: DIG_A,
+        selection: .Follow { channel: .Beta },
+        data_schema: 1u32,
+    })
+
+    // Full preview: replacing preview preserves ORIGINAL anchor/host/backup; switch_back restores all.
+    let host = HostIdentity {
+        version: "0.1.6",
+        digest: DIG_H,
+        units_digest: ROOT_A,
+        min_controller: "0.1.6",
+    }
+    let full_base = SelectionState {
+        schema: UPDATE_STATE_SCHEMA,
+        confirmed: .Some(ConfirmedGeneration {
+            generation: DIG_A,
+            selection: .Follow { channel: .Stable },
+            data_schema: 1u32,
+        }),
+        rollback_target: .None,
+        rollback_selection: .None,
+        rollback_data_schema: 1u32,
+        host: .Some(host.clone()),
+        preview: .None,
+        pending: .None,
+        quarantined: Vec.new<str>(),
+        last_committed_tx: .Some("tx-0"),
+    }
+    let p1 = make_preview(8u64, 1u64, .Full, DIG_B, SHA_1, EXP_NS)
+    let .State(s_p1) = preview_switch(full_base, p1, .Some(DIG_A), .Some("/var/lib/zerodeck/previews/anchor-host"), "tx-p1", T0_S) else {
+        assert false
+        return
+    }
+    let in_p1 = commit_pending(s_p1)
+
+    let p2 = make_preview(8u64, 2u64, .Full, DIG_C, SHA_2, EXP_NS)
+    let .State(s_p2) = preview_switch(in_p1, p2, .Some(DIG_B), .Some("/wrong-backup"), "tx-p2", T0_S + 10u64) else {
+        assert false
+        return
+    }
+    let in_p2 = commit_pending(s_p2)
+    let .Some(sess) = in_p2.preview else {
+        assert false
+        return
+    }
+    assert sess.anchor_host_backup == .Some("/var/lib/zerodeck/previews/anchor-host")
+    assert sess.anchor_host == .Some(host.clone())
+    assert sess.previous_preview == .Some(DIG_B)
+    assert in_p2.rollback_target == .Some(DIG_A)
+
+    let .State(restored_full) = switch_back(in_p2) else {
+        assert false
+        return
+    }
+    assert restored_full.preview.is_none()
+    assert restored_full.rollback_target.is_none()
+    assert restored_full.host == .Some(host)
+    assert select_generation(restored_full) == .Some(ConfirmedGeneration {
+        generation: DIG_A,
+        selection: .Follow { channel: .Stable },
+        data_schema: 1u32,
+    })
+}
+
+test "idempotent channel switch and pinned auto-upgrade refusal" {
+    let .State(stable) = bump(empty_selection_state(), DIG_A, .Follow { channel: .Stable }, 1u32, "tx-1") else {
+        assert false
+        return
+    }
+    assert is_idempotent_channel_switch(stable.clone(), .Stable)
+    assert !is_idempotent_channel_switch(stable.clone(), .Beta)
+    assert can_auto_upgrade(stable.clone())
+
+    let .State(pinned) = bump(stable, DIG_B, .Pinned { tag: "v0.1.7", version: "0.1.7", build_id: "build-b" }, 1u32, "tx-2") else {
+        assert false
+        return
+    }
+    assert !can_auto_upgrade(pinned.clone())
+    assert !is_idempotent_channel_switch(pinned, .Stable)
+}

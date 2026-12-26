@@ -1,0 +1,202 @@
+/// Restore rollback helpers and the `restore` command entry.
+namespace controller
+
+fn ops_resolve_path(path: str) -> Result<str, OpError> needs { std.sys.Fs } {
+    let resolved: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.resolve(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match resolved {
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err(op_fail("cannot resolve '${path}': ${err.kind}")),
+    }
+}
+
+fn ops_managed_service_active(systemctl: str) -> bool needs { std.sys.Process } {
+    match host_fs.is_active(systemctl, "zerodeck.service".clone()) {
+        .Ok(active) => active,
+        .Err(_) => false,
+    }
+}
+
+@derive(Eq)
+struct OpsRestoreApplied {
+    root: str,
+    target: str,
+    previous: str,
+    had_previous: bool,
+    installed: bool,
+}
+
+fn ops_restore_rollback(homebrew: str, applied: Vec<OpsRestoreApplied>) needs { std.sys.Fs } {
+    let i = applied.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let item = applied[i].clone()
+        if item.installed {
+            let _ = ops_remove_tree_quiet(item.target.clone())
+        }
+        if item.had_previous {
+            let _ = ops_rename_quiet(item.previous.clone(), item.target.clone())
+        }
+    }
+    let _ = homebrew
+}
+
+fn ops_remove_tree_quiet(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove_tree(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(_) => .Err(op_fail("cannot remove '${path}'")),
+    }
+}
+
+fn ops_rename_quiet(from: str, to: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.rename(from.clone(), to.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(_) => .Err(op_fail("cannot rename '${from}' to '${to}'")),
+    }
+}
+
+fn ops_sync_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir.clone()))?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+fn ops_remove_path_if_exists(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => if err.kind is .NotFound { .Ok(()) } else { .Err(op_fail("cannot remove '${path}'")) },
+    }
+}
+
+pub fn op_restore(
+    root: str,
+    homebrew: str,
+    archive: str,
+    sha256: str,
+    systemctl: str,
+    json: bool,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    let result: Result<str, OpError> = {
+        let hb = match ops_resolve_path(homebrew.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        if ops_managed_service_active(systemctl.clone()) {
+            return op_from_result(.Err(op_fail("stop the managed service before restoring plugin data")))
+        }
+        let expected_norm = match ops_normalize_sha256(sha256.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let verified = match ops_open_and_verify_archive(archive.clone(), expected_norm.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let OpsVerifiedArchive { fd: archive_fd, size: archive_size, sha256: actual } = move verified
+        let tx_uuid = match ops_new_uuid() {
+            .Ok(u) => u,
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move archive_fd)
+                return op_from_result(.Err(err.clone()))
+            }
+        }
+        let tx_id = tx_uuid.text()
+        let staging = host.path_join(hb.clone(), ".restore-staging-${tx_id}")
+        match host_fs.create_dir_mode(staging.clone(), 0o700u32) {
+            .Ok(()) => {}
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move archive_fd)
+                return op_from_result(.Err(op_fail(host_fs.HostFsError.message(err))))
+            }
+        }
+        defer {
+            let cleanup: Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Fs.remove_tree(staging.clone())?)
+            } catch {
+                e => .Err(e)
+            }
+            match cleanup {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
+        }
+        let outcome = match ops_restore_from_fd(
+            hb.clone(),
+            staging.clone(),
+            tx_id.clone(),
+            move archive_fd,
+            expected_norm.clone(),
+            archive_size,
+            actual.clone(),
+        ) {
+            .Ok(o) => o,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let replaced = outcome.replaced.clone()
+        if json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("restored")
+            w.begin_array()
+            for item in replaced.clone() {
+                w.str(item.clone())
+            }
+            w.end_array()
+            w.end_object()
+            .Ok(ops_json_writer_text(move w))
+        } else {
+            let list = vec_join(replaced.clone(), ",".clone())
+            .Ok("restored: roots=${list}\n".clone())
+        }
+    }
+    let _ = root
+    op_from_result(result)
+}
+
+fn ops_normalize_sha256(raw: str) -> Result<str, OpError> {
+    let trimmed = raw.trim().clone()
+    if trimmed.len() != 64u64 {
+        return .Err(op_fail("the expected SHA-256 must be 64 hex characters"))
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        let c = trimmed.byte(i)
+        let lower: u8 = if c >= 65u8 && c <= 70u8 { c + 32u8 } else { c }
+        let ok = (lower >= 48u8 && lower <= 57u8) || (lower >= 97u8 && lower <= 102u8)
+        if !ok {
+            return .Err(op_fail("the expected SHA-256 must be 64 hex characters"))
+        }
+        b.push_byte(lower)
+    }
+    try {
+        .Ok(b.into_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(op_fail("invalid SHA-256 encoding")),
+    }
+}

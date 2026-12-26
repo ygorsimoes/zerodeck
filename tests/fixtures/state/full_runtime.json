@@ -1,0 +1,78 @@
+{
+  "schema": 2,
+  "confirmed": {
+    "generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "selection": {
+      "pinned": {
+        "version": "0.1.7",
+        "build_id": "build-old"
+      }
+    },
+    "data_schema": 1
+  },
+  "rollback_target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "rollback_selection": "unknown",
+  "rollback_data_schema": 1,
+  "quarantined": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  ],
+  "pending": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "operation": {
+      "runtime": {
+        "previous": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "phase": "verifying",
+    "was_running": true,
+    "start_attempted": false,
+    "rollback_target": null,
+    "selection": {
+      "follow": "stable"
+    },
+    "data_schema": 1,
+    "preview": {
+      "schema": 1,
+      "pr": 42,
+      "tested_sha": "1111111111111111111111111111111111111111",
+      "scope": "managed",
+      "version": "0.2.0-rc.1",
+      "build_id": "build-pr-42",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "assets": null,
+      "anchor": null,
+      "anchor_host": null,
+      "anchor_host_backup": null,
+      "previous_preview": null,
+      "entered_at": 1700000000,
+      "expires": 1700086400
+    },
+    "preview_exit": false
+  },
+  "host": {
+    "version": "0.1.7",
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "units_digest": "units-digest",
+    "min_controller": "0.1.0"
+  },
+  "preview": {
+    "schema": 1,
+    "pr": 42,
+    "tested_sha": "1111111111111111111111111111111111111111",
+    "scope": "managed",
+    "version": "0.2.0-rc.1",
+    "build_id": "build-pr-42",
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "assets": null,
+    "anchor": null,
+    "anchor_host": null,
+    "anchor_host_backup": null,
+    "previous_preview": null,
+    "entered_at": 1700000000,
+    "expires": 1700086400
+  },
+  "last_committed_transaction": "00000000-0000-4000-8000-000000000002",
+  "last_result": "previous run ok",
+  "last_error": null
+}

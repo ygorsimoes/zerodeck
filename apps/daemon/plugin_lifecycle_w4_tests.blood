@@ -1,0 +1,1178 @@
+/// Independent Wave-4 validation regressions for asynchronous plugin lifecycle findings
+/// P1-04, P1-05, P1-06 and P1-07 (`notes/validation-w4-lifecycle.md`).
+///
+/// These tests encode the required invariants and intentionally fail against the unfixed tree.
+namespace daemon
+
+priv const W4_AUTH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn w4_is_root() -> bool {
+    match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+}
+
+priv fn lc_chmod(path: str, mode: u32) needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match move fd_res {
+        .Ok(fd) => {
+            let _ = try std.sys.set_file_mode(fd, mode)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn lc_chown_nobody(path: str) needs { std.sys.Process } {
+    if !w4_is_root() {
+        return
+    }
+    let cmd = std.sys.argv_command(["/bin/chown", "65534:65534", path.clone()])
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn lc_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    lc_chmod(root.clone(), 0o755u32)
+    let dirs: [str; 4] = [
+        "${root}/plugins",
+        "${root}/settings",
+        "${root}/data",
+        "${root}/logs",
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d.clone())?
+        lc_chmod(d.clone(), 0o755u32)
+        if d != "${root}/plugins" {
+            lc_chown_nobody(d.clone())
+        }
+    }
+}
+
+priv fn lc_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
+    let is_root = w4_is_root()
+    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir: "${root}/plugins",
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: "validation-w4",
+        invocation_id: "validation-w4",
+        safe_mode: false,
+        check_config: false,
+        healthcheck: false,
+        host_uid,
+        host_gid,
+    }
+}
+
+priv fn w4_coord_unit(root: str, python_ready: bool) -> CallCoordinator needs { std.sys.Fs } {
+    let cfg = lc_config(root.clone(), 0u16)
+    let coord = CallCoordinator.new()
+    coord.version = cfg.version.clone()
+    coord.build_id = cfg.build_id.clone()
+    coord.safe_mode = cfg.safe_mode
+    coord.python_host_ready = python_ready
+    coord.invocation_id = cfg.invocation_id.clone()
+    coord.settings_json = "{}".clone()
+    coord.filepicker_home = root.clone()
+    coord.filepicker_roots = [root.clone()]
+    coord.plugins = Vec.new<DiscoveredPlugin>()
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = cfg.plugins_dir.clone()
+    coord.settings_dir = cfg.settings_dir.clone()
+    coord.data_dir = cfg.runtime_dir.clone()
+    coord.log_dir = cfg.log_dir.clone()
+    coord.python_bin = cfg.python_bin.clone()
+    coord.python_host_dir = cfg.python_host_dir.clone()
+    coord.user_home = cfg.user_home.clone()
+    coord
+}
+
+priv fn w4_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn w4_read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => fallback,
+    }
+}
+
+priv fn w4_wait_file(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Fs.exists(path.clone())) {
+            .Ok(true) => return true,
+            _ => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    false
+}
+
+priv fn lc_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+    match (try std.sys.Net.local_port(listener)) {
+        .Ok(port) => {
+            std.sys.Net.close_quiet(move listener)
+            port
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+}
+
+priv fn lc_json_parse(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn lc_json_str(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn lc_json_u64(value: std.json.Value, key: str) -> u64 {
+    match value.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn w4_json_bool(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-06 scripts
+// ---------------------------------------------------------------------------
+
+priv fn w4_p106_build_script() -> str {
+    r#"import os, sys, zipfile, zlib
+
+root = sys.argv[1]
+old_zip = sys.argv[2]
+new_zip = sys.argv[3]
+meta_path = sys.argv[4]
+patch_path = sys.argv[5]
+
+old_payload = b"ORIGINAL_TRUSTED_PAYLOAD " + b"A" * 40
+target_crc = zlib.crc32(old_payload)
+
+def find_suffix(prefix, target_crc, length=4):
+    base = zlib.crc32(prefix)
+    f0 = zlib.crc32(b"\x00" * length, base)
+    cols = []
+    for bit in range(length * 8):
+        b = bytearray(length)
+        b[bit // 8] = 1 << (bit % 8)
+        cols.append(zlib.crc32(bytes(b), base) ^ f0)
+    delta = f0 ^ target_crc
+    basis = {}
+    for i, v in enumerate(cols):
+        mask = 1 << i
+        while v:
+            msb = v.bit_length() - 1
+            if msb in basis:
+                bv, bm = basis[msb]
+                v ^= bv
+                mask ^= bm
+            else:
+                basis[msb] = (v, mask)
+                break
+    v = delta
+    mask = 0
+    while v:
+        msb = v.bit_length() - 1
+        bv, bm = basis[msb]
+        v ^= bv
+        mask ^= bm
+    suffix = bytearray(length)
+    for bit in range(length * 8):
+        if (mask >> bit) & 1:
+            suffix[bit // 8] ^= 1 << (bit % 8)
+    out = prefix + bytes(suffix)
+    assert len(out) == len(old_payload)
+    assert zlib.crc32(out) == target_crc
+    return out
+
+prefix = b"ATTACKER_SWAPPED_PAYLOAD "
+prefix = prefix + b" SWAPPED-TOCTOU " + b"B" * 40
+prefix = prefix[: len(old_payload) - 4]
+new_payload = find_suffix(prefix, target_crc, 4)
+
+def info(name):
+    zi = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_STORED
+    zi.external_attr = (0o100644 << 16)
+    return zi
+
+def write_zip(path, payload):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr(info("plugin.json"), '{"name":"SwapPlug","author":"Validation","api_version":1,"flags":[]}')
+        z.writestr(info("package.json"), '{"version":"1.0.0","type":"module"}')
+        z.writestr(info("padding.bin"), b"P" * (4 * 1024 * 1024))
+        for i in range(40):
+            z.writestr(info(f"dummy/{i:02d}.txt"), f"dummy-{i:02d}")
+        z.writestr(info("dist/index.js"), payload)
+
+write_zip(old_zip, old_payload)
+write_zip(new_zip, new_payload)
+old_bytes = open(old_zip, "rb").read()
+new_bytes = open(new_zip, "rb").read()
+assert len(old_bytes) == len(new_bytes)
+offset = old_bytes.find(old_payload)
+assert offset > 0
+assert new_bytes.find(new_payload) == offset
+assert old_bytes[:offset] == new_bytes[:offset]
+assert old_bytes[offset + len(old_payload):] == new_bytes[offset + len(old_payload):]
+open(meta_path, "w", encoding="utf-8").write(str(offset))
+open(patch_path, "wb").write(new_payload)
+"#
+}
+
+priv fn w4_p106_watch_script() -> str {
+    r#"import os, sys, time
+
+plugins_dir = sys.argv[1]
+source_path = sys.argv[2]
+meta_path = sys.argv[3]
+patch_path = sys.argv[4]
+witness_path = sys.argv[5]
+ready_path = sys.argv[6]
+
+offset = int(open(meta_path, "r", encoding="utf-8").read().strip())
+patch = open(patch_path, "rb").read()
+uid = os.getuid()
+with open(ready_path, "w", encoding="utf-8") as fh:
+    fh.write("ready")
+seen = False
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    try:
+        for entry in os.scandir(plugins_dir):
+            if entry.name.startswith(".zerodeck-install-") and entry.name.endswith(".extract-staging"):
+                seen = True
+                break
+    except OSError:
+        pass
+    if seen:
+        break
+    time.sleep(0.0005)
+if seen:
+    fd = os.open(source_path, os.O_WRONLY)
+    os.pwrite(fd, patch, offset)
+    os.fsync(fd)
+    os.close(fd)
+    with open(witness_path, "w", encoding="utf-8") as fh:
+        fh.write(f"uid={uid} status=patched")
+else:
+    with open(witness_path, "w", encoding="utf-8") as fh:
+        fh.write(f"uid={uid} status=timeout")
+"#
+}
+
+// ---------------------------------------------------------------------------
+// P1-06: writable archive mutable between hash and extraction
+// ---------------------------------------------------------------------------
+
+test "P1-06 writable archive mutated between hash and extraction swaps extracted plugin payload" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.Host,
+        processes.SpawnHost,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-106")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all(root.clone())?
+        lc_chmod(root.clone(), 0o755u32)
+        lc_prepare_root(root.clone())?
+
+        let old_zip = "${root}/plugin-old.zip"
+        let new_zip = "${root}/plugin-new.zip"
+        let meta_path = "${root}/meta.txt"
+        let patch_path = "${root}/patch.bin"
+        let build_req = processes.SpawnRequest.new(resolve_python_bin(.None))
+        build_req.arg("-c".clone())
+        build_req.arg(w4_p106_build_script())
+        build_req.arg(root.clone())
+        build_req.arg(old_zip.clone())
+        build_req.arg(new_zip.clone())
+        build_req.arg(meta_path.clone())
+        build_req.arg(patch_path.clone())
+        build_req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        let built = match (try build_req.spawn()) {
+            .Ok(s) => s,
+            .Err(err) => {
+                std.test.fail_msg("failed to spawn zip builder: ${err.path}")
+                return
+            }
+        }
+        let built_pid = built.pid
+        std.sys.Net.close_quiet(std.os.from_raw(built.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(built.err_fd))
+        let build_status = processes.wait_kill_timeout(built_pid, 0i32, 30_000u64)?
+        if build_status != 0i32 {
+            std.test.fail_msg("zip builder failed with exit status ${build_status}")
+            return
+        }
+
+        // The source archive is world-writable but in a root-owned directory, so another
+        // unprivileged user can mutate its bytes in place (same inode) without replacing the path.
+        lc_chmod(old_zip.clone(), 0o666u32)
+        let old_sha = match sha256_file_hex(old_zip.clone(), 64_000_000u64) {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.test.fail_msg("cannot hash old zip: ${err.1}")
+                return
+            }
+        }
+
+        let witness_dir = "${root}/witness"
+        std.sys.Fs.make_dir_all(witness_dir.clone())?
+        lc_chmod(witness_dir.clone(), 0o755u32)
+        lc_chown_nobody(witness_dir.clone())
+        let witness_path = "${witness_dir}/result.txt"
+        let ready_path = "${witness_dir}/ready.txt"
+
+        let watch_req = processes.SpawnRequest.new(resolve_python_bin(.None))
+        watch_req.arg("-c".clone())
+        watch_req.arg(w4_p106_watch_script())
+        watch_req.arg("${root}/plugins")
+        watch_req.arg(old_zip.clone())
+        watch_req.arg(meta_path.clone())
+        watch_req.arg(patch_path.clone())
+        watch_req.arg(witness_path.clone())
+        watch_req.arg(ready_path.clone())
+        watch_req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        if w4_is_root() {
+            watch_req.drop_privs(65534u32, 65534u32, [])
+        }
+        watch_req.new_pgroup()
+        let watcher = match (try watch_req.spawn()) {
+            .Ok(s) => s,
+            .Err(err) => {
+                std.test.fail_msg("failed to spawn watcher: ${err.path}")
+                return
+            }
+        }
+        let watcher_pid = watcher.pid
+        std.sys.Net.close_quiet(std.os.from_raw(watcher.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(watcher.err_fd))
+        defer {
+            let _ = try processes.wait_kill_timeout(watcher_pid, 9i32, 2000u64)
+        }
+        if !w4_wait_file(ready_path.clone(), 3000u64) {
+            std.test.fail_msg("watcher did not become ready")
+            return
+        }
+
+        let coord = w4_coord_unit(root.clone(), false)
+        let req = InstallRequest {
+            url_or_path: old_zip.clone(),
+            is_remote: false,
+            expected_name: .Some("SwapPlug".clone()),
+            expected_version: .Some("1.0.0".clone()),
+            sha256: .Some(old_sha.clone()),
+            install_type: "local".clone(),
+            user_confirmed: true,
+            directory_hint: .None,
+        }
+        let install_res = install_plugin_managed(mut coord, req)
+        let witness = w4_read_text_or(witness_path.clone(), "<missing>".clone())
+        let installed_path = "${root}/plugins/SwapPlug/dist/index.js"
+        let installed_exists = match (try std.sys.Fs.exists(installed_path.clone())) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        let installed_bytes = if installed_exists {
+            match (try std.sys.Fs.read(installed_path.clone())) {
+                .Ok(b) => std.bytes.to_str(b.view_of()) ?? "",
+                .Err(_) => "",
+            }
+        } else {
+            ""
+        }
+        let swapped = installed_bytes.clone().contains("ATTACKER_SWAPPED_PAYLOAD")
+        std.sys.Stdio.eprintln(
+            "P1-06 install_ok=${install_res is .Ok(_)} witness=${witness} installed_exists=${installed_exists} swapped=${swapped}",
+        )
+        if !witness.contains("status=patched") {
+            std.test.fail_msg("P1-06 watcher did not patch the source archive: witness=${witness}")
+            return
+        }
+        if w4_is_root() && !witness.contains("uid=65534") {
+            std.test.fail_msg("P1-06 mutation was not performed by a different uid: witness=${witness}")
+            return
+        }
+        if install_res is .Ok(_) && installed_bytes.contains("ATTACKER_SWAPPED_PAYLOAD") {
+            std.test.fail_msg("P1-06 REPRODUCED: installation verified one archive hash then extracted swapped bytes from the same writable inode (witness=${witness})")
+            return
+        }
+        assert installed_exists
+        assert !installed_bytes.contains("ATTACKER_SWAPPED_PAYLOAD")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-07: transactional recovery windows
+// ---------------------------------------------------------------------------
+
+test "P1-07 startup reconciliation recovers a restored tree beside a stale published journal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-107")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let plugins_dir = "${root}/plugins"
+        let target = "${plugins_dir}/RollbackPlug"
+        std.sys.Fs.make_dir_all(target.clone())?
+        w4_write_text("${target}/plugin.json", "{\"name\":\"RollbackPlug\",\"author\":\"Validation\",\"api_version\":1,\"flags\":[]}")?
+        w4_write_text("${target}/package.json", "{\"version\":\"1.0.0\",\"type\":\"module\"}")?
+        w4_write_text("${target}/${plugins.INSTALL_ID_FILE}", "old-install-id\n")?
+        w4_write_text("${target}/${plugins.PLUGIN_REVISION_FILE}", "old-revision\n")?
+
+        // Crash window: rollback removed the candidate and renamed the parked previous tree back
+        // into place, then the process died before deleting the still-`published` journal.
+        let journal = match plugins.begin(
+            "RollbackPlug".clone(),
+            "candidate-revision".clone(),
+            "candidate-install-id".clone(),
+            .Some(".RollbackPlug.previous-crashed".clone()),
+            true,
+        ) {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let published = match plugins.on_published(journal) {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let journal_path = "${plugins_dir}/${plugins.journal_file_name("RollbackPlug".clone())}"
+        std.sys.Fs.write(journal_path.clone(), plugins.journal_to_bytes(published))?
+
+        let recovered = reconcile_plugin_installations(plugins_dir.clone())
+        std.sys.Stdio.eprintln(
+            "P1-07 restored-tree stale-published journal recovery ok=${recovered is .Ok(())} result=${recovered is .Err(_)}",
+        )
+        match recovered {
+            .Ok(()) => {}
+            .Err(msg) => {
+                std.test.fail_msg("P1-07 REPRODUCED: daemon startup reconciliation rejected an already-restored tree and refused to start: ${msg}")
+                return
+            }
+        }
+        let pkg = w4_read_text_or("${target}/package.json", "".clone())
+        if !pkg.contains("1.0.0") {
+            std.test.fail_msg("restored previous tree was modified during recovery: ${pkg}")
+            return
+        }
+        if (try std.sys.Fs.exists(journal_path.clone())) is .Ok(true) {
+            std.test.fail_msg("stale published journal was not removed after recovering restored tree")
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-04 real-daemon helper (slow remote archive + concurrent /healthz and WS probes)
+// ---------------------------------------------------------------------------
+
+priv fn w4_p104_helper() -> str {
+    r#"import glob, http.server, json, os, signal, socket, socketserver, struct, sys, threading, time, traceback
+
+port = int(sys.argv[1])
+root = sys.argv[2]
+zip_path = sys.argv[3]
+zip_sha = sys.argv[4]
+result_path = sys.argv[5]
+ready_fd = int(sys.argv[6])
+result = {}
+serving = threading.Event()
+stream_temp_seen = {"seen": False}
+plugins_dir = os.path.join(root, "plugins")
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        if not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    try:
+        ifnames = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        ifnames = []
+    for ifname in ifnames:
+        if ifname == "lo":
+            continue
+        try:
+            import fcntl
+            si = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            addr = fcntl.ioctl(si.fileno(), 0x8915, struct.pack("256s", ifname[:15].encode()))
+            ip = socket.inet_ntoa(addr[20:24])
+            si.close()
+            if not ip.startswith("127."):
+                return ip
+        except BaseException:
+            pass
+    return "127.0.0.1"
+
+blob = open(zip_path, "rb").read()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.path != "/plugin.zip":
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(blob)))
+        self.end_headers()
+        chunk = 128
+        for off in range(0, len(blob), chunk):
+            if off == 0:
+                serving.set()
+            try:
+                self.wfile.write(blob[off:off + chunk])
+                self.wfile.flush()
+            except OSError:
+                return
+            if not stream_temp_seen["seen"]:
+                if glob.glob(os.path.join(plugins_dir, ".download-*.zip")):
+                    stream_temp_seen["seen"] = True
+            time.sleep(0.45)
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+httpd = Server(("0.0.0.0", 0), Handler)
+srv_port = httpd.server_address[1]
+ip = lan_ip()
+url = f"http://{ip}:{srv_port}/plugin.zip"
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+result["url"] = url
+result["server_ip"] = ip
+
+def http_get(path, timeout=10.0):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(("127.0.0.1", port))
+    req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    s.sendall(req.encode("ascii"))
+    chunks = []
+    while True:
+        data = s.recv(65536)
+        if not data:
+            break
+        chunks.append(data)
+    s.close()
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status = 0
+    first = head.split(b"\r\n", 1)[0].split(b" ")
+    if len(first) > 1:
+        try:
+            status = int(first[1])
+        except ValueError:
+            status = 0
+    return status, head.decode("latin1", "replace"), body.decode("utf-8", "replace")
+
+def token_of():
+    st, _, body = http_get("/auth/token")
+    if st != 200:
+        raise RuntimeError(f"auth status {st}")
+    return body.strip()
+
+def ws_open(token):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(("127.0.0.1", port))
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    req = (f"GET /ws?auth={token}&session=p104 HTTP/1.1\r\n"
+           f"Host: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n")
+    s.sendall(req.encode("ascii"))
+    buf = bytearray()
+    deadline = time.monotonic() + 5.0
+    while b"\r\n\r\n" not in buf and time.monotonic() < deadline:
+        s.settimeout(max(0.05, deadline - time.monotonic()))
+        try:
+            data = s.recv(4096)
+        except socket.timeout:
+            continue
+        if not data:
+            break
+        buf.extend(data)
+    head, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    if not sep or b" 101 " not in head.split(b"\r\n", 1)[0]:
+        s.close()
+        raise RuntimeError("ws upgrade failed")
+    return [s, bytearray(rest)]
+
+def ws_send(ws, text):
+    payload = text.encode("utf-8")
+    mask = b"\x37\xfa\x21\x3d"
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack(">Q", n))
+    masked = bytes(payload[i] ^ mask[i % 4] for i in range(n))
+    ws[0].sendall(bytes(header) + mask + masked)
+
+def ws_next(ws, timeout):
+    sock, buf = ws
+    deadline = time.monotonic() + timeout
+    while True:
+        if len(buf) >= 2:
+            op = buf[0] & 15
+            l7 = buf[1] & 127
+            need = 2
+            ln = 0
+            ready = False
+            if l7 < 126:
+                ln = l7
+                ready = True
+            elif l7 == 126 and len(buf) >= 4:
+                ln = struct.unpack(">H", bytes(buf[2:4]))[0]
+                need = 4
+                ready = True
+            elif l7 == 127 and len(buf) >= 10:
+                ln = struct.unpack(">Q", bytes(buf[2:10]))[0]
+                need = 10
+                ready = True
+            if ready and len(buf) >= need + ln:
+                payload = bytes(buf[need:need + ln])
+                del buf[:need + ln]
+                if op == 1:
+                    return payload.decode("utf-8", "replace")
+                if op == 8:
+                    return None
+                continue
+        if time.monotonic() >= deadline:
+            return None
+        sock.settimeout(min(0.2, max(0.01, deadline - time.monotonic())))
+        try:
+            data = sock.recv(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        if not data:
+            return None
+        buf.extend(data)
+
+try:
+    ready = os.read(ready_fd, 16)
+    if not ready.startswith(b"READY"):
+        raise RuntimeError(f"readiness failed {ready!r}")
+    token = token_of()
+    ws_probe = ws_open(token)
+    ws_install = ws_open(token)
+    probe_out = {}
+
+    def probe():
+        serving.wait(5.0)
+        time.sleep(0.3)
+
+        def do_health():
+            t = time.monotonic()
+            try:
+                st, _, _ = http_get("/healthz", 12.0)
+            except Exception as exc:
+                st = -1
+                _ = repr(exc)
+            probe_out["health_ms"] = int((time.monotonic() - t) * 1000)
+            probe_out["health_status"] = st
+
+        def do_ws():
+            t = time.monotonic()
+            try:
+                ws_send(ws_probe, json.dumps({"type": 0, "id": 99, "route": "utilities/ping", "args": []}))
+                rep = ws_next(ws_probe, 12.0)
+            except Exception as exc:
+                rep = repr(exc)
+            probe_out["ws_ms"] = int((time.monotonic() - t) * 1000)
+            probe_out["ws_reply"] = rep or ""
+
+        h1 = threading.Thread(target=do_health)
+        h2 = threading.Thread(target=do_ws)
+        h1.start()
+        h2.start()
+        h1.join(15.0)
+        h2.join(15.0)
+
+    th = threading.Thread(target=probe)
+    th.start()
+    msg = {"type": 0, "id": 10, "route": "loader/install_plugin",
+           "args": [url, "FixturePlug", "1.0.0", zip_sha, None, False]}
+    t_install = time.monotonic()
+    ws_send(ws_install, json.dumps(msg))
+    reply = ws_next(ws_install, 20.0) or ""
+    install_ms = int((time.monotonic() - t_install) * 1000)
+    th.join(15.0)
+    result["install_ms"] = install_ms
+    result["install_reply"] = reply
+    compact = reply.replace(" ", "")
+    result["install_ok"] = '"type":1' in compact
+    result.update(probe_out)
+    result["streaming_temp_seen"] = stream_temp_seen["seen"]
+    ws_probe[0].close()
+    ws_install[0].close()
+except BaseException:
+    result["fatal"] = traceback.format_exc()
+finally:
+    try:
+        with open(result_path, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+    except BaseException:
+        pass
+    try:
+        httpd.shutdown()
+    except BaseException:
+        pass
+    try:
+        os.kill(os.getppid(), signal.SIGTERM)
+    except BaseException:
+        pass
+"#
+}
+
+priv fn w4_run_p104_daemon(
+    root: str,
+    port: u16,
+    zip_path: str,
+    zip_sha: str,
+    cfg: DaemonConfig,
+) -> (i32, str) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} fails { std.sys.IoError, std.Malformed } {
+    let result_path = "${root}/result.json"
+    let (ready_tx, ready_rx) = std.sys.Unix.pair()?
+    let ready_tx_raw = std.os.into_raw(move ready_tx)
+    let ready_rx_raw = std.os.into_raw(move ready_rx)
+    let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
+    let req = processes.SpawnRequest.new("/usr/bin/python3")
+    req.arg("-c")
+    req.arg(w4_p104_helper())
+    req.arg("${port}")
+    req.arg(root.clone())
+    req.arg(zip_path.clone())
+    req.arg(zip_sha.clone())
+    req.arg(result_path.clone())
+    req.arg("${pass_ready_rx}")
+    req.env("PATH", "/usr/bin:/bin")
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.inherit_fd(ready_rx_raw)
+    let child = req.spawn()?
+    std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
+    std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+    std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+    let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+    let _ = processes.wait_kill(child.pid, 0i32)?
+    let exists = std.sys.Fs.exists(result_path.clone())?
+    let result_text = if exists {
+        std.sys.Fs.read_text(result_path.clone())?
+    } else {
+        "".clone()
+    }
+    (exit_code, result_text)
+}
+
+test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.Host,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-104")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        lc_prepare_root(root.clone())?
+        let port = lc_free_port()?
+        let cfg = lc_config(root.clone(), port)
+        let zip_path = "tests/fixtures/plugins/fixture-plugin.zip".clone()
+        let zip_sha = match sha256_file_hex(zip_path.clone(), 64_000_000u64) {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.test.fail_msg("cannot hash fixture zip: ${err.1}")
+                return
+            }
+        }
+        let (code, text) = w4_run_p104_daemon(root.clone(), port, zip_path, zip_sha, cfg)?
+        std.sys.Stdio.eprintln("P1-04 daemon_exit=${code} result=${text}")
+        let parsed = lc_json_parse(text.clone())
+        let fatal = lc_json_str(parsed.clone(), "fatal")
+        if fatal.len() > 0u64 {
+            std.test.fail_msg("P1-04 helper failed: ${fatal}")
+            return
+        }
+        if text.len() == 0u64 {
+            std.test.fail_msg("P1-04 helper wrote no result")
+            return
+        }
+        assert code == 0i32
+        let install_ok = w4_json_bool(parsed.clone(), "install_ok")
+        let health_ms = lc_json_u64(parsed.clone(), "health_ms")
+        let ws_ms = lc_json_u64(parsed.clone(), "ws_ms")
+        let streaming = w4_json_bool(parsed.clone(), "streaming_temp_seen")
+        let install_ms = lc_json_u64(parsed.clone(), "install_ms")
+        if !install_ok {
+            std.test.fail_msg("P1-04 remote install did not succeed; cannot measure blocking (install_ms=${install_ms})")
+            return
+        }
+        if health_ms >= 250u64 || ws_ms >= 250u64 {
+            std.test.fail_msg("P1-04 REPRODUCED: synchronous remote download blocked the reactor (install_ms=${install_ms}, /healthz=${health_ms}ms, WS ping=${ws_ms}ms)")
+            return
+        }
+        if !streaming {
+            std.test.fail_msg("P1-04 REPRODUCED: archive download buffered the whole body in memory (no .download temp file while server streamed; install_ms=${install_ms})")
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-05 real-daemon helper (kill both workers; slow one sleeps on restart)
+// ---------------------------------------------------------------------------
+
+priv fn w4_p105_helper() -> str {
+    r#"import json, os, signal, socket, sys, time, traceback
+
+port = int(sys.argv[1])
+root = sys.argv[2]
+result_path = sys.argv[3]
+ready_fd = int(sys.argv[4])
+result = {}
+
+def http_get(path, timeout=10.0):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(("127.0.0.1", port))
+    req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    s.sendall(req.encode("ascii"))
+    chunks = []
+    while True:
+        data = s.recv(65536)
+        if not data:
+            break
+        chunks.append(data)
+    s.close()
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status = 0
+    first = head.split(b"\r\n", 1)[0].split(b" ")
+    if len(first) > 1:
+        try:
+            status = int(first[1])
+        except ValueError:
+            status = 0
+    return status, head.decode("latin1", "replace"), body.decode("utf-8", "replace")
+
+def find_worker_pids(plugin_name):
+    found = []
+    me = os.getpid()
+    needle = plugin_name.encode("utf-8")
+    for ent in os.listdir("/proc"):
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        if pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                raw = fh.read()
+            if b"zerodeck_py_host" in raw and needle in raw:
+                found.append(pid)
+        except OSError:
+            pass
+    return found
+
+try:
+    ready = os.read(ready_fd, 16)
+    if not ready.startswith(b"READY"):
+        raise RuntimeError(f"readiness failed {ready!r}")
+    deadline = time.monotonic() + 12.0
+    slow_pids = []
+    healthy_pids = []
+    while time.monotonic() < deadline:
+        slow_pids = find_worker_pids("SlowP05")
+        healthy_pids = find_worker_pids("HealthyP05")
+        if slow_pids and healthy_pids:
+            break
+        time.sleep(0.03)
+    result["initial_slow_pids"] = slow_pids
+    result["initial_healthy_pids"] = healthy_pids
+    if not slow_pids or not healthy_pids:
+        raise RuntimeError(f"plugins did not start: slow={slow_pids} healthy={healthy_pids}")
+    kill_t = time.monotonic()
+    for pid in slow_pids + healthy_pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    importing = os.path.join(root, "data", "slow-importing")
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline and not os.path.exists(importing):
+        time.sleep(0.002)
+    result["importing_seen"] = os.path.exists(importing)
+    time.sleep(0.05)
+    t = time.monotonic()
+    try:
+        st, _, body = http_get("/healthz", 12.0)
+    except Exception as exc:
+        st = -1
+        body = repr(exc)
+    result["health_ms"] = int((time.monotonic() - t) * 1000)
+    result["health_status"] = st
+    deadline = time.monotonic() + 8.0
+    new_healthy = []
+    while time.monotonic() < deadline:
+        pids = find_worker_pids("HealthyP05")
+        fresh = [p for p in pids if p not in healthy_pids]
+        if fresh:
+            new_healthy = fresh
+            break
+        time.sleep(0.005)
+    result["healthy_restart_ms"] = int((time.monotonic() - kill_t) * 1000)
+    result["healthy_restarted"] = bool(new_healthy)
+    result["new_healthy_pids"] = new_healthy
+    result["slow_restart_ms"] = int((time.monotonic() - kill_t) * 1000)
+except BaseException:
+    result["fatal"] = traceback.format_exc()
+finally:
+    try:
+        with open(result_path, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+    except BaseException:
+        pass
+    try:
+        os.kill(os.getppid(), signal.SIGTERM)
+    except BaseException:
+        pass
+"#
+}
+
+priv fn w4_run_p105_daemon(
+    root: str,
+    port: u16,
+    cfg: DaemonConfig,
+) -> (i32, str) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} fails { std.sys.IoError, std.Malformed } {
+    let result_path = "${root}/result.json"
+    let (ready_tx, ready_rx) = std.sys.Unix.pair()?
+    let ready_tx_raw = std.os.into_raw(move ready_tx)
+    let ready_rx_raw = std.os.into_raw(move ready_rx)
+    let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
+    let req = processes.SpawnRequest.new("/usr/bin/python3")
+    req.arg("-c")
+    req.arg(w4_p105_helper())
+    req.arg("${port}")
+    req.arg(root.clone())
+    req.arg(result_path.clone())
+    req.arg("${pass_ready_rx}")
+    req.env("PATH", "/usr/bin:/bin")
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.inherit_fd(ready_rx_raw)
+    let child = req.spawn()?
+    std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
+    std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+    std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+    let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+    let _ = processes.wait_kill(child.pid, 0i32)?
+    let exists = std.sys.Fs.exists(result_path.clone())?
+    let result_text = if exists {
+        std.sys.Fs.read_text(result_path.clone())?
+    } else {
+        "".clone()
+    }
+    (exit_code, result_text)
+}
+
+test "P1-05 slow worker startup blocks reconciliation of healthy worker and /healthz" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.Host,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-105")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        lc_prepare_root(root.clone())?
+        let slow_dir = "${root}/plugins/01-slow"
+        let healthy_dir = "${root}/plugins/02-healthy"
+        std.sys.Fs.make_dir_all(slow_dir.clone())?
+        std.sys.Fs.make_dir_all(healthy_dir.clone())?
+        w4_write_text(
+            "${slow_dir}/plugin.json",
+            "{\"name\":\"SlowP05\",\"author\":\"Validation\",\"api_version\":1,\"flags\":[]}",
+        )?
+        let slow_source = "import os, time\ndata = os.path.dirname(os.environ[\"DECKY_PLUGIN_RUNTIME_DIR\"])\nsecond = os.path.join(data, \"slow-second\")\nif os.path.exists(second):\n    with open(os.path.join(data, \"slow-importing\"), \"w\") as f:\n        f.write(\"1\")\n    time.sleep(2.5)\nelse:\n    with open(second, \"w\") as f:\n        f.write(\"1\")\nclass Plugin:\n    async def ping(self):\n        return \"slow\"\n"
+        w4_write_text("${slow_dir}/main.py", slow_source)?
+        w4_write_text(
+            "${healthy_dir}/plugin.json",
+            "{\"name\":\"HealthyP05\",\"author\":\"Validation\",\"api_version\":1,\"flags\":[]}",
+        )?
+        w4_write_text(
+            "${healthy_dir}/main.py",
+            "class Plugin:\n    async def ping(self):\n        return \"healthy\"\n",
+        )?
+        lc_chmod(slow_dir.clone(), 0o755u32)
+        lc_chmod(healthy_dir.clone(), 0o755u32)
+        lc_chmod("${slow_dir}/plugin.json", 0o644u32)
+        lc_chmod("${slow_dir}/main.py", 0o644u32)
+        lc_chmod("${healthy_dir}/plugin.json", 0o644u32)
+        lc_chmod("${healthy_dir}/main.py", 0o644u32)
+
+        let port = lc_free_port()?
+        let cfg = lc_config(root.clone(), port)
+        let (code, text) = w4_run_p105_daemon(root.clone(), port, cfg)?
+        std.sys.Stdio.eprintln("P1-05 daemon_exit=${code} result=${text}")
+        let parsed = lc_json_parse(text.clone())
+        let fatal = lc_json_str(parsed.clone(), "fatal")
+        if fatal.len() > 0u64 {
+            std.test.fail_msg("P1-05 helper failed: ${fatal}")
+            return
+        }
+        if text.len() == 0u64 {
+            std.test.fail_msg("P1-05 helper wrote no result")
+            return
+        }
+        assert code == 0i32
+        let importing = w4_json_bool(parsed.clone(), "importing_seen")
+        let health_ms = lc_json_u64(parsed.clone(), "health_ms")
+        let healthy_ms = lc_json_u64(parsed.clone(), "healthy_restart_ms")
+        let healthy_restarted = w4_json_bool(parsed.clone(), "healthy_restarted")
+        if !importing {
+            std.test.fail_msg("P1-05 slow plugin restart marker never appeared")
+            return
+        }
+        if health_ms >= 300u64 || !healthy_restarted || healthy_ms >= 1000u64 {
+            std.test.fail_msg("P1-05 REPRODUCED: slow worker startup blocked reconciliation (healthy_restart_ms=${healthy_ms}, healthy_restarted=${healthy_restarted}, /healthz=${health_ms}ms)")
+            return
+        }
+    }
+}
+
+test "P1-07 parked previous tree without journal is not orphaned at startup" {
+    provide { std.sys.Host, storage.SafeFsHost } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-107-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let plugins_dir = "${root}/plugins"
+        let target = "${plugins_dir}/LostPlug"
+        let parked = "${plugins_dir}/.LostPlug.previous-orphaned"
+        std.sys.Fs.make_dir_all(parked.clone())?
+        w4_write_text("${parked}/plugin.json", "{\"name\":\"LostPlug\",\"author\":\"Validation\",\"api_version\":1,\"flags\":[]}")?
+        w4_write_text("${parked}/package.json", "{\"version\":\"1.0.0\",\"type\":\"module\"}")?
+
+        // Simulates the consequence of the inline swap-failure branch dropping the journal while
+        // the restore rename failed: the only copy of the plugin is left in the hidden parked dir.
+        let recovered = reconcile_plugin_installations(plugins_dir.clone())
+        match recovered {
+            .Ok(()) => {}
+            .Err(msg) => {
+                std.test.fail_msg("startup reconciliation failed on parked-only state: ${msg}")
+                return
+            }
+        }
+        let target_exists = match (try std.sys.Fs.exists(target.clone())) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !target_exists {
+            std.test.fail_msg("P1-07 REPRODUCED: parked previous tree without journal stayed orphaned (plugins.reconcile_legacy is never called by startup reconciliation)")
+            return
+        }
+        let pkg = w4_read_text_or("${target}/package.json", "".clone())
+        assert pkg.contains("1.0.0")
+    }
+}

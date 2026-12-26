@@ -1,0 +1,278 @@
+/// Pure UpdateState confirmation and v1 -> v2 migration transitions.
+namespace state
+
+/// Commits the pending candidate as the healthy generation (`state.rs:168-261`).
+///
+/// Identical transitions to Rust `UpdateState::confirm`:
+/// - no pending or a host-only pending transaction: no-op (pending preserved);
+/// - `selection == Unknown` inherits the previous confirmed selection;
+/// - updates the host identity for host-bearing operations;
+/// - rollback selection/data schema and preview anchor/exit rules;
+/// - records `last_committed_transaction`.
+pub fn UpdateState.confirm(state: UpdateState) -> UpdateState {
+    let next = state.clone()
+    let .Some(pending) = next.pending.clone() else {
+        return next
+    }
+    let .Some(candidate) = pending.runtime_candidate() else {
+        // A host-only transaction is committed by the host transaction, not the runtime state.
+        return next
+    }
+    let requested_rollback: Option<GenerationId> = match pending.rollback_target.clone() {
+        .Some(generation) => if generation != candidate { Option.Some(generation) } else { Option.None },
+        .None => .None,
+    }
+    let confirmed_preview = pending.preview.clone()
+    let preview_exit = pending.preview_exit
+    let leaving_preview = match next.preview.clone() {
+        .Some(session) => preview_exit
+            || match session.anchor.clone() {
+                .Some(anchor) => anchor.generation == candidate,
+                .None => false,
+            },
+        .None => false,
+    }
+    let anchor: Option<GenerationId> = match next.preview.clone() {
+        .Some(session) => match session.anchor.clone() {
+            .Some(anchor) => .Some(anchor.generation),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let previous: Option<GenerationId> = match next.confirmed.clone() {
+        .Some(confirmed) => .Some(confirmed.generation),
+        .None => .None,
+    }
+    let previous_selection: Selection = match next.confirmed.clone() {
+        .Some(confirmed) => confirmed.selection.clone(),
+        .None => .Unknown,
+    }
+    let previous_schema: u32 = match next.confirmed.clone() {
+        .Some(confirmed) => confirmed.data_schema,
+        .None => CURRENT_DATA_SCHEMA,
+    }
+    let selection: Selection = match pending.selection.clone() {
+        .Unknown => previous_selection.clone(),
+        _ => pending.selection.clone(),
+    }
+    let data_schema = pending.data_schema
+    next.confirmed = .Some(ConfirmedGeneration {
+        generation: candidate.clone(),
+        selection,
+        data_schema,
+    })
+    match pending.operation.clone() {
+        .Host { candidate: candidate_host, .. } => {
+            next.host = .Some(candidate_host.clone())
+        }
+        .HostAndRuntime { candidate_host, .. } => {
+            next.host = .Some(candidate_host.clone())
+        }
+        .Runtime { .. } => {}
+    }
+    match requested_rollback.clone() {
+        .Some(requested) => {
+            next.rollback_target = .Some(requested)
+            next.rollback_selection = .None
+        }
+        .None => {
+            if leaving_preview {
+                next.rollback_target = match anchor.clone() {
+                    .Some(anchor_generation) => if anchor_generation != candidate {
+                        .Some(anchor_generation)
+                    } else {
+                        .None
+                    },
+                    .None => .None,
+                }
+                next.rollback_selection = .None
+            } else {
+                match previous.clone() {
+                    .Some(previous_generation) => {
+                        if previous_generation != candidate {
+                            next.rollback_target = .Some(previous_generation)
+                            next.rollback_selection = .Some(previous_selection.clone())
+                            next.rollback_data_schema = previous_schema
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    match confirmed_preview.clone() {
+        .Some(session) => {
+            next.rollback_target = match session.anchor.clone() {
+                .Some(session_anchor) => if session_anchor.generation != candidate {
+                    .Some(session_anchor.generation)
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            next.preview = .Some(session.clone())
+        }
+        .None => {
+            let leaving_by_pending = preview_exit
+            let leaving_by_anchor = match next.preview.clone() {
+                .Some(session) => match session.anchor.clone() {
+                    .Some(anchor_value) => anchor_value.generation == candidate,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if leaving_by_pending || leaving_by_anchor {
+                next.preview = .None
+            }
+        }
+    }
+    next.last_committed_transaction = .Some(pending.id.clone())
+    next.pending = .None
+    next
+}
+
+struct V1Pending {
+    id: std.Uuid,
+    previous: Option<GenerationId>,
+    candidate: GenerationId,
+    phase: TransactionPhase,
+    was_running: bool,
+    start_attempted: bool,
+    rollback_target: Option<GenerationId>,
+    preview: Option<PreviewSession>,
+    preview_exit: bool,
+}
+
+priv fn parse_v1_pending_value(value: std.json.Value) -> Result<V1Pending, StateError> {
+    if !value.is_object() {
+        return .Err(.InvalidField { field: "pending" })
+    }
+    reject_duplicate_keys(value.clone())?
+    let id = req_uuid(value.clone(), "id")?
+    let previous = opt_generation(value.clone(), "previous")?
+    let candidate = req_generation(value.clone(), "candidate")?
+    let phase_raw = req_str(value.clone(), "phase")?
+    let .Some(phase) = parse_phase(phase_raw.clone()) else {
+        return .Err(.InvalidField { field: "phase" })
+    }
+    let was_running = opt_bool_field(value.clone(), "was_running", false)?
+    let start_attempted = opt_bool_field(value.clone(), "start_attempted", false)?
+    let rollback_target = opt_generation(value.clone(), "rollback_target")?
+    let preview = parse_opt_v1_preview(value.clone(), "preview")?
+    let preview_exit = opt_bool_field(value.clone(), "preview_exit", false)?
+    .Ok(V1Pending {
+        id,
+        previous,
+        candidate,
+        phase,
+        was_running,
+        start_attempted,
+        rollback_target,
+        preview,
+        preview_exit,
+    })
+}
+
+priv fn same_opt_generation(a: Option<GenerationId>, b: GenerationId) -> bool {
+    match a {
+        .Some(value) => value == b,
+        .None => false,
+    }
+}
+
+/// Migrates schema v1 state bytes to v2, reconciling the externally read `current` generation
+/// exactly like `UpdateState::migrate_v1_at` (`state.rs:278-430`).
+pub fn migrate_v1(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateState, StateError> {
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+    reject_duplicate_keys(value.clone())?
+    let last_confirmed = opt_generation(value.clone(), "last_confirmed")?
+    let old_rollback = opt_generation(value.clone(), "rollback_target")?
+    let quarantined = parse_quarantined(value.clone())?
+    let pending: Option<V1Pending> = match value.get_view("pending") {
+        .None => Option.None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(parse_v1_pending_value(v)?)
+            }
+        }
+    }
+    let old_preview = parse_opt_v1_preview(value.clone(), "preview")?
+    let old_last_result = opt_str_value(value.clone(), "last_result")?
+    let old_last_error = opt_str_value(value.clone(), "last_error")?
+
+    let next = empty()
+    next.rollback_target = old_rollback
+    next.quarantined = quarantined
+    next.last_result = old_last_result
+    next.last_error = old_last_error
+
+    let confirmed: Option<GenerationId> = last_confirmed.clone()
+    let note: Option<str> = .None
+    match pending {
+        .Some(p) => {
+            let already_confirmed = p.phase == .Confirmed
+                && same_opt_generation(last_confirmed.clone(), p.candidate.clone())
+            if already_confirmed {
+                confirmed = .Some(p.candidate.clone())
+                note = .Some("migrated confirmed transaction ${p.id.text()}")
+            } else if same_opt_generation_current(current.clone(), p.candidate.clone()) {
+                if same_opt_generation(last_confirmed.clone(), p.candidate.clone()) {
+                    note = .Some(
+                        "dropped stale pending re-activation ${p.id.text()} for confirmed ${p.candidate.as_str()}",
+                    )
+                } else {
+                    let transaction = runtime_pending(
+                        p.id.clone(),
+                        p.previous.clone(),
+                        p.candidate.clone(),
+                        p.phase,
+                    )
+                    transaction.was_running = p.was_running
+                    transaction.start_attempted = p.start_attempted
+                    transaction.rollback_target = p.rollback_target.clone()
+                    transaction.preview = p.preview.clone()
+                    transaction.preview_exit = p.preview_exit
+                    next.pending = .Some(transaction)
+                    note = .Some(
+                        "reconciled v1 pending transaction ${p.id.text()} in phase ${p.phase.debug_name()}; current points at ${p.candidate.as_str()}",
+                    )
+                }
+            } else {
+                let current_text: str = match current.clone() {
+                    .Some(value) => value.as_str(),
+                    .None => "absent",
+                }
+                note = .Some(
+                    "dropped v1 transaction ${p.id.text()} in phase ${p.phase.debug_name()}; current is ${current_text} and candidate ${p.candidate.as_str()} was not active",
+                )
+            }
+        }
+        .None => {}
+    }
+    match confirmed {
+        .Some(generation) => {
+            next.confirmed = .Some(confirmed_unknown(generation))
+        }
+        .None => {}
+    }
+    next.preview = old_preview
+    match note {
+        .Some(text) => {
+            next.last_result = .Some(text)
+        }
+        .None => {}
+    }
+    .Ok(next)
+}
+
+priv fn same_opt_generation_current(current: Option<GenerationId>, candidate: GenerationId) -> bool {
+    match current {
+        .Some(value) => value == candidate,
+        .None => false,
+    }
+}

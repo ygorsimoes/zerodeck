@@ -1,0 +1,11 @@
+/// Pure administrative window, plan validation and operation-state rules.
+///
+/// The controller owns persistence; this package only projects effective state and computes
+/// transitions from injected timestamps. No clock, filesystem, process or network capability is
+/// used (`caps: []`).
+Package {
+    name: "admin"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+}

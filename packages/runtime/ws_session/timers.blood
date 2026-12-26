@@ -1,0 +1,103 @@
+/// Keepalive and awaiting-call timer deadlines and polling.
+namespace ws_session
+
+/// Returns the earliest upcoming timer deadline (ping send, pong timeout, or awaiting-call
+/// expiration) in nanoseconds, or `None` when closed or no timer is armed yet.
+pub fn Session.next_deadline_ns(s: Session) -> Option<u64> {
+    if s.state == .Closed {
+        return .None
+    }
+    let earliest: Option<u64> = .None
+    for entry in s.awaiting.view_of() {
+        earliest = match earliest {
+            .None => .Some(entry.deadline_ns),
+            .Some(cur) => .Some(if entry.deadline_ns < cur { entry.deadline_ns } else { cur }),
+        }
+    }
+    for entry in s.join_waiters.view_of() {
+        earliest = match earliest {
+            .None => .Some(entry.deadline_ns),
+            .Some(cur) => .Some(if entry.deadline_ns < cur { entry.deadline_ns } else { cur }),
+        }
+    }
+    if s.state == .Open && s.clock_started {
+        let keepalive = if s.awaiting_pong { s.pong_deadline_ns } else { s.next_ping_at_ns }
+        earliest = match earliest {
+            .None => .Some(keepalive),
+            .Some(cur) => .Some(if keepalive < cur { keepalive } else { cur }),
+        }
+    }
+    earliest
+}
+
+/// Evaluates timer deadlines at `now_ns`. Idempotent when called repeatedly at the same instant.
+pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
+    s.ensure_clock(now_ns)
+    let actions = Vec.new<Action>()
+    if s.state == .Closed {
+        return move actions
+    }
+
+    // Expire awaiting calls and join waiters that passed their deadline without disturbing
+    // other entries. Join waiters are also released when their parent awaiting call expires.
+    let expired = Vec.new<u64>()
+    if !s.awaiting.is_empty() {
+        let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
+        for entry in move std.mem.take(mut s.awaiting) {
+            if now_ns >= entry.deadline_ns {
+                s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
+                expired.push(entry.id)
+            } else {
+                kept.push(move entry)
+            }
+        }
+        s.awaiting = move kept
+    }
+    if !s.join_waiters.is_empty() {
+        let kept_join = Vec.with_capacity<CallEntry>(s.join_waiters.len())
+        for entry in move std.mem.take(mut s.join_waiters) {
+            let drop = has_expired_id(expired.view_of(), entry.id)
+                || now_ns >= entry.deadline_ns
+            if drop {
+                s.joining_bytes = s.joining_bytes - entry.args_bytes
+                if !has_expired_id(expired.view_of(), entry.id) {
+                    expired.push(entry.id)
+                }
+            } else {
+                kept_join.push(move entry)
+            }
+        }
+        s.join_waiters = move kept_join
+    }
+    if !expired.is_empty() {
+        actions.push(.ExpireAwaiting { ids: move expired })
+    }
+
+    if s.state != .Open {
+        return move actions
+    }
+
+    // Check pong timeout BEFORE scheduling a new ping.
+    if s.awaiting_pong && now_ns >= s.pong_deadline_ns {
+        s.awaiting_pong = false
+        s.state = .Closing
+        s.clear_all_retained()
+        actions.push(.CloseIdle {
+            code: CLOSE_GOING_AWAY,
+            frame: encode_close_lossy(CLOSE_GOING_AWAY, "keepalive timeout"),
+        })
+        return move actions
+    }
+
+    // Send at most one ping at a time when the interval elapses.
+    if !s.awaiting_pong && now_ns >= s.next_ping_at_ns {
+        s.awaiting_pong = true
+        s.pong_deadline_ns = sat_add(now_ns, s.config.pong_timeout_ns)
+        s.next_ping_at_ns = sat_add(now_ns, s.config.ping_interval_ns)
+        actions.push(.SendPing {
+            frame: write_frame_raw(.Ping, true, false, [0u8, 0u8, 0u8, 0u8], b""),
+        })
+    }
+
+    move actions
+}

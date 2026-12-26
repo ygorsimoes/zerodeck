@@ -1,0 +1,272 @@
+/// Managed artifact uninstall/purge operation retaining plugin data.
+namespace controller
+
+pub fn op_uninstall(
+    root: str,
+    yes: bool,
+    retain: Option<str>,
+    systemd_dir: str,
+    config_dir: str,
+    keep_list: str,
+    homebrew: str,
+    systemctl: str,
+    json: bool,
+    is_tty: bool,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let result: Result<str, OpError> = {
+        let root_norm = ops_canonical_or_raw(root.clone())
+        let homebrew_norm = ops_canonical_or_raw(homebrew.clone())
+        let systemd_norm = ops_canonical_or_raw(systemd_dir.clone())
+        let config_norm = ops_canonical_or_raw(config_dir.clone())
+        let keep_norm = ops_canonical_or_raw(keep_list.clone())
+        let root_st = doc_lstat_opt(root.clone())
+        let root_is_symlink = match root_st.clone() {
+            .Some(st) => st.kind is .Symlink,
+            .None => false,
+        }
+        let root_exists = match root_st {
+            .Some(st) => st.kind is .Dir,
+            .None => false,
+        }
+        let is_managed_root = doc_file_exists(host.path_join(root.clone(), "current"))
+            || doc_file_exists(state_path(root.clone()))
+            || doc_dir_exists(host.path_join(root.clone(), "generations"))
+            || doc_file_exists(host.path_join(host.path_join(root.clone(), "state"), "admin-plan.json"))
+            || doc_file_exists(host.path_join(host.path_join(root.clone(), "state"), "admin-operation.json"))
+        let state = match read_state(root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => state.empty(),
+            .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+        }
+        let has_pending_activation = state.pending.is_some()
+        let has_pending_apply_request = doc_file_exists(apply_request_path(root.clone()))
+        let units = Vec.new<str>()
+        let dropin_dirs = Vec.new<str>()
+        let has_units = false
+        for unit in host.managed_units() {
+            let unit_path = host.path_join(systemd_norm.clone(), unit.clone())
+            units.push(unit_path.clone())
+            if doc_lstat_opt(unit_path.clone()) is .Some(_) {
+                has_units = true
+            }
+            dropin_dirs.push(host.path_join(systemd_norm.clone(), "${unit}.d"))
+        }
+        let polkit_policy = host.polkit_policy_path(config_norm.clone())
+        let has_config = doc_lstat_opt(config_norm.clone()) is .Some(_)
+        let has_keep_list = doc_lstat_opt(keep_norm.clone()) is .Some(_)
+        let has_polkit_policy = doc_lstat_opt(polkit_policy.clone()) is .Some(_)
+        let sidecar = host.uninstall_sidecar_path(root_norm.clone())
+        let sidecar_exists = doc_lstat_opt(sidecar.clone()) is .Some(_)
+        let intent = match ops_read_uninstall_intent(sidecar.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(err.clone())),
+        }
+        let sidecar_retain_exists = match intent.clone() {
+            .Some(it) => match it.retain.clone() {
+                .Some(r) => doc_lstat_opt(r) is .Some(_),
+                .None => false,
+            },
+            .None => false,
+        }
+        let apply_active = host_fs.is_active(systemctl.clone(), "zerodeck-apply.service".clone())
+            .unwrap_or(false)
+        let service_active = host_fs.is_active(systemctl.clone(), "zerodeck.service".clone())
+            .unwrap_or(false)
+        let now = host_fs.now_secs()
+        let req = host.UninstallRequest {
+            euid: ops_euid(),
+            root: root_norm.clone(),
+            retain_requested: retain.clone(),
+            retain_exists: match retain.clone() {
+                .Some(r) => doc_lstat_opt(ops_canonical_or_raw(r)) is .Some(_),
+                .None => false,
+            },
+            systemd_dir: systemd_norm.clone(),
+            config_dir: config_norm.clone(),
+            keep_list: keep_norm.clone(),
+            homebrew: homebrew_norm.clone(),
+            root_exists,
+            root_is_symlink,
+            is_managed_root,
+            has_pending_activation,
+            has_pending_apply_request,
+            has_units,
+            has_config,
+            has_keep_list,
+            has_polkit_policy,
+            sidecar_exists,
+            sidecar_intent: intent.clone(),
+            sidecar_retain_exists,
+            apply_service_active: apply_active,
+            zerodeck_service_active: service_active,
+            elapsed_apply_wait_ns: if apply_active { host.UNINSTALL_APPLY_WAIT_NS } else { 0u64 },
+            confirmed_yes: yes,
+            is_tty,
+            user_answer: .None,
+            now_secs: now,
+        }
+        match host.decide_uninstall(req) {
+            .NoOp { exit_code, clear_stale_sidecar } => {
+                let _ = exit_code
+                if clear_stale_sidecar {
+                    let _ = ops_remove_managed_file(sidecar.clone())
+                }
+                if json {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("uninstalled")
+                    w.bool(false)
+                    w.key("reason")
+                    w.str("no_managed_installation".clone())
+                    w.end_object()
+                    .Ok(ops_json_writer_text(move w))
+                } else {
+                    .Ok("zerodeckctl: no managed ZeroDeck installation was found\n".clone())
+                }
+            }
+            .NeedsConfirmation { exit_code, plan } => {
+                let _ = exit_code
+                if json {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("uninstalled")
+                    w.bool(false)
+                    w.key("reason")
+                    w.str("confirmation_required")
+                    w.end_object()
+                    .Err(OpError {
+                        message: "rerun with `--yes` to continue".clone(),
+                        exit_code: 2u8,
+                        stdout: ops_json_writer_text(move w),
+                    })
+                } else {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("zerodeckctl: uninstall plan\n")
+                    for unit in plan.units.clone() {
+                        b.push_str("  remove unit ${unit}\n")
+                    }
+                    b.push_str("  remove config ${plan.config_dir}\n")
+                    b.push_str("  remove keep-list ${plan.keep_list}\n")
+                    match plan.retain.clone() {
+                        .Some(r) => b.push_str("  retain generations at ${r}\n"),
+                        .None => {}
+                    }
+                    b.push_str("  preserve plugins, settings and data at ${plan.homebrew}\n")
+                    b.push_str("zerodeckctl: rerun with `--yes` to continue\n")
+                    let text = try { b.into_str()? } catch { std.Malformed { .. } => "".clone() }
+                    .Err(OpError {
+                        message: "".clone(),
+                        exit_code: 2u8,
+                        stdout: text,
+                    })
+                }
+            }
+            .Refuse { exit_code, reason } => {
+                let _ = exit_code
+                .Err(op_fail("uninstall refused: ${host.UninstallRefusal.code(reason)}"))
+            }
+            .Execute { exit_code, plan, steps } => {
+                let _ = exit_code
+                let _ = steps
+                match ops_write_uninstall_intent(plan.clone(), now) {
+                    .Ok(()) => {}
+                    .Err(err) => return op_from_result(.Err(err.clone())),
+                }
+                let _ = ops_systemctl_run(systemctl.clone(), ["disable".clone(), "--now".clone(), "zerodeck-check.timer".clone()], false)
+                let _ = ops_systemctl_run(systemctl.clone(), ["disable".clone(), "--now".clone(), "zerodeck.service".clone(), "zerodeck-recovery.service".clone()], false)
+                match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+                    .Ok(true) => {
+                        return op_from_result(.Err(op_fail("zerodeck.service is still active; stop it and rerun uninstall")))
+                    }
+                    .Ok(false) => {}
+                    .Err(_) => {}
+                }
+                let removed_units = 0u64
+                for unit in plan.units.clone() {
+                    match ops_remove_managed_file(unit.clone()) {
+                        .Ok(true) => removed_units = removed_units + 1u64,
+                        .Ok(false) => {}
+                        .Err(err) => return op_from_result(.Err(err.clone())),
+                    }
+                }
+                match ops_remove_managed_file(plan.keep_list.clone()) {
+                    .Ok(_) => {}
+                    .Err(err) => return op_from_result(.Err(err.clone())),
+                }
+                for dir in plan.dropin_dirs.clone() {
+                    let _ = ops_remove_tree_quiet(dir)
+                }
+                let config_removed = match ops_remove_managed_tree(plan.config_dir.clone()) {
+                    .Ok(v) => v,
+                    .Err(err) => return op_from_result(.Err(err.clone())),
+                }
+                match ops_remove_managed_file(plan.polkit_policy.clone()) {
+                    .Ok(_) => {}
+                    .Err(err) => return op_from_result(.Err(err.clone())),
+                }
+                match ops_systemctl_run(systemctl.clone(), ["daemon-reload".clone()], true) {
+                    .Ok(()) => {}
+                    .Err(err) => return op_from_result(.Err(err.clone())),
+                }
+                let retained: Option<str> = .None
+                match plan.retain.clone() {
+                    .Some(retain_path) => {
+                        if doc_dir_exists(plan.root.clone()) {
+                            let parent = host.path_parent(retain_path.clone())
+                            if parent.len() > 0u64 && parent != "." {
+                                match host_fs.create_dir_mode(parent.clone(), 0o755u32) {
+                                    .Ok(()) => {}
+                                    .Err(err) => return op_from_result(.Err(op_fail(host_fs.HostFsError.message(err)))),
+                                }
+                            }
+                            match ops_rename_quiet(plan.root.clone(), retain_path.clone()) {
+                                .Ok(()) => {}
+                                .Err(err) => return op_from_result(.Err(err.clone())),
+                            }
+                            ops_sync_dir_quiet(parent)
+                        }
+                        retained = .Some(retain_path)
+                    }
+                    .None => {}
+                }
+                let _ = ops_remove_managed_file(plan.sidecar.clone())
+                if json {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("uninstalled")
+                    w.bool(true)
+                    w.key("units_removed")
+                    w.u64(removed_units)
+                    w.key("config_removed")
+                    w.bool(config_removed)
+                    w.key("retained")
+                    match retained.clone() {
+                        .Some(r) => w.str(r),
+                        .None => w.null(),
+                    }
+                    w.key("preserved")
+                    w.str(plan.homebrew.clone())
+                    w.end_object()
+                    .Ok(ops_json_writer_text(move w))
+                } else {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("zerodeckctl: uninstalled (units_removed=${removed_units}, config_removed=${ops_bool_str(config_removed)})\n")
+                    b.push_str("zerodeckctl: the managed user-level zerodeck link was removed; manually created links, PATH blocks and Desktop entries are untouched\n")
+                    match retained.clone() {
+                        .Some(r) => b.push_str("zerodeckctl: retained generations at ${r}\n"),
+                        .None => {}
+                    }
+                    b.push_str("zerodeckctl: preserved plugins, settings and data at ${plan.homebrew}\n")
+                    try {
+                        .Ok(b.into_str()?)
+                    } catch {
+                        std.Malformed { .. } => .Err(op_fail("uninstall output is not UTF-8")),
+                    }
+                }
+            }
+        }
+    }
+    op_from_result(result)
+}

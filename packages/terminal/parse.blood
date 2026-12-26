@@ -1,0 +1,328 @@
+/// Pure JSON parsers for injected status/doctor/QAM/plugin facts.
+namespace terminal
+
+fn opt_str(value: std.json.Value, field: str) -> Option<str> {
+    match value.get_view(field.clone()) {
+        .None => .None,
+        .Some(v) => if v.is_null() { .None } else { v.as_str() },
+    }
+}
+
+fn opt_u64(value: std.json.Value, field: str) -> Option<u64> {
+    match value.get_view(field.clone()) {
+        .None => .None,
+        .Some(v) => if v.is_null() { .None } else { v.as_u64() },
+    }
+}
+
+fn opt_bool(value: std.json.Value, field: str, fallback: bool) -> bool {
+    match value.get_view(field.clone()) {
+        .None => fallback,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fallback,
+        },
+    }
+}
+
+fn str_value(value: std.json.Value, field: str) -> str {
+    match value.get_view(field.clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn parse_pending(value: std.json.Value) -> Option<PendingView> {
+    if !value.is_object() {
+        return .None
+    }
+    let pending = PendingView {
+        phase: str_value(value.clone(), "phase"),
+        candidate: opt_str(value.clone(), "candidate"),
+        previous: opt_str(value.clone(), "previous"),
+        was_running: opt_bool(value.clone(), "was_running", false),
+    }
+    .Some(pending)
+}
+
+fn parse_preview(value: std.json.Value) -> Option<PreviewView> {
+    if !value.is_object() {
+        return .None
+    }
+    let preview = PreviewView {
+        pr: opt_u64(value.clone(), "pr") ?? 0u64,
+        version: str_value(value.clone(), "version"),
+        build_id: str_value(value.clone(), "build_id"),
+        digest: str_value(value.clone(), "digest"),
+        tested_sha: opt_str(value.clone(), "tested_sha"),
+        scope: opt_str(value.clone(), "scope"),
+        anchor: opt_str(value.clone(), "anchor"),
+        previous_preview: opt_str(value.clone(), "previous_preview"),
+        expires: opt_u64(value.clone(), "expires") ?? 0u64,
+    }
+    .Some(preview)
+}
+
+fn parse_update(value: std.json.Value) -> Option<UpdateView> {
+    if !value.is_object() {
+        return .None
+    }
+    let update = UpdateView {
+        checked_at: opt_u64(value.clone(), "checked_at"),
+        channel: opt_str(value.clone(), "channel"),
+        outcome: opt_str(value.clone(), "outcome"),
+        available_version: opt_str(value.clone(), "available_version"),
+        available_digest: opt_str(value.clone(), "available_digest"),
+        valid_until: opt_u64(value.clone(), "valid_until"),
+        failure: opt_str(value.clone(), "failure"),
+    }
+    .Some(update)
+}
+
+fn parse_candidate(value: std.json.Value) -> CandidateView {
+    let base = CandidateView.empty()
+    match value.get_view("candidate") {
+        .None => base,
+        .Some(v) => {
+            if v.is_null() {
+                CandidateView { kind: .None, ..base }
+            } else if v.is_str() {
+                CandidateView { kind: .Unknown, ..base }
+            } else if v.is_object() {
+                CandidateView {
+                    kind: .Release,
+                    version: str_value(v.clone(), "version"),
+                    build_id: str_value(v.clone(), "build_id"),
+                    digest: str_value(v.clone(), "digest"),
+                    channel: str_value(v.clone(), "channel"),
+                    size: opt_u64(v.clone(), "size") ?? 0u64,
+                }
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn parse_quarantine_list(value: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    match value.get_view("quarantine") {
+        .None => {}
+        .Some(v) => {
+            if v.is_array() {
+                let n = v.len()
+                let i = 0u64
+                while i < n {
+                    match v.at_view(i) {
+                        .Some(item) => match item.as_str() {
+                            .Some(s) => out.push(s),
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses `zerodeckctl status --json` / public `status --json` documents.
+pub fn parse_status(text: str) -> Result<StatusView, str> {
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON".clone()),
+    }
+    if !value.is_object() {
+        return .Err("JSON document is not an object".clone())
+    }
+    let available: Option<bool> = match value.get_view("available") {
+        .Some(v) => v.as_bool(),
+        .None => Option.None,
+    }
+    match available {
+        .Some(false) => {
+            let detail = opt_str(value.clone(), "detail") ?? "status unavailable".clone()
+            return .Ok(StatusView.unavailable(detail))
+        }
+        _ => {}
+    }
+    let has_public: bool = match value.get_view("controller_version") { .Some(_) => true, .None => false }
+        || match value.get_view("last_confirmed") { .Some(_) => true, .None => false }
+        || match value.get_view("installed_version") { .Some(_) => true, .None => false }
+    if has_public {
+        return parse_public_status(value)
+    }
+    let has_controller: bool = match value.get_view("active") { .Some(_) => true, .None => false }
+        || match value.get_view("candidate") { .Some(_) => true, .None => false }
+        || match value.get_view("quarantine") { .Some(_) => true, .None => false }
+        || match value.get_view("last_result") { .Some(_) => true, .None => false }
+        || match value.get_view("last_error") { .Some(_) => true, .None => false }
+    if has_controller {
+        return parse_controller_status(value)
+    }
+    .Err("unknown status format".clone())
+}
+
+fn parse_public_status(value: std.json.Value) -> Result<StatusView, str> {
+    let s = StatusView.empty()
+    s.source = .Public
+    s.controller_version = opt_str(value.clone(), "controller_version")
+    let current_opt = opt_str(value.clone(), "current")
+    s.current = match current_opt { .Some(v) => .Some(v), .None => opt_str(value.clone(), "active") }
+    s.last_confirmed = opt_str(value.clone(), "last_confirmed")
+    s.rollback = opt_str(value.clone(), "rollback")
+    s.installed_version = opt_str(value.clone(), "installed_version")
+    s.installed_build_id = opt_str(value.clone(), "installed_build_id")
+    s.installed_digest = opt_str(value.clone(), "installed_digest")
+    s.selected_channel = opt_str(value.clone(), "selected_channel")
+    s.pinned = opt_bool(value.clone(), "pinned", false)
+    s.pending = match value.get_view("pending") {
+        .Some(v) => if v.is_null() { .None } else { parse_pending(v.clone()) },
+        .None => .None,
+    }
+    s.preview = match value.get_view("preview") {
+        .Some(v) => if v.is_null() { .None } else { parse_preview(v.clone()) },
+        .None => .None,
+    }
+    s.update = match value.get_view("update") {
+        .Some(v) => if v.is_null() { .None } else { parse_update(v.clone()) },
+        .None => .None,
+    }
+    s.quarantined = opt_u64(value.clone(), "quarantined") ?? 0u64
+    s.updated_at = opt_u64(value.clone(), "updated_at")
+    s.candidate = CandidateView { kind: .NotIncluded, ..CandidateView.empty() }
+    .Ok(s)
+}
+
+fn parse_controller_status(value: std.json.Value) -> Result<StatusView, str> {
+    let s = StatusView.empty()
+    s.source = .Controller
+    s.current = opt_str(value.clone(), "active")
+    s.rollback = opt_str(value.clone(), "rollback")
+    s.candidate = parse_candidate(value.clone())
+    s.quarantine_digests = parse_quarantine_list(value.clone())
+    s.quarantined = s.quarantine_digests.len()
+    s.pending = match value.get_view("pending") {
+        .Some(v) => if v.is_null() { .None } else { parse_pending(v.clone()) },
+        .None => .None,
+    }
+    s.preview = match value.get_view("preview") {
+        .Some(v) => if v.is_null() { .None } else { parse_preview(v.clone()) },
+        .None => .None,
+    }
+    s.last_result = opt_str(value.clone(), "last_result")
+    s.last_error = opt_str(value.clone(), "last_error")
+    .Ok(s)
+}
+
+/// Parses `zerodeckctl doctor --json`.
+pub fn parse_doctor(text: str) -> Result<DoctorView, str> {
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid doctor JSON".clone()),
+    }
+    if !value.is_object() {
+        return .Err("doctor JSON is not an object".clone())
+    }
+    let d = DoctorView { healthy: opt_bool(value.clone(), "healthy", false), checks: Vec.new<DoctorCheckView>() }
+    match value.get_view("checks") {
+        .Some(checks) => {
+            if checks.is_array() {
+                let n = checks.len()
+                let i = 0u64
+                while i < n {
+                    match checks.at_view(i) {
+                        .Some(item) => {
+                            if item.is_object() {
+                                let raw_status = str_value(item.clone(), "status")
+                                let level: CheckLevel = match raw_status {
+                                    "ok" => .Ok,
+                                    "warn" => .Warn,
+                                    "fail" => .Fail,
+                                    _ => .Fail,
+                                }
+                                d.checks.push(DoctorCheckView {
+                                    name: str_value(item.clone(), "name"),
+                                    status: level,
+                                    detail: str_value(item.clone(), "detail"),
+                                    code: opt_str(item.clone(), "code"),
+                                })
+                            }
+                        }
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok(d)
+}
+
+/// Parses `zerodeckctl qam status --json`.
+pub fn parse_qam(text: str) -> Result<QamView, str> {
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid qam JSON".clone()),
+    }
+    if !value.is_object() {
+        return .Err("qam JSON is not an object".clone())
+    }
+    .Ok(QamView {
+        mode: str_value(value.clone(), "mode"),
+        source: str_value(value.clone(), "source"),
+    })
+}
+
+/// Parses `zerodeck/health` (array of plugin health entries) or an object carrying `plugins`.
+pub fn parse_plugins(text: str) -> Result<Vec<PluginHealthView>, str> {
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid plugin health JSON".clone()),
+    }
+    let out = Vec.new<PluginHealthView>()
+    let list_owner: std.json.Value = try {
+        let found = value.get("plugins")?
+        if found.is_array() { found } else { value.clone() }
+    } catch {
+        NotFound => value.clone(),
+    }
+    if !list_owner.is_array() {
+        return .Ok(out)
+    }
+    let n = list_owner.len()
+    let i = 0u64
+    while i < n {
+        match list_owner.at_view(i) {
+            .Some(item) => {
+                if item.is_object() {
+                    let item_owned: std.json.Value = item.to_owned()
+                    let pid_val = opt_u64(item_owned.clone(), "pid")
+                    let pid: Option<u32> = match pid_val {
+                        .Some(n) => if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None },
+                        .None => .None,
+                    }
+                    out.push(PluginHealthView {
+                        name: str_value(item_owned.clone(), "name"),
+                        state: str_value(item_owned.clone(), "state"),
+                        pid,
+                        rss_bytes: opt_u64(item_owned.clone(), "rss_bytes"),
+                    })
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}

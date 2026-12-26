@@ -1,0 +1,303 @@
+/// `PlatformPaths`, `GenerationLayout`, and generation naming / `current` / quarantine rules.
+///
+/// Pure path fallback, layout ordering, generation ID, `current` normalization, and quarantine
+/// deduplication live in `storage_pure/domain.blood`; this module wires them to `std.sys.Fs` and
+/// `std.sys.Env`.
+///
+/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
+/// this is a clean-room Blood restatement of the public contracts.
+namespace storage
+
+// ---------------------------------------------------------------------------
+// PlatformPaths (`crates/zerodeck-platform/src/paths.rs:4-97`)
+// ---------------------------------------------------------------------------
+
+/// Resolved `ZeroDeck` filesystem hierarchy compatible with `decky-loader` (`~/homebrew`).
+@derive(Eq)
+pub struct PlatformPaths {
+    unprivileged_root: str
+    privileged_root: str
+    user_home: str
+}
+
+/// Resolves `ZeroDeck` directories from process environment variables (`paths.rs:14-16`).
+pub fn PlatformPaths.from_env() -> PlatformPaths needs { std.sys.Env } {
+    let keys = ["DECKY_USER_HOME", "HOME", "UNPRIVILEGED_PATH", "DECKY_HOME", "PRIVILEGED_PATH"]
+    let entries = Vec.new<(str, str)>()
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            entries.push((k.clone(), v))
+        }
+    }
+    PlatformPaths.from_lookup(entries)
+}
+
+/// Resolves `ZeroDeck` directories from injected `(key, value)` environment pairs
+/// (`paths.rs:20-42`). Empty values are skipped in the fallback chain.
+pub fn PlatformPaths.from_lookup(entries: [(str, str)]) -> PlatformPaths {
+    let (user_home, unprivileged_root, privileged_root) = storage_pure.resolve_paths(entries)
+    PlatformPaths { unprivileged_root, privileged_root, user_home }
+}
+
+/// Root directory for unprivileged plugin data, settings, and logs (`paths.rs:46-48`).
+pub fn PlatformPaths.unprivileged_root(p: PlatformPaths) -> str {
+    p.unprivileged_root.clone()
+}
+
+/// Root directory for privileged loader services and plugin installations (`paths.rs:52-54`).
+pub fn PlatformPaths.privileged_root(p: PlatformPaths) -> str {
+    p.privileged_root.clone()
+}
+
+/// Home directory of the host user (`DECKY_USER_HOME`, `paths.rs:58-60`).
+pub fn PlatformPaths.user_home(p: PlatformPaths) -> str {
+    p.user_home.clone()
+}
+
+/// Directory containing installed plugins (`<privileged>/plugins`, `paths.rs:64-66`).
+pub fn PlatformPaths.plugins_dir(p: PlatformPaths) -> str {
+    std.path.join_in(.Posix, p.privileged_root, "plugins")
+}
+
+/// Directory containing loader and plugin settings (`<unprivileged>/settings`, `paths.rs:70-72`).
+pub fn PlatformPaths.settings_dir(p: PlatformPaths) -> str {
+    std.path.join_in(.Posix, p.unprivileged_root, "settings")
+}
+
+/// Directory containing plugin runtime data (`<unprivileged>/data`, `paths.rs:76-78`).
+pub fn PlatformPaths.data_dir(p: PlatformPaths) -> str {
+    std.path.join_in(.Posix, p.unprivileged_root, "data")
+}
+
+/// Directory containing plugin logs (`<unprivileged>/logs`, `paths.rs:82-84`).
+pub fn PlatformPaths.logs_dir(p: PlatformPaths) -> str {
+    std.path.join_in(.Posix, p.unprivileged_root, "logs")
+}
+
+/// Per-plugin runtime data directory (`<unprivileged>/data/<plugin>`).
+pub fn PlatformPaths.plugin_data_dir(p: PlatformPaths, plugin: str) -> str {
+    std.path.join_in(.Posix, p.data_dir(), plugin)
+}
+
+/// Per-plugin settings directory (`<unprivileged>/settings/<plugin>`).
+pub fn PlatformPaths.plugin_settings_dir(p: PlatformPaths, plugin: str) -> str {
+    std.path.join_in(.Posix, p.settings_dir(), plugin)
+}
+
+/// Per-plugin logs directory (`<unprivileged>/logs/<plugin>`).
+pub fn PlatformPaths.plugin_logs_dir(p: PlatformPaths, plugin: str) -> str {
+    std.path.join_in(.Posix, p.logs_dir(), plugin)
+}
+
+/// Sorted, deduplicated allowlisted roots exposed to the file picker
+/// (`$HOME`, `/run/media`, `DECKY_HOME`; `paths.rs:88-97`).
+pub fn PlatformPaths.filepicker_roots(p: PlatformPaths) -> Vec<str> {
+    storage_pure.filepicker_roots(p.user_home, p.unprivileged_root)
+}
+
+// ---------------------------------------------------------------------------
+// GenerationLayout (`crates/zerodeck-platform/src/generation.rs:42-197`)
+// ---------------------------------------------------------------------------
+
+/// A validated immutable managed generation directory and the paths it owns
+/// (`crates/zerodeck-platform/src/generation.rs:42-50`).
+@derive(Eq)
+pub struct GenerationLayout {
+    root: str
+    daemon: str
+    controller: Option<str>
+    python_dir: str
+    frontend_dir: str
+    manifest_path: str
+    manifest_bytes: Vec<u8>
+}
+
+/// Canonicalizes and validates `root`: no symlinks, real `bin` parent directory, required
+/// entries present, executables executable and not group/world writable, and `release.json`
+/// bounded by `MAX_RELEASE_MANIFEST_BYTES` (`generation.rs:56-97`).
+///
+/// Note: manifest JSON schema parsing lives in the release-contract package; this adapter
+/// returns the raw bounded bytes read via `read_regular_bounded_nofollow`.
+pub fn GenerationLayout.open(root: str) -> Result<GenerationLayout, storage_pure.LayoutError> needs { std.sys.Fs } {
+    GenerationLayout.open_with_mode_policy(root, true)
+}
+
+/// Same validation as `open`, allowing virtual filesystems that do not track POSIX mode bits
+/// (such as `std.sys.MemFs`, where `Stat.mode` is always `0`) to skip executable-bit checks
+/// while still enforcing presence, file kind, symlink rejection, and manifest size bounds.
+pub fn GenerationLayout.open_with_mode_policy(
+    root: str,
+    enforce_exec_mode: bool,
+) -> Result<GenerationLayout, storage_pure.LayoutError> needs { std.sys.Fs } {
+    let canonical = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        e => return .Err(.Io { path: root.clone(), detail: io_error_detail(e) }),
+    }
+
+    let bin_dir = std.path.join_in(.Posix, canonical, "bin")
+    let daemon_path = std.path.join_in(.Posix, canonical, storage_pure.DAEMON)
+    let controller_path = std.path.join_in(.Posix, canonical, storage_pure.CONTROLLER)
+    let python_path = std.path.join_in(.Posix, canonical, storage_pure.PYTHON_DIR)
+    let frontend_path = std.path.join_in(.Posix, canonical, storage_pure.FRONTEND_DIR)
+    let manifest_path = std.path.join_in(.Posix, canonical, storage_pure.RELEASE_MANIFEST)
+
+    let bin_parent = match inspect_entry(bin_dir) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let daemon_stat = match inspect_entry(daemon_path) {
+        .Ok(s) => if enforce_exec_mode { s } else { with_exec_mode_if_virtual(s) },
+        .Err(err) => return .Err(err),
+    }
+    let controller_stat = match inspect_entry(controller_path) {
+        .Ok(s) => if enforce_exec_mode { s } else { with_exec_mode_if_virtual(s) },
+        .Err(err) => return .Err(err),
+    }
+    let python_stat = match inspect_entry(python_path) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let frontend_stat = match inspect_entry(frontend_path) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let manifest_stat = match inspect_entry(manifest_path) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+
+    let stats = storage_pure.GenerationEntryStats {
+        daemon: daemon_stat,
+        controller: controller_stat,
+        python_dir: python_stat,
+        frontend_dir: frontend_stat,
+        manifest: manifest_stat,
+        bin_parent,
+    }
+    if storage_pure.check_generation_entries(stats) is .Some(err) {
+        return .Err(err)
+    }
+
+    // Reject symlinked or oversized `release.json` before allocating (`generation.rs:73-84`).
+    let manifest_buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(
+            manifest_path,
+            storage_pure.MAX_RELEASE_MANIFEST_BYTES,
+        )?
+    } catch {
+        e => return .Err(.Io { path: manifest_path, detail: io_error_detail(e) }),
+    }
+    let manifest_bytes = std.bytes.Bytes.into_vec(move manifest_buf)
+
+    let controller: Option<str> = match controller_stat.kind {
+        .File => .Some(controller_path),
+        _ => .None,
+    }
+
+    .Ok(GenerationLayout {
+        root: canonical,
+        daemon: daemon_path,
+        controller,
+        python_dir: python_path,
+        frontend_dir: frontend_path,
+        manifest_path,
+        manifest_bytes,
+    })
+}
+
+pub fn GenerationLayout.root(g: GenerationLayout) -> str { g.root.clone() }
+pub fn GenerationLayout.daemon(g: GenerationLayout) -> str { g.daemon.clone() }
+pub fn GenerationLayout.controller(g: GenerationLayout) -> Option<str> { g.controller.clone() }
+pub fn GenerationLayout.python_dir(g: GenerationLayout) -> str { g.python_dir.clone() }
+pub fn GenerationLayout.frontend_dir(g: GenerationLayout) -> str { g.frontend_dir.clone() }
+pub fn GenerationLayout.manifest_path(g: GenerationLayout) -> str { g.manifest_path.clone() }
+pub fn GenerationLayout.manifest_bytes(g: GenerationLayout) -> Vec<u8> { g.manifest_bytes.clone() }
+
+fn with_exec_mode_if_virtual(s: storage_pure.EntryStat) -> storage_pure.EntryStat {
+    if s.kind is .File && s.mode == 0u32 {
+        return storage_pure.EntryStat { kind: s.kind, mode: 0o755u32 }
+    }
+    s
+}
+
+fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.LayoutError> needs { std.sys.Fs } {
+    let got: Result<std.sys.Stat, storage_pure.LayoutError> = try {
+        let st = std.sys.Fs.lstat(path)?
+        .Ok(st)
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                return .Ok(storage_pure.EntryStat { kind: .Missing, mode: 0u32 })
+            }
+            if e.kind is .NotDir {
+                return .Ok(storage_pure.EntryStat { kind: .Other, mode: 0u32 })
+            }
+            .Err(.Io { path: path.clone(), detail: io_error_detail(e) })
+        }
+    }
+    match got {
+        .Ok(st) => {
+            let kind: storage_pure.EntryKind = match st.kind {
+                .File => .File,
+                .Dir => .Dir,
+                .Symlink => .Symlink,
+                .Other => .Other,
+            }
+            .Ok(storage_pure.EntryStat { kind, mode: st.mode.to_u32() })
+        }
+        .Err(err) => .Err(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation naming, `current` pointer, and quarantine rules
+// ---------------------------------------------------------------------------
+
+/// Lowercase 64-character SHA-256 hex digest
+/// (`crates/zerodeck-updater/src/generation.rs:192-204`).
+pub fn is_valid_generation_id(id: str) -> bool {
+    storage_pure.is_valid_generation_id(id)
+}
+
+/// Normalizes a `current` reference file value (`crates/zerodeck-updater/src/generation.rs:394-406`).
+pub fn normalize_current_reference(raw: str) -> str {
+    storage_pure.normalize_current_reference(raw)
+}
+
+/// Appends a generation ID to a quarantine list without duplicates
+/// (`crates/zerodeck-updater/src/state.rs:262-266`).
+pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
+    storage_pure.quarantine_add(list, generation)
+}
+
+/// Reads and validates `<root>/current` without following a trailing symlink.
+/// Returns `.Ok(.None)` when `current` does not exist; fails if it is not a valid generation ID.
+pub fn read_current_reference(root: str) -> Result<Option<str>, PlatformError> needs { std.sys.Fs } {
+    let path = std.path.join_in(.Posix, root, "current")
+    let raw: Result<Vec<u8>, PlatformError> = try {
+        let buf = std.sys.Fs.read_regular_bounded_nofollow(path, 256u64)?
+        .Ok(std.bytes.Bytes.into_vec(move buf))
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                return .Ok(.None)
+            }
+            return .Err(io_error(path, e))
+        }
+    }
+    let bytes = match raw {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let text = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        _ => return .Err(.Io { path, detail: "current reference is not valid UTF-8" }),
+    }
+    let id = normalize_current_reference(text)
+    if !is_valid_generation_id(id) {
+        return .Err(.Io { path, detail: "current reference is not a valid 64-hex generation id" })
+    }
+    .Ok(.Some(id))
+}

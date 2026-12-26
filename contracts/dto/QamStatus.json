@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "name": "QamStatus",
+  "source": "crates/zerodeck-protocol/src/qam.rs",
+  "kind": "struct",
+  "doc": [
+    "Structured readiness reported by the injected frontend."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "surface",
+      "name": "surface",
+      "type": "QamSurface",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Active surface."
+      ]
+    },
+    {
+      "rust_name": "phase",
+      "name": "phase",
+      "type": "QamPhase",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Lifecycle phase."
+      ]
+    },
+    {
+      "rust_name": "registered",
+      "name": "registered",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "The tab was observed in Steam's tab list."
+      ]
+    },
+    {
+      "rust_name": "mounted",
+      "name": "mounted",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "The panel React tree committed."
+      ]
+    },
+    {
+      "rust_name": "visible",
+      "name": "visible",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "The QAM is currently visible to the user."
+      ]
+    },
+    {
+      "rust_name": "reason",
+      "name": "reason",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Sanitized reason for the current phase."
+      ]
+    }
+  ]
+}

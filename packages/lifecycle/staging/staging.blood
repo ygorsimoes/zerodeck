@@ -1,0 +1,308 @@
+/// Pure translation from a download/staging request into a bounded `StagePlan`.
+///
+/// No network or filesystem I/O (`caps: []`): the network adapter executes the resulting plan.
+///
+/// Limits reused from `contracts.limits` with authoritative Rust citations:
+/// - Remote plugin ZIP: 128 MiB (`crates/zerodeck-core/src/installer.rs:27`)
+/// - Remote plugin binary: 256 MiB (`crates/zerodeck-core/src/installer.rs:30`)
+/// - Archive entries: 10,000 (`crates/zerodeck-core/src/archive.rs:16`)
+/// - Extracted archive bytes: 512 MiB (`crates/zerodeck-core/src/archive.rs:13`)
+/// - Catalog / channel response: 16 KiB (`crates/zerodeck-updater/src/catalog.rs:31`)
+/// - Staging compressed download: 512 MiB (`crates/zerodeck-updater/src/stage.rs:24-25`)
+/// - Staging idle timeout between chunks: 30 s (`crates/zerodeck-updater/src/stage.rs:27`)
+/// - Total download deadline: deliberately NONE (`crates/zerodeck-updater/src/stage.rs:38-41,98-100`)
+/// - Connect timeout: 10 s (`crates/zerodeck-updater/src/stage.rs:100`, `catalog.rs:29`)
+/// - Dev opt-in (`allow_unverified`): mirrors `developer.allow_unverified_installs`
+///   (`crates/zerodeck-core/src/archive.rs:64-100`, `crates/zerodeck-core/src/manager.rs:370-377`).
+///   Updater releases and signed catalogs NEVER allow disabling integrity verification.
+namespace staging
+
+/// Connect timeout for staging and catalog requests: 10 s
+/// (`crates/zerodeck-updater/src/stage.rs:100`, `crates/zerodeck-updater/src/catalog.rs:29`).
+pub const CONNECT_TIMEOUT_NS: u64 = 10000000000u64
+
+/// Metadata total response timeout for small catalog fetches: 60 s
+/// (`crates/zerodeck-updater/src/catalog.rs:28`).
+pub const CATALOG_TIMEOUT_NS: u64 = 60000000000u64
+
+/// Kind of artifact being downloaded/staged, determining its resource limits and digest policy.
+@derive(Copy, Eq)
+pub enum StageKind {
+    /// Signed release channel JSON or detached signature (`catalog.rs:31`).
+    Catalog,
+    /// Staged loader release tarball (`stage.rs:24-41,98-100`).
+    ReleaseArchive,
+    /// Remote plugin ZIP download (`installer.rs:27`, `archive.rs:13,16`).
+    PluginZip,
+    /// Remote plugin binary download (`installer.rs:30`).
+    RemoteBinary,
+    /// Local plugin ZIP archive (`archive.rs:42-46,75-85`).
+    LocalArchive,
+}
+
+/// Digest verification requirement carried in a `StagePlan`.
+@derive(Eq)
+pub enum DigestRequirement {
+    /// Must match the exact 64-character lowercase SHA-256 hex digest.
+    Required { sha256: str },
+    /// Explicitly unverified sideload authorized by `allow_unverified` (or local confirmation).
+    /// Never emitted for `ReleaseArchive` or `Catalog`.
+    OptionalDevOverride,
+    /// Signature-authenticated metadata (`Catalog`); verified by `trust_crypto` after bounded read.
+    SignatureRequired,
+}
+
+/// Input request translated by `plan(...)`.
+@derive(Eq)
+pub struct StageRequest {
+    pub kind: StageKind,
+    pub source: str,
+    pub declared_size: Option<u64>,
+    pub expected_sha256: Option<str>,
+    pub allow_unverified: bool,
+    pub user_confirmed: bool,
+}
+
+/// Executable, pure description returned for the network adapter to carry out.
+@derive(Eq)
+pub struct StagePlan {
+    pub kind: StageKind,
+    pub source: str,
+    pub max_download_bytes: u64,
+    pub max_extracted_bytes: Option<u64>,
+    pub max_entries: Option<u64>,
+    pub connect_timeout_ns: u64,
+    pub idle_timeout_ns: Option<u64>,
+    /// Deliberately `None` for streaming release/plugin downloads (`stage.rs:38-41,98-100`).
+    pub total_timeout_ns: Option<u64>,
+    pub digest: DigestRequirement,
+}
+
+/// Typed refusal when a request violates size bounds, URL/source hygiene, or integrity policy.
+@derive(Eq)
+pub enum PlanError {
+    EmptySource,
+    InvalidDigest { value: str },
+    MissingSha256,
+    ConfirmationRequired,
+    OverDownloadLimit { declared: u64, limit: u64 },
+    ZeroSize,
+    DevOverrideForbidden { kind: StageKind },
+}
+
+/// Outcome of `plan(request)`.
+@derive(Eq)
+pub enum PlanResult {
+    Plan(StagePlan),
+    Refused(PlanError),
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_digest_opt(opt: Option<str>) -> Result<Option<str>, PlanError> {
+    match opt {
+        .None => .Ok(.None),
+        .Some(raw) => {
+            if is_blank(raw) {
+                .Ok(.None)
+            } else if is_valid_sha256(raw) {
+                .Ok(.Some(raw.clone()))
+            } else {
+                .Err(.InvalidDigest { value: raw.clone() })
+            }
+        }
+    }
+}
+
+priv fn check_declared_size(declared: Option<u64>, limit: u64) -> Result<(), PlanError> {
+    match declared {
+        .None => .Ok(()),
+        .Some(n) => {
+            if n == 0u64 {
+                .Err(.ZeroSize)
+            } else if n > limit {
+                .Err(.OverDownloadLimit { declared: n, limit })
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+/// Translates `req` into a bounded `StagePlan` enforcing ZeroDeck's fail-closed download policy.
+///
+/// Key invariants:
+/// - `ReleaseArchive`: 512 MiB compressed, 512 MiB extracted, 10,000 entries, 30 s idle timeout,
+///   **no total timeout** (`total_timeout_ns: .None`), mandatory SHA-256 (dev override forbidden).
+/// - `Catalog`: 16 KiB max, 60 s total timeout, signature verification required.
+/// - `PluginZip`: 128 MiB compressed, 512 MiB extracted, 10,000 entries, 30 s idle timeout,
+///   **no total timeout**, SHA-256 required unless `allow_unverified == true`.
+/// - `RemoteBinary`: 256 MiB max, 30 s idle timeout, **no total timeout**, SHA-256 required
+///   unless `allow_unverified == true`.
+/// - `LocalArchive`: 128 MiB max, 512 MiB extracted, 10,000 entries, SHA-256 required unless
+///   `user_confirmed == true || allow_unverified == true` (`archive.rs:75-85`).
+pub fn plan(req: StageRequest) -> PlanResult {
+    if is_blank(req.source) {
+        return .Refused(.EmptySource)
+    }
+
+    let expected = match normalize_digest_opt(req.expected_sha256) {
+        .Ok(d) => d,
+        .Err(err) => return .Refused(err),
+    }
+
+    match req.kind {
+        .Catalog => {
+            let max_bytes = contracts.limits.CATALOG_MAX_BYTES
+            match check_declared_size(req.declared_size, max_bytes) {
+                .Ok(_) => {}
+                .Err(err) => return .Refused(err),
+            }
+            if req.allow_unverified {
+                return .Refused(.DevOverrideForbidden { kind: .Catalog })
+            }
+            .Plan(StagePlan {
+                kind: .Catalog,
+                source: req.source.clone(),
+                max_download_bytes: max_bytes,
+                max_extracted_bytes: .None,
+                max_entries: .None,
+                connect_timeout_ns: CONNECT_TIMEOUT_NS,
+                idle_timeout_ns: .None,
+                total_timeout_ns: .Some(CATALOG_TIMEOUT_NS),
+                digest: .SignatureRequired,
+            })
+        }
+
+        .ReleaseArchive => {
+            let max_bytes = contracts.limits.STAGING_MAX_DOWNLOAD_BYTES
+            match check_declared_size(req.declared_size, max_bytes) {
+                .Ok(_) => {}
+                .Err(err) => return .Refused(err),
+            }
+            if req.allow_unverified {
+                return .Refused(.DevOverrideForbidden { kind: .ReleaseArchive })
+            }
+            let .Some(sha) = expected else {
+                return .Refused(.MissingSha256)
+            }
+            .Plan(StagePlan {
+                kind: .ReleaseArchive,
+                source: req.source.clone(),
+                max_download_bytes: max_bytes,
+                max_extracted_bytes: .Some(contracts.limits.PLUGIN_MAX_EXTRACTED_BYTES),
+                max_entries: .Some(contracts.limits.PLUGIN_MAX_ARCHIVE_ENTRIES),
+                connect_timeout_ns: CONNECT_TIMEOUT_NS,
+                idle_timeout_ns: .Some(contracts.limits.STAGING_IDLE_TIMEOUT_NS),
+                // Deliberately no total timeout (`crates/zerodeck-updater/src/stage.rs:38-41,98-100`).
+                total_timeout_ns: .None,
+                digest: .Required { sha256: sha },
+            })
+        }
+
+        .PluginZip => {
+            let max_bytes = contracts.limits.PLUGIN_MAX_ZIP_BYTES
+            match check_declared_size(req.declared_size, max_bytes) {
+                .Ok(_) => {}
+                .Err(err) => return .Refused(err),
+            }
+            let digest = match expected {
+                .Some(sha) => DigestRequirement.Required { sha256: sha },
+                .None => if req.allow_unverified {
+                    DigestRequirement.OptionalDevOverride
+                } else {
+                    return .Refused(.MissingSha256)
+                },
+            }
+            .Plan(StagePlan {
+                kind: .PluginZip,
+                source: req.source.clone(),
+                max_download_bytes: max_bytes,
+                max_extracted_bytes: .Some(contracts.limits.PLUGIN_MAX_EXTRACTED_BYTES),
+                max_entries: .Some(contracts.limits.PLUGIN_MAX_ARCHIVE_ENTRIES),
+                connect_timeout_ns: CONNECT_TIMEOUT_NS,
+                idle_timeout_ns: .Some(contracts.limits.STAGING_IDLE_TIMEOUT_NS),
+                total_timeout_ns: .None,
+                digest,
+            })
+        }
+
+        .RemoteBinary => {
+            let max_bytes = contracts.limits.PLUGIN_MAX_REMOTE_BINARY_BYTES
+            match check_declared_size(req.declared_size, max_bytes) {
+                .Ok(_) => {}
+                .Err(err) => return .Refused(err),
+            }
+            let digest = match expected {
+                .Some(sha) => DigestRequirement.Required { sha256: sha },
+                .None => if req.allow_unverified {
+                    DigestRequirement.OptionalDevOverride
+                } else {
+                    return .Refused(.MissingSha256)
+                },
+            }
+            .Plan(StagePlan {
+                kind: .RemoteBinary,
+                source: req.source.clone(),
+                max_download_bytes: max_bytes,
+                max_extracted_bytes: .None,
+                max_entries: .None,
+                connect_timeout_ns: CONNECT_TIMEOUT_NS,
+                idle_timeout_ns: .Some(contracts.limits.STAGING_IDLE_TIMEOUT_NS),
+                total_timeout_ns: .None,
+                digest,
+            })
+        }
+
+        .LocalArchive => {
+            let max_bytes = contracts.limits.PLUGIN_MAX_ZIP_BYTES
+            match check_declared_size(req.declared_size, max_bytes) {
+                .Ok(_) => {}
+                .Err(err) => return .Refused(err),
+            }
+            let digest = match expected {
+                .Some(sha) => DigestRequirement.Required { sha256: sha },
+                .None => if req.user_confirmed || req.allow_unverified {
+                    DigestRequirement.OptionalDevOverride
+                } else {
+                    return .Refused(.ConfirmationRequired)
+                },
+            }
+            .Plan(StagePlan {
+                kind: .LocalArchive,
+                source: req.source.clone(),
+                max_download_bytes: max_bytes,
+                max_extracted_bytes: .Some(contracts.limits.PLUGIN_MAX_EXTRACTED_BYTES),
+                max_entries: .Some(contracts.limits.PLUGIN_MAX_ARCHIVE_ENTRIES),
+                connect_timeout_ns: 0u64,
+                idle_timeout_ns: .None,
+                total_timeout_ns: .None,
+                digest,
+            })
+        }
+    }
+}

@@ -51,7 +51,7 @@ function rejects(parser: () => unknown, message?: string): ProtocolValidationErr
   return caught;
 }
 
-test('Rust-serialized administration fixtures validate and reject empty objects', () => {
+test('serialized administration fixtures validate and reject empty objects', () => {
   const plan = parseAdminPlan(fixture('admin_plan.json'));
   assert.equal(plan.schema, 1);
   assert.equal(plan.action.kind, 'switch');

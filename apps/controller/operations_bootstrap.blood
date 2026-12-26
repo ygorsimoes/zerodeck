@@ -1,0 +1,1092 @@
+/// Administrative bootstrap, quarantine release and root-only plugin adoption operations.
+namespace controller
+
+// ---------------------------------------------------------------------------
+// unquarantine
+// ---------------------------------------------------------------------------
+
+pub fn op_unquarantine(root: str, raw_digest: str) -> OpOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let result: Result<str, OpError> = {
+        let digest_text = raw_digest.trim().clone()
+        let .Some(digest) = ops_parse_generation_id(digest_text.clone()) else {
+            return op_from_result(.Err(op_fail("invalid generation digest `${raw_digest}`")))
+        }
+        let st = match read_state_or_empty(root.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+        }
+        let kept = Vec.new<state.GenerationId>()
+        let removed = false
+        for item in st.quarantined.clone() {
+            if item == digest {
+                removed = true
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        if !removed {
+            .Ok("zerodeckctl: ${digest_text} is not quarantined\n".clone())
+        } else {
+            st.quarantined = kept
+            match write_state(root.clone(), st) {
+                .Ok(()) => {}
+                .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+            }
+            .Ok("zerodeckctl: unquarantined ${digest_text}\n".clone())
+        }
+    }
+    op_from_result(result)
+}
+
+// ---------------------------------------------------------------------------
+// bootstrap
+// ---------------------------------------------------------------------------
+
+priv fn bootstrap_refusal_message(err: host.InstallRefusal) -> str {
+    match err {
+        .PendingApplyRequest => "an unconsumed apply request exists; resolve or remove it before bootstrapping".clone(),
+        .PendingActivation => "a managed activation is pending; refusing to replace the active generation".clone(),
+        .InvalidGenerationId => "invalid generation digest".clone(),
+        .ExistingInstallRequiresConvert => "an active generation already exists; pass --convert-existing-zerodeck to retain it as the rollback target".clone(),
+        .ExistingDestinationIntegrityFailed => "the target generation failed integrity verification".clone(),
+        .CorruptPreviousGeneration => "the existing active generation failed integrity verification".clone(),
+        .CommittedJournalPresent => "a committed recovery journal is still present; run zerodeck-recover".clone(),
+        .StaleGeneration => "the prepared bootstrap no longer matches the active generation".clone(),
+        other => "bootstrap refused (${host.InstallRefusal.code(other)})".clone(),
+    }
+}
+
+priv fn bootstrap_none_text(value: Option<str>) -> str {
+    match value {
+        .Some(v) => v.clone(),
+        .None => "none".clone(),
+    }
+}
+
+priv fn bootstrap_gen_id(raw: str) -> state.GenerationId {
+    match ops_parse_generation_id(raw.trim().clone()) {
+        .Some(id) => id,
+        .None => state.GenerationId { value: raw.trim().clone() },
+    }
+}
+
+priv fn bootstrap_opt_gen_id(raw: Option<str>) -> Option<state.GenerationId> {
+    match raw {
+        .Some(v) => .Some(bootstrap_gen_id(v)),
+        .None => .None,
+    }
+}
+
+priv fn bootstrap_journal_committed(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match host_fs.read_journal(root.clone()) {
+        .Ok(.Some(j)) => match host_fs.read_marker(root.clone()) {
+            .Ok(marker) => match journal.decide(journal.State { journal: j, marker }) {
+                .CleanupOnly => true,
+                _ => false,
+            },
+            .Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn bootstrap_state_for_prepare(
+    move st: state.UpdateState,
+    generation_text: str,
+    previous_text: Option<str>,
+    rollback_text: Option<str>,
+    tx_id: std.Uuid,
+    info: GenerationReleaseInfo,
+) -> state.UpdateState {
+    let generation = bootstrap_gen_id(generation_text)
+    let previous = bootstrap_opt_gen_id(previous_text)
+    let rollback_target = bootstrap_opt_gen_id(rollback_text.clone())
+    let confirmed_snapshot = st.confirmed.clone()
+    let selection: state.Selection = match confirmed_snapshot.clone() {
+        .Some(c) => c.selection.clone(),
+        .None => .Unknown,
+    }
+    let data_schema: u32 = match confirmed_snapshot.clone() {
+        .Some(c) => c.data_schema,
+        .None => info.data_schema,
+    }
+    let pending = state.runtime_pending(tx_id.clone(), previous.clone(), generation.clone(), .Prepared)
+    pending.rollback_target = rollback_target.clone()
+    pending.selection = selection
+    pending.data_schema = data_schema
+    let old_rollback = st.rollback_target.clone()
+    st.rollback_target = match rollback_target.clone() {
+        .Some(r) => if r != generation { .Some(r.clone()) } else { old_rollback.clone() },
+        .None => old_rollback.clone(),
+    }
+    st.pending = .Some(pending)
+    st
+}
+
+priv fn bootstrap_confirm_applied(
+    move st: state.UpdateState,
+    outcome: host.BootstrapOutcome,
+    tx_id: Option<std.Uuid>,
+) -> state.UpdateState {
+    let confirmed_snapshot = st.confirmed.clone()
+    let pending_snapshot = st.pending.clone()
+    let selection: state.Selection = match confirmed_snapshot.clone() {
+        .Some(c) => c.selection.clone(),
+        .None => match pending_snapshot.clone() {
+            .Some(p) => p.selection.clone(),
+            .None => .Unknown,
+        },
+    }
+    let data_schema: u32 = match confirmed_snapshot.clone() {
+        .Some(c) => c.data_schema,
+        .None => match pending_snapshot.clone() {
+            .Some(p) => p.data_schema,
+            .None => state.CURRENT_DATA_SCHEMA,
+        },
+    }
+    let generation = bootstrap_gen_id(outcome.generation.clone())
+    st.confirmed = .Some(state.ConfirmedGeneration {
+        generation: generation.clone(),
+        selection,
+        data_schema,
+    })
+    st.pending = .None
+    match outcome.rollback_target.clone() {
+        .Some(rt_text) => {
+            let rt = bootstrap_gen_id(rt_text)
+            if rt != generation {
+                st.rollback_target = .Some(rt)
+            }
+        }
+        .None => {}
+    }
+    st.last_committed_transaction = match tx_id {
+        .Some(v) => .Some(v),
+        .None => st.last_committed_transaction.clone(),
+    }
+    st.last_result = .Some("bootstrapped generation ${outcome.generation.clone()}".clone())
+    st.last_error = .None
+    st
+}
+
+priv fn bootstrap_confirm_from_pending(root: str) -> Result<host.BootstrapOutcome, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env
+} {
+    let st = match read_state_or_empty(root.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let current = read_current(root.clone())
+    let pending_clone = st.pending.clone()
+    let pending_candidate: Option<state.GenerationId> = match pending_clone.clone() {
+        .Some(p) => p.runtime_candidate(),
+        .None => .None,
+    }
+    let pending_previous: Option<state.GenerationId> = match pending_clone.clone() {
+        .Some(p) => p.runtime_previous(),
+        .None => .None,
+    }
+    let pending_phase: Option<host.PendingTxPhase> = match pending_clone.clone() {
+        .Some(p) => match p.phase {
+            .Prepared => .Some(.Prepared),
+            .Switched => .Some(.Switched),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let confirmed_opt = st.confirmed.clone()
+    let current_matches_confirmed = match (current.clone(), confirmed_opt.clone()) {
+        (.Some(c), .Some(conf)) => c == conf.generation,
+        _ => false,
+    }
+    let current_text: Option<str> = match current.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let confirmed_text: Option<str> = match confirmed_opt.clone() {
+        .Some(c) => .Some(c.generation.as_str()),
+        .None => .None,
+    }
+    let candidate_text: Option<str> = match pending_candidate.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let previous_text: Option<str> = match pending_previous.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let rollback_text: Option<str> = match st.rollback_target.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let input = host.BootstrapConfirmInput {
+        current_generation: current_text,
+        confirmed_generation: confirmed_text,
+        pending_candidate: candidate_text.clone(),
+        pending_previous: previous_text,
+        pending_phase,
+        rollback_target: rollback_text,
+    }
+    if current_matches_confirmed && pending_candidate is .None {
+        let .Some(curr) = current else {
+            return .Err(op_fail("no active generation to confirm"))
+        }
+        let curr_text = curr.as_str()
+        let rb_text: Option<str> = match st.rollback_target.clone() {
+            .Some(v) => .Some(v.as_str()),
+            .None => .None,
+        }
+        return .Ok(host.BootstrapOutcome {
+            generation: curr_text,
+            previous: .None,
+            rollback_target: rb_text,
+            changed: false,
+            confirmed: true,
+        })
+    }
+    let outcome = match host.decide_bootstrap_confirm(input) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(op_fail(bootstrap_refusal_message(err))),
+    }
+    let tx_uuid: Option<std.Uuid> = match st.pending.clone() {
+        .Some(p) => .Some(p.id),
+        .None => .None,
+    }
+    let next = bootstrap_confirm_applied(st, outcome.clone(), tx_uuid)
+    match write_state(root.clone(), next) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    .Ok(outcome)
+}
+
+priv fn bootstrap_inner(
+    root: str,
+    generation_text: Option<str>,
+    convert: bool,
+    check: bool,
+    prepare: bool,
+    confirm: bool,
+) -> Result<str, OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    if !doc_dir_exists(root.clone()) {
+        return .Err(op_fail("update root not found: ${root}"))
+    }
+    if confirm {
+        let outcome = bootstrap_confirm_from_pending(root.clone())?
+        if outcome.changed {
+            return .Ok("zerodeckctl: bootstrapped ${outcome.generation.clone()} (rollback: ${bootstrap_none_text(outcome.rollback_target)})\n".clone())
+        }
+        return .Ok("zerodeckctl: generation ${outcome.generation.clone()} is already active\n".clone())
+    }
+    let .Some(raw_gen) = generation_text else {
+        return .Err(main_usage("the following required arguments were not provided: --generation <GENERATION>"))
+    }
+    let gen_text = raw_gen.trim().clone()
+    let .Some(generation) = ops_parse_generation_id(gen_text.clone()) else {
+        return .Err(op_fail("invalid generation digest `${gen_text}`"))
+    }
+    let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+        return .Err(op_fail("generation ${gen_text} is not installed or failed integrity verification"))
+    }
+    let st = match read_state_or_empty(root.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let current = read_current(root.clone())
+    let current_valid = match current.clone() {
+        .Some(c) => read_generation_release(root.clone(), c) is .Some(_),
+        .None => false,
+    }
+    let confirmed_id: Option<state.GenerationId> = match st.confirmed.clone() {
+        .Some(c) => .Some(c.generation.clone()),
+        .None => .None,
+    }
+    let confirmed_valid = match confirmed_id.clone() {
+        .Some(c) => read_generation_release(root.clone(), c) is .Some(_),
+        .None => false,
+    }
+    let current_text: Option<str> = match current.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let confirmed_text: Option<str> = match confirmed_id.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let rollback_text: Option<str> = match st.rollback_target.clone() {
+        .Some(c) => .Some(c.as_str()),
+        .None => .None,
+    }
+    let apply_present = match host_fs.lstat_optional(apply_request_path(root.clone())) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    let input = host.BootstrapPrepareInput {
+        generation_id: gen_text.clone(),
+        generation_valid: true,
+        convert,
+        check_only: check,
+        has_unconsumed_apply_request: apply_present,
+        has_pending_activation: st.pending is .Some(_),
+        has_committed_journal: bootstrap_journal_committed(root.clone()),
+        current_generation: current_text,
+        current_generation_valid: current_valid,
+        confirmed_generation: confirmed_text,
+        confirmed_generation_valid: confirmed_valid,
+        existing_rollback_target: rollback_text,
+    }
+    let outcome = match host.decide_bootstrap_prepare(input) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(op_fail(bootstrap_refusal_message(err))),
+    }
+    if check {
+        return .Ok("zerodeckctl: bootstrap check passed for ${outcome.generation.clone()} (previous: ${bootstrap_none_text(outcome.previous)}, rollback: ${bootstrap_none_text(outcome.rollback_target)})\n".clone())
+    }
+    if !outcome.changed {
+        if outcome.confirmed {
+            let st_next = st.clone()
+            let selection: state.Selection = match st.confirmed.clone() {
+                .Some(c) => c.selection.clone(),
+                .None => .Unknown,
+            }
+            st_next.confirmed = .Some(state.ConfirmedGeneration {
+                generation: bootstrap_gen_id(outcome.generation.clone()),
+                selection,
+                data_schema: info.data_schema,
+            })
+            st_next.last_result = .Some("bootstrapped generation ${outcome.generation.clone()}".clone())
+            st_next.last_error = .None
+            if st_next.pending is .Some(_) || st_next.confirmed != st.confirmed {
+                match write_state(root.clone(), st_next) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(op_fail(StoreError.message(err))),
+                }
+            }
+        }
+        return .Ok("zerodeckctl: generation ${outcome.generation.clone()} is already active\n".clone())
+    }
+    let tx_uuid = ops_new_uuid()?
+    let paths = Vec.with_capacity<str>(2u64)
+    paths.push(state_path(root.clone()))
+    paths.push(current_path(root.clone()))
+    let j = match host_fs.begin_journal(root.clone(), tx_uuid.clone(), paths, host_fs.now_secs()) {
+        .Ok(j) => j,
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let prepared = bootstrap_state_for_prepare(st.clone(), gen_text.clone(), outcome.previous.clone(), outcome.rollback_target.clone(), tx_uuid.clone(), info.clone())
+    match write_state(root.clone(), prepared.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    match write_current(root.clone(), generation.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    let switched = prepared.clone()
+    let switched_pending: Option<state.PendingTransaction> = match switched.pending.clone() {
+        .Some(p) => {
+            let q = p.clone()
+            q.phase = .Switched
+            .Some(q)
+        }
+        .None => .None,
+    }
+    switched.pending = switched_pending
+    match write_state(root.clone(), switched.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    if prepare {
+        return .Ok("zerodeckctl: prepared ${outcome.generation.clone()} (pending confirmation; rollback: ${bootstrap_none_text(outcome.rollback_target)})\n".clone())
+    }
+    let confirmed_outcome = host.BootstrapOutcome {
+        generation: outcome.generation.clone(),
+        previous: outcome.previous.clone(),
+        rollback_target: outcome.rollback_target.clone(),
+        changed: true,
+        confirmed: true,
+    }
+    let final_state = bootstrap_confirm_applied(switched, confirmed_outcome.clone(), .Some(tx_uuid.clone()))
+    match write_state(root.clone(), final_state) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    match host_fs.commit_journal(root.clone(), j) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    .Ok("zerodeckctl: bootstrapped ${outcome.generation.clone()} (rollback: ${bootstrap_none_text(outcome.rollback_target)})\n".clone())
+}
+
+pub fn op_bootstrap(
+    root: str,
+    generation_text: Option<str>,
+    convert: bool,
+    check: bool,
+    prepare: bool,
+    confirm: bool,
+) -> OpOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    op_from_result(bootstrap_inner(root, generation_text, convert, check, prepare, confirm))
+}
+
+// ---------------------------------------------------------------------------
+// adopt-plugin
+// ---------------------------------------------------------------------------
+
+priv fn adopt_remove_tree(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path.clone())) is .Ok(_) {
+        let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+    }
+}
+
+priv fn adopt_path_uid_gid(path: str) -> Result<Option<(u32, u32)>, OpError> needs { std.sys.Process } {
+    let cmd_res: Result<std.sys.Output, std.sys.IoError> = try {
+        let cmd = std.sys.command("/usr/bin/stat".clone())
+        std.sys.arg(mut cmd, "-c".clone())
+        std.sys.arg(mut cmd, "%u:%g".clone())
+        std.sys.arg(mut cmd, "--".clone())
+        std.sys.arg(mut cmd, path.clone())
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Capture
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => .Err(err)
+    }
+    let out = match move cmd_res {
+        .Ok(o) => o,
+        .Err(err) => return .Err(op_fail("cannot inspect ownership of ${path}: ${host_fs.io_detail(err)}")),
+    }
+    match out.status {
+        .Code { code } => if code != 0u8 {
+            if code == 1u8 {
+                return .Ok(.None)
+            }
+            return .Err(op_fail("cannot inspect ownership of ${path}"))
+        },
+        _ => return .Err(op_fail("cannot inspect ownership of ${path}")),
+    }
+    let text = out.stdout.trim().clone()
+    let colon = ops_text_find(text.clone(), ":".clone()) ?? 0u64
+    if colon == 0u64 || colon + 1u64 >= text.len() {
+        return .Err(op_fail("cannot parse ownership of ${path}"))
+    }
+    let uid = std.num.parse_u64(text[0u64..colon].trim().clone()) ?? 0u64
+    let gid = std.num.parse_u64(text[colon + 1u64..text.len()].trim().clone()) ?? 0u64
+    .Ok(.Some((uid.to_u32(), gid.to_u32())))
+}
+
+priv fn adopt_collect_ancestor_facts(path: str) -> Vec<storage.PathFact> needs { std.sys.Fs, std.sys.Process } {
+    let facts = Vec.new<storage.PathFact>()
+    let absolute: str = if path.starts_with("/") { path.clone() } else { "/${path}" }
+    let prefixes = Vec.new<str>()
+    prefixes.push("/".clone())
+    let cur = "/".clone()
+    for raw in std.text.split(absolute, "/") {
+        if raw.len() == 0u64 || raw == "." {
+            continue
+        }
+        cur = host.path_join(cur.clone(), raw)
+        prefixes.push(cur.clone())
+    }
+    for prefix in prefixes {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(prefix.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        match move st_res {
+            .Ok(st) => {
+                let uid_opt: Option<(u32, u32)> = match adopt_path_uid_gid(prefix.clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                match uid_opt {
+                    .Some(owner) => {
+                        facts.push(.Present {
+                            path: prefix.clone(),
+                            meta: storage.entry_meta_from_stat(owner.0, st),
+                        })
+                    }
+                    .None => {
+                        if st.kind is .Symlink {
+                            facts.push(.Present {
+                                path: prefix.clone(),
+                                meta: storage_pure.EntryMeta { uid: 0u32, mode: st.mode.to_u32(), is_symlink: true },
+                            })
+                        } else {
+                            facts.push(.Unreadable { path: prefix.clone(), detail: "owner unavailable".clone() })
+                        }
+                    }
+                }
+            }
+            .Err(err) => facts.push(.Unreadable { path: prefix.clone(), detail: host_fs.io_detail(err) }),
+        }
+    }
+    facts
+}
+
+priv fn adopt_path_secure(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let facts = adopt_collect_ancestor_facts(path)
+    storage.check_secure_ancestors(path, facts) is .Ok(())
+}
+
+priv fn adopt_read_json_str(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, false) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let text = match (try std.bytes.to_str(bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let parsed = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !parsed.is_object() {
+        return .None
+    }
+    match parsed.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn adopt_zip_entry_bytes(reader: archives.ZipReader, index: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
+    let stream = match (try archives.ZipReader.open_entry(reader, index)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(op_fail("invalid ZIP entry")),
+    }
+    let out = Vec.new<u8>()
+    loop {
+        let part: Vec<u8> = []
+        let step: Result<Option<u64>, OpError> = try {
+            let n = stream.next(mut part, 65_536u64)?
+            .Ok(n)
+        } catch {
+            _ => .Err(op_fail("ZIP entry is corrupt or fails CRC verification")),
+        }
+        match move step {
+            .Ok(.Some(_)) => {
+                for b in part {
+                    out.push(b)
+                }
+            }
+            .Ok(.None) => break,
+            .Err(_) => return .Err(op_fail("ZIP entry is corrupt or fails CRC verification")),
+        }
+    }
+    .Ok(out)
+}
+
+priv struct AdoptZipInfo {
+    pub manifest_name: Option<str>,
+    pub has_remote_binary: bool,
+    pub unsafe_entry: bool,
+}
+
+priv fn adopt_inspect_zip(path: str) -> AdoptZipInfo needs { std.sys.Fs } {
+    let opened: Result<archives.ZipReader, str> = try {
+        .Ok(archives.ZipReader.open(path.clone())?)
+    } catch {
+        _ => .Err("invalid zip".clone())
+    }
+    let reader = match move opened {
+        .Ok(r) => r,
+        .Err(_) => return AdoptZipInfo { manifest_name: .None, has_remote_binary: false, unsafe_entry: true },
+    }
+    defer archives.ZipReader.close(move reader)
+    let entries = archives.ZipReader.entries(reader)
+    let manifest_name: Option<str> = .None
+    let has_remote_binary = false
+    let unsafe_entry = false
+    let manifest_candidates = 0u64
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        if entry.is_dir {
+            continue
+        }
+        let is_root_manifest = entry.path == "plugin.json"
+        let is_wrapped_manifest = entry.path.ends_with("/plugin.json") && entry.path.split("/").len() == 2u64
+        if is_root_manifest || is_wrapped_manifest {
+            manifest_candidates = manifest_candidates + 1u64
+            let bytes = match adopt_zip_entry_bytes(reader, i) {
+                .Ok(b) => b,
+                .Err(_) => {
+                    unsafe_entry = true
+                    Vec.new<u8>()
+                }
+            }
+            if bytes.len() > 0u64 {
+                match (try std.bytes.to_str(bytes.view_of())) {
+                    .Ok(t) => match (try std.json.Value.parse(t)) {
+                        .Ok(v) => if v.is_object() {
+                            match v.get_view("name") {
+                                .Some(n) => match n.as_str() {
+                                    .Some(s) => if manifest_name is .None { manifest_name = .Some(s.clone()) },
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                        },
+                        .Err(_) => unsafe_entry = true,
+                    },
+                    .Err(_) => unsafe_entry = true,
+                }
+            }
+        }
+        let is_package = entry.path == "package.json" || (entry.path.ends_with("/package.json") && entry.path.split("/").len() == 2u64)
+        if is_package {
+            let bytes = match adopt_zip_entry_bytes(reader, i) {
+                .Ok(b) => b,
+                .Err(_) => {
+                    unsafe_entry = true
+                    Vec.new<u8>()
+                }
+            }
+            if bytes.len() > 0u64 {
+                match (try std.bytes.to_str(bytes.view_of())) {
+                    .Ok(t) => match (try std.json.Value.parse(t)) {
+                        .Ok(v) => match v.get_view("remote_binary") {
+                            .Some(rb) => if rb is .List(items) {
+                                if items.len() > 0u64 {
+                                    has_remote_binary = true
+                                }
+                            } else if !rb.is_null() {
+                                unsafe_entry = true
+                            },
+                            .None => {}
+                        },
+                        .Err(_) => unsafe_entry = true,
+                    },
+                    .Err(_) => unsafe_entry = true,
+                }
+            }
+        }
+    }
+    if manifest_candidates > 1u64 {
+        unsafe_entry = true
+    }
+    AdoptZipInfo {
+        manifest_name,
+        has_remote_binary,
+        unsafe_entry,
+    }
+}
+
+priv fn adopt_refusal_message(reason: host.AdoptionRefusal) -> str {
+    match reason {
+        .NotRoot => "adopt-plugin must run as root".clone(),
+        .ServiceActive => "stop the managed service before adopting plugin code".clone(),
+        .RootNotAbsolute => "the plugin root must be an absolute path".clone(),
+        .RootSymlink => "the plugin root must not be a symlink".clone(),
+        .RootNotDirectory => "the plugin root is not a directory".clone(),
+        .RootInsideLoaderGenerations => "the plugin root must live outside the immutable loader generations".clone(),
+        .RootInsecureAncestors => "the plugin root has unsafe ancestors".clone(),
+        .RootWrongOwner { uid } => "the plugin root must be owned by root (uid ${uid})".clone(),
+        .RootWritableByGroupOrWorld { mode } => "the plugin root must not be group- or world-writable (mode ${mode})".clone(),
+        .PluginsDirUnsafe => "the plugins directory is unsafe".clone(),
+        .InvalidDirectoryName { name } => "`${name}` is not a single directory name".clone(),
+        .ArchiveNotAbsolute => "the archive path must be absolute".clone(),
+        .ArchiveNotRegularFile => "the archive is not a regular file".clone(),
+        .ArchiveTooLarge { size } => "the archive exceeds the adoption size limit (${size} bytes)".clone(),
+        .DigestMismatch => "the archive SHA-256 does not match the expected digest".clone(),
+        .UnsafeArchiveEntry => "the archive contains an unsafe entry or invalid manifest".clone(),
+        .RemoteBinaryDisallowed => "the archive declares remote binaries".clone(),
+        .ManifestNameMismatch { expected, found } => "plugin manifest mismatch: expected `${expected}`, got `${found}`".clone(),
+        .MultipleInterruptedReplacements => "several interrupted replacements are pending; inspect the plugins directory".clone(),
+    }
+}
+
+priv fn adopt_extract_zip(archive_path: str, raw_dir: str) -> Result<Option<str>, OpError> needs { std.sys.Fs } {
+    let opened: Result<archives.ZipReader, str> = try {
+        .Ok(archives.ZipReader.open(archive_path.clone())?)
+    } catch {
+        _ => .Err("invalid zip".clone())
+    }
+    let reader = match move opened {
+        .Ok(r) => r,
+        .Err(_) => return .Err(op_fail("plugin archive is not a valid ZIP")),
+    }
+    defer archives.ZipReader.close(move reader)
+    let entries = archives.ZipReader.entries(reader)
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        match plugins.validate_safe_install_mode(entry.unix_mode ?? 0u32) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(op_fail("archive entry has unsafe writable permissions")),
+        }
+        let dest = host.path_join(raw_dir.clone(), entry.path.clone())
+        if entry.is_dir {
+            match host_fs.create_dir_mode(dest.clone(), 0o755u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            }
+            continue
+        }
+        let parent = host.path_parent(dest.clone())
+        if parent != "." && parent != "/" && parent != host.path_parent(parent.clone()) {
+            match host_fs.create_dir_mode(parent.clone(), 0o755u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            }
+        }
+        let bytes = adopt_zip_entry_bytes(reader, i)?
+        total = total + bytes.len()
+        if total > archives.DEFAULT_MAX_TOTAL_BYTES {
+            return .Err(op_fail("archive exceeds the maximum extracted size"))
+        }
+        let raw_mode = entry.unix_mode ?? 0o644u32
+        let mode: u32 = if (raw_mode & 0o111u32) != 0u32 { 0o755u32 } else { 0o644u32 }
+        match host_fs.write_file_durable(dest.clone(), bytes.view_of(), mode, false) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+        }
+    }
+    let root_manifest = host.path_join(raw_dir.clone(), "plugin.json".clone())
+    let root_manifest_exists = match host_fs.lstat_optional(root_manifest) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    if root_manifest_exists {
+        return .Ok(.None)
+    }
+    let listed = match (try std.sys.Fs.list(raw_dir.clone())) {
+        .Ok(l) => l,
+        .Err(_) => return .Err(op_fail("cannot list extracted archive")),
+    }
+    let kept = Vec.new<std.sys.DirEntry>()
+    for entry in listed {
+        if entry.name == "__MACOSX" || entry.name == ".DS_Store" {
+            continue
+        }
+        kept.push(entry.clone())
+    }
+    if kept.len() != 1u64 || !(kept[0u64].kind is .Dir) || kept[0u64].name.starts_with(".") {
+        return .Err(op_fail("archive does not contain a top-level plugin.json manifest"))
+    }
+    let wrapper = kept[0u64].name.clone()
+    let wrapper_manifest = host.path_join(host.path_join(raw_dir, wrapper.clone()), "plugin.json".clone())
+    let wrapper_manifest_exists = match host_fs.lstat_optional(wrapper_manifest) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    if !wrapper_manifest_exists {
+        return .Err(op_fail("archive does not contain a top-level plugin.json manifest"))
+    }
+    .Ok(.Some(wrapper))
+}
+
+priv fn adopt_extract_and_publish(
+    plugin_root: str,
+    directory: str,
+    expected_name: str,
+    archive_temp: str,
+    decision: host.AdoptionDecision,
+    replaced: bool,
+) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let plugins_dir = host.path_join(plugin_root.clone(), "plugins".clone())
+    match host_fs.create_dir_mode(plugins_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let target = host.path_join(plugins_dir.clone(), directory.clone())
+    let tx = ops_new_uuid()?
+    let staging_root = host.path_join(plugins_dir.clone(), ".${directory}.extract-staging-${tx.text()}".clone())
+    match host_fs.create_dir_mode(staging_root.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let raw_dir = host.path_join(staging_root.clone(), "raw".clone())
+    match host_fs.create_dir_mode(raw_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => {
+            adopt_remove_tree(staging_root)
+            return .Err(op_fail(host_fs.HostFsError.message(err)))
+        }
+    }
+    let wrapper_opt = match adopt_extract_zip(archive_temp, raw_dir.clone()) {
+        .Ok(w) => w,
+        .Err(err) => {
+            adopt_remove_tree(staging_root)
+            return .Err(err)
+        }
+    }
+    let staged_dir = match wrapper_opt {
+        .Some(wrapper) => host.path_join(raw_dir.clone(), wrapper),
+        .None => raw_dir.clone(),
+    }
+    let staged_name = adopt_read_json_str(host.path_join(staged_dir.clone(), "plugin.json".clone()), "name".clone())
+    let .Some(found_name) = staged_name else {
+        adopt_remove_tree(staging_root)
+        return .Err(op_fail("extracted plugin.json is invalid"))
+    }
+    if found_name != expected_name {
+        adopt_remove_tree(staging_root)
+        return .Err(op_fail("plugin manifest mismatch: expected `${expected_name}`, got `${found_name}`"))
+    }
+    let backup_path = host.path_join(plugins_dir.clone(), ".${directory}.previous-${tx.text()}".clone())
+    let had_target = false
+    match host_fs.lstat_optional(target.clone()) {
+        .Ok(.Some(_)) => had_target = true,
+        _ => {}
+    }
+    if had_target {
+        match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target.clone()), std.path.OsPath.from_str(backup_path.clone()))) {
+            .Ok(()) => {}
+            .Err(err) => {
+                adopt_remove_tree(staging_root)
+                return .Err(op_fail("cannot park previous plugin tree: ${host_fs.io_detail(err)}"))
+            }
+        }
+    }
+    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(staged_dir.clone()), std.path.OsPath.from_str(target.clone()))) {
+        .Ok(()) => {}
+        .Err(err) => {
+            if had_target {
+                let _ = try { std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target.clone()))?; true } catch { _ => false }
+            }
+            adopt_remove_tree(staging_root)
+            return .Err(op_fail("cannot publish adopted plugin: ${host_fs.io_detail(err)}"))
+        }
+    }
+    if had_target {
+        adopt_remove_tree(backup_path)
+    }
+    adopt_remove_tree(staging_root)
+    let _ = replaced
+    let _ = decision
+    .Ok(())
+}
+
+pub fn op_adopt_plugin(
+    update_root: str,
+    plugin_root_opt: Option<str>,
+    archive_opt: Option<str>,
+    sha256_opt: Option<str>,
+    directory_opt: Option<str>,
+    expected_opt: Option<str>,
+    systemctl: str,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env
+} {
+    op_from_result(adopt_inner(update_root, plugin_root_opt, archive_opt, sha256_opt, directory_opt, expected_opt, systemctl))
+}
+
+priv fn adopt_inner(
+    update_root: str,
+    plugin_root_opt: Option<str>,
+    archive_opt: Option<str>,
+    sha256_opt: Option<str>,
+    directory_opt: Option<str>,
+    expected_opt: Option<str>,
+    systemctl: str,
+) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env
+} {
+    let .Some(plugin_root_raw) = plugin_root_opt else {
+        return .Err(main_usage("the following required arguments were not provided: --plugin-root <PLUGIN_ROOT>"))
+    }
+    let .Some(archive_path) = archive_opt else {
+        return .Err(main_usage("the following required arguments were not provided: --archive <ARCHIVE>"))
+    }
+    let .Some(expected_sha) = sha256_opt else {
+        return .Err(main_usage("the following required arguments were not provided: --sha256 <SHA256>"))
+    }
+    let .Some(directory) = directory_opt else {
+        return .Err(main_usage("the following required arguments were not provided: --directory <DIRECTORY>"))
+    }
+    let .Some(expected_name) = expected_opt else {
+        return .Err(main_usage("the following required arguments were not provided: --expected-name <NAME>"))
+    }
+    let euid = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 1u32,
+    }
+    let service_active = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(op_fail("cannot inspect managed service state: ${host_fs.HostFsError.message(err)}")),
+    }
+    let root_exists = match host_fs.lstat_optional(plugin_root_raw.clone()) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err(op_fail("adopt-plugin: the plugin root is not a directory".clone())),
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let root_is_symlink = root_exists.kind is .Symlink
+    let root_is_dir = root_exists.kind is .Dir
+    let root_mode = root_exists.mode.to_u32() & 0o7777u32
+    let root_owner = match adopt_path_uid_gid(plugin_root_raw.clone()) {
+        .Ok(.Some(owner)) => owner,
+        .Ok(.None) => (1u32, 1u32),
+        .Err(err) => return .Err(op_fail(err.message.clone())),
+    }
+    let canonical_res: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.resolve(plugin_root_raw.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    let root_canonical: str = match move canonical_res {
+        .Ok(v) => v,
+        .Err(_) => plugin_root_raw.clone(),
+    }
+    let ancestors_secure = adopt_path_secure(root_canonical.clone())
+    let loader_root_canonical: Option<str> = match (try std.sys.Fs.resolve(update_root.clone())) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    let plugins_dir = host.path_join(root_canonical.clone(), "plugins".clone())
+    let plugins_exists = false
+    let plugins_is_symlink = false
+    let plugins_is_dir = false
+    let plugins_uid = 0u32
+    let plugins_mode = 0u32
+    let plugins_ancestors_secure = true
+    match host_fs.lstat_optional(plugins_dir.clone()) {
+        .Ok(.Some(st)) => {
+            plugins_exists = true
+            plugins_is_symlink = st.kind is .Symlink
+            plugins_is_dir = st.kind is .Dir
+            plugins_mode = st.mode.to_u32() & 0o7777u32
+            match adopt_path_uid_gid(plugins_dir.clone()) {
+                .Ok(.Some(owner)) => plugins_uid = owner.0,
+                _ => {}
+            }
+            plugins_ancestors_secure = adopt_path_secure(plugins_dir.clone())
+        }
+        _ => {}
+    }
+    let archive_st = match host_fs.lstat_optional(archive_path.clone()) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Err(op_fail("adopt-plugin refused: the archive is not a regular file")),
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let archive_is_regular = archive_st.kind is .File
+    let archive_bytes = archive_st.len
+    let read_bytes = match host_fs.read_regular_bounded(archive_path.clone(), host.MAX_ADOPTION_ARCHIVE_BYTES + 1u64, false) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(op_fail("cannot read plugin archive: ${host_fs.HostFsError.message(err)}")),
+    }
+    let actual_sha = archives.sha256_hex(read_bytes.view_of())
+    // Keep the exact verified bytes in a private temp file inside the plugin root so extraction
+    // cannot race a swapped archive path after the digest check.
+    let temp_id = ops_new_uuid()?
+    let temp_archive = host.path_join(root_canonical.clone(), ".adopt-archive-${temp_id.text()}.zip".clone())
+    let temp_written_res: Option<str> = if root_is_dir && root_owner.0 == 0u32 {
+        match host_fs.write_file_durable(temp_archive.clone(), read_bytes.view_of(), 0o600u32, true) {
+            .Ok(()) => .Some(temp_archive.clone()),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let temp_written = temp_written_res.clone()
+    let archive_for_inspect = temp_written.clone() ?? archive_path.clone()
+    let zip_info = adopt_inspect_zip(archive_for_inspect)
+    if temp_written is .Some(p) {
+        adopt_remove_tree(p)
+    }
+    let target_path = host.path_join(plugins_dir.clone(), directory.clone())
+    let target_exists = match host_fs.lstat_optional(target_path.clone()) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    let target_manifest_name: Option<str> = if target_exists {
+        adopt_read_json_str(host.path_join(target_path.clone(), "plugin.json".clone()), "name".clone())
+    } else {
+        .None
+    }
+    let previous_backups = Vec.new<str>()
+    let stale_staging = Vec.new<str>()
+    if plugins_exists && plugins_is_dir && !plugins_is_symlink {
+        match (try std.sys.Fs.list(plugins_dir.clone())) {
+            .Ok(entries) => {
+                let prefix = ".${directory}.previous-".clone()
+                for entry in entries {
+                    let name = entry.name.clone()
+                    if name.starts_with(prefix.clone()) {
+                        previous_backups.push(host.path_join(plugins_dir.clone(), name.clone()))
+                    } else if name.ends_with(".extract-staging") {
+                        stale_staging.push(host.path_join(plugins_dir.clone(), name.clone()))
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let facts = host.AdoptionFacts {
+        euid,
+        service_active,
+        plugin_root: plugin_root_raw.clone(),
+        plugin_root_canonical: root_canonical.clone(),
+        plugin_root_is_symlink: root_is_symlink,
+        plugin_root_is_dir: root_is_dir,
+        plugin_root_uid: root_owner.0,
+        plugin_root_mode: root_mode,
+        ancestors_secure,
+        loader_root_canonical,
+        plugins_dir_exists: plugins_exists,
+        plugins_dir_is_symlink: plugins_is_symlink,
+        plugins_dir_is_dir: plugins_is_dir,
+        plugins_dir_uid: plugins_uid,
+        plugins_dir_mode: plugins_mode,
+        plugins_dir_ancestors_secure: plugins_ancestors_secure,
+        directory: directory.clone(),
+        expected_name: expected_name.clone(),
+        archive_path: archive_path.clone(),
+        archive_is_regular,
+        archive_bytes,
+        archive_sha256_actual: actual_sha.clone(),
+        archive_sha256_expected: expected_sha.clone(),
+        archive_manifest_name: zip_info.manifest_name.clone(),
+        archive_has_unsafe_entry: zip_info.unsafe_entry,
+        archive_has_remote_binary: zip_info.has_remote_binary,
+        previous_backups,
+        stale_staging,
+        target_exists,
+        target_manifest_name,
+    }
+    let decision = host.decide_adoption(facts)
+    let replaced_decision = decision.clone()
+    let replaced = replaced_decision is .Replace { .. }
+    match decision.clone() {
+        .Refuse { reason } => return .Err(op_fail("adopt-plugin refused: ${adopt_refusal_message(reason)}")),
+        .LeaveIntact { directory: d, reason } => return .Err(op_fail("adopt-plugin refused: `${d}` ${reason}")),
+        .Adopt { directory: _, name: _, sha256: _, remove_staging } => {
+            for p in remove_staging {
+                adopt_remove_tree(p)
+            }
+        }
+        .Replace { directory: _, name: _, sha256: _, restore_backup, remove_previous, remove_staging } => {
+            for p in remove_previous {
+                adopt_remove_tree(p)
+            }
+            for p in remove_staging {
+                adopt_remove_tree(p)
+            }
+            if restore_backup is .Some(backup) {
+                let target_absent = match host_fs.lstat_optional(target_path.clone()) {
+                    .Ok(.None) => true,
+                    _ => false,
+                }
+                if target_absent {
+                    let _ = try { std.sys.Fs.rename_os(std.path.OsPath.from_str(backup), std.path.OsPath.from_str(target_path.clone()))?; true } catch { _ => false }
+                }
+            }
+        }
+    }
+    // Recreate a temp archive from the verifier bytes for extraction.
+    let temp_id2 = ops_new_uuid()?
+    let extract_temp = host.path_join(root_canonical.clone(), ".adopt-extract-${temp_id2.text()}.zip".clone())
+    match host_fs.write_file_durable(extract_temp.clone(), read_bytes.view_of(), 0o600u32, true) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail("cannot stage verified plugin archive: ${host_fs.HostFsError.message(err)}")),
+    }
+    let publish = adopt_extract_and_publish(root_canonical.clone(), directory.clone(), expected_name.clone(), extract_temp.clone(), decision, replaced)
+    adopt_remove_tree(extract_temp)
+    match publish {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    .Ok("zerodeckctl: adopted: name=${expected_name} directory=${directory} sha256=${actual_sha} replaced=${replaced}\n".clone())
+}

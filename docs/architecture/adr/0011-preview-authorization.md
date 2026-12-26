@@ -1,5 +1,7 @@
 # 0011 — Importable preview authorization
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 A maintainer needs to install one exact CI-tested pull-request build on a development Deck without

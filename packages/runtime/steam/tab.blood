@@ -1,0 +1,166 @@
+/// Loopback WebSocket URL validation and GamepadUI tab matching.
+namespace steam
+
+// --- Pure tab & loopback WebSocket URL validation (`crates/zerodeck-cef/src/tab.rs:8-115`) ---
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn parse_valid_port(raw: [u8]) -> bool {
+    if raw.is_empty() || raw.len() > 5u64 {
+        return false
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_ascii_digit(b) {
+            return false
+        }
+        val = val * 10u64 + (b - 0x30u8).to_u64()
+        i = i + 1u64
+    }
+    val <= 65535u64
+}
+
+fn is_ipv4_loopback(host: [u8]) -> bool {
+    // Expect 4 decimal octets 0..=255 separated by '.'; first octet must be 127.
+    let octets: u64 = 0u64
+    let i: u64 = 0u64
+    while i < host.len() {
+        let digits: u64 = 0u64
+        let val: u64 = 0u64
+        while i < host.len() && host[i] != 0x2Eu8 {
+            let b = host[i]
+            if !is_ascii_digit(b) || digits >= 3u64 {
+                return false
+            }
+            val = val * 10u64 + (b - 0x30u8).to_u64()
+            digits = digits + 1u64
+            i = i + 1u64
+        }
+        if digits == 0u64 || val > 255u64 {
+            return false
+        }
+        if octets == 0u64 && val != 127u64 {
+            return false
+        }
+        octets = octets + 1u64
+        if i < host.len() {
+            // Must be '.' followed by another octet.
+            if i + 1u64 >= host.len() {
+                return false
+            }
+            i = i + 1u64
+        }
+    }
+    octets == 4u64
+}
+
+/// Returns `true` when `raw` is a loopback `ws://` URL without userinfo
+/// (`crates/zerodeck-cef/src/tab.rs:8-31`).
+pub fn is_loopback_ws_url(raw: str) -> bool {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    let bytes = buf.view_of()
+    if bytes.len() < 6u64 {
+        return false
+    }
+    if !eq_ignore_ascii_case_bytes(bytes[0u64..5u64], b"ws://") {
+        return false
+    }
+    // Extract authority: up to first '/', '?', '#' or end of string.
+    let end: u64 = 5u64
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 {
+            break
+        }
+        // Reject userinfo (`@`) just like `lib.rs` / `tab.rs`.
+        if b == 0x40u8 {
+            return false
+        }
+        end = end + 1u64
+    }
+    let auth = bytes[5u64..end]
+    if auth.is_empty() {
+        return false
+    }
+    // Bracketed IPv6 loopback: `[::1]` or `[::1]:port`.
+    if auth[0u64] == 0x5Bu8 {
+        if auth.len() < 5u64 {
+            return false
+        }
+        if !eq_ignore_ascii_case_bytes(auth[0u64..5u64], b"[::1]") {
+            return false
+        }
+        if auth.len() == 5u64 {
+            return true
+        }
+        return auth[5u64] == 0x3Au8 && parse_valid_port(auth[6u64..auth.len()])
+    }
+    // Split optional `:port`.
+    let colon: u64 = auth.len()
+    let i: u64 = 0u64
+    while i < auth.len() {
+        if auth[i] == 0x3Au8 {
+            colon = i
+            break
+        }
+        i = i + 1u64
+    }
+    let host = auth[0u64..colon]
+    if colon < auth.len() {
+        if !parse_valid_port(auth[(colon + 1u64)..auth.len()]) {
+            return false
+        }
+    }
+    eq_ignore_ascii_case_bytes(host, b"localhost") || is_ipv4_loopback(host)
+}
+
+/// Tab descriptor returned by CEF `/json` (`crates/zerodeck-cef/src/tab.rs:91-97`).
+@derive(Eq)
+pub struct CdpTabDescriptor {
+    pub id: str,
+    pub title: str,
+    pub url: str,
+    pub websocket_debugger_url: Option<str>,
+}
+
+/// Shared JS context titles recognized by Steam's GamepadUI
+/// (`crates/zerodeck-cef/src/tab.rs:33-38`).
+fn is_shared_context_title(title: str) -> bool {
+    title == "SharedJSContext"
+        || title == "Steam Shared Context presented by Valve™"
+        || title == "Steam"
+        || title == "SP"
+}
+
+/// Returns `true` when `tab` matches Steam's `GamepadUI` shared JS context
+/// (`crates/zerodeck-cef/src/tab.rs:101-110`).
+pub fn is_gamepadui_tab(tab: CdpTabDescriptor) -> bool {
+    let url_matches = tab.url.starts_with("https://steamloopback.host/routes/")
+        || tab.url == "https://steamloopback.host/index.html"
+        || tab.url.starts_with("https://steamloopback.host/index.html?")
+        || tab.url.starts_with("https://steamloopback.host/index.html#")
+    url_matches && is_shared_context_title(tab.title)
+}

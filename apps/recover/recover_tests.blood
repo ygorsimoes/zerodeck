@@ -1,0 +1,742 @@
+/// Tests for `apps/recover`: CLI parsing/exit codes and full `TempDir` recovery scenarios
+/// ported from `crates/zerodeck-recover/src/main.rs` plus `recover-boot` and limit checks.
+namespace recover
+
+priv fn write_file(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => fail std.sys.io(.Invalid, path),
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(data))?
+}
+
+priv fn seed_journal(
+    root: str,
+    tx_id: str,
+    phase: str,
+    target: str,
+    backup: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let jpath: str = std.path.join(std.path.join(root, "state"), JOURNAL_FILE)
+    let json: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"${phase}\",\"created_at\":1,\"backups\":[{\"path\":\"${target}\",\"backup\":\"${backup}\",\"mode\":384}]}\n"
+    write_file(jpath, json)?
+}
+
+priv fn seed_basic(root: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state_dir: str = std.path.join(root, "state")
+    let target: str = std.path.join(state_dir, "update.json")
+    let backup: str = std.path.join(state_dir, "backup")
+    write_file(target, "new")?
+    write_file(backup, "old")?
+    seed_journal(root, "00000000-0000-0000-0000-000000000001", "mutating", target, backup)?
+    (target, backup)
+}
+
+test "cli parse supports standalone, recover-boot, flag ordering, help, version, and exit 2 errors" {
+    let empty: Vec<str> = Vec.new<str>()
+    assert parse_cli(empty.view_of()) == .Ok(.Run {
+        opts: RunOptions { mode: .Standalone, root: DEFAULT_ROOT, check: false },
+    })
+
+    let a1: Vec<str> = Vec.new<str>()
+    a1.push("--root")
+    a1.push("/tmp/zd")
+    a1.push("--check")
+    assert parse_cli(a1.view_of()) == .Ok(.Run {
+        opts: RunOptions { mode: .Standalone, root: "/tmp/zd", check: true },
+    })
+
+    let a2: Vec<str> = Vec.new<str>()
+    a2.push("--check")
+    a2.push("--root=/tmp/zd2")
+    assert parse_cli(a2.view_of()) == .Ok(.Run {
+        opts: RunOptions { mode: .Standalone, root: "/tmp/zd2", check: true },
+    })
+
+    let a3: Vec<str> = Vec.new<str>()
+    a3.push("recover-boot")
+    a3.push("--root")
+    a3.push("/home/.zerodeck")
+    assert parse_cli(a3.view_of()) == .Ok(.Run {
+        opts: RunOptions { mode: .RecoverBoot, root: "/home/.zerodeck", check: false },
+    })
+
+    let a4: Vec<str> = Vec.new<str>()
+    a4.push("--check")
+    a4.push("recover-boot")
+    a4.push("--root=/tmp/b")
+    assert parse_cli(a4.view_of()) == .Ok(.Run {
+        opts: RunOptions { mode: .RecoverBoot, root: "/tmp/b", check: true },
+    })
+
+    let h: Vec<str> = Vec.new<str>()
+    h.push("--help")
+    assert parse_cli(h.view_of()) == .Ok(.Help)
+
+    let hs: Vec<str> = Vec.new<str>()
+    hs.push("-h")
+    assert parse_cli(hs.view_of()) == .Ok(.Help)
+
+    let v: Vec<str> = Vec.new<str>()
+    v.push("-V")
+    assert parse_cli(v.view_of()) == .Ok(.Version)
+
+    // Unknown flag -> exit 2
+    let bad_flag: Vec<str> = Vec.new<str>()
+    bad_flag.push("--bogus")
+    match parse_cli(bad_flag.view_of()) {
+        .Err(err) => assert err.exit_code == EXIT_USAGE,
+        _ => assert false,
+    }
+
+    // Missing --root value -> exit 2
+    let missing_val: Vec<str> = Vec.new<str>()
+    missing_val.push("--root")
+    match parse_cli(missing_val.view_of()) {
+        .Err(err) => assert err.exit_code == EXIT_USAGE,
+        _ => assert false,
+    }
+
+    // Duplicate --root -> exit 2
+    let dup_root: Vec<str> = Vec.new<str>()
+    dup_root.push("--root")
+    dup_root.push("/a")
+    dup_root.push("--root=/b")
+    match parse_cli(dup_root.view_of()) {
+        .Err(err) => assert err.exit_code == EXIT_USAGE,
+        _ => assert false,
+    }
+
+    // Unexpected positional -> exit 2
+    let extra_pos: Vec<str> = Vec.new<str>()
+    extra_pos.push("unknown-cmd")
+    match parse_cli(extra_pos.view_of()) {
+        .Err(err) => assert err.exit_code == EXIT_USAGE,
+        _ => assert false,
+    }
+}
+
+test "missing update root fails instead of reporting no transaction" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-noroot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing: str = std.r#test.TempDir.join(td, "does-not-exist")?
+        let opts: RunOptions = RunOptions { mode: .Standalone, root: missing, check: false }
+        match run_with_limit(opts, DEFAULT_MAX_JOURNAL_BYTES, BOOT_ID_PATH) {
+            .Err(.Io { kind, .. }) => assert kind == .NotFound,
+            _ => assert false,
+        }
+    }
+}
+
+test "missing journal succeeds and reports no interrupted transaction" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let opts: RunOptions = RunOptions { mode: .Standalone, root, check: false }
+        let .Ok(lines) = run_with_limit(opts, DEFAULT_MAX_JOURNAL_BYTES, BOOT_ID_PATH) else {
+            assert false; return
+        }
+        assert lines.len() == 1u64
+        assert lines[0u64] == "zerodeck-recover: no interrupted transaction"
+    }
+}
+
+test "empty journal is rejected" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-empty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let jpath: str = std.path.join(std.path.join(root, "state"), JOURNAL_FILE)
+        write_file(jpath, "")?
+        let opts: RunOptions = RunOptions { mode: .Standalone, root, check: false }
+        match run_with_limit(opts, DEFAULT_MAX_JOURNAL_BYTES, BOOT_ID_PATH) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "malformed_json",
+            _ => assert false,
+        }
+    }
+}
+
+test "rejects invalid and non-canonical transaction ids" {
+    provide { std.sys.SystemFs } {
+        let bad_ids: Vec<str> = Vec.new<str>()
+        bad_ids.push("..")
+        bad_ids.push("/tmp/escape")
+        bad_ids.push("a/b")
+        bad_ids.push("not-a-uuid")
+        bad_ids.push("00000000-0000-0000-0000-00000000000A")
+
+        for i in 0u64..bad_ids.len() {
+            let id: str = bad_ids[i]
+            let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-badid-${i}")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let root: str = td.path().clone()
+            let state_dir: str = std.path.join(root, "state")
+            let target: str = std.path.join(state_dir, "update.json")
+            let backup: str = std.path.join(state_dir, "0.backup")
+            write_file(target, "new")?
+            seed_journal(root, id, "mutating", target, backup)?
+
+            let opts: RunOptions = RunOptions { mode: .Standalone, root, check: false }
+            match run_with_limit(opts, DEFAULT_MAX_JOURNAL_BYTES, BOOT_ID_PATH) {
+                .Err(.InvalidJournal { code, .. }) => {
+                    if id == "00000000-0000-0000-0000-00000000000A" {
+                        assert code == "noncanonical_uuid"
+                    } else {
+                        assert code == "invalid_uuid"
+                    }
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "restores uncommitted transaction without marker and removes retained backups" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let target: str = std.path.join(state_dir, "update.json")
+        let tx_id: str = "00000000-0000-0000-0000-000000000002"
+        let retained: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+        let backup: str = std.path.join(retained, "0.backup")
+        write_file(target, "new")?
+        write_file(backup, "old")?
+        seed_journal(root, tx_id, "mutating", target, backup)?
+
+        let opts: RunOptions = RunOptions { mode: .Standalone, root: root.clone(), check: false }
+        let .Ok(lines) = run_with_limit(opts, DEFAULT_MAX_JOURNAL_BYTES, BOOT_ID_PATH) else {
+            assert false; return
+        }
+        assert lines.len() == 1u64
+        assert lines[0u64] == "zerodeck-recover: restored 1 file(s) from transaction ${tx_id}"
+        assert std.sys.Fs.read_text(target)? == "old"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, JOURNAL_FILE))?
+        assert !std.sys.Fs.exists(retained)?
+    }
+}
+
+test "keeps committed transaction with matching marker and restores with different marker" {
+    provide { std.sys.SystemFs } {
+        // Matching marker -> keeps new state and removes journal.
+        let td1: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-match")?
+        defer std.r#test.TempDir.close_quiet(move td1)
+        let root1: str = td1.path().clone()
+        let (target1, _) = seed_basic(root1)?
+        let marker1: str = std.path.join(std.path.join(root1, "state"), MARKER_FILE)
+        write_file(marker1, "00000000-0000-0000-0000-000000000001\n")?
+
+        let .Ok(lines1) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root1.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert lines1[0u64] == "zerodeck-recover: transaction 00000000-0000-0000-0000-000000000001 is committed; nothing to restore"
+        assert std.sys.Fs.read_text(target1)? == "new"
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(root1, "state"), JOURNAL_FILE))?
+
+        // Different valid UUID marker -> restores backup.
+        let td2: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-diff")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let root2: str = td2.path().clone()
+        let (target2, _) = seed_basic(root2)?
+        let marker2: str = std.path.join(std.path.join(root2, "state"), MARKER_FILE)
+        write_file(marker2, "00000000-0000-0000-0000-000000000099\n")?
+
+        assert run_with_limit(
+            RunOptions { mode: .Standalone, root: root2.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ).is_ok()
+        assert std.sys.Fs.read_text(target2)? == "old"
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(root2, "state"), JOURNAL_FILE))?
+
+        // Ambiguous marker -> fails closed without mutating target or removing journal.
+        let td3: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-amb")?
+        defer std.r#test.TempDir.close_quiet(move td3)
+        let root3: str = td3.path().clone()
+        let (target3, _) = seed_basic(root3)?
+        let marker3: str = std.path.join(std.path.join(root3, "state"), MARKER_FILE)
+        write_file(marker3, "not-a-uuid\n")?
+
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: root3.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.AmbiguousMarker { .. }) => {}
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(target3)? == "new"
+        assert std.sys.Fs.exists(std.path.join(std.path.join(root3, "state"), JOURNAL_FILE))?
+    }
+}
+
+test "multiple entries restore file, delete added file, and restore directory tree" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-multi")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-0000-0000-000000000005"
+        let bdir: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+
+        let f_target: str = std.path.join(state_dir, "update.json")
+        let f_backup: str = std.path.join(bdir, "0.backup")
+        write_file(f_target, "modified")?
+        write_file(f_backup, "original")?
+
+        let added_target: str = std.path.join(state_dir, "created.txt")
+        let added_backup: str = std.path.join(bdir, "1.backup")
+        write_file(added_target, "should-be-removed")?
+        write_file(added_backup, "")?
+
+        let d_target: str = std.path.join(state_dir, "dir")
+        let d_backup: str = std.path.join(bdir, "2.backup")
+        write_file(std.path.join(d_target, "extra.txt"), "remove-me")?
+        write_file(std.path.join(d_backup, "sub/keep.txt"), "kept")?
+
+        let json: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${f_target}\",\"backup\":\"${f_backup}\",\"mode\":384,\"existed\":true,\"directory\":false},{\"path\":\"${added_target}\",\"backup\":\"${added_backup}\",\"mode\":384,\"existed\":false,\"directory\":false},{\"path\":\"${d_target}\",\"backup\":\"${d_backup}\",\"mode\":493,\"existed\":true,\"directory\":true}]}\n"
+        write_file(std.path.join(state_dir, JOURNAL_FILE), json)?
+
+        let .Ok(lines) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert lines[0u64] == "zerodeck-recover: restored 3 file(s) from transaction ${tx_id}"
+        assert std.sys.Fs.read_text(f_target)? == "original"
+        assert !std.sys.Fs.exists(added_target)?
+        assert !std.sys.Fs.exists(std.path.join(d_target, "extra.txt"))?
+        assert std.sys.Fs.read_text(std.path.join(d_target, "sub/keep.txt"))? == "kept"
+    }
+}
+
+test "refuses journal above limit without mutating files" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-limit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let (target, _) = seed_basic(root)?
+        let jpath: str = std.path.join(std.path.join(root, "state"), JOURNAL_FILE)
+        let jlen: u64 = std.sys.Fs.read(jpath)?.len()
+
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            jlen - 1u64,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.OverLimit { size, max, .. }) => {
+                assert size == jlen
+                assert max == jlen - 1u64
+            }
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(target)? == "new"
+        assert std.sys.Fs.exists(jpath)?
+    }
+}
+
+test "running twice is idempotent and check mode leaves state untouched" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-idem")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let (target, _) = seed_basic(root)?
+
+        // --check prints the plan without modifying files or removing the journal.
+        let .Ok(check_lines) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: true },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert check_lines.len() == 1u64
+        assert check_lines[0u64] == "would restore ${target}"
+        assert std.sys.Fs.read_text(target)? == "new"
+        assert std.sys.Fs.exists(std.path.join(std.path.join(root, "state"), JOURNAL_FILE))?
+
+        // First real run restores.
+        assert run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ).is_ok()
+        assert std.sys.Fs.read_text(target)? == "old"
+
+        // Second real run is a clean no-op.
+        let .Ok(second_lines) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert second_lines[0u64] == "zerodeck-recover: no interrupted transaction"
+        assert std.sys.Fs.read_text(target)? == "old"
+    }
+}
+
+test "restores through symlinked root and rejects escaping backup or trust target" {
+    provide { std.sys.SystemFs } {
+        // Symlinked update root.
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-sym")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let real_root: str = std.r#test.TempDir.join(td, "real")?
+        let link_root: str = std.r#test.TempDir.join(td, "link")?
+        std.sys.Fs.make_dir_all(real_root)?
+        let (target, _) = seed_basic(real_root)?
+        std.sys.Fs.symlink(real_root, link_root)?
+
+        assert run_with_limit(
+            RunOptions { mode: .Standalone, root: link_root, check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ).is_ok()
+        assert std.sys.Fs.read_text(target)? == "old"
+
+        // Lexically escaping backup path.
+        let td2: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-esc")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let root2: str = td2.path().clone()
+        let t2: str = std.path.join(std.path.join(root2, "state"), "update.json")
+        write_file(t2, "new")?
+        let esc: str = std.path.join(root2, "state/../outside")
+        seed_journal(root2, "00000000-0000-0000-0000-000000000003", "mutating", t2, esc)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: root2, check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "invalid_path",
+            .Err(.InvalidPath { .. }) => {}
+            _ => assert false,
+        }
+
+        // Sibling prefix escape (/tmp/foo2 vs /tmp/foo).
+        let td3: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-sib")?
+        defer std.r#test.TempDir.close_quiet(move td3)
+        let r3: str = std.r#test.TempDir.join(td3, "root")?
+        let sib: str = std.r#test.TempDir.join(td3, "root2/backup")?
+        std.sys.Fs.make_dir_all(r3)?
+        write_file(sib, "evil")?
+        let t3: str = std.path.join(std.path.join(r3, "state"), "update.json")
+        write_file(t3, "new")?
+        seed_journal(r3, "00000000-0000-0000-0000-000000000004", "mutating", t3, sib)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: r3, check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidPath { .. }) => {}
+            _ => assert false,
+        }
+
+        // Forbidden trust.json target is never touched.
+        let td4: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-trust")?
+        defer std.r#test.TempDir.close_quiet(move td4)
+        let root4: str = td4.path().clone()
+        let trust: str = std.path.join(std.path.join(root4, "state"), "trust.json")
+        let tbackup: str = std.path.join(std.path.join(root4, "state"), "trust.backup")
+        write_file(trust, "{\"seq\":99}")?
+        write_file(tbackup, "{\"seq\":1}")?
+        seed_journal(root4, "00000000-0000-0000-0000-000000000006", "mutating", trust, tbackup)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: root4, check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "forbidden_path",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(trust)? == "{\"seq\":99}"
+    }
+}
+
+test "recover-boot writes boot-recovery marker and fails closed without boot_id" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-boot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let (target, _) = seed_basic(root)?
+        let bid_path: str = std.r#test.TempDir.join(td, "boot_id")?
+        write_file(bid_path, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")?
+
+        assert run_with_limit(
+            RunOptions { mode: .RecoverBoot, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            bid_path,
+        ).is_ok()
+        assert std.sys.Fs.read_text(target)? == "old"
+        let marker: str = std.sys.Fs.read_text(std.path.join(root, BOOT_MARKER_FILE))?
+        assert marker.contains("\"schema\":1")
+        assert marker.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+        // Missing boot_id fails closed.
+        let missing_bid: str = std.r#test.TempDir.join(td, "missing-boot-id")?
+        match run_with_limit(
+            RunOptions { mode: .RecoverBoot, root, check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            missing_bid,
+        ) {
+            .Err(.BootIdUnavailable { .. }) => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "restored directory entries receive their recorded mode (0700)" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-dirmode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-4000-8000-000000000007"
+        let bdir: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+
+        let target: str = std.path.join(state_dir, "private")
+        let backup: str = std.path.join(bdir, "0.backup")
+        write_file(std.path.join(target, "old.txt"), "remove-me")?
+        write_file(std.path.join(backup, "secret.txt"), "kept")?
+
+        let json: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${target}\",\"backup\":\"${backup}\",\"mode\":448,\"existed\":true,\"directory\":true}]}\n"
+        write_file(std.path.join(state_dir, JOURNAL_FILE), json)?
+
+        let .Ok(_) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert std.sys.Fs.read_text(std.path.join(target, "secret.txt"))? == "kept"
+        assert !std.sys.Fs.exists(std.path.join(target, "old.txt"))?
+        let st: std.sys.Stat = std.sys.Fs.lstat(target)?
+        assert (st.mode.to_u32() & 511u32) == 448u32
+    }
+}
+
+test "retained backup cleanup failures do not turn a successful restore into an error" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-4000-8000-000000000008"
+        let target: str = std.path.join(state_dir, "update.json")
+        let retained: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+        let backup: str = std.path.join(state_dir, "backup")
+        write_file(target, "new")?
+        write_file(backup, "old")?
+        // A regular file at the retained directory path makes directory cleanup fail; Rust
+        // ignores retained cleanup errors after removing the journal.
+        write_file(retained, "blocker")?
+        seed_journal(root, tx_id, "mutating", target, backup)?
+
+        let .Ok(lines) = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) else { assert false; return }
+        assert lines.len() == 1u64
+        assert std.sys.Fs.read_text(target)? == "old"
+        assert !std.sys.Fs.exists(std.path.join(state_dir, JOURNAL_FILE))?
+    }
+}
+
+test "nested plugin data/state/trust.json is allowed during recovery" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-nested-trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let target: str = std.path.join(root, "data/plugin/state/trust.json")
+        let backup: str = std.path.join(state_dir, "plugin-trust.backup")
+        write_file(target, "{\"v\":2}")?
+        write_file(backup, "{\"v\":1}")?
+        seed_journal(root, "00000000-0000-4000-8000-000000000009", "mutating", target, backup)?
+
+        let res = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        )
+        assert res is .Ok(_)
+        assert std.sys.Fs.read_text(target)? == "{\"v\":1}"
+    }
+}
+
+test "directory restore applies nested dir and file modes from backup modes manifest" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-modes-manifest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let state_dir: str = std.path.join(root, "state")
+        let tx_id: str = "00000000-0000-4000-8000-000000000010"
+        let bdir: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
+        let target: str = std.path.join(state_dir, "tree")
+        let backup: str = std.path.join(bdir, "0.backup")
+        write_file(std.path.join(target, "stale.txt"), "remove")?
+        write_file(std.path.join(backup, "public.txt"), "pub")?
+        write_file(std.path.join(backup, "sub/run.sh"), "#!/bin/sh\n")?
+        let modes_json: str = "[{\"path\":\"public.txt\",\"mode\":420,\"directory\":false},{\"path\":\"sub\",\"mode\":493,\"directory\":true},{\"path\":\"sub/run.sh\",\"mode\":493,\"directory\":false}]"
+        write_file("${backup}.modes", modes_json)?
+
+        let json: str = "{\"schema\":1,\"transaction_id\":\"${tx_id}\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${target}\",\"backup\":\"${backup}\",\"mode\":488,\"existed\":true,\"directory\":true}]}\n"
+        write_file(std.path.join(state_dir, JOURNAL_FILE), json)?
+
+        let res = run_with_limit(
+            RunOptions { mode: .Standalone, root: root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        )
+        assert res is .Ok(_)
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 511u32) == 488u32
+        assert (std.sys.Fs.lstat(std.path.join(target, "public.txt"))?.mode.to_u32() & 511u32) == 420u32
+        assert (std.sys.Fs.lstat(std.path.join(target, "sub"))?.mode.to_u32() & 511u32) == 493u32
+        assert (std.sys.Fs.lstat(std.path.join(target, "sub/run.sh"))?.mode.to_u32() & 511u32) == 493u32
+    }
+}
+
+test "root under data/ or settings/ refuses state/trust.json while logs/state/trust.json succeeds" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-root-scope")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+
+        // 1. Update root under `data/` refuses `<root>/state/trust.json`.
+        let data_root: str = std.path.join(base, "data/zerodeck")
+        let data_state: str = std.path.join(data_root, "state")
+        let data_trust: str = std.path.join(data_state, "trust.json")
+        let data_backup: str = std.path.join(data_state, "trust.backup")
+        write_file(data_trust, "{\"floor\":9}")?
+        write_file(data_backup, "{\"floor\":1}")?
+        seed_journal(data_root, "00000000-0000-4000-8000-000000000021", "mutating", data_trust, data_backup)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: data_root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "forbidden_path",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(data_trust)? == "{\"floor\":9}"
+
+        // 2. Update root under `settings/` refuses `<root>/state/trust.json`.
+        let settings_root: str = std.path.join(base, "settings/zerodeck")
+        let settings_state: str = std.path.join(settings_root, "state")
+        let settings_trust: str = std.path.join(settings_state, "trust.json")
+        let settings_backup: str = std.path.join(settings_state, "trust.backup")
+        write_file(settings_trust, "{\"floor\":7}")?
+        write_file(settings_backup, "{\"floor\":1}")?
+        seed_journal(settings_root, "00000000-0000-4000-8000-000000000022", "mutating", settings_trust, settings_backup)?
+        match run_with_limit(
+            RunOptions { mode: .Standalone, root: settings_root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        ) {
+            .Err(.InvalidJournal { code, .. }) => assert code == "forbidden_path",
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(settings_trust)? == "{\"floor\":7}"
+
+        // 3. `<root>/logs/state/trust.json` is allowed as ordinary data.
+        let logs_root: str = std.path.join(base, "logs-root")
+        let logs_state: str = std.path.join(logs_root, "state")
+        let logs_target: str = std.path.join(logs_root, "logs/state/trust.json")
+        let logs_backup: str = std.path.join(logs_state, "logs-trust.backup")
+        write_file(logs_target, "{\"v\":2}")?
+        write_file(logs_backup, "{\"v\":1}")?
+        seed_journal(logs_root, "00000000-0000-4000-8000-000000000023", "mutating", logs_target, logs_backup)?
+        let logs_res = run_with_limit(
+            RunOptions { mode: .Standalone, root: logs_root.clone(), check: false },
+            DEFAULT_MAX_JOURNAL_BYTES,
+            BOOT_ID_PATH,
+        )
+        assert logs_res is .Ok(_)
+        assert std.sys.Fs.read_text(logs_target)? == "{\"v\":1}"
+    }
+}
+
+test "apply_dir_mode and create_dir_mode refuse symlinks and leave symlink target mode untouched" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-dir-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let victim: str = std.path.join(base, "victim")
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(victim), 448u32)? // 0o700
+        let victim_fd: std.os.Fd = std.sys.Fs.open(victim, .ReadNonBlockNoFollow)?
+        let v_res = try std.sys.set_file_mode(victim_fd, 448u32)
+        std.sys.Fs.close(move victim_fd)?
+        assert v_res is .Ok(_)
+        let link: str = std.path.join(base, "link")
+        std.sys.Fs.symlink(victim, link)?
+
+        match apply_dir_mode(link, 511u32) {
+            .Err(.Io { .. }) => {}
+            _ => assert false,
+        }
+        assert (std.sys.Fs.lstat(victim)?.mode.to_u32() & 511u32) == 448u32
+
+        match create_dir_mode(link, 511u32) {
+            .Err(.Io { .. }) => {}
+            _ => assert false,
+        }
+        assert (std.sys.Fs.lstat(victim)?.mode.to_u32() & 511u32) == 448u32
+
+        // Regular file swapped into target directory path must also fail closed.
+        let file_path: str = std.path.join(base, "not-a-dir")
+        write_file(file_path, "x")?
+        let file_fd: std.os.Fd = std.sys.Fs.open(file_path, .ReadNonBlockNoFollow)?
+        let f_res = try std.sys.set_file_mode(file_fd, 384u32) // 0o600
+        std.sys.Fs.close(move file_fd)?
+        assert f_res is .Ok(_)
+        match apply_dir_mode(file_path, 511u32) {
+            .Err(.Io { kind, .. }) => assert kind == .NotDir,
+            _ => assert false,
+        }
+        assert (std.sys.Fs.lstat(file_path)?.mode.to_u32() & 511u32) == 384u32
+    }
+}
+
+test "normalized_abs rejects double slashes, dot segments, and trailing slashes" {
+    assert normalized_abs("/home/.zerodeck/state/update.json")
+    assert normalized_abs("/")
+    assert !normalized_abs("")
+    assert !normalized_abs("relative/path")
+    assert !normalized_abs("/home//.zerodeck/state")
+    assert !normalized_abs("/home/./.zerodeck/state")
+    assert !normalized_abs("/home/../etc/passwd")
+    assert !normalized_abs("/home/.zerodeck/")
+}
+
+test "read_tree_modes fails closed on malformed, non-object, and duplicate entries" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-rec-modes-strict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let backup: str = std.path.join(td.path().clone(), "bak")
+        let mpath: str = "${backup}.modes"
+
+        write_file(mpath, "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false},{\"path\":\"sub\",\"mode\":493,\"directory\":true}]")?
+        match read_tree_modes(backup) {
+            .Ok(m) => {
+                assert lookup_saved_mode(m, "a.txt", false) == .Some(420u32)
+                assert lookup_saved_mode(m, "sub", true) == .Some(493u32)
+                assert lookup_saved_mode(m, "a.txt", true) is .None
+            }
+            .Err(_) => assert false,
+        }
+
+        // Missing mode fails closed.
+        write_file(mpath, "[{\"path\":\"a.txt\",\"directory\":false}]")?
+        assert read_tree_modes(backup) is .Err(.InvalidPath { .. })
+
+        // Non-object entry fails closed.
+        write_file(mpath, "[42]")?
+        assert read_tree_modes(backup) is .Err(.InvalidPath { .. })
+
+        // Duplicate (path, directory) fails closed.
+        write_file(mpath, "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false},{\"path\":\"a.txt\",\"mode\":384,\"directory\":false}]")?
+        assert read_tree_modes(backup) is .Err(.InvalidPath { .. })
+    }
+}

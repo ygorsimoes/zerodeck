@@ -38,7 +38,7 @@ export default function InstallSelector() {
           ).map(([value, label, description]) => (
             <label
               key={value}
-              className={`cursor-pointer rounded-xl border p-4 transition ${mode === value ? 'border-emerald-500 bg-emerald-500/10' : 'border-fd-border'}`}
+              className={`cursor-pointer rounded-xl border p-4 transition ${mode === value ? 'border-fd-primary bg-fd-accent' : 'border-fd-border'}`}
             >
               <input
                 type="radio"
@@ -111,13 +111,13 @@ export default function InstallSelector() {
             <button
               type="button"
               onClick={copy}
-              className="mt-4 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 hover:bg-emerald-400"
+              className="mt-4 rounded-lg bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground transition hover:opacity-90"
             >
               {copied ? 'Copied' : 'Copy installation command'}
             </button>
           </>
         ) : (
-          <p role="alert" className="text-sm text-red-500">
+          <p role="alert" className="text-sm text-fd-primary">
             Enter a valid {mode === 'preview' ? 'positive PR number' : 'SemVer version'} to generate
             the command.
           </p>

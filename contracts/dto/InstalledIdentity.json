@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "name": "InstalledIdentity",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Identity of one installed generation."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "version",
+      "name": "version",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Installed version."
+      ]
+    },
+    {
+      "rust_name": "build_id",
+      "name": "build_id",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Build identity."
+      ]
+    },
+    {
+      "rust_name": "channel",
+      "name": "channel",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Selected channel, when known."
+      ]
+    },
+    {
+      "rust_name": "digest",
+      "name": "digest",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive digest, when known."
+      ]
+    }
+  ]
+}

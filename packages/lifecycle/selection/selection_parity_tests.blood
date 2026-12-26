@@ -1,0 +1,86 @@
+/// Parity tests ported from `crates/zerodeck-updater/src/update_check.rs`.
+namespace selection
+
+const PARITY_ROOT_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const PARITY_ROOT_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const PARITY_DIG: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const PARITY_T0_S: u64 = 1700000000u64
+const PARITY_EXP_S: u64 = 1700086400u64
+const PARITY_T0_NS: u64 = 1700000000u64 * 1_000_000_000u64
+const PARITY_EXP_NS: u64 = 1700086400u64 * 1_000_000_000u64
+
+priv fn parity_catalog() -> CatalogSnapshot {
+    let entries = Vec.new<CatalogEntry>()
+    entries.push(CatalogEntry {
+        channel: .Stable,
+        sequence: 1u64,
+        expires_ns: PARITY_EXP_NS,
+        tag: "v0.2.0",
+        version: "0.2.0",
+        digest: PARITY_DIG,
+        size: 1234u64,
+        build_id: "build-0.2.0",
+        min_updater: "0.1.0",
+        target: "v0.2.0/zerodeck-v0.2.0-linux-x86_64.managed.tar.gz",
+        trusted_root: PARITY_ROOT_A,
+    })
+    CatalogSnapshot {
+        channel_releases: entries,
+        exact_descriptors: Vec.new<DescriptorEntry>(),
+        preview_revocations: Vec.new<str>(),
+        previews: Vec.new<PreviewEntry>(),
+    }
+}
+
+priv fn parity_backend() -> BackendContext {
+    BackendContext {
+        updater_version: "0.1.7",
+        installed_digest: .None,
+        quarantined: Vec.new<str>(),
+        allow_prerelease: false,
+        allow_downgrade: false,
+        trusted_root: PARITY_ROOT_A,
+        preview_root: PARITY_ROOT_B,
+    }
+}
+
+test "parity update_check selection_is_persisted_with_only_public_identity" {
+    let result = choose(
+        parity_catalog(),
+        .Stable,
+        .None,
+        "0.1.0",
+        parity_backend(),
+        trust.empty_state(),
+        PARITY_T0_NS,
+    )
+    let snapshot = record_update_check(.Stable, result, PARITY_T0_S, PARITY_EXP_S)
+    assert snapshot.schema == UPDATE_STATUS_SCHEMA
+    assert snapshot.checked_at == PARITY_T0_S
+    assert snapshot.channel == "stable"
+    assert snapshot.outcome == .Available
+    let .Some(available) = snapshot.available else {
+        assert false
+        return
+    }
+    assert available.version == "0.2.0"
+    assert available.digest == PARITY_DIG
+    assert available.channel == "stable"
+    assert snapshot.valid_until == .Some(PARITY_EXP_S)
+    assert snapshot.failure == .None
+}
+
+test "parity update_check failure_codes_are_stable_for_each_class" {
+    assert failure_code(.InvalidDigest { value: "bad" }) == .Rejected
+    assert failure_code(.TrustRejected {
+        reason: .MetadataExpired { expires_s: 1u64, now_s: 2u64 },
+    }) == .Expired
+    assert failure_code(.TrustRejected {
+        reason: .ClockRollback { now_s: 1u64, floor_s: 2u64 },
+    }) == .Expired
+    assert failure_code(.TrustRejected {
+        reason: .InvalidTag { tag: "bad" },
+    }) == .Rejected
+    assert failure_code(.InvalidVersion { field: "channel", value: "nightly" }) == .Invalid
+    assert failure_code(.NoRelease { channel: .Stable }) == .Invalid
+}

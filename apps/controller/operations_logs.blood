@@ -1,0 +1,241 @@
+/// Bounded, redacted journalctl log output for offline diagnostics.
+namespace controller
+
+// ---------------------------------------------------------------------------
+// logs — bounded, redacted journalctl output
+// ---------------------------------------------------------------------------
+
+fn ops_journal_arguments(follow: bool, lines: u16) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("--unit".clone())
+    args.push("zerodeck.service".clone())
+    args.push("--unit".clone())
+    args.push("zerodeck-apply.service".clone())
+    args.push("--unit".clone())
+    args.push("zerodeck-admin.service".clone())
+    args.push("--unit".clone())
+    args.push("zerodeck-recovery.service".clone())
+    args.push("--no-pager".clone())
+    args.push("--lines".clone())
+    args.push("${lines}")
+    if follow {
+        args.push("--follow".clone())
+    }
+    args
+}
+
+fn ops_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn ops_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn ops_assignment_prefix(word: str, key: str) -> Option<str> {
+    let lower = ops_lower_ascii(word.clone())
+    let klen = key.len()
+    if klen == 0u64 || lower.len() < klen + 2u64 {
+        return .None
+    }
+    let i = 0u64
+    while i + klen < lower.len() {
+        if lower[i..i + klen].clone() == key.clone() {
+            let boundary = i == 0u64 || !ops_is_ascii_alnum(lower.byte(i - 1u64))
+                || lower.byte(i - 1u64) == 63u8 || lower.byte(i - 1u64) == 38u8 || lower.byte(i - 1u64) == 58u8 || lower.byte(i - 1u64) == 59u8
+            let after = i + klen
+            if boundary && lower.byte(after) == 61u8 {
+                return .Some(word[0u64..after].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn ops_redact_quoted_assignment(word: str, key: str) -> Option<str> {
+    let lower = ops_lower_ascii(word.clone())
+    let needle = "\"${key}\":\""
+    let .Some(start) = ops_text_find(lower.clone(), needle.clone()) else { return .None }
+    let value_start = start + needle.len()
+    match ops_text_find_from(word.clone(), "\"".clone(), value_start) {
+        .Some(end) => .Some("${word[0u64..value_start]}<redacted>${word[end..word.len()]}"),
+        .None => .None,
+    }
+}
+
+fn ops_redact_log_line(line: str) -> str {
+    let redact_next = false
+    let words = Vec.new<str>()
+    for word in line.split_whitespace() {
+        if redact_next {
+            words.push("<redacted>".clone())
+            redact_next = false
+            continue
+        }
+        let lower = ops_lower_ascii(word.clone())
+        if lower == "bearer" || std.text.ends_with(lower.clone(), "bearer") {
+            words.push(word.clone())
+            redact_next = true
+            continue
+        }
+        match ops_assignment_prefix(word.clone(), "bearer".clone()) {
+            .Some(prefix) => {
+                words.push("${prefix}=<redacted>")
+                continue
+            }
+            .None => {}
+        }
+        if std.text.contains(lower.clone(), "x-decky-auth") {
+            match ops_text_find(word.clone(), ":".clone()) {
+                .Some(colon) => {
+                    let prefix = word[0u64..colon].clone()
+                    let rest = word[colon + 1u64..word.len()].clone()
+                    if rest.len() == 0u64 {
+                        words.push("${prefix}:")
+                        redact_next = true
+                    } else {
+                        words.push("${prefix}:<redacted>")
+                    }
+                }
+                .None => match ops_text_find(word.clone(), "=".clone()) {
+                    .Some(eq) => {
+                        let prefix = word[0u64..eq].clone()
+                        let rest = word[eq + 1u64..word.len()].clone()
+                        if rest.len() == 0u64 {
+                            words.push("${prefix}=")
+                            redact_next = true
+                        } else {
+                            words.push("${prefix}=<redacted>")
+                        }
+                    }
+                    .None => {
+                        words.push(word.clone())
+                        redact_next = true
+                    }
+                },
+            }
+            continue
+        }
+        match ops_redact_quoted_assignment(word.clone(), "auth".clone()) {
+            .Some(replaced) => {
+                words.push(replaced)
+                continue
+            }
+            .None => {}
+        }
+        match ops_redact_quoted_assignment(word.clone(), "token".clone()) {
+            .Some(replaced) => {
+                words.push(replaced)
+                continue
+            }
+            .None => {}
+        }
+        match ops_assignment_prefix(word.clone(), "auth".clone()) {
+            .Some(prefix) => {
+                words.push("${prefix}=<redacted>")
+                continue
+            }
+            .None => {}
+        }
+        match ops_assignment_prefix(word.clone(), "token".clone()) {
+            .Some(prefix) => {
+                words.push("${prefix}=<redacted>")
+                continue
+            }
+            .None => {}
+        }
+        if std.text.contains(lower.clone(), "127.0.0.1:8080")
+            || std.text.contains(lower.clone(), "localhost:8080")
+            || std.text.contains(lower.clone(), "[::1]:8080")
+        {
+            words.push("<cdp-endpoint>".clone())
+            continue
+        }
+        words.push(word.clone())
+    }
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < words.len() {
+        if i > 0u64 {
+            b.push_byte(32u8)
+        }
+        b.push_str(words[i].clone())
+        i = i + 1u64
+    }
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env
+} {
+    let result: Result<str, OpError> = {
+        let program = ops_resolve_program("journalctl".clone())
+        let cmd = std.sys.command(program)
+        for arg in ops_journal_arguments(follow, lines) {
+            std.sys.arg(mut cmd, arg)
+        }
+        match ops_run_status(cmd) {
+            .Err(err) => .Err(op_fail("cannot run journalctl: ${err.path}")),
+            .Ok(out) => {
+                let code = match out.status {
+                    .Code { code } => code,
+                    .Signal { .. } => 1u8,
+                    .Unknown => 1u8,
+                }
+                if code != 0u8 {
+                    .Err(op_fail("journalctl failed (${code}); reading the ZeroDeck journal may require the adm group or sudo"))
+                } else {
+                    let b = std.bytes.Bytes.new()
+                    let redacted_lines = Vec.new<str>()
+                    for raw_line in out.stdout.split("\n") {
+                        let redacted = ops_redact_log_line(raw_line.clone())
+                        redacted_lines.push(redacted.clone())
+                        if !json && redacted.len() > 0u64 {
+                            b.push_str(redacted.clone())
+                            b.push_byte(10u8)
+                        }
+                    }
+                    if json {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.key("lines")
+                        w.begin_array()
+                        for item in redacted_lines {
+                            w.str(item.clone())
+                        }
+                        w.end_array()
+                        w.end_object()
+                        .Ok(ops_json_writer_text(move w))
+                    } else {
+                        try {
+                            .Ok(b.into_str()?)
+                        } catch {
+                            std.Malformed { .. } => .Err(op_fail("journal output is not UTF-8")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    op_from_result(result)
+}

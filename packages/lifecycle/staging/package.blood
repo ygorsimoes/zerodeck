@@ -1,0 +1,13 @@
+/// Pure download and extraction planning for plugins, catalogs and staged releases.
+///
+/// Reuses canonical bounds from `contracts.limits`; performs no network or filesystem I/O
+/// (`caps: []`). The network adapter executes the returned `StagePlan`.
+Package {
+    name: "staging"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "contracts", caps: [] }
+    ]
+}

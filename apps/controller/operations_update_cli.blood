@@ -1,0 +1,257 @@
+/// `update` and `upgrade` command entry points.
+namespace controller
+
+pub fn op_update(
+    root: str,
+    channel_req: Option<str>,
+    check_only: bool,
+    read_only: bool,
+    offline: bool,
+    json: bool,
+    quiet: bool,
+    apply: bool,
+    start: bool,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
+} {
+    op_update_with_urls(
+        root, channel_req, check_only, read_only, offline, json, quiet, apply, start,
+        .None, .None,
+    )
+}
+
+pub fn op_update_with_urls(
+    root: str,
+    channel_req: Option<str>,
+    check_only: bool,
+    read_only: bool,
+    offline: bool,
+    json: bool,
+    quiet: bool,
+    apply: bool,
+    start: bool,
+    metadata_override: Option<str>,
+    targets_override: Option<str>,
+) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
+} {
+    let result: Result<str, OpError> = {
+        if !read_only {
+            let made: Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Fs.make_dir_all(root.clone())?)
+            } catch {
+                err => .Err(err)
+            }
+            match made {
+                .Ok(()) => {}
+                .Err(err) => return op_from_result(.Err(op_fail("cannot create update root: ${err.kind}"))),
+            }
+        }
+        let updater_state = match read_state(root.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => state.empty(),
+            .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+        }
+        let pinned_without_channel = channel_req is .None && match updater_state.confirmed.clone() {
+            .Some(c) => match c.selection {
+                .Pinned { .. } => true,
+                .Follow { .. } => false,
+                .Unknown => false,
+            },
+            .None => false,
+        }
+        if pinned_without_channel {
+            match updater_state.confirmed.clone() {
+                .Some(c) => match c.selection {
+                    .Pinned { identity } => {
+                        if check_only {
+                            if json {
+                                return op_from_result(.Ok(ops_update_report_pinned(identity.version.clone(), identity.build_id.clone())))
+                            }
+                            if !quiet {
+                                return op_from_result(.Ok("zerodeckctl: pinned to ${identity.version} (${identity.build_id}); upgrades do not move a pinned selection\n".clone()))
+                            }
+                            return op_from_result(.Ok("".clone()))
+                        }
+                        return op_from_result(.Err(op_fail("the current selection is pinned; use `switch` explicitly to change it")))
+                    }
+                    .Follow { .. } => {}
+                    .Unknown => {}
+                },
+                .None => {}
+            }
+        }
+        let channel = match ops_resolve_channel(channel_req.clone(), updater_state.clone()) {
+            .Ok(ch) => ch,
+            .Err(err) => return op_from_result(.Err(err)),
+        }
+        let channel_name = ops_channel_name(channel.clone())
+        match updater_state.preview.clone() {
+            .Some(session) => {
+                if check_only {
+                    let available: Option<PublicRelease> = match read_catalog_candidate(root.clone()) {
+                        .Ok(v) => v,
+                        .Err(_) => Option.None,
+                    }
+                    if json {
+                        return op_from_result(.Ok(ops_update_report_preview(session, available)))
+                    }
+                    if !quiet {
+                        match available {
+                            .Some(rel) => return op_from_result(.Ok(ops_print_release("available (preview active)", rel))),
+                            .None => return op_from_result(.Ok("zerodeckctl: a development preview is active; no channel candidate\n".clone())),
+                        }
+                    }
+                    return op_from_result(.Ok("".clone()))
+                }
+                return op_from_result(.Err(op_fail("a development preview is active; use `preview leave` before changing channels")))
+            }
+            .None => {}
+        }
+        if offline {
+            if !check_only {
+                return op_from_result(.Err(op_fail("--offline requires --check-only")))
+            }
+            let candidate = match read_catalog_candidate(root.clone()) {
+                .Ok(v) => v,
+                .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+            }
+            match candidate {
+                .Some(rel) => {
+                    if json {
+                        return op_from_result(.Ok(ops_update_report_available(channel_name.clone(), rel)))
+                    }
+                    if !quiet {
+                        return op_from_result(.Ok(ops_print_release("available (offline)", rel)))
+                    }
+                    return op_from_result(.Ok("".clone()))
+                }
+                .None => {
+                    if json {
+                        return op_from_result(.Ok(ops_update_report_unavailable(channel_name.clone())))
+                    }
+                    if !quiet {
+                        return op_from_result(.Ok("zerodeckctl: no persisted channel authorization; run an online check\n".clone()))
+                    }
+                    return op_from_result(.Ok("".clone()))
+                }
+            }
+        }
+        let config_dir = ops_config_dir()
+        let metadata_opt = ops_update_url_opt(
+            metadata_override.clone(),
+            "ZERODECK_UPDATE_METADATA_URL".clone(),
+            config_dir.clone(),
+        )
+        let targets_opt = ops_update_url_opt(
+            targets_override.clone(),
+            "ZERODECK_UPDATE_TARGETS_URL".clone(),
+            config_dir,
+        )
+        let has_network_config = metadata_opt is .Some(_) && targets_opt is .Some(_)
+        if has_network_config {
+            let .Some(metadata_url) = metadata_opt else { return op_from_result(.Err(op_fail("missing metadata URL"))) }
+            let .Some(targets_url) = targets_opt else { return op_from_result(.Err(op_fail("missing targets URL"))) }
+            match ops_online_update(
+                root.clone(),
+                channel.clone(),
+                updater_state.clone(),
+                check_only,
+                read_only,
+                json,
+                quiet,
+                apply,
+                start,
+                false,
+                metadata_url,
+                targets_url,
+            ) {
+                .Ok(text) => return op_from_result(.Ok(text)),
+                .Err(err) => return op_from_result(.Err(err)),
+            }
+        }
+        if check_only {
+            let message = "network catalog check requires ZERODECK_UPDATE_METADATA_URL and ZERODECK_UPDATE_TARGETS_URL"
+            if json {
+                return op_from_result(.Err(op_fail_with_stdout(
+                    message,
+                    ops_update_report_error(.Some(channel_name.clone()), message.clone()),
+                )))
+            }
+            return op_from_result(.Err(op_fail(message)))
+        }
+        let candidate = match read_catalog_candidate(root.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+        }
+        let .Some(rel) = candidate else {
+            return op_from_result(.Err(op_fail("no verified release to stage; run an online update check first")))
+        };
+        let .Some(generation) = ops_parse_generation_id(rel.digest.clone()) else {
+            return op_from_result(.Err(op_fail("authorized release digest is invalid")))
+        };
+        let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+            return op_from_result(.Err(op_fail("candidate ${generation.as_str()} is staged but the generation is not installed")))
+        };
+        if apply {
+            if read_current(root.clone()) == .Some(generation.clone()) {
+                if json {
+                    return op_from_result(.Ok(ops_switch_emit_noop(generation.as_str(), true, "".clone())))
+                }
+                if !quiet {
+                    return op_from_result(.Ok("zerodeckctl: generation ${generation.as_str()} is already active\n".clone()))
+                }
+                return op_from_result(.Ok("".clone()))
+            }
+            let systemctl_program = match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
+                .Some(v) => v,
+                .None => ops_resolve_program("systemctl".clone()),
+            }
+            let active = ops_managed_service_active(systemctl_program)
+            if !active && !start {
+                return op_from_result(.Err(op_start_required(
+                    "candidate ${generation.as_str()} is staged but the managed service is stopped; start it and rerun `update --apply` (or use `upgrade --start`)",
+                )))
+            }
+            return op_from_result(ops_activate_generation(
+                root,
+                updater_state,
+                generation,
+                info,
+                state.Selection.Follow { channel },
+                info.data_schema,
+                false,
+                "upgraded to ${rel.version}".clone(),
+                json,
+                start,
+            ))
+        }
+        return op_from_result(.Err(op_fail("update staging requires signed catalog network access (metadata and targets URLs)")))
+    };
+    op_from_result(result)
+}
+
+pub fn op_upgrade(root: str, start: bool, channel: Option<str>, json: bool) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
+} {
+    let state = match read_state(root.clone()) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => state.empty(),
+        .Err(err) => return op_from_result(.Err(op_fail(StoreError.message(err)))),
+    }
+    let pinned_without_channel = channel is .None && match state.confirmed.clone() {
+        .Some(c) => match c.selection {
+            .Pinned { .. } => true,
+            .Follow { .. } => false,
+            .Unknown => false,
+        },
+        .None => false,
+    }
+    if pinned_without_channel {
+        return op_from_result(.Err(op_fail("the current selection is pinned; use `switch` explicitly to change it")))
+    }
+    op_update(root, channel, false, false, false, json, false, true, start)
+}

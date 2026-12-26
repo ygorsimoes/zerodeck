@@ -1,5 +1,7 @@
 # 0006 — Stream plugin archives to disk instead of buffering them
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 Remote plugin installs read the whole archive into memory (up to 128 MiB) before hashing and

@@ -1,5 +1,7 @@
 # 0018 — Channel selection, pinning and offline rollback
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 Stable and Testing were the only channels, and the timer always checked Stable. An operator could

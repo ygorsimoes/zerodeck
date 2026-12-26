@@ -1,0 +1,173 @@
+{
+  "schema": 1,
+  "name": "AdminPlan",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Single-use plan bound to one exact destination."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "schema",
+      "name": "schema",
+      "type": "u32",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Wire schema."
+      ]
+    },
+    {
+      "rust_name": "id",
+      "name": "id",
+      "type": "Uuid",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Plan id."
+      ]
+    },
+    {
+      "rust_name": "operation_id",
+      "name": "operation_id",
+      "type": "Uuid",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Operation id used for progress and persistence."
+      ]
+    },
+    {
+      "rust_name": "action",
+      "name": "action",
+      "type": "AdminAction",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Requested action."
+      ]
+    },
+    {
+      "rust_name": "from",
+      "name": "from",
+      "type": "InstalledIdentity",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Identity observed when the plan was created."
+      ]
+    },
+    {
+      "rust_name": "target",
+      "name": "target",
+      "type": "PlannedTarget",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Exact destination, when the action needs one."
+      ]
+    },
+    {
+      "rust_name": "source_generation",
+      "name": "source_generation",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Generation observed as the rollback/preview source when the plan was created."
+      ]
+    },
+    {
+      "rust_name": "source_anchor",
+      "name": "source_anchor",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Anchor generation restored when leaving a full preview."
+      ]
+    },
+    {
+      "rust_name": "authorization",
+      "name": "authorization",
+      "type": "AdminAuthorization",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Effective authorization mechanism."
+      ]
+    },
+    {
+      "rust_name": "created_at",
+      "name": "created_at",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds at which the plan was created."
+      ]
+    },
+    {
+      "rust_name": "expires_at",
+      "name": "expires_at",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds after which the plan must not be used."
+      ]
+    },
+    {
+      "rust_name": "authorized_at",
+      "name": "authorized_at",
+      "type": "u64",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix seconds at which an external authorizer approved the plan."
+      ]
+    },
+    {
+      "rust_name": "consumed",
+      "name": "consumed",
+      "type": "bool",
+      "optional": false,
+      "nullable": false,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Whether the plan was consumed by an apply attempt."
+      ]
+    }
+  ]
+}

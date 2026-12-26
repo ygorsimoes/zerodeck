@@ -1,0 +1,234 @@
+/// Fish completion script emitted by `clap_complete` for `zerodeck`.
+namespace zerodeck_cli
+
+priv const FISH: str = r##"# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_zerodeck_global_optspecs
+    string join \n json quiet no-color check yes offline root= controller= h/help V/version
+end
+
+function __fish_zerodeck_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_zerodeck_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
+
+function __fish_zerodeck_using_subcommand
+    set -l cmd (__fish_zerodeck_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -s V -l version -d 'Print version'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "qam" -d 'Inspect or change the native QAM mode'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "status" -d 'Print the installed, staged and pending state'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "restart" -d 'Restart the installed daemon via systemd'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "reset-cef" -d 'Reset CEF safe mode using the local daemon'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "update" -d 'Check the signed catalog without staging an update (advisory/read-only)'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "upgrade" -d 'Activate the staged update'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "switch" -d 'Select stable, beta, back, an exact version or a preview'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "rollback" -d 'Restore the retained rollback generation'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "repair" -d 'Check the installation and report repair guidance'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "doctor" -d 'Print read-only diagnostics'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "dashboard" -d 'Open the interactive terminal dashboard'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "logs" -d 'Show bounded service logs'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "backup" -d 'Export plugin settings and data to a new verified archive (mode 0600)'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "restore" -d 'Restore plugin settings and data'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "uninstall" -d 'Remove the managed installation and keep user data'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "completions" -d 'Print a shell completion script'
+complete -c zerodeck -n "__fish_zerodeck_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand qam" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand status" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restart" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand reset-cef" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l channel -r -f -a "stable\t''
+beta\t''
+testing\t''"
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l check-only -d 'Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand update" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l channel -r -f -a "stable\t''
+beta\t''
+testing\t''"
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand upgrade" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l full -d 'Require a PR preview to have full scope'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand switch" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand rollback" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand repair" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand doctor" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand dashboard" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l lines -r
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l install -d 'Show the last desktop installation report'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l follow
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand logs" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l output -d 'Output archive path; must not already exist (existing files, symlinks and directories are refused)' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l homebrew -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand backup" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l archive -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l sha256 -r
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l homebrew -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand restore" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand uninstall" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l root -d 'Root-owned update root' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l controller -d 'Controller executable' -r -F
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l json -d 'Print machine-readable JSON where supported (`status`, `doctor`, `update`, `upgrade --check`, `qam`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l quiet -d 'Suppress human-oriented status lines; JSON output is preserved'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l no-color -d 'Disable color in delegated output'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l check -d 'Verify only (supported by `update`, `upgrade` and `repair`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l yes -d 'Assume yes for confirmations'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -l offline -d 'Stay offline (supported by `update`, `status`, `doctor`, `logs`, `rollback`, `completions` and `switch back`)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand completions" -s h -l help -d 'Print help'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "qam" -d 'Inspect or change the native QAM mode'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "status" -d 'Print the installed, staged and pending state'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "restart" -d 'Restart the installed daemon via systemd'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "reset-cef" -d 'Reset CEF safe mode using the local daemon'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "update" -d 'Check the signed catalog without staging an update (advisory/read-only)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "upgrade" -d 'Activate the staged update'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "switch" -d 'Select stable, beta, back, an exact version or a preview'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "rollback" -d 'Restore the retained rollback generation'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "repair" -d 'Check the installation and report repair guidance'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "doctor" -d 'Print read-only diagnostics'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "dashboard" -d 'Open the interactive terminal dashboard'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "logs" -d 'Show bounded service logs'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "backup" -d 'Export plugin settings and data to a new verified archive (mode 0600)'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "restore" -d 'Restore plugin settings and data'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "uninstall" -d 'Remove the managed installation and keep user data'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "completions" -d 'Print a shell completion script'
+complete -c zerodeck -n "__fish_zerodeck_using_subcommand help; and not __fish_seen_subcommand_from qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+"##

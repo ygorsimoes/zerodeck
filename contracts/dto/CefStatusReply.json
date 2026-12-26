@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "CefStatusReply",
+  "source": "crates/zerodeck-protocol/src/cef.rs",
+  "kind": "struct",
+  "doc": [
+    "Complete reply of `GET /cef/status`."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [
+    "CefStatus"
+  ],
+  "fields": [
+    {
+      "rust_name": "environment",
+      "name": "environment",
+      "type": "SteamEnvironment",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": true,
+      "doc": [
+        "Host OS and Steam client environment, when detection completed."
+      ]
+    }
+  ]
+}

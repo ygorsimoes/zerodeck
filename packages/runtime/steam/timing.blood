@@ -1,0 +1,50 @@
+/// Default CEF timing/failure policy constants and saturating nanosecond math.
+namespace steam
+
+// --- Default timing & failure policy (`crates/zerodeck-cef/src/state.rs:120-131`) ---
+
+// 1 s discovery poll interval (`state.rs:122`).
+pub const DEFAULT_POLL_INTERVAL_NS: u64 = 1_000_000_000u64
+
+// 10 s confirmation deadline after `Runtime.evaluate` completes (`state.rs:123`).
+pub const DEFAULT_CONFIRM_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+// 30 s active heartbeat timeout (`state.rs:124`).
+pub const DEFAULT_HEARTBEAT_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+// 1 s initial retry backoff (`state.rs:125`).
+pub const DEFAULT_RETRY_BASE_NS: u64 = 1_000_000_000u64
+
+// 30 s maximum retry backoff (`state.rs:126`).
+pub const DEFAULT_RETRY_MAX_NS: u64 = 30_000_000_000u64
+
+// 60 s re-probe interval for incompatible client runtimes (`state.rs:127`).
+pub const DEFAULT_INCOMPATIBLE_PROBE_NS: u64 = 60_000_000_000u64
+
+// 60 s rolling failure window (`state.rs:128`).
+pub const DEFAULT_FAILURE_WINDOW_NS: u64 = 60_000_000_000u64
+
+// 3 failures inside the rolling window trigger safe mode (`state.rs:129`).
+pub const DEFAULT_FAILURES_BEFORE_SAFE_MODE: u64 = 3u64
+
+// Saturating `u64` helpers for monotonic nanosecond timestamps.
+const U64_MAX: u64 = 18446744073709551615u64
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > U64_MAX / b { U64_MAX } else { a * b }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

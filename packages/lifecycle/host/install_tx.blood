@@ -1,0 +1,322 @@
+/// Pure full-host installation transaction state machine.
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-updater/src/host.rs`
+/// - `crates/zerodeck-updater/src/bootstrap.rs`
+/// - `docs/architecture/adr/0017-native-host-transaction-and-recovery.md`
+///
+/// Ordering (§6.4 / `host.rs:265-476`):
+/// 1. Validate private work dir, disk space, manual/managed digests, origin/archive safety,
+///    release identity match, descriptor expectations, and bootstrap guards.
+/// 2. Write the recovery journal BEFORE the first protected mutation (`journal.rs`, `host.rs:265`).
+/// 3. Stage/swap the managed generation and verify its integrity (`host.rs:268-296`).
+/// 4. Install controller binaries, systemd units, polkit files, `trusted-root.json`, optional
+///    `preview-root.json`, `update.env`, keep-list, and data dir (`host.rs:344-420`).
+/// 5. Prepare the `current` reference and pending transaction BEFORE stopping the old service
+///    (because `zerodeck.service` has `ConditionPathExists=<root>/current`, `host.rs:422-430`).
+/// 6. Reload systemd and enable units (`host.rs:432-436`).
+/// 7. If starting, stop old / start new and verify full authenticated readiness (`host.rs:437-442`).
+/// 8. Record `HostIdentity` and confirm state (`host.rs:443-470`).
+/// 9. Move journal to `Committing`, write `last-committed` marker, and clean up
+///    backups (`host.rs:311-325`, `bootstrap.rs:256-269`).
+///
+/// Reuses the pure `journal` kernel (`Dep { name: "journal", caps: [] }`) for post-failure /
+/// crash decisions so `on_failure` and `zerodeck-recover` agree on every commit-marker state.
+namespace host
+
+// `crates/zerodeck-updater/src/host.rs:64-71`.
+pub const HOST_UNIT_COUNT: u64 = 6u64
+// `crates/zerodeck-updater/src/host.rs:1165-1167,1268-1283`.
+pub const MAX_TAR_ENTRY_BYTES: u64 = 512u64 * 1024u64 * 1024u64       // 512 MiB
+pub const MAX_TAR_TOTAL_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64 // 2 GiB
+pub const MAX_TAR_ENTRIES: u64 = 50000u64
+pub const MAX_TAR_DEPTH: u64 = 32u64
+// `crates/zerodeck-updater/src/host.rs:124,250`.
+pub const SPACE_SAFETY_MARGIN_BYTES: u64 = 16u64 * 1024u64 * 1024u64 // 16 MiB
+// `crates/zerodeck-updater/src/host.rs:1357` (0o700).
+pub const PRIVATE_WORK_DIR_MODE: u32 = 448u32
+// `crates/zerodeck-updater/src/host.rs:357,367`.
+pub const BIN_MODE: u32 = 493u32  // 0o755
+pub const FILE_MODE: u32 = 420u32 // 0o644
+
+pub fn managed_units() -> Vec<str> {
+    let units = Vec.with_capacity<str>(6u64)
+    units.push("zerodeck.service")
+    units.push("zerodeck-apply.service")
+    units.push("zerodeck-admin.service")
+    units.push("zerodeck-recovery.service")
+    units.push("zerodeck-check.service")
+    units.push("zerodeck-check.timer")
+    units
+}
+
+/// Ordered stages of a full host installation transaction (§6.4 / `host.rs:265-476`).
+@derive(Copy, Eq)
+pub enum InstallStage {
+    Validating,
+    JournalPrepared,
+    GenerationStaged,
+    FilesInstalled,
+    ReferencePrepared,
+    ServiceReloaded,
+    ReadinessVerified,
+    StateRecorded,
+    JournalCommitting,
+    Committed,
+    CleanedUp,
+}
+
+/// Canonical §6.4 execution order.
+pub fn install_stage_order() -> Vec<InstallStage> {
+    let s = Vec.with_capacity<InstallStage>(11u64)
+    s.push(.Validating)
+    s.push(.JournalPrepared)
+    s.push(.GenerationStaged)
+    s.push(.FilesInstalled)
+    s.push(.ReferencePrepared)
+    s.push(.ServiceReloaded)
+    s.push(.ReadinessVerified)
+    s.push(.StateRecorded)
+    s.push(.JournalCommitting)
+    s.push(.Committed)
+    s.push(.CleanedUp)
+    s
+}
+
+/// Numeric rank in the §6.4 sequence (useful for ordering assertions).
+pub fn InstallStage.rank(stage: InstallStage) -> u32 {
+    match stage {
+        .Validating => 0u32,
+        .JournalPrepared => 1u32,
+        .GenerationStaged => 2u32,
+        .FilesInstalled => 3u32,
+        .ReferencePrepared => 4u32,
+        .ServiceReloaded => 5u32,
+        .ReadinessVerified => 6u32,
+        .StateRecorded => 7u32,
+        .JournalCommitting => 8u32,
+        .Committed => 9u32,
+        .CleanedUp => 10u32,
+    }
+}
+
+/// Returns `true` only when no protected path has been mutated yet.
+pub fn is_stage_before_first_mutation(stage: InstallStage) -> bool {
+    stage == .Validating || stage == .JournalPrepared
+}
+
+/// Returns `true` when the transaction has passed the durable commit marker.
+pub fn is_stage_committed(stage: InstallStage) -> bool {
+    stage == .Committed || stage == .CleanedUp
+}
+
+/// Release identity read from `release.json` (`host.rs:943-965`).
+@derive(Eq)
+pub struct ReleaseIdentity {
+    pub version: str,
+    pub build_id: str,
+}
+
+/// Observed properties of the root-private staging directory (`host.rs:1353-1365`).
+@derive(Eq)
+pub struct WorkDirFact {
+    pub path: str,
+    pub mode: u32,
+    pub is_symlink: bool,
+    pub owner_uid: u32,
+    pub free_bytes: u64,
+}
+
+/// Observed properties of either the manual or managed release archive (`host.rs:108-167`).
+@derive(Eq)
+pub struct ArchiveFact {
+    pub path: str,
+    pub is_symlink: bool,
+    pub archive_bytes: u64,
+    pub extracted_bytes: u64,
+    pub sha256_actual: str,
+    pub sha256_expected: str,
+    pub identity: Option<ReleaseIdentity>,
+    pub has_trusted_root: bool,
+    pub has_required_bins: bool,
+    pub has_units: bool,
+    pub has_unsafe_entry: bool,
+    pub has_duplicate_entry: bool,
+    pub single_wrapper_dir: bool,
+    pub entry_count: u64,
+    pub max_depth: u64,
+    pub max_entry_bytes: u64,
+}
+
+/// Snapshot of disk/update-root state supplied by the adapter (`caps: []`).
+@derive(Eq)
+pub struct DiskState {
+    pub root_exists: bool,
+    pub root_free_bytes: u64,
+    pub has_current: bool,
+    pub has_controller_bin: bool,
+    pub destination_exists: bool,
+    pub destination_is_dir: bool,
+    pub destination_is_symlink: bool,
+    pub destination_identity: Option<ReleaseIdentity>,
+    pub destination_integrity_ok: bool,
+    pub managed_bytes: u64,
+    pub existing_bytes: u64,
+    pub manual_bytes: u64,
+    pub journal_existing_bytes: u64,
+    pub has_pending_activation: bool,
+    pub has_pending_apply_request: bool,
+    pub has_committed_journal: bool,
+    pub has_active_mutating_journal: bool,
+    pub current_generation: Option<str>,
+    pub confirmed_generation: Option<str>,
+    pub rollback_target: Option<str>,
+    pub previous_generation_valid: bool,
+}
+
+/// Snapshot of systemd unit state before/after mutation (`host.rs:550-564`).
+@derive(Eq)
+pub struct ServiceState {
+    pub zerodeck_active: bool,
+    pub zerodeck_enabled: bool,
+    pub recovery_enabled: bool,
+    pub check_timer_enabled: bool,
+}
+
+/// Authenticated readiness report from the newly started daemon (ADR 0017).
+@derive(Eq)
+pub struct ReadinessFact {
+    pub ready: bool,
+    pub version: str,
+    pub build_id: str,
+    pub python_host_ready: bool,
+    pub invocation_changed: bool,
+    pub frontend_ok: bool,
+    pub ping_ok: bool,
+}
+
+/// Full input bundle to validate and plan a host transaction (`host.rs:38-60`).
+@derive(Eq)
+pub struct HostInstallRequest {
+    pub manual: ArchiveFact,
+    pub managed: ArchiveFact,
+    pub work_dir: WorkDirFact,
+    pub expected_version: Option<str>,
+    pub expected_build_id: Option<str>,
+    pub expected_generation: Option<str>,
+    pub generation_id: str,
+    pub convert: bool,
+    pub check_only: bool,
+    pub replace: bool,
+    pub start_service: bool,
+    pub disk: DiskState,
+    pub service_before: ServiceState,
+    pub now_ns: u64,
+}
+
+/// Typed refusal reasons for host installation (`host.rs`, `bootstrap.rs`).
+@derive(Eq)
+pub enum InstallRefusal {
+    WorkDirNotPrivate,
+    WorkDirSymlink,
+    WorkDirWrongOwner { uid: u32 },
+    InsufficientTempSpace { required: u64, available: u64 },
+    InsufficientRootSpace { required: u64, available: u64 },
+    ArchiveSymlink { label: str },
+    DigestMismatch { label: str },
+    UnsafeArchiveEntry { label: str },
+    DuplicateArchiveEntry { label: str },
+    ArchiveLimitExceeded { label: str },
+    MissingWrapperDirectory,
+    MissingTrustedRoot,
+    MissingRequiredBinary,
+    MissingSystemdUnits,
+    MissingIdentity { label: str },
+    InvalidVersion { version: str },
+    EmptyBuildId { label: str },
+    IdentityPairMismatch,
+    ExpectedVersionMismatch { expected: str, found: str },
+    ExpectedBuildMismatch { expected: str, found: str },
+    InvalidGenerationId,
+    ExistingInstallRequiresConvert,
+    StaleGeneration,
+    ExistingDestinationIdentityMismatch,
+    ExistingDestinationIntegrityFailed,
+    UnsafeDestinationDirectory,
+    PendingActivation,
+    PendingApplyRequest,
+    CommittedJournalPresent,
+    ActiveJournalPresent,
+    CorruptPreviousGeneration,
+    ReadinessFailed,
+}
+
+pub fn InstallRefusal.code(r: InstallRefusal) -> str {
+    match r {
+        .WorkDirNotPrivate => "work_dir_not_private",
+        .WorkDirSymlink => "work_dir_symlink",
+        .WorkDirWrongOwner { .. } => "work_dir_wrong_owner",
+        .InsufficientTempSpace { .. } => "insufficient_temp_space",
+        .InsufficientRootSpace { .. } => "insufficient_root_space",
+        .ArchiveSymlink { .. } => "archive_symlink",
+        .DigestMismatch { .. } => "digest_mismatch",
+        .UnsafeArchiveEntry { .. } => "unsafe_archive_entry",
+        .DuplicateArchiveEntry { .. } => "duplicate_archive_entry",
+        .ArchiveLimitExceeded { .. } => "archive_limit_exceeded",
+        .MissingWrapperDirectory => "missing_wrapper_directory",
+        .MissingTrustedRoot => "missing_trusted_root",
+        .MissingRequiredBinary => "missing_required_binary",
+        .MissingSystemdUnits => "missing_systemd_units",
+        .MissingIdentity { .. } => "missing_identity",
+        .InvalidVersion { .. } => "invalid_version",
+        .EmptyBuildId { .. } => "empty_build_id",
+        .IdentityPairMismatch => "identity_pair_mismatch",
+        .ExpectedVersionMismatch { .. } => "expected_version_mismatch",
+        .ExpectedBuildMismatch { .. } => "expected_build_mismatch",
+        .InvalidGenerationId => "invalid_generation_id",
+        .ExistingInstallRequiresConvert => "existing_install_requires_convert",
+        .StaleGeneration => "stale_generation",
+        .ExistingDestinationIdentityMismatch => "existing_destination_identity_mismatch",
+        .ExistingDestinationIntegrityFailed => "existing_destination_integrity_failed",
+        .UnsafeDestinationDirectory => "unsafe_destination_directory",
+        .PendingActivation => "pending_activation",
+        .PendingApplyRequest => "pending_apply_request",
+        .CommittedJournalPresent => "committed_journal_present",
+        .ActiveJournalPresent => "active_journal_present",
+        .CorruptPreviousGeneration => "corrupt_previous_generation",
+        .ReadinessFailed => "readiness_failed",
+    }
+}
+
+/// Validated outcome of pre-mutation checks.
+@derive(Eq)
+pub struct ValidatedInstall {
+    pub identity: ReleaseIdentity,
+    pub generation_id: str,
+    pub check_only: bool,
+    pub required_temp_bytes: u64,
+    pub required_root_bytes: u64,
+    pub stages: Vec<InstallStage>,
+}
+
+/// Post-failure recovery action returned by `on_failure`.
+@derive(Copy, Eq)
+pub enum FailureAction {
+    /// Failed during validation before any protected mutation happened.
+    RefuseNoMutation,
+    /// Uncommitted failure: restore journaled backups and previous service state.
+    RestoreConsistentSet {
+        journal_action: journal.Action,
+        stop_service: bool,
+        disable_zerodeck: bool,
+        disable_recovery: bool,
+        disable_check_timer: bool,
+        reload_daemon: bool,
+        restart_previous: bool,
+    },
+    /// Commit marker already matches: preserve the new state even if backup cleanup failed.
+    PreserveNewState {
+        journal_action: journal.Action,
+        cleanup_warning: bool,
+    },
+}

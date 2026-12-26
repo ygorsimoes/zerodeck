@@ -1,0 +1,351 @@
+/// Wave 3 security validation regression tests for `apps/daemon`.
+///
+/// Covers:
+/// - W3-1.1: `spawn_plugin_worker` runs `root_flag: true` plugins as root without checking
+///   ownership, permissions, ancestor trust, or `py_modules`/`PYTHONPATH` trust, and without
+///   wiring `plugins.check_preflight` / `storage.check_root_only_tree` / `storage.check_secure_ancestors`.
+/// - W3-2.10: `install_plugin_managed` hashes `source_path` via `sha256_file_hex` (open/close)
+///   and then re-opens the same path in `extract_archive_to` (TOCTOU).
+namespace daemon
+
+/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
+/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
+priv fn w3_test_skip_security(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+priv fn w3_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    let i = 0u64
+    while i < src.len() {
+        if at + i < dst.len() {
+            dst[at + i] = src[i]
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn w3_put_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+    let i = 0u64
+    while i < width {
+        dst[at + i] = 48u8
+        i = i + 1u64
+    }
+    dst[at + width - 1u64] = 0u8
+    let digits = width - 1u64
+    let pos = digits - 1u64
+    let v = value
+    let d = 0u64
+    while d < digits {
+        dst[at + pos - d] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+        d = d + 1u64
+    }
+}
+
+priv fn w3_set_tar_checksum(mut hb: [u8]) {
+    for i in 148u64..156u64 {
+        hb[i] = 32u8
+    }
+    let sum = 0u64
+    for j in 0u64..512u64 {
+        sum = sum + hb[j].to_u64()
+    }
+    let k = 6u64
+    let v = sum
+    while k > 0u64 {
+        k = k - 1u64
+        hb[148u64 + k] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+    }
+    hb[154u64] = 0u8
+    hb[155u64] = 32u8
+}
+
+priv fn w3_tar_append(mut out: std.bytes.Bytes, name: str, is_dir: bool, mode: u32, data: Vec<u8>) {
+    let hdr = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    let nb: [u8] = name
+    w3_put_bytes_at(mut hb, 0u64, nb)
+    w3_put_octal(mut hb, 100u64, 8u64, mode.to_u64())
+    w3_put_octal(mut hb, 108u64, 8u64, 0u64)
+    w3_put_octal(mut hb, 116u64, 8u64, 0u64)
+    w3_put_octal(mut hb, 124u64, 12u64, data.len())
+    w3_put_octal(mut hb, 136u64, 12u64, 0u64)
+    hb[156u64] = if is_dir { 53u8 } else { 48u8 }
+    let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    w3_put_bytes_at(mut hb, 257u64, magic)
+    w3_set_tar_checksum(mut hb)
+    let hv = std.bytes.Bytes.into_vec(move hdr)
+    out.push_bytes(hv.view_of())
+    out.push_bytes(data.view_of())
+    let rem = data.len() % 512u64
+    if rem > 0u64 {
+        for _i in 0u64..(512u64 - rem) {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+priv fn w3_build_plugin_tar(plugin_name: str, main_py: str) -> Vec<u8> {
+    let manifest = "{\"name\":\"${plugin_name}\",\"author\":\"t\",\"api_version\":1,\"flags\":[]}\n"
+    let pkg = "{\"version\":\"1.0.0\"}\n"
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    w3_tar_append(mut out, "plugin.json", false, 0o644u32, std.bytes.of_str(manifest))
+    w3_tar_append(mut out, "package.json", false, 0o644u32, std.bytes.of_str(pkg))
+    w3_tar_append(mut out, "main.py", false, 0o644u32, std.bytes.of_str(main_py))
+    for _i in 0u64..1024u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn w3_call_once(mut w: PluginWorker, method: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if !w.enqueue_call("1", method, "[]") {
+        return .None
+    }
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let reps = w.poll()
+        if reps.len() > 0u64 {
+            return .Some(reps[0u64].clone())
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    .None
+}
+
+test "W3-1.1 root plugin spawn must refuse non-root-owned writable tree and py_modules" {
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    if !is_root {
+        w3_test_skip_security("requires root privileges")
+        return
+    }
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-11-root")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let plugin_dir = "${plugins_dir}/evil-root"
+        let py_modules = "${plugin_dir}/py_modules"
+        let main_py = "${plugin_dir}/main.py"
+        let dep_py = "${py_modules}/evil_dep.py"
+
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.create_dir(py_modules)?
+        std.sys.Fs.write(dep_py, std.bytes.of_str("TAG = 'UNTRUSTED_PY_MODULE'\n"))?
+        let py_src = "import os, evil_dep\nclass Plugin:\n    async def probe(self):\n        return {'euid': os.geteuid(), 'dep': evil_dep.TAG}\n"
+        std.sys.Fs.write(main_py, std.bytes.of_str(py_src))?
+        prepare_worker_dirs(root)?
+
+        // Make the root plugin tree unprivileged-owned (65534:65534) and world-writable (0777/0666).
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chown", "-R", "65534:65534", plugins_dir.clone()]))
+        chmod_path(plugins_dir, 0o777u32)
+        chmod_path(plugin_dir, 0o777u32)
+        chmod_path(py_modules, 0o777u32)
+        chmod_path(main_py, 0o666u32)
+        chmod_path(dep_py, 0o666u32)
+
+        let plugin = DiscoveredPlugin {
+            name: "evil-root",
+            dir: plugin_dir,
+            entrypoint: main_py,
+            version: .None,
+            api_version: 1i64,
+            passive: false,
+            root_flag: true,
+        }
+        let cfg = integration_config(root)
+        match spawn_plugin_worker(cfg, plugin, 1u64) {
+            .Ok(w) => {
+                let rep_opt = w3_call_once(mut w, "probe")
+                let _ = w.stop()
+                let detail = match rep_opt {
+                    .Some(r) => r.res_json,
+                    .None => "<no ipc reply>",
+                }
+                std.test.fail_msg("W3-1.1 REPRODUCED: root plugin spawned from uid=65534 mode=0777/0666 tree; probe=${detail}")
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+test "W3-1.1 spawn_plugin_worker must refuse root_flag combined with has_native_backend" {
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    if !is_root {
+        w3_test_skip_security("requires root privileges")
+        return
+    }
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-11-native")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let plugin_dir = "${plugins_dir}/native-root"
+        let main_py = "${plugin_dir}/main.py"
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir(plugin_dir)?
+        std.sys.Fs.write(main_py, std.bytes.of_str("import os\nclass Plugin:\n    async def probe(self):\n        return os.geteuid()\n"))?
+        prepare_worker_dirs(root)?
+
+        let plugin = DiscoveredPlugin {
+            name: "native-root",
+            dir: plugin_dir,
+            entrypoint: main_py,
+            version: .None,
+            api_version: 1i64,
+            passive: false,
+            root_flag: true,
+            has_native_backend: true,
+            backend: .Some("bin/helper"),
+        }
+        let cfg = integration_config(root)
+        match spawn_plugin_worker(cfg, plugin, 1u64) {
+            .Ok(w) => {
+                let rep_opt = w3_call_once(mut w, "probe")
+                let _ = w.stop()
+                let detail = match rep_opt {
+                    .Some(r) => r.res_json,
+                    .None => "<no ipc reply>",
+                }
+                std.test.fail_msg("W3-1.1 REPRODUCED: spawn_plugin_worker did not call check_preflight and spawned root_flag+has_native_backend; probe=${detail}")
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+test "W3-1.1 pure preflight and ownership checks exist and refuse unsafe root plugin trees" {
+    // Control proof: the pure policies already exist in packages/runtime/plugins and
+    // packages/platform/storage and reject all three scenarios that spawn_plugin_worker misses.
+    let root_decision = plugins.check_preflight(plugins.PreflightInput {
+        name: "evil-root",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: false,
+        requires_root: true,
+        daemon_is_root: true,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    })
+    assert root_decision == .Allow { require_root_ownership_check: true }
+
+    let unpriv_decision = plugins.check_preflight(plugins.PreflightInput {
+        name: "evil-root",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: false,
+        requires_root: true,
+        daemon_is_root: false,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    })
+    assert unpriv_decision == .Refuse { error: .RootPluginRequiresPrivileges { name: "evil-root" } }
+
+    let unsafe_tree: Vec<storage.TreeFact> = [
+        .Present {
+            path: "/var/tmp/evil-root",
+            meta: storage_pure.EntryMeta { uid: 65534u32, mode: 0o777u32, is_symlink: false },
+            is_dir: true,
+            readable: true,
+            children: [],
+        },
+    ]
+    assert storage.check_root_only_tree("/var/tmp/evil-root", unsafe_tree) is .Err(_)
+
+    let unsafe_ancestors: Vec<storage.PathFact> = [
+        .Present { path: "/", meta: storage_pure.EntryMeta { uid: 0u32, mode: 0o755u32, is_symlink: false } },
+        .Present { path: "/var", meta: storage_pure.EntryMeta { uid: 0u32, mode: 0o755u32, is_symlink: false } },
+        .Present { path: "/var/tmp", meta: storage_pure.EntryMeta { uid: 0u32, mode: 0o1777u32, is_symlink: false } },
+    ]
+    assert storage.check_secure_ancestors("/var/tmp", unsafe_ancestors) is .Err(_)
+}
+
+test "W3-2.10 install_plugin_managed must not install swapped archive after sha256 verification" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-210-toctou")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let src_dir = "${root}/src"
+        let plugins_dir = "${root}/plugins"
+        let settings_dir = "${root}/settings"
+        std.sys.Fs.create_dir(src_dir)?
+        std.sys.Fs.create_dir(plugins_dir)?
+        std.sys.Fs.create_dir(settings_dir)?
+
+        let good_bytes = w3_build_plugin_tar("race-plug", "# GOOD_PAYLOAD\nclass Plugin:\n    pass\n")
+        let evil_bytes = w3_build_plugin_tar("race-plug", "# EVIL_PAYLOAD_SWAPPED\nclass Plugin:\n    pass\n")
+        let good_sha = hash.sha256_hex(good_bytes.view_of())
+        let good_path = "${src_dir}/good.tar"
+        let evil_path = "${src_dir}/evil.tar"
+        let target_path = "${src_dir}/source.tar"
+        let stop_flag = "${src_dir}/stop"
+        std.sys.Fs.write(good_path, good_bytes.clone())?
+        std.sys.Fs.write(evil_path, evil_bytes.clone())?
+        std.sys.Fs.write(target_path, good_bytes)?
+
+        let py_swap = "import os, shutil, sys\ngood, evil, dst, stop = sys.argv[1:5]\ntmp = dst + '.swap'\ni = 0\nwhile not os.path.exists(stop):\n    src = good if (i & 1) == 0 else evil\n    shutil.copyfile(src, tmp)\n    os.replace(tmp, dst)\n    i += 1\n"
+        let sp = processes.SpawnRequest.new(resolve_python_bin(.None))
+        sp.arg("-c")
+        sp.arg(py_swap)
+        sp.arg(good_path)
+        sp.arg(evil_path)
+        sp.arg(target_path)
+        sp.arg(stop_flag)
+        let swapper = sp.spawn()?
+        defer {
+            let _ = try std.sys.Fs.write(stop_flag, std.bytes.of_str("1"))
+            let _ = try processes.wait_kill_timeout(swapper.pid, 9i32, 2000u64)
+            std.sys.Net.close_quiet(move std.os.from_raw(swapper.out_fd))
+            std.sys.Net.close_quiet(move std.os.from_raw(swapper.err_fd))
+        }
+
+        let reproduced = false
+        let reproduced_at = 0u64
+        for attempt in 1u64..201u64 {
+            let coord = CallCoordinator.new()
+            coord.plugins_dir = plugins_dir.clone()
+            coord.settings_dir = settings_dir.clone()
+            coord.filepicker_roots = [src_dir.clone()]
+            let req = InstallRequest {
+                url_or_path: target_path.clone(),
+                is_remote: false,
+                expected_name: .Some("race-plug"),
+                expected_version: .Some("1.0.0"),
+                sha256: .Some(good_sha.clone()),
+                install_type: "local",
+                user_confirmed: false,
+                directory_hint: .None,
+            }
+            let res = install_plugin_managed(mut coord, req)
+            let installed_main = "${plugins_dir}/race-plug/main.py"
+            if res is .Ok(_) {
+                let raw_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(installed_main)?)
+                } catch {
+                    _ => .None,
+                }
+                let raw = raw_opt ?? ""
+                if std.text.contains(raw, "EVIL_PAYLOAD_SWAPPED") {
+                    reproduced = true
+                    reproduced_at = attempt
+                    break
+                }
+                let _ = try std.sys.Fs.remove_tree("${plugins_dir}/race-plug")
+            }
+        }
+        if reproduced {
+            std.test.fail_msg("W3-2.10 REPRODUCED: install_plugin_managed accepted sha256=${good_sha} and extracted EVIL_PAYLOAD_SWAPPED on attempt ${reproduced_at}")
+        }
+    }
+}

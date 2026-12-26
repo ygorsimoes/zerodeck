@@ -1,8 +1,10 @@
 name: CI
 
-# Every job runs the same `just` recipe a developer runs locally, inside the same pinned toolchain
-# image (Dockerfile `dev` stage, built by .github/actions/dev-image). Branch protection requires the
-# `rust`, `deny`, `python`, `frontend` and `docker` checks, so keep those job ids stable.
+# Every job runs the same `just` recipe a developer runs locally. Blood verification runs inside
+# the pinned `tools/blood/Dockerfile` image (`zerodeck-blood-dev:0.0.22`); the remaining jobs use
+# the `dev` image built by .github/actions/dev-image. Branch protection keeps the required ids
+# `rust`, `deny`, `python`, `frontend` and `docker` stable: `rust` is the Blood verification and
+# `deny` enforces the package graph, version markers and lock license/source policy.
 
 on:
   push:
@@ -29,9 +31,6 @@ defaults:
   run:
     shell: bash
 
-env:
-  CARGO_INCREMENTAL: "0"
-
 jobs:
   rust:
     name: rust
@@ -41,11 +40,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          cargo-cache: rust
-      - name: rustfmt, clippy, rustdoc, tests
-        run: just check-rust
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+      - name: Blood check, graph, version, license, tests, 7 app builds and 44 TS parity
+        run: just check-blood
 
   deny:
     name: deny
@@ -56,17 +65,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-image
-      - name: Verify the dev-image cache contract
-        run: |
-          set -euo pipefail
-          for directory in \
-            "${ZERODECK_CARGO_HOME}" \
-            "${ZERODECK_CARGO_TARGET}" \
-            "${ZERODECK_FUZZ_TARGET}"; do
-            test -d "${directory}"
-            test -w "${directory}"
-          done
-      - name: cargo deny check
+      - name: Package graph, version markers and lock license/source policy
         run: just deny
 
   python-tests:
@@ -110,7 +109,7 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: ruff, pyright (strict), unittest
         run: just check-python
-      - name: Release scripts (publish, channel signing, installer, qualification)
+      - name: Release tooling and script checks
         run: just check-release
 
   frontend:
@@ -153,6 +152,18 @@ jobs:
       - uses: ./.github/actions/web-deps
         with:
           deps: frontend
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      # `just check-runtime` packages the release archives with `zerodeck-release`, which runs in
+      # the pinned Blood image; `dev-image` builds `zerodeck-dev:local`, not this tag.
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Lint the infrastructure before packaging
         run: just lint-infra
       - name: Set up Docker Buildx
@@ -174,7 +185,7 @@ jobs:
         env:
           ZERODECK_BROWSER_HARNESS: ${{ runner.temp }}/browser-harness
         run: just build-browser-harness "${ZERODECK_BROWSER_HARNESS}"
-      - name: Smoke the packaged image and validate its release archives
+      - name: Smoke the packaged image
         env:
           ZERODECK_RUNTIME_BROWSER: "1"
           ZERODECK_RUNTIME_PLAYWRIGHT: "1"
@@ -190,9 +201,6 @@ jobs:
             echo "### Packaged image"
             echo "- build id: \`${ZERODECK_BUILD_ID}\`"
             echo "- check-runtime: ${elapsed}s"
-            for archive in dist/*.tar.gz; do
-              echo "- \`$(basename "${archive}")\`: $(sha256sum "${archive}" | cut -d' ' -f1)"
-            done
           } >>"${GITHUB_STEP_SUMMARY}"
       - name: Keep the PR release archives for lifecycle qualification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -257,8 +265,8 @@ jobs:
           export ZERODECK_LIFECYCLE_TAG="v${version}"
           just test-qualification
 
-  # Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the compose
-  # `privileged-test` container (not a required check).
+  # Root-only tests (`drop_privs`, privileged host transactions) in the compose `privileged-test`
+  # container (not a required check).
   privileged:
     name: privileged
     runs-on: ubuntu-latest
@@ -270,45 +278,3 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: Root-only tests
         run: just test-privileged
-
-  # Rust line coverage (not a required check). Download the `coverage` artifact to browse the
-  # HTML report or feed lcov.info to an editor; nothing is sent to a third-party service.
-  coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/dev-image
-        with:
-          cargo-cache: coverage
-      - name: cargo llvm-cov (HTML + lcov)
-        run: just coverage
-      - name: Upload coverage report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage
-          path: coverage
-          if-no-files-found: error
-          retention-days: 14
-
-  # Smoke-fuzzes every target for 30s (not a required check). Run longer locally with
-  # `just fuzz <target> <seconds>`.
-  fuzz:
-    name: fuzz
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/dev-image
-        with:
-          target: fuzz
-          cargo-cache: fuzz
-      - name: Fuzz each target for 30 seconds
-        run: just fuzz-all 30

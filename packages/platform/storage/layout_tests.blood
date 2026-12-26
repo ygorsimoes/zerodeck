@@ -1,0 +1,254 @@
+/// Tests for `PlatformPaths`, `GenerationLayout`, generation IDs, `current`, quarantine, and
+/// pure host-user identity rules.
+///
+/// Covers `crates/zerodeck-platform/src/lib.rs:271-452` (cases 10-14, 18) and
+/// `crates/zerodeck-platform/src/generation.rs:241-314`.
+namespace storage
+
+fn layout_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.into_vec()
+}
+
+fn seed_generation_memfs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/bin")?
+    std.sys.Fs.make_dir_all("${root}/python")?
+    std.sys.Fs.make_dir_all("${root}/frontend")?
+    std.sys.Fs.write("${root}/bin/zerodeckd", layout_bytes("#!/bin/sh\n"))?
+    std.sys.Fs.write(
+        "${root}/release.json",
+        layout_bytes("{\"schema\":1,\"version\":\"0.1.0\",\"build_id\":\"b\"}"),
+    )?
+}
+
+fn seed_generation_real(root: str, daemon_mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/bin")?
+    std.sys.Fs.make_dir_all("${root}/python")?
+    std.sys.Fs.make_dir_all("${root}/frontend")?
+    let .Ok(()) = write_new_exclusive("${root}/bin/zerodeckd", layout_bytes("#!/bin/sh\n").view_of(), daemon_mode, .Ordered) else {
+        fail std.sys.io(.Invalid, "${root}/bin/zerodeckd")
+    }
+    let .Ok(()) = write_new_exclusive(
+        "${root}/release.json",
+        layout_bytes("{\"schema\":1,\"version\":\"0.1.0\",\"build_id\":\"b\"}").view_of(),
+        0o644u32,
+        .Ordered,
+    ) else {
+        fail std.sys.io(.Invalid, "${root}/release.json")
+    }
+}
+
+test "platform_paths respects unprivileged and privileged overrides" {
+    let env = [
+        ("UNPRIVILEGED_PATH", "/tmp/zd-unpriv"),
+        ("PRIVILEGED_PATH", "/tmp/zd-priv"),
+        ("DECKY_USER_HOME", "/home/tester"),
+        ("HOME", "/home/tester"),
+    ]
+    let paths = PlatformPaths.from_lookup(env)
+
+    assert paths.plugins_dir() == "/tmp/zd-priv/plugins"
+    assert paths.settings_dir() == "/tmp/zd-unpriv/settings"
+    assert paths.data_dir() == "/tmp/zd-unpriv/data"
+    assert paths.logs_dir() == "/tmp/zd-unpriv/logs"
+    assert paths.plugin_data_dir("demo") == "/tmp/zd-unpriv/data/demo"
+    assert paths.plugin_settings_dir("demo") == "/tmp/zd-unpriv/settings/demo"
+    assert paths.plugin_logs_dir("demo") == "/tmp/zd-unpriv/logs/demo"
+
+    let fp = paths.filepicker_roots()
+    assert fp.len() == 3u64
+    assert fp[0u64] == "/home/tester"
+    assert fp[1u64] == "/run/media"
+    assert fp[2u64] == "/tmp/zd-unpriv"
+
+    assert storage_pure.privilege_target_for_root(true) == .Root
+    assert storage_pure.privilege_target_for_root(false) == .HostUser
+}
+
+test "platform_paths skips empty env values in fallback chain" {
+    let env = [
+        ("DECKY_USER_HOME", ""),
+        ("HOME", "/home/fallback"),
+        ("UNPRIVILEGED_PATH", ""),
+        ("DECKY_HOME", "/opt/decky"),
+    ]
+    let paths = PlatformPaths.from_lookup(env)
+    assert paths.user_home() == "/home/fallback"
+    assert paths.unprivileged_root() == "/opt/decky"
+    assert paths.privileged_root() == "/opt/decky"
+}
+
+test "host_user_identity bypasses passwd when unprivileged" {
+    let env = [("DECKY_USER", "alice"), ("DECKY_USER_HOME", "/Users/alice")]
+    let paths = PlatformPaths.from_lookup(env)
+    let current = storage_pure.ProcessIdentity { uid: 501u32, euid: 501u32, gid: 20u32, egid: 20u32 }
+    let .Ok(resolved) = storage_pure.resolve_host_user_from(
+        paths.user_home(),
+        current,
+        "",
+        "",
+        .Some("alice"),
+        .None,
+    ) else {
+        assert false
+        return
+    }
+    assert resolved.username == "alice"
+    assert resolved.uid == 501u32
+    assert resolved.gid == 20u32
+    assert resolved.home_dir == "/Users/alice"
+}
+
+test "host_user_identity skips uid zero home and falls back to deck when root" {
+    let env = [("HOME", "/root")]
+    let paths = PlatformPaths.from_lookup(env)
+    let passwd = "root:x:0:0:root:/root:/bin/bash\ndeck:x:1000:1000:Steam Deck User:/home/deck:/bin/bash\n"
+    let group = "root:x:0:\nwheel:x:998:deck\nvideo:x:985:someone,deck\n"
+    let root = storage_pure.ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 }
+
+    let .Ok(resolved) = storage_pure.resolve_host_user_from(
+        paths.user_home(),
+        root,
+        passwd,
+        group,
+        .None,
+        .Some(0u32),
+    ) else {
+        assert false
+        return
+    }
+    assert resolved.username == "deck"
+    assert resolved.uid == 1000u32
+    assert resolved.gid == 1000u32
+    assert resolved.supplemental_gids.len() == 2u64
+    assert resolved.supplemental_gids[0u64] == 985u32
+    assert resolved.supplemental_gids[1u64] == 998u32
+    assert resolved.home_dir == "/home/deck"
+}
+
+test "host_user_identity fails closed when root cannot find non-root user" {
+    let env = [("HOME", "/root")]
+    let paths = PlatformPaths.from_lookup(env)
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n"
+    let root = storage_pure.ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 }
+
+    let .Err(msg) = storage_pure.resolve_host_user_from(
+        paths.user_home(),
+        root,
+        passwd,
+        "",
+        .None,
+        .Some(0u32),
+    ) else {
+        assert false
+        return
+    }
+    assert msg == "set DECKY_USER or DECKY_USER_HOME to a non-root user"
+}
+
+test "host_user_identity skips uid zero DECKY_USER_HOME even with other users present" {
+    let env = [("HOME", "/root"), ("DECKY_USER_HOME", "/root")]
+    let paths = PlatformPaths.from_lookup(env)
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nalt:x:1001:1001:Alt:/home/alt:/bin/bash\ndeck:x:1000:1000:Steam Deck User:/home/deck:/bin/bash\n"
+    let root = storage_pure.ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 }
+
+    let .Ok(resolved) = storage_pure.resolve_host_user_from(
+        paths.user_home(),
+        root,
+        passwd,
+        "",
+        .None,
+        .Some(0u32),
+    ) else {
+        assert false
+        return
+    }
+    assert resolved.username == "deck"
+    assert resolved.home_dir == "/home/deck"
+}
+
+test "generation layout validates structure and rejects missing and symlinked entries on MemFs" {
+    provide { std.sys.MemFs } {
+        seed_generation_memfs("/gen")?
+        let .Ok(layout) = GenerationLayout.open_with_mode_policy("/gen", false) else {
+            assert false
+            return
+        }
+        assert layout.root() == "/gen"
+        assert layout.daemon() == "/gen/bin/zerodeckd"
+        assert layout.controller() is .None
+        assert layout.python_dir() == "/gen/python"
+        assert layout.frontend_dir() == "/gen/frontend"
+        assert layout.manifest_path() == "/gen/release.json"
+        assert layout.manifest_bytes().len() > 0u64
+
+        // Missing frontend directory (`generation.rs:251-258`).
+        std.sys.Fs.remove_tree("/gen/frontend")?
+        assert GenerationLayout.open_with_mode_policy("/gen", false)
+            is .Err(.Missing { entry: "frontend" })
+        std.sys.Fs.make_dir_all("/gen/frontend")?
+
+        // Symlinked `python` component (`generation.rs:261-269`).
+        std.sys.Fs.remove_tree("/gen/python")?
+        std.sys.Fs.symlink("/gen/frontend", "/gen/python")?
+        assert GenerationLayout.open_with_mode_policy("/gen", false)
+            is .Err(.BadEntry { entry: "python" })
+        std.sys.Fs.remove("/gen/python")?
+        std.sys.Fs.make_dir_all("/gen/python")?
+
+        // Symlinked `bin` parent directory (`generation.rs:272-286`).
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.rename("/gen/bin/zerodeckd", "/outside/zerodeckd")?
+        std.sys.Fs.remove_tree("/gen/bin")?
+        std.sys.Fs.symlink("/outside", "/gen/bin")?
+        assert GenerationLayout.open_with_mode_policy("/gen", false)
+            is .Err(.BadEntry { entry: "bin/zerodeckd" })
+    }
+}
+
+test "generation layout enforces executable mode bits on real TempDir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        seed_generation_real(root, 0o755u32)?
+        assert GenerationLayout.open(root) is .Ok { .. }
+
+        // Non-executable daemon (0o644) must fail BadMode (`generation.rs:289-299`).
+        std.sys.Fs.remove("${root}/bin/zerodeckd")?
+        let _ = write_new_exclusive("${root}/bin/zerodeckd", layout_bytes("#!/bin/sh\n").view_of(), 0o644u32, .Ordered)
+        assert GenerationLayout.open(root) is .Err(.BadMode { entry: "bin/zerodeckd" })
+
+        // Group-writable daemon (0o775) — use pure check to stay independent of process umask.
+        assert !storage_pure.is_valid_executable_mode(0o775u32)
+        assert !storage_pure.is_valid_executable_mode(0o757u32)
+        assert !storage_pure.is_valid_executable_mode(0o644u32)
+        assert storage_pure.is_valid_executable_mode(0o755u32)
+        assert storage_pure.is_valid_executable_mode(0o700u32)
+    }
+}
+
+test "generation id, current pointer, and quarantine rules" {
+    let valid_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let upper_id = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert is_valid_generation_id(valid_id)
+    assert !is_valid_generation_id(upper_id)
+    assert !is_valid_generation_id("short")
+    assert normalize_current_reference("  ${valid_id}\n") == valid_id
+
+    let q1 = quarantine_add(Vec.new<str>(), valid_id)
+    let q2 = quarantine_add(q1, valid_id)
+    assert q2.len() == 1u64
+    let q3 = quarantine_add(q2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert q3.len() == 2u64
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        assert read_current_reference("/state") is .Ok(.None)
+        std.sys.Fs.write("/state/current", layout_bytes("${valid_id}\n"))?
+        assert read_current_reference("/state") == .Ok(.Some(valid_id))
+        std.sys.Fs.write("/state/current", layout_bytes("not-a-hash"))?
+        assert read_current_reference("/state") is .Err(.Io { .. })
+    }
+}

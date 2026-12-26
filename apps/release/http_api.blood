@@ -1,0 +1,680 @@
+/// GitHub REST client over the pinned `gateway_fetch`/`network_policy` transport.
+///
+/// The client never opens sockets itself and never uses TLS directly. It validates and pins every
+/// URL through `gateway_fetch.open_upstream_pinned`:
+/// - production `https://api.github.com` / `https://uploads.github.com` URLs resolve through
+///   the injected `gateway_fetch.HostResolver` (`SystemResolver` in `main.blood`) and connect
+///   over `tls_native.NativeTls` (OpenSSL 3, TLS 1.2+, IP pinning and SNI);
+/// - tests point `--api-base` (or `ZERODECK_API_BASE`) at a loopback `http://127.0.0.1:<port>`
+///   server and the policy explicitly permits that loopback port.
+///
+/// Authentication uses `GH_TOKEN`/`GITHUB_TOKEN` from the caller and is sent only as an
+/// `Authorization: Bearer` header; errors never echo it.
+namespace release
+
+pub const DEFAULT_API_BASE: str = "https://api.github.com"
+pub const DEFAULT_UPLOAD_BASE: str = "https://uploads.github.com"
+pub const MAX_API_BODY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Minimal configuration bound to one `owner/repo` and one API origin.
+@derive(Eq)
+pub struct ApiConfig {
+    pub repo: str,
+    pub api_base: str,
+    pub upload_base: Option<str>,
+    pub token: str,
+    pub allow_loopback: bool,
+    pub allowed_hosts: Vec<str>,
+    /// Optional CA PEM file for HTTPS verification (empty uses system default CA store).
+    pub tls_ca_file: str = "",
+}
+
+/// One asset attached to a GitHub release.
+@derive(std.Json, Eq, Show)
+pub struct GithubAsset {
+    pub id: u64,
+    pub name: str,
+    @std.Json(default)
+    pub size: u64,
+    @std.Json(default)
+    pub digest: Option<str>,
+}
+
+/// One GitHub release (draft or published).
+@derive(std.Json, Eq, Show)
+pub struct GithubRelease {
+    pub id: u64,
+    @std.Json(default)
+    pub tag_name: str,
+    @std.Json(default)
+    pub draft: bool,
+    @std.Json(default)
+    pub prerelease: bool,
+    @std.Json(default)
+    pub immutable: bool,
+    @std.Json(default)
+    pub target_commitish: str,
+    @std.Json(default)
+    pub body: str,
+    @std.Json(default)
+    pub upload_url: str,
+    @std.Json(default)
+    pub assets: Vec<GithubAsset>,
+}
+
+pub fn GithubRelease.asset(r: GithubRelease, name: str) -> Option<GithubAsset> {
+    for a in r.assets {
+        if a.name == name {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// One HTTP response returned by the pinned transport.
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<network_policy.HeaderPair>,
+}
+
+/// Normalizes a base URL (drop a single trailing slash).
+pub fn normalize_base(raw: str) -> str {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.ends_with("/") {
+        trimmed[0u64..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed
+    }
+}
+
+/// Builds an API configuration, validating both origins through `network_policy.parse_url`.
+///
+/// A loopback `http://` origin turns on the test loopback policy; any non-loopback `http://`
+/// origin is rejected here (HTTPS is required outside local tests).
+pub fn ApiConfig.new(
+    repo: str,
+    token: str,
+    api_base: str,
+    upload_base: Option<str>,
+) -> Result<ApiConfig, str> {
+    if repo.len == 0u64 || !repo.contains("/") {
+        return .Err("--repo must be owner/repo")
+    }
+    let base: str = normalize_base(api_base)
+    let api_url = match network_policy.parse_url(base.clone()) {
+        .Ok(u) => u,
+        .Err(err) => return .Err("invalid API base ${base}: ${network_policy.policy_error_message(err)}"),
+    }
+    let upload_norm: Option<str> = .None
+    let hosts: Vec<str> = []
+    let loopback: bool = false
+    match network_policy.parse_ip(api_url.host.clone()) {
+        .Some(ip) => {
+            if network_policy.is_loopback(ip) {
+                loopback = true
+            }
+        }
+        .None => {
+            if network_policy.is_localhost_domain(api_url.host.clone()) {
+                loopback = true
+            }
+        }
+    }
+    if api_url.scheme is .Http && !loopback {
+        return .Err("API base must use https:// unless it is a loopback test server")
+    }
+    hosts.push(api_url.host.clone())
+    match upload_base {
+        .Some(raw) => {
+            let ub: str = normalize_base(raw)
+            let u_url = match network_policy.parse_url(ub.clone()) {
+                .Ok(u) => u,
+                .Err(err) => return .Err("invalid upload base ${ub}: ${network_policy.policy_error_message(err)}"),
+            }
+            let u_loop: bool = match network_policy.parse_ip(u_url.host.clone()) {
+                .Some(ip) => network_policy.is_loopback(ip),
+                .None => network_policy.is_localhost_domain(u_url.host.clone()),
+            }
+            if u_url.scheme is .Http && !u_loop {
+                return .Err("upload base must use https:// unless it is a loopback test server")
+            }
+            if u_loop {
+                loopback = true
+            }
+            if !hosts.contains(u_url.host.clone()) {
+                hosts.push(u_url.host.clone())
+            }
+            upload_norm = .Some(ub)
+        }
+        .None => {
+            if !loopback && !hosts.contains("uploads.github.com".clone()) {
+                hosts.push("uploads.github.com".clone())
+            }
+        },
+    }
+    .Ok(ApiConfig {
+        repo: repo.clone(),
+        api_base: base,
+        upload_base: upload_norm,
+        token: token.clone(),
+        allow_loopback: loopback,
+        allowed_hosts: hosts,
+    })
+}
+
+/// Maps an action to a `network_policy.HttpMethod`.
+pub fn method_of(action: str) -> Option<network_policy.HttpMethod> {
+    network_policy.parse_method(action)
+}
+
+priv fn host_is_loopback(url: network_policy.Url) -> bool {
+    match network_policy.parse_ip(url.host.clone()) {
+        .Some(ip) => network_policy.is_loopback(ip),
+        .None => network_policy.is_localhost_domain(url.host.clone()),
+    }
+}
+
+priv fn policy_for_url(cfg: ApiConfig, raw_url: str) -> Result<network_policy.OutboundPolicy, str> {
+    let url = match network_policy.parse_url(raw_url) {
+        .Ok(u) => u,
+        .Err(err) => return .Err("invalid URL ${raw_url}: ${network_policy.policy_error_message(err)}"),
+    }
+    if cfg.allow_loopback && host_is_loopback(url) {
+        return .Ok(network_policy.OutboundPolicy.for_loopback_ports_for_testing([url.port]))
+    }
+    .Ok(network_policy.OutboundPolicy.catalog(cfg.allowed_hosts.clone()))
+}
+
+priv fn describe_fetch_error(err: gateway_fetch.FetchError) -> str {
+    match err {
+        .TlsNotAvailable { host, port } => {
+            "outbound HTTPS TLS provider is not available for ${host}:${port}"
+        }
+        .Policy { error } => "HTTP policy refused the request: ${network_policy.policy_error_message(error)}",
+        .Timeout { phase } => "HTTP request timed out during ${phase}",
+        .Upstream { detail } => "HTTP transport error: ${detail}",
+    }
+}
+
+/// Executes one HTTP request through `gateway_fetch.open_upstream_pinned`, buffering the response
+/// body up to `MAX_API_BODY_BYTES`.
+pub fn request(
+    cfg: ApiConfig,
+    method: network_policy.HttpMethod,
+    raw_url: str,
+    headers: Vec<network_policy.HeaderPair>,
+    move body: Vec<u8>,
+) -> Result<ApiResponse, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let policy: network_policy.OutboundPolicy = policy_for_url(cfg.clone(), raw_url)?
+    let fetch_cfg = gateway_fetch.FetchConfig {
+        policy,
+        max_request_body_bytes: MAX_API_BODY_BYTES,
+        max_redirects: 5u64,
+        connect_timeout_ms: 10_000u64,
+        header_timeout_ms: 30_000u64,
+        idle_timeout_ms: 30_000u64,
+        stream_chunk_bytes: 16_384u64,
+        auth_token: "".clone(),
+        enforce_auth: false,
+        tls_ca_file: cfg.tls_ca_file.clone(),
+    }
+    let upstream: Result<gateway_fetch.UpstreamStream, str> = match (try gateway_fetch.open_upstream_pinned(fetch_cfg, method, raw_url.clone(), headers, move body)) {
+        .Ok(s) => .Ok(s),
+        .Err(err) => .Err(describe_fetch_error(err)),
+    }
+    let stream = match upstream {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(msg),
+    }
+    let status: u16 = stream.status
+    let resp_headers: Vec<network_policy.HeaderPair> = stream.headers.clone()
+    let out = std.bytes.Bytes.new()
+    let read_error: Option<gateway_fetch.FetchError> = try {
+        loop {
+            match (try stream.read_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    if out.len() + chunk.len() > MAX_API_BODY_BYTES {
+                        fail gateway_fetch.FetchError.Upstream { detail: "response body too large" }
+                    }
+                    out.push_bytes(chunk.view_of())
+                }
+                .Ok(.None) => break,
+                .Err(err) => fail err,
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stream.close()
+    if read_error is .Some(err) {
+        return .Err(describe_fetch_error(err))
+    }
+    .Ok(ApiResponse {
+        status,
+        body: out.into_vec(),
+        headers: resp_headers,
+    })
+}
+
+priv fn api_url(cfg: ApiConfig, endpoint: str) -> str {
+    if endpoint.starts_with("/") {
+        "${cfg.api_base}${endpoint}"
+    } else {
+        "${cfg.api_base}/${endpoint}"
+    }
+}
+
+fn auth_headers(cfg: ApiConfig, accept: str, content_type: str) -> Vec<network_policy.HeaderPair> {
+    let headers: Vec<network_policy.HeaderPair> = []
+    headers.push(network_policy.HeaderPair { name: "Accept".clone(), value: accept.clone() })
+    headers.push(network_policy.HeaderPair { name: "User-Agent".clone(), value: "zerodeck-release".clone() })
+    headers.push(network_policy.HeaderPair { name: "X-GitHub-Api-Version".clone(), value: "2022-11-28".clone() })
+    if cfg.token.len > 0u64 {
+        headers.push(network_policy.HeaderPair { name: "Authorization".clone(), value: "Bearer ${cfg.token}" })
+    }
+    if content_type.len > 0u64 {
+        headers.push(network_policy.HeaderPair { name: "Content-Type".clone(), value: content_type.clone() })
+    }
+    headers
+}
+
+priv fn body_excerpt(body: [u8]) -> str {
+    let text: str = std.text.from_utf8_lossy(body)
+    let trimmed: str = text.trim().clone()
+    if trimmed.len > 240u64 {
+        trimmed[0u64..240u64].clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn failure_message(method: str, url: str, resp: ApiResponse) -> str {
+    let excerpt: str = body_excerpt(resp.body.view_of())
+    if resp.status == 422u16 {
+        return "GitHub API returned 422 Unprocessable Entity for ${method} ${url}: ${excerpt}"
+    }
+    "GitHub API ${method} ${url} returned HTTP ${resp.status}: ${excerpt}"
+}
+
+/// Performs a JSON API call and returns the raw response (any status).
+pub fn api_call(
+    cfg: ApiConfig,
+    method: network_policy.HttpMethod,
+    endpoint: str,
+    body_json: Option<str>,
+) -> Result<ApiResponse, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let method_name: str = network_policy.method_name(method)
+    let url: str = api_url(cfg.clone(), endpoint)
+    let content_type: str = if body_json is .Some(_) { "application/json".clone() } else { "".clone() }
+    let headers = auth_headers(cfg, "application/vnd.github+json".clone(), content_type)
+    let body_bytes: Vec<u8> = match body_json {
+        .Some(text) => {
+            let b = std.bytes.Bytes.with_capacity(text.len)
+            b.push_str(text)
+            b.into_vec()
+        }
+        .None => Vec.new<u8>(),
+    }
+    request(cfg, method, url, headers, move body_bytes)
+}
+
+/// Performs a JSON API call and fails on non-2xx responses (except optionally 404).
+pub fn api_json(
+    cfg: ApiConfig,
+    method: network_policy.HttpMethod,
+    endpoint: str,
+    body_json: Option<str>,
+) -> Result<Vec<u8>, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let method_name: str = network_policy.method_name(method)
+    let url: str = api_url(cfg.clone(), endpoint)
+    let resp = api_call(cfg, method, endpoint, body_json)?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(resp.body)
+    }
+    .Err(failure_message(method_name, url, resp))
+}
+
+/// Performs an API call accepting 404 as `None` and any non-2xx other than 404 as an error.
+pub fn api_json_optional(
+    cfg: ApiConfig,
+    method: network_policy.HttpMethod,
+    endpoint: str,
+) -> Result<Option<Vec<u8>>, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let method_name: str = network_policy.method_name(method)
+    let url: str = api_url(cfg.clone(), endpoint)
+    let resp = api_call(cfg, method, endpoint, .None)?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(.Some(resp.body))
+    }
+    if resp.status == 404u16 {
+        return .Ok(.None)
+    }
+    .Err(failure_message(method_name, url, resp))
+}
+
+priv fn decode_body<T: std.Json>(body: [u8], what: str) -> Result<T, str> {
+    try {
+        .Ok(std.json.decode_bytes<T>(body)?)
+    } catch {
+        std.json.Bad { .. } => .Err("GitHub API returned invalid JSON for ${what}"),
+    }
+}
+
+/// Lists releases newest-first, following `per_page=100&page=N` pagination.
+pub fn list_releases(cfg: ApiConfig) -> Result<Vec<GithubRelease>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let all: Vec<GithubRelease> = []
+    let page: u64 = 1u64
+    let keep: bool = true
+    while keep && page <= 1000u64 {
+        let endpoint: str = if page == 1u64 {
+            "repos/${cfg.repo}/releases?per_page=100"
+        } else {
+            "repos/${cfg.repo}/releases?per_page=100&page=${page}"
+        }
+        let body: Vec<u8> = api_json(cfg.clone(), .Get, endpoint, .None)?
+        let batch: Vec<GithubRelease> = decode_body<Vec<GithubRelease>>(body.view_of(), "release list")?
+        let n: u64 = batch.len()
+        for item in move batch {
+            all.push(item)
+        }
+        if n < 100u64 {
+            keep = false
+        } else {
+            page = page + 1u64
+        }
+    }
+    .Ok(all)
+}
+
+/// Fetches a release by numeric id (`Ok(None)` on HTTP 404).
+pub fn get_release(cfg: ApiConfig, id: u64) -> Result<Option<GithubRelease>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/releases/${id}"
+    let body_opt = api_json_optional(cfg, .Get, endpoint)?
+    match body_opt {
+        .Some(body) => {
+            let release: GithubRelease = decode_body<GithubRelease>(body.view_of(), "release ${id}")?
+            .Ok(.Some(release))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+/// Fetches a release by tag (`Ok(None)` on HTTP 404).
+pub fn get_release_by_tag(cfg: ApiConfig, tag: str) -> Result<Option<GithubRelease>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let encoded: str = percent_component(tag)
+    let endpoint: str = "repos/${cfg.repo}/releases/tags/${encoded}"
+    let body_opt = api_json_optional(cfg, .Get, endpoint)?
+    match body_opt {
+        .Some(body) => {
+            let release: GithubRelease = decode_body<GithubRelease>(body.view_of(), "release ${tag}")?
+            .Ok(.Some(release))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+// Release creation and mutation payloads are compact JSON with snake_case keys.
+pub fn create_release_payload(
+    tag: str,
+    target_commitish: str,
+    name: str,
+    body: str,
+    draft: bool,
+    prerelease: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tag_name")
+    w.str(tag)
+    w.key("target_commitish")
+    w.str(target_commitish)
+    w.key("name")
+    w.str(name)
+    w.key("body")
+    w.str(body)
+    w.key("draft")
+    w.bool(draft)
+    w.key("prerelease")
+    w.bool(prerelease)
+    w.end_object()
+    w.finish()
+}
+
+pub fn patch_body_payload(tag: str, body: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("body")
+    w.str(body)
+    w.key("tag_name")
+    w.str(tag)
+    w.end_object()
+    w.finish()
+}
+
+pub fn publish_payload(tag: str, prerelease: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("draft")
+    w.bool(false)
+    w.key("prerelease")
+    w.bool(prerelease)
+    w.key("tag_name")
+    w.str(tag)
+    w.end_object()
+    w.finish()
+}
+
+/// Creates a draft release and returns the decoded response.
+pub fn create_release(
+    cfg: ApiConfig,
+    tag: str,
+    target_commitish: str,
+    name: str,
+    body: str,
+    draft: bool,
+    prerelease: bool,
+) -> Result<GithubRelease, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload: str = create_release_payload(tag, target_commitish, name, body, draft, prerelease)
+    let endpoint: str = "repos/${cfg.repo}/releases"
+    let resp_bytes = api_json(cfg, .Post, endpoint, .Some(payload.clone()))?
+    decode_body<GithubRelease>(resp_bytes.view_of(), "created release")
+}
+
+/// Patches a release and returns the decoded response.
+pub fn patch_release(cfg: ApiConfig, id: u64, payload: str) -> Result<GithubRelease, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/releases/${id}"
+    let resp_bytes = api_json(cfg, .Patch, endpoint, .Some(payload.clone()))?
+    decode_body<GithubRelease>(resp_bytes.view_of(), "patched release ${id}")
+}
+
+/// Deletes a release.
+pub fn delete_release(cfg: ApiConfig, id: u64) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/releases/${id}"
+    let _ = api_json(cfg, .Delete, endpoint, .None)?
+    .Ok(())
+}
+
+/// Deletes a tag ref.
+pub fn delete_tag(cfg: ApiConfig, tag: str) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/git/refs/tags/${percent_component(tag)}"
+    let _ = api_json(cfg, .Delete, endpoint, .None)?
+    .Ok(())
+}
+
+/// Deletes one release asset.
+pub fn delete_asset(cfg: ApiConfig, id: u64) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/releases/assets/${id}"
+    let _ = api_json(cfg, .Delete, endpoint, .None)?
+    .Ok(())
+}
+
+/// Downloads one release asset by id (binary body).
+pub fn download_asset(cfg: ApiConfig, id: u64) -> Result<Vec<u8>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/releases/assets/${id}"
+    let url: str = api_url(cfg.clone(), endpoint.clone())
+    let headers = auth_headers(cfg.clone(), "application/octet-stream".clone(), "".clone())
+    let resp = request(cfg, .Get, url.clone(), headers, Vec.new<u8>())?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(resp.body)
+    }
+    .Err(failure_message("GET", url, resp))
+}
+
+/// Resolves a tag or ref to its commit SHA (`GET /repos/{repo}/commits/{ref}`).
+pub fn get_commit_sha(cfg: ApiConfig, reference: str) -> Result<str, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/commits/${reference}"
+    let body: Vec<u8> = api_json(cfg, .Get, endpoint, .None)?
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(body.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err("GitHub API returned invalid JSON for commit ${reference}"),
+    }
+    match doc.get_view("sha") {
+        .Some(std.json.Value.Str { value }) => .Ok(value.clone()),
+        _ => .Err("cannot resolve commit for ${reference}"),
+    }
+}
+
+/// Checks whether a tag ref resolves (404 = absent).
+pub fn tag_exists(cfg: ApiConfig, tag: str) -> Result<bool, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/git/ref/tags/${percent_component(tag)}"
+    let body = api_json_optional(cfg, .Get, endpoint)?
+    .Ok(body is .Some(_))
+}
+
+priv fn percent_component(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+priv fn validated_upload_url(cfg: ApiConfig, upload_url: str) -> Result<str, str> {
+    let base: str = match find_char(upload_url, '{') {
+        .Some(pos) => upload_url[0u64..pos].clone(),
+        .None => upload_url.clone(),
+    }
+    if base.len == 0u64 {
+        return .Err("release upload_url is empty")
+    }
+    let parsed = match network_policy.parse_url(base.clone()) {
+        .Ok(u) => u,
+        .Err(err) => return .Err("invalid release upload_url: ${network_policy.policy_error_message(err)}"),
+    }
+    if cfg.allow_loopback {
+        if !host_is_loopback(parsed) {
+            return .Err("test upload_url must stay on loopback")
+        }
+        return .Ok(base)
+    }
+    if parsed.scheme is .Https && parsed.host == "uploads.github.com" {
+        return .Ok(base)
+    }
+    if cfg.upload_base is .Some(custom) {
+        let custom_url = match network_policy.parse_url(custom.clone()) {
+            .Ok(u) => u,
+            .Err(_) => return .Err("invalid configured upload base"),
+        }
+        if parsed.scheme == custom_url.scheme && parsed.host == custom_url.host && parsed.port == custom_url.port {
+            return .Ok(base)
+        }
+    }
+    .Err("release upload_url is not uploads.github.com: ${base}")
+}
+
+/// Uploads one asset to a draft release using the release's upload endpoint and bearer token.
+///
+/// The endpoint template is stripped at `{` and `?name=<percent-encoded name>` is appended.
+pub fn upload_asset(
+    cfg: ApiConfig,
+    upload_url: str,
+    name: str,
+    bytes: [u8],
+) -> Result<(), str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cfg.token.len == 0u64 && !cfg.allow_loopback {
+        return .Err("GH_TOKEN is required for asset upload")
+    }
+    let base: str = validated_upload_url(cfg.clone(), upload_url)?
+    let encoded: str = percent_component(name)
+    let sep: str = if base.contains("?") { "&" } else { "?" }
+    let url: str = "${base}${sep}name=${encoded}"
+    let headers = auth_headers(cfg.clone(), "application/vnd.github+json".clone(), "application/octet-stream".clone())
+    let body_buf = std.bytes.Bytes.with_capacity(bytes.len)
+    body_buf.push_bytes(bytes)
+    let body: Vec<u8> = body_buf.into_vec()
+    let resp = request(cfg, .Post, url.clone(), headers, move body)?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(())
+    }
+    .Err(failure_message("POST", url, resp))
+}
+
+/// Finds the first occurrence of byte `needle` in `text`.
+pub fn find_char(text: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Reads the repository immutable-release policy (`GET /repos/{owner}/{repo}/immutable-releases`).
+pub fn immutable_releases_enabled(cfg: ApiConfig) -> Result<bool, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/immutable-releases"
+    let body: Vec<u8> = api_json(cfg, .Get, endpoint, .None)?
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(body.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err("GitHub API returned invalid JSON for immutable-releases"),
+    }
+    match doc.get_view("enabled") {
+        .Some(v) => match v.as_bool() {
+            .Some(enabled) => .Ok(enabled),
+            .None => .Err("immutable-releases response has no boolean enabled field"),
+        },
+        .None => .Err("immutable-releases response has no enabled field"),
+    }
+}
+
+/// Reads one file from the `channels` branch as raw bytes (`Ok(None)` on HTTP 404).
+pub fn get_channel_contents(cfg: ApiConfig, name: str) -> Result<Option<Vec<u8>>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let endpoint: str = "repos/${cfg.repo}/contents/${name}?ref=channels"
+    let url: str = api_url(cfg.clone(), endpoint)
+    let headers = auth_headers(cfg.clone(), "application/vnd.github.raw".clone(), "".clone())
+    let resp = request(cfg, .Get, url.clone(), headers, Vec.new<u8>())?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(.Some(resp.body))
+    }
+    if resp.status == 404u16 {
+        return .Ok(.None)
+    }
+    .Err(failure_message("GET", url, resp))
+}

@@ -1,0 +1,185 @@
+{
+  "schema": 1,
+  "name": "PreviewIndexEntry",
+  "source": "crates/zerodeck-protocol/src/preview.rs",
+  "kind": "struct",
+  "doc": [
+    "One published preview index entry."
+  ],
+  "rename_all": "camelCase",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "pr",
+      "name": "pr",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Pull request number."
+      ]
+    },
+    {
+      "rust_name": "tag",
+      "name": "tag",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Immutable release tag (`preview-pr-<n>-run-<id>-attempt-<n>`)."
+      ]
+    },
+    {
+      "rust_name": "release_id",
+      "name": "releaseId",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Immutable release id."
+      ]
+    },
+    {
+      "rust_name": "scope",
+      "name": "scope",
+      "type": "PreviewScope",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "`managed` or `full`."
+      ]
+    },
+    {
+      "rust_name": "tested_sha",
+      "name": "testedSha",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Tested commit."
+      ]
+    },
+    {
+      "rust_name": "digest",
+      "name": "digest",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive digest."
+      ]
+    },
+    {
+      "rust_name": "size",
+      "name": "size",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive size."
+      ]
+    },
+    {
+      "rust_name": "managed",
+      "name": "managed",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed archive asset name."
+      ]
+    },
+    {
+      "rust_name": "manual",
+      "name": "manual",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Manual archive asset name, for full previews."
+      ]
+    },
+    {
+      "rust_name": "installer",
+      "name": "installer",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Installer asset name, for full previews."
+      ]
+    },
+    {
+      "rust_name": "recover",
+      "name": "recover",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "default": true,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Recovery asset name, for full previews."
+      ]
+    },
+    {
+      "rust_name": "descriptor",
+      "name": "descriptor",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Descriptor asset name."
+      ]
+    },
+    {
+      "rust_name": "descriptor_signature",
+      "name": "descriptorSignature",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Detached descriptor signature asset name."
+      ]
+    },
+    {
+      "rust_name": "expires",
+      "name": "expires",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Unix expiry."
+      ]
+    }
+  ]
+}

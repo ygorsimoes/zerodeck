@@ -1,0 +1,77 @@
+/// Controller adapter test: fake TTY frame paint and clean terminal restore.
+namespace controller
+
+priv layer TtyDashFake: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows: 30u16, cols: 100u16, x_pixels: 0u16, y_pixels: 0u16 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.TtyMode { words: [0u64; 9] }
+    }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        ()
+    }
+}
+
+test "controller dashboard paints a frame and restores raw mode and alternate screen on q" {
+    provide { std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        gateway_fetch.LiteralResolver,
+        std.sys.SystemFs,
+        std.sys.Process.Test,
+        std.sys.SystemEnv,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        TtyDashFake,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let cli = match parse_cli(["--root".clone(), root.clone(), "dashboard".clone()]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        std.sys.Stdio.Capture.feed_text("q")
+        let out = run_controller_dashboard(cli)
+        assert out.exit_code == 0u8
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("\x1b[?1049h")
+        assert text.contains("\x1b[?25l")
+        assert text.contains("ZeroDeck")
+        assert text.contains("Dashboard")
+        assert text.contains("\x1b[?25h")
+        assert text.contains("\x1b[?1049l")
+    }
+}
+
+test "controller dashboard --json returns the status snapshot while json before subcommand is rejected" {
+    provide { std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        gateway_fetch.LiteralResolver,
+        std.sys.SystemFs,
+        std.sys.Process.Test,
+        std.sys.SystemEnv,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Capture,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dash-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let snapshot = run_cli(["--root".clone(), root.clone(), "dashboard".clone(), "--json".clone()])
+        assert snapshot.exit_code == 0u8
+        assert snapshot.stdout.contains("\"available\":false")
+        assert snapshot.stdout.contains("\"schema\":1")
+        let before = run_cli(["--json".clone(), "dashboard".clone()])
+        assert before.exit_code == 1u8
+        assert before.stderr.contains("--json is not supported")
+    }
+}

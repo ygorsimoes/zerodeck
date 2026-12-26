@@ -1,0 +1,353 @@
+/// Candidate manifest generation and draft/published candidate inspection.
+namespace release
+
+pub struct CandidateManifestOptions {
+    pub dist: str,
+    pub output: str,
+    pub tag: str,
+    pub version: str,
+    pub channel: str,
+    pub release_id: u64,
+    pub source_sha: str,
+    pub release_sha: str,
+    pub build_id: str,
+    pub image_digest: str,
+    pub profile: str,
+}
+
+/// Generates `candidate.json` for an exact dist directory.
+pub fn write_candidate_manifest_file(opts: CandidateManifestOptions) -> Result<Vec<AssetRecord>, str>
+    needs { std.sys.Fs }
+{
+    let _ = ReleaseTag.parse(opts.tag.clone())?
+    if !is_valid_semver(opts.version.clone()) {
+        return .Err("invalid version: ${opts.version}")
+    }
+    if opts.channel != "stable" && opts.channel != "beta" {
+        return .Err("--channel must be stable or beta")
+    }
+    if opts.profile != "pr" && opts.profile != "full" {
+        return .Err("--profile must be pr or full")
+    }
+    if opts.release_id == 0u64 {
+        return .Err("--release-id must be positive")
+    }
+    if !is_valid_source_sha(opts.source_sha.clone()) || !is_valid_source_sha(opts.release_sha.clone()) {
+        return .Err("source and release SHAs must be 40-character lowercase commits")
+    }
+    if opts.build_id.trim().len == 0u64 {
+        return .Err("--build-id must not be empty")
+    }
+    if opts.image_digest.len == 0u64 {
+        return .Err("--image-digest must not be empty")
+    }
+    let records: Vec<AssetRecord> = build_asset_table(opts.dist.clone(), opts.tag.clone())?
+    let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64".clone())
+    let units_sha256: str = units_digest_from_archive(path_join(opts.dist.clone(), manual_name))?
+    let text: str = format_candidate_json(
+        opts.tag.clone(),
+        opts.version.clone(),
+        opts.channel.clone(),
+        opts.release_id,
+        opts.source_sha.clone(),
+        opts.release_sha.clone(),
+        opts.build_id.clone(),
+        opts.image_digest.clone(),
+        opts.profile.clone(),
+        units_sha256,
+        records.view_of(),
+    )
+    let bytes: [u8] = text
+    let parent: str = parent_dir(opts.output.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(opts.output.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write ${opts.output}: ${err.kind}"),
+    }
+    .Ok(records)
+}
+
+pub struct CandidateOutcome {
+    pub tag: str,
+    pub state: str,
+    pub needs_build: u64,
+    pub needs_qualify: u64,
+    pub version: str,
+    pub image_digest: str,
+    pub manual_sha256: str,
+    pub managed_sha256: str,
+    pub profile: str,
+}
+
+pub fn CandidateOutcome.to_json(o: CandidateOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tag")
+    w.str(o.tag)
+    w.key("state")
+    w.str(o.state)
+    w.key("needs_build")
+    w.u64(o.needs_build)
+    w.key("needs_qualify")
+    w.u64(o.needs_qualify)
+    w.key("version")
+    w.str(o.version)
+    w.key("image_digest")
+    w.str(o.image_digest)
+    w.key("manual_sha256")
+    w.str(o.manual_sha256)
+    w.key("managed_sha256")
+    w.str(o.managed_sha256)
+    w.key("profile")
+    w.str(o.profile)
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+pub struct CandidateVerifyOptions {
+    pub tag: str,
+    pub channel: str,
+    pub operation: str,
+    pub source_sha: str,
+    pub release_id: Option<u64>,
+    pub work_dir: str,
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(std.json.Value.Number { value }) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text.clone())?)
+            } catch {
+                _ => .None,
+            }
+            parsed
+        }
+        _ => .None,
+    }
+}
+
+priv fn asset_table_digest(v: std.json.Value, name: str) -> str {
+    match v.get_view("assets") {
+        .Some(assets) => match assets.get_view(name.clone()) {
+            .Some(rec) => match rec.get_view("sha256") {
+                .Some(std.json.Value.Str { value }) => value.clone(),
+                _ => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn validate_candidate_manifest(
+    manifest: std.json.Value,
+    tag: str,
+    channel: str,
+    source_sha: str,
+    profile: str,
+    release_id: u64,
+) -> Result<(), str> {
+    if u64_field(manifest.clone(), "schema") != .Some(1u64) {
+        return .Err("candidate.json is not schema 1")
+    }
+    let expected_version: str = if tag.starts_with("v") { tag[1u64..tag.len].clone() } else { tag.clone() }
+    let checks: [[str; 2]; 5] = [
+        ["tag", tag.clone()],
+        ["version", expected_version],
+        ["channel", channel.clone()],
+        ["sourceSha", source_sha.clone()],
+        ["qualificationProfile", profile.clone()],
+    ]
+    for pair in checks {
+        let got: str = str_field(manifest.clone(), pair[0].clone()).unwrap_or("".clone())
+        if got != pair[1] {
+            return .Err("candidate.json ${pair[0]} is ${got}, expected ${pair[1]}")
+        }
+    }
+    if u64_field(manifest.clone(), "releaseId") != .Some(release_id) {
+        return .Err("candidate.json names a different release id")
+    }
+    .Ok(())
+}
+
+/// Verifies a draft or published candidate against the API and reports what the pipeline needs.
+pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Result<CandidateOutcome, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    if opts.channel != "stable" && opts.channel != "beta" {
+        return .Err("--channel must be stable or beta")
+    }
+    if opts.operation != "release" && opts.operation != "prepare" && opts.operation != "publish" {
+        return .Err("--operation must be release, prepare or publish")
+    }
+    let parsed = ReleaseTag.parse(opts.tag.clone())?
+    let version: str = parsed.version.raw.clone()
+    let expected_profile: str = if opts.channel == "stable" { "full".clone() } else { "pr".clone() }
+    if !is_valid_source_sha(opts.source_sha.clone()) {
+        return .Err("--source-sha must be a 40-character lowercase commit")
+    }
+    let release_opt: Option<GithubRelease> = match opts.release_id {
+        .Some(id) => get_release(cfg.clone(), id)?,
+        .None => get_release_by_tag(cfg.clone(), opts.tag.clone())?,
+    }
+    let release: GithubRelease = match release_opt {
+        .Some(r) => r,
+        .None => return .Err("release ${opts.tag} not found"),
+    }
+    if release.tag_name != opts.tag {
+        return .Err("release id names ${release.tag_name}, expected ${opts.tag}")
+    }
+    if release.prerelease != (opts.channel == "beta") {
+        return .Err("${opts.tag} does not belong to the ${opts.channel} channel")
+    }
+    let work: str = opts.work_dir.clone()
+    if work.len > 0u64 {
+        try {
+            std.sys.Fs.make_dir_all(work.clone())?
+        } catch {
+            err => return .Err("cannot create ${work}: ${err.kind}"),
+        }
+    }
+    if !release.draft {
+        if !release.immutable {
+            return .Err("${opts.tag} is published but not immutable")
+        }
+        if opts.operation != "publish" {
+            return .Err("${opts.tag} is already published; only reconcile can run")
+        }
+        let candidate_asset: GithubAsset = match release.asset(CANDIDATE.clone()) {
+            .Some(a) => a,
+            .None => return .Err("${opts.tag} has no candidate.json"),
+        }
+        let manifest_path: str = path_join(work.clone(), CANDIDATE.clone())
+        download_asset_to(cfg.clone(), candidate_asset.id, manifest_path.clone())?
+        let text: str = read_text_bounded(manifest_path)?
+        let manifest: std.json.Value = parse_json_text(text)?
+        validate_candidate_manifest(
+            manifest.clone(),
+            opts.tag.clone(),
+            opts.channel.clone(),
+            opts.source_sha.clone(),
+            expected_profile.clone(),
+            release.id,
+        )?
+        let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64".clone())
+        let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64".clone())
+        return .Ok(CandidateOutcome {
+            tag: opts.tag.clone(),
+            state: "published".clone(),
+            needs_build: 0u64,
+            needs_qualify: 0u64,
+            version,
+            image_digest: str_field(manifest.clone(), "imageDigest".clone()).unwrap_or("".clone()),
+            manual_sha256: asset_table_digest(manifest.clone(), manual_name),
+            managed_sha256: asset_table_digest(manifest, managed_name),
+            profile: expected_profile,
+        })
+    }
+    if opts.source_sha.len == 40u64 && release.target_commitish.len == 40u64 && release.target_commitish != opts.source_sha {
+        return .Err("draft ${opts.tag} targets ${release.target_commitish}, expected ${opts.source_sha}")
+    }
+    match release.asset(CANDIDATE.clone()) {
+        .None => {
+            if opts.operation == "publish" {
+                return .Err("draft ${opts.tag} has no candidate.json; run prepare first")
+            }
+            if release.assets.len() > 0u64 {
+                return .Err("draft ${opts.tag} has assets but no candidate.json; abandon it instead of rebuilding")
+            }
+            return .Ok(CandidateOutcome {
+                tag: opts.tag.clone(),
+                state: "draft".clone(),
+                needs_build: 1u64,
+                needs_qualify: 1u64,
+                version,
+                image_digest: "".clone(),
+                manual_sha256: "".clone(),
+                managed_sha256: "".clone(),
+                profile: expected_profile,
+            })
+        }
+        .Some(candidate_asset) => {
+            let manifest_path: str = path_join(work.clone(), CANDIDATE.clone())
+            download_asset_to(cfg.clone(), candidate_asset.id, manifest_path.clone())?
+            let text: str = read_text_bounded(manifest_path)?
+            let manifest: std.json.Value = parse_json_text(text)?
+            validate_candidate_manifest(
+                manifest.clone(),
+                opts.tag.clone(),
+                opts.channel.clone(),
+                opts.source_sha.clone(),
+                expected_profile.clone(),
+                opts.release_id.unwrap_or(release.id),
+            )?
+            let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64".clone())
+            let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64".clone())
+            let checksum_names: Vec<str> = checksum_assets(opts.tag.clone(), "x86_64".clone())
+            for name in checksum_names {
+                let declared: str = asset_table_digest(manifest.clone(), name.clone())
+                if declared.len == 0u64 || release.asset(name).is_none() {
+                    return .Err("candidate.json or draft is missing ${name}")
+                }
+            }
+            let managed_asset: GithubAsset = match release.asset(managed_name.clone()) {
+                .Some(a) => a,
+                .None => return .Err("draft ${opts.tag} has no ${managed_name}"),
+            }
+            let expected: str = asset_table_digest(manifest.clone(), managed_name)
+            let bytes: Vec<u8> = download_asset(cfg.clone(), managed_asset.id)?
+            if sha256_hex(bytes.view_of()) != expected {
+                return .Err("the draft managed archive does not match candidate.json")
+            }
+            .Ok(CandidateOutcome {
+                tag: opts.tag.clone(),
+                state: "draft".clone(),
+                needs_build: 0u64,
+                needs_qualify: 1u64,
+                version,
+                image_digest: str_field(manifest.clone(), "imageDigest".clone()).unwrap_or("".clone()),
+                manual_sha256: asset_table_digest(manifest.clone(), manual_name),
+                managed_sha256: expected,
+                profile: expected_profile,
+            })
+        }
+    }
+}
+
+priv fn read_text_bounded(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
+    } catch {
+        err => return .Err("cannot read ${path}: ${err.kind}"),
+    }
+    try {
+        .Ok(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("${path} is not UTF-8"),
+    }
+}
+
+priv fn parse_json_text(text: str) -> Result<std.json.Value, str> {
+    try {
+        .Ok(std.json.Value.parse_bytes(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("candidate.json is not valid JSON"),
+    }
+}

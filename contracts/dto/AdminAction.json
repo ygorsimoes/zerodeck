@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "name": "AdminAction",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "tagged_enum",
+  "doc": [
+    "One administrative intent. The wire carries no free-form command."
+  ],
+  "rename_all": "snake_case",
+  "tag": "kind",
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": true,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "CheckUpdates",
+      "name": "check_updates",
+      "doc": [
+        "Verify the signed catalog and persist the result."
+      ],
+      "fields": [
+        {
+          "rust_name": "channel",
+          "name": "channel",
+          "type": "string",
+          "optional": true,
+          "nullable": true,
+          "default": true,
+          "skip_serializing_if_none": false,
+          "doc": [
+            "Optional channel override."
+          ]
+        }
+      ]
+    },
+    {
+      "rust_name": "Upgrade",
+      "name": "upgrade",
+      "doc": [
+        "Activate the selected channel's eligible release."
+      ],
+      "fields": [
+        {
+          "rust_name": "channel",
+          "name": "channel",
+          "type": "string",
+          "optional": true,
+          "nullable": true,
+          "default": true,
+          "skip_serializing_if_none": false,
+          "doc": [
+            "Optional channel override."
+          ]
+        }
+      ]
+    },
+    {
+      "rust_name": "Switch",
+      "name": "switch",
+      "doc": [
+        "Select a channel or exact version."
+      ],
+      "fields": [
+        {
+          "rust_name": "target",
+          "name": "target",
+          "type": "ReleaseTarget",
+          "optional": false,
+          "nullable": false,
+          "default": false,
+          "skip_serializing_if_none": false,
+          "doc": [
+            "Selected destination."
+          ]
+        }
+      ]
+    },
+    {
+      "rust_name": "Rollback",
+      "name": "rollback",
+      "doc": [
+        "Restore the retained rollback generation."
+      ],
+      "fields": []
+    },
+    {
+      "rust_name": "Uninstall",
+      "name": "uninstall",
+      "doc": [
+        "Remove the managed installation while preserving user data."
+      ],
+      "fields": []
+    }
+  ]
+}

@@ -1,0 +1,661 @@
+/// Pure native QAM mode (`off` / `auto` / `on`), requested-vs-confirmed tracking,
+/// ownership-scoped teardown, and duplicate wrapper/tab/root prevention rules.
+///
+/// Mirrors the pure policy contracts from:
+/// - `crates/zerodeck-updater/src/qam_mode.rs`
+/// - `crates/zerodeck-protocol/src/qam.rs`
+/// - `crates/zerodeck-cef/src/supervisor.rs`
+/// - `crates/zerodeck-cef/src/bootstrap-page.js`
+/// - `frontend/src/steam/patch.ts`, `frontend/src/qam/native/{adapter,tab,guard}.ts`, `frontend/src/qam/host.ts`
+///
+/// No I/O, no threads, no real clock, no `needs` (`caps: []`).
+namespace steam
+
+// `crates/zerodeck-cef/src/state.rs:46-48`: cap diagnostic text at 200 chars.
+pub const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
+
+// `frontend/src/qam/native/tab.ts:17`: canonical single ZeroDeck native QAM tab id.
+pub const ZERODECK_TAB_ID: str = "zerodeck-qam"
+
+// `frontend/src/qam/native/guard.ts:14`: default max repeated structural failures per build.
+pub const DEFAULT_QAM_GUARD_MAX_FAILURES: u64 = 2u64
+
+/// Truncates `text` to at most `max_chars` UTF-8 scalar values so a page cannot grow
+/// supervisor state or logs without bound (`crates/zerodeck-cef/src/state.rs:46-48`).
+pub fn bound_str(text: str, max_chars: u64) -> str {
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        // UTF-8 continuation bytes match 10xxxxxx (0x80..=0xBF); all others start a scalar value.
+        if (b & 0xC0u8) != 0x80u8 {
+            if chars >= max_chars {
+                return text[0u64..i].clone()
+            }
+            chars = chars + 1u64
+        }
+        i = i + 1u64
+    }
+    text.clone()
+}
+
+/// Optional variant of `bound_str` (`crates/zerodeck-cef/src/state.rs:46-48`).
+pub fn bound_opt_str(value: Option<str>, max_chars: u64) -> Option<str> {
+    match value {
+        .Some(s) => .Some(bound_str(s, max_chars)),
+        .None => .None,
+    }
+}
+
+/// Effective native QAM mode (`crates/zerodeck-updater/src/qam_mode.rs:17-25`).
+@derive(Copy, Eq)
+pub enum QamMode {
+    /// Keep the visible overlay and do not attempt the native tab.
+    Off,
+    /// Try the native tab and fall back to the visible overlay.
+    Auto,
+    /// Force the native attempt for QA; structural validation still applies.
+    On,
+}
+
+/// Stable lowercase wire name (`crates/zerodeck-updater/src/qam_mode.rs:30-36`).
+pub fn QamMode.as_str(mode: QamMode) -> str {
+    match mode {
+        .Off => "off",
+        .Auto => "auto",
+        .On => "on",
+    }
+}
+
+/// Parses the closed mode set (`crates/zerodeck-updater/src/qam_mode.rs:39-46`).
+pub fn QamMode.parse(raw: str) -> Option<QamMode> {
+    match raw {
+        "off" => .Some(.Off),
+        "auto" => .Some(.Auto),
+        "on" => .Some(.On),
+        _ => .None,
+    }
+}
+
+/// Normalizes any unrecognized mode string to `Auto`
+/// (`crates/zerodeck-cef/src/supervisor.rs:17-22`).
+pub fn QamMode.normalize(raw: str) -> QamMode {
+    match raw {
+        "off" => .Off,
+        "on" => .On,
+        _ => .Auto,
+    }
+}
+
+/// True when this mode requests attempting the native QAM surface
+/// (`frontend/src/qam/host.ts:110-112`).
+pub fn QamMode.wants_native(mode: QamMode) -> bool {
+    match mode {
+        .Off => false,
+        .Auto | .On => true,
+    }
+}
+
+/// True when this mode falls back to the overlay surface if native is unavailable or off
+/// (`docs/architecture/adr/0021-native-qam-adapter.md:36-38`,
+/// `crates/zerodeck-updater/src/qam_mode.rs:18-24`).
+/// Even in `On` QA mode, structural validation still fails closed.
+pub fn QamMode.allows_overlay_fallback(mode: QamMode) -> bool {
+    match mode {
+        .Off | .Auto => true,
+        .On => true,
+    }
+}
+
+/// Which surface currently owns the panel (`crates/zerodeck-protocol/src/qam.rs:11-20`).
+@derive(Copy, Eq)
+pub enum QamSurface {
+    None,
+    Native,
+    Overlay,
+}
+
+/// Stable lowercase wire name for `QamSurface`.
+pub fn QamSurface.as_str(surface: QamSurface) -> str {
+    match surface {
+        .None => "none",
+        .Native => "native",
+        .Overlay => "overlay",
+    }
+}
+
+/// Startup lifecycle of the QAM integration (`crates/zerodeck-protocol/src/qam.rs:25-39`).
+@derive(Copy, Eq)
+pub enum QamPhase {
+    Waiting,
+    Prepared,
+    Ready,
+    Degraded,
+    Failed,
+}
+
+/// Stable lowercase wire name for `QamPhase`.
+pub fn QamPhase.as_str(phase: QamPhase) -> str {
+    match phase {
+        .Waiting => "waiting",
+        .Prepared => "prepared",
+        .Ready => "ready",
+        .Degraded => "degraded",
+        .Failed => "failed",
+    }
+}
+
+/// Structured readiness reported by the injected frontend
+/// (`crates/zerodeck-protocol/src/qam.rs:44-63`).
+@derive(Eq)
+pub struct QamStatus {
+    pub surface: QamSurface,
+    pub phase: QamPhase,
+    pub registered: bool,
+    pub mounted: bool,
+    pub visible: bool,
+    pub reason: Option<str>,
+}
+
+/// Default waiting status with no mounted surface
+/// (`crates/zerodeck-protocol/src/qam.rs:95-102`).
+pub fn QamStatus.default() -> QamStatus {
+    QamStatus {
+        surface: .None,
+        phase: .Waiting,
+        registered: false,
+        mounted: false,
+        visible: false,
+        reason: .None,
+    }
+}
+
+/// Clamps `reason` to `MAX_DIAGNOSTIC_CHARS` (`crates/zerodeck-cef/src/state.rs:66-69`).
+pub fn QamStatus.normalize(qam: QamStatus) -> QamStatus {
+    QamStatus {
+        surface: qam.surface,
+        phase: qam.phase,
+        registered: qam.registered,
+        mounted: qam.mounted,
+        visible: qam.visible,
+        reason: bound_opt_str(qam.reason, MAX_DIAGNOSTIC_CHARS),
+    }
+}
+
+/// Mode bound to a single injection attempt (`crates/zerodeck-cef/src/supervisor.rs:50-54`).
+@derive(Eq)
+pub struct InjectionMode {
+    pub attempt: str,
+    pub mode: QamMode,
+}
+
+/// Coherent view of requested (`desired`) vs confirmed (`active`) native QAM mode
+/// (`crates/zerodeck-cef/src/supervisor.rs:40-48`).
+@derive(Copy, Eq)
+pub struct QamModeSnapshot {
+    pub desired: QamMode,
+    pub active: Option<QamMode>,
+    pub pending: bool,
+}
+
+/// Tracks the requested mode separately from the injected and frontend-confirmed modes,
+/// with a monotonic version counter so a slow stale source read can never overwrite a newer
+/// mode (`crates/zerodeck-cef/src/supervisor.rs:58-65,152-231,351-377`).
+@derive(Eq)
+pub struct QamModeState {
+    mode: QamMode,
+    version: u64,
+    injected: Option<InjectionMode>,
+    confirmed: Option<InjectionMode>,
+    pending_injection: Option<InjectionMode>,
+}
+
+/// Initializes mode tracking with `initial` as the requested mode
+/// (`crates/zerodeck-cef/src/supervisor.rs:119-126`).
+pub fn QamModeState.new(initial: QamMode) -> QamModeState {
+    QamModeState {
+        mode: initial,
+        version: 0u64,
+        injected: .None,
+        confirmed: .None,
+        pending_injection: .None,
+    }
+}
+
+pub fn QamModeState.desired(s: QamModeState) -> QamMode {
+    s.mode
+}
+
+pub fn QamModeState.version(s: QamModeState) -> u64 {
+    s.version
+}
+
+pub fn QamModeState.injected(s: QamModeState) -> Option<InjectionMode> {
+    s.injected.clone()
+}
+
+pub fn QamModeState.confirmed(s: QamModeState) -> Option<InjectionMode> {
+    s.confirmed.clone()
+}
+
+pub fn QamModeState.pending_injection(s: QamModeState) -> Option<InjectionMode> {
+    s.pending_injection.clone()
+}
+
+/// Applies an explicit live mode update without restarting the daemon
+/// (`crates/zerodeck-cef/src/supervisor.rs:152-160`).
+/// Always advances `version` so in-flight source reads from before this update are discarded.
+/// Returns `true` when the effective mode value changed.
+pub fn QamModeState.set_mode(mut s: QamModeState, mode: QamMode) -> bool {
+    let changed = s.mode != mode
+    s.mode = mode
+    s.version = s.version + 1u64
+    changed
+}
+
+/// Applies a raw mode string update (normalizing unknowns to `Auto`).
+/// Returns `true` when the effective mode value changed.
+pub fn QamModeState.set_mode_raw(mut s: QamModeState, raw: str) -> bool {
+    s.set_mode(QamMode.normalize(raw))
+}
+
+/// Applies a live source read only if `observed_version` still matches `s.version`
+/// (`crates/zerodeck-cef/src/supervisor.rs:197-220`).
+/// Prevents a slow stale read from overwriting a newer mode update.
+pub fn QamModeState.apply_source_read(
+    mut s: QamModeState,
+    observed_version: u64,
+    raw: str,
+) -> bool {
+    if s.version != observed_version {
+        return false
+    }
+    let next = QamMode.normalize(raw)
+    if s.mode == next {
+        return false
+    }
+    s.mode = next
+    s.version = s.version + 1u64
+    true
+}
+
+/// Records the mode selected for an outgoing injection attempt
+/// (`crates/zerodeck-cef/src/supervisor.rs:222-231`).
+pub fn QamModeState.prepare_injection(mut s: QamModeState, attempt: str) -> QamMode {
+    let mode = s.mode
+    s.pending_injection = .Some(InjectionMode { attempt: attempt.clone(), mode })
+    mode
+}
+
+/// Promotes `pending_injection` to `injected` on success, or clears it on failure
+/// (`crates/zerodeck-cef/src/supervisor.rs:351-360`).
+pub fn QamModeState.record_injection_result(mut s: QamModeState, ok: bool) {
+    let pending = s.pending_injection.clone()
+    s.pending_injection = .None
+    if ok {
+        if pending is .Some(inj) {
+            s.injected = .Some(inj)
+        }
+    }
+}
+
+/// Promotes `injected` to `confirmed` when the matching attempt confirms `active`
+/// (`crates/zerodeck-cef/src/supervisor.rs:256-267`).
+pub fn QamModeState.record_confirmation(
+    mut s: QamModeState,
+    attempt: str,
+    confirmed_active: bool,
+) {
+    if !confirmed_active {
+        return
+    }
+    match s.injected.clone() {
+        .Some(inj) => {
+            if inj.attempt == attempt {
+                s.confirmed = .Some(inj)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// True when the last injected mode differs from the currently requested mode
+/// (`crates/zerodeck-cef/src/supervisor.rs:372-377`).
+pub fn QamModeState.needs_reinject(s: QamModeState) -> bool {
+    match s.injected {
+        .Some(inj) => inj.mode != s.mode,
+        .None => true,
+    }
+}
+
+/// Returns the confirmed mode only when the CEF machine is `Active` and on the same attempt
+/// (`crates/zerodeck-cef/src/supervisor.rs:180-185`).
+pub fn QamModeState.active_mode(
+    s: QamModeState,
+    cef_is_active: bool,
+    current_attempt: Option<str>,
+) -> Option<QamMode> {
+    if !cef_is_active {
+        return .None
+    }
+    match (s.confirmed, current_attempt) {
+        (.Some(conf), .Some(att)) => {
+            if conf.attempt == att {
+                .Some(conf.mode)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Builds a coherent requested-vs-confirmed snapshot
+/// (`crates/zerodeck-cef/src/supervisor.rs:176-193`).
+pub fn QamModeState.snapshot(
+    s: QamModeState,
+    cef_is_active: bool,
+    current_attempt: Option<str>,
+) -> QamModeSnapshot {
+    let active = s.active_mode(cef_is_active, current_attempt)
+    let pending = match active {
+        .Some(m) => m != s.mode || !cef_is_active,
+        .None => true,
+    }
+    QamModeSnapshot {
+        desired: s.mode,
+        active,
+        pending,
+    }
+}
+
+// --- Bootstrap reuse & ownership-scoped resource teardown contracts ---
+
+/// Decision for whether an incoming injection reuses an existing page mount or tears it down
+/// and replaces it (`crates/zerodeck-cef/src/bootstrap-page.js:11-36`).
+@derive(Copy, Eq)
+pub enum BootstrapReuseDecision {
+    /// Active mount matches context, daemon instance and effective mode: update attempt in place.
+    ReuseActive,
+    /// Any mismatch or non-active mount: dispatch teardown (`zerodeck:bootstrap-retry`) and replace.
+    Replace,
+}
+
+/// Reuses an active mount only when context, daemon instance and effective mode all match
+/// (`crates/zerodeck-cef/src/bootstrap-page.js:15-26`).
+pub fn decide_bootstrap_reuse(
+    existing_active: bool,
+    existing_context: str,
+    existing_instance: str,
+    existing_mode: str,
+    next_context: str,
+    next_instance: str,
+    next_mode: str,
+) -> BootstrapReuseDecision {
+    if existing_active
+        && existing_context == next_context
+        && existing_instance == next_instance
+        && existing_mode == next_mode
+    {
+        .ReuseActive
+    } else {
+        .Replace
+    }
+}
+
+/// Outcome of restoring a transactional renderer patch
+/// (`frontend/src/steam/patch.ts:62-72`).
+@derive(Copy, Eq)
+pub enum RestoreOutcome {
+    /// The slot was still owned by `token`, so the original property reference was restored.
+    Restored,
+    /// The handle was already restored or superseded; retained wrapper stays inert.
+    InertAlreadyDisposed,
+    /// A third party replaced the property after our patch; left untouched.
+    PreservedThirdParty,
+}
+
+/// Models transactional ownership of one patched renderer property so teardown restores only
+/// our own wrapper and never clobbers a third-party patch, while preventing duplicate wrapping
+/// (`frontend/src/steam/patch.ts:43-74`).
+@derive(Copy, Eq)
+pub struct PatchSlot {
+    /// Owner id currently installed on the property (`0` = original Steam function).
+    pub current_owner: u64,
+    /// Token of ZeroDeck's active wrapper (`0` = no active ZeroDeck wrapper).
+    pub active_token: u64,
+    /// Saved owner id to restore when `active_token` is disposed.
+    pub saved_original_owner: u64,
+    next_token: u64,
+}
+
+pub fn PatchSlot.new() -> PatchSlot {
+    PatchSlot {
+        current_owner: 0u64,
+        active_token: 0u64,
+        saved_original_owner: 0u64,
+        next_token: 1u64,
+    }
+}
+
+/// Installs a wrapper once; refuses to install a second overlapping ZeroDeck wrapper
+/// while one is already active (`frontend/src/qam/native/adapter.ts:105-106`).
+pub fn PatchSlot.install(mut slot: PatchSlot) -> Option<u64> {
+    if slot.active_token != 0u64 {
+        return .None
+    }
+    let token = slot.next_token
+    slot.next_token = slot.next_token + 1u64
+    slot.saved_original_owner = slot.current_owner
+    slot.current_owner = token
+    slot.active_token = token
+    .Some(token)
+}
+
+/// Simulates another extension/Steam update overwriting the property after our patch.
+pub fn PatchSlot.external_replace(mut slot: PatchSlot, external_owner: u64) {
+    slot.current_owner = external_owner
+}
+
+/// Disposes `token`. Restores the saved original only if `current_owner == token`
+/// (`frontend/src/steam/patch.ts:62-72`).
+pub fn PatchSlot.restore(mut slot: PatchSlot, token: u64) -> RestoreOutcome {
+    if token == 0u64 || slot.active_token != token {
+        return .InertAlreadyDisposed
+    }
+    slot.active_token = 0u64
+    if slot.current_owner != token {
+        return .PreservedThirdParty
+    }
+    slot.current_owner = slot.saved_original_owner
+    .Restored
+}
+
+/// Pure tab list preventing duplicate ZeroDeck tabs and removing only owned tab ids
+/// (`frontend/src/qam/native/tab.ts:34-49`).
+@derive(Eq)
+pub struct TabList {
+    tabs: Vec<str>,
+}
+
+pub fn TabList.new() -> TabList {
+    TabList { tabs: Vec.new<str>() }
+}
+
+pub fn TabList.len(list: TabList) -> u64 {
+    list.tabs.len()
+}
+
+pub fn TabList.contains(list: TabList, tab_id: str) -> bool {
+    for item in list.tabs.view_of() {
+        if item == tab_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends `tab_id` unless the exact id is already present
+/// (`frontend/src/qam/native/tab.ts:34-41`).
+/// Returns `true` if inserted, `false` if already present (duplicate prevented).
+pub fn TabList.append_unique(mut list: TabList, tab_id: str) -> bool {
+    if list.contains(tab_id) {
+        return false
+    }
+    list.tabs.push(tab_id.clone())
+    true
+}
+
+/// Removes only entries matching `tab_id`, leaving all Steam/third-party tabs intact
+/// (`frontend/src/qam/native/tab.ts:43-47`).
+/// Returns `true` if an entry was removed.
+pub fn TabList.remove_owned(mut list: TabList, tab_id: str) -> bool {
+    let kept = Vec.with_capacity<str>(list.tabs.len())
+    let removed = false
+    for item in move std.mem.take(mut list.tabs) {
+        if item == tab_id {
+            removed = true
+        } else {
+            kept.push(item)
+        }
+    }
+    list.tabs = move kept
+    removed
+}
+
+/// Result of attempting to mount a panel root (`frontend/src/qam/host.ts:101-156`).
+@derive(Copy, Eq)
+pub enum MountOutcome {
+    /// Mounted a fresh single root owned by `generation`.
+    Mounted { generation: u64 },
+    /// A root is already mounted; reused without creating a duplicate root.
+    AlreadyMounted { generation: u64 },
+}
+
+/// Tracks the single active QAM panel root with a monotonic generation counter so duplicate
+/// roots cannot mount and stale callbacks from retired generations cannot mutate a newer root
+/// (`frontend/src/qam/host.ts:62-92,169,205,219,264-279`, `frontend/src/qam/native/adapter.ts:75-87,128`).
+@derive(Eq)
+pub struct MountSlot {
+    pub mounted: bool,
+    pub surface: QamSurface,
+    pub fallback: bool,
+    pub generation: u64,
+    pub owner_instance: str,
+}
+
+pub fn MountSlot.new() -> MountSlot {
+    MountSlot {
+        mounted: false,
+        surface: .None,
+        fallback: false,
+        generation: 0u64,
+        owner_instance: "",
+    }
+}
+
+/// Mounts a single root when idle; refuses to allocate a second root when already mounted.
+pub fn MountSlot.try_mount(
+    mut slot: MountSlot,
+    surface: QamSurface,
+    fallback: bool,
+    owner_instance: str,
+) -> MountOutcome {
+    if slot.mounted {
+        return .AlreadyMounted { generation: slot.generation }
+    }
+    slot.generation = slot.generation + 1u64
+    slot.mounted = true
+    slot.surface = surface
+    slot.fallback = fallback
+    slot.owner_instance = owner_instance.clone()
+    .Mounted { generation: slot.generation }
+}
+
+/// True only if `generation` matches the currently active mounted root.
+pub fn MountSlot.is_current_generation(slot: MountSlot, generation: u64) -> bool {
+    slot.mounted && slot.generation == generation
+}
+
+/// Unmounts only if `generation` owns the current root; bumps `generation` so retained
+/// wrappers/callbacks from the retiring mount stay inert.
+pub fn MountSlot.unmount_owned(mut slot: MountSlot, generation: u64) -> bool {
+    if !slot.mounted || slot.generation != generation {
+        return false
+    }
+    slot.generation = slot.generation + 1u64
+    slot.mounted = false
+    slot.surface = .None
+    slot.fallback = false
+    slot.owner_instance = ""
+    true
+}
+
+/// Bounded guard that stops retrying a structurally incompatible Steam build after
+/// `max_failures` failures, and resets automatically when the Steam build identity changes
+/// (`frontend/src/qam/native/guard.ts:7-46`).
+@derive(Eq)
+pub struct QamGuard {
+    max_failures: u64,
+    failures: u64,
+    blocked_build: Option<str>,
+    build: Option<str>,
+}
+
+pub fn QamGuard.new(max_failures: u64) -> QamGuard {
+    QamGuard {
+        max_failures: if max_failures < 1u64 { 1u64 } else { max_failures },
+        failures: 0u64,
+        blocked_build: .None,
+        build: .None,
+    }
+}
+
+pub fn QamGuard.failures(g: QamGuard) -> u64 {
+    g.failures
+}
+
+fn QamGuard.observe_build(mut g: QamGuard, build: Option<str>) {
+    match build {
+        .None => {}
+        .Some(next) => {
+            let same = match g.build.clone() {
+                .Some(prev) => prev == next,
+                .None => false,
+            }
+            if !same {
+                g.build = .Some(next.clone())
+                g.failures = 0u64
+                g.blocked_build = .None
+            }
+        }
+    }
+}
+
+pub fn QamGuard.can_attempt(mut g: QamGuard, build: Option<str>) -> bool {
+    g.observe_build(build)
+    match (g.blocked_build.clone(), build) {
+        (.Some(blocked), .Some(current)) => blocked != current,
+        _ => true,
+    }
+}
+
+pub fn QamGuard.record_failure(mut g: QamGuard, build: Option<str>) {
+    g.observe_build(build)
+    g.failures = g.failures + 1u64
+    if g.failures >= g.max_failures {
+        if build is .Some(b) {
+            g.blocked_build = .Some(b.clone())
+        }
+    }
+}
+
+pub fn QamGuard.record_success(mut g: QamGuard) {
+    g.failures = 0u64
+}
+
+pub fn QamGuard.reset(mut g: QamGuard) {
+    g.failures = 0u64
+    g.blocked_build = .None
+    g.build = .None
+}

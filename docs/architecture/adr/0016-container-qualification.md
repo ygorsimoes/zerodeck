@@ -1,5 +1,7 @@
 # 0016 — Release qualification runs the Docker lifecycle suite
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The previous gate booted a generic Linux/systemd VM under QEMU, installed the package with the retired `bootstrap.sh`, and produced `stable-vm/v1` attestations. It required KVM, a pinned cloud image,

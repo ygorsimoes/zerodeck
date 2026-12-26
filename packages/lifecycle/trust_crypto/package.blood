@@ -1,0 +1,24 @@
+/// Isolated audited libsodium Ed25519 boundary (`verify_strict` semantics).
+///
+/// Zero capabilities (`caps: []`, no filesystem, clock, or network); host access is restricted
+/// to the four explicit `sodium_ed25519.c` symbols linked against audited `libsodium`.
+Package {
+    name: "trust_crypto"
+    src: "."
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "z_sodium_pk_from_seed",
+            "z_sodium_keypair",
+            "z_sodium_sign_detached",
+            "z_sodium_verify_detached",
+        ]
+        linux: Link {
+            c_sources: ["sodium_ed25519.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]
+            libs: ["sodium"]
+        }
+    }
+}

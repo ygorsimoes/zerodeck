@@ -1,0 +1,272 @@
+/// Semantic version, release tag (`v<SemVer>`), and reserved beta number rules.
+///
+/// Pure port of `crates/zerodeck-release/src/tag.rs`, SemVer checks in
+/// `crates/zerodeck-release/src/archive.rs` (`SEMVER_PATTERN`), strict release version rules in
+/// `crates/zerodeck-release/src/release.rs:1686-1688`, and reserved beta rules in
+/// `crates/zerodeck-release/src/release.rs:1027-1047,1172-1176`.
+namespace release
+
+/// Parsed semantic version (numeric core plus optional prerelease/build metadata).
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: str,
+    pub build: str,
+    pub raw: str,
+}
+
+/// A release tag `v<SemVer>` and its parsed identity.
+@derive(Eq, Show)
+pub struct ReleaseTag {
+    pub text: str,
+    pub version: SemVer,
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn is_semver_ident_char(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8
+}
+
+/// Parses a non-negative decimal integer without leading zeros (unless the whole string is `"0"`).
+priv fn parse_core_num(s: str) -> Option<u64> {
+    if s.len == 0u64 {
+        return .None
+    }
+    if s.len > 1u64 && s.byte(0u64) == 48u8 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if !is_ascii_digit(c) {
+            return .None
+        }
+        let d: u64 = (c - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    .Some(val)
+}
+
+/// Parses a positive integer (`>= 1`) with no leading zero.
+priv fn parse_positive_num(s: str) -> Option<u64> {
+    if s.len == 0u64 || s.byte(0u64) == 48u8 {
+        return .None
+    }
+    parse_core_num(s)
+}
+
+/// Checks a dot-separated SemVer prerelease or build suffix (`[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*`).
+priv fn valid_ident_list(s: str) -> bool {
+    if s.len == 0u64 {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= s.len {
+        if i == s.len || s.byte(i) == 46u8 {
+            if i == start {
+                return false
+            }
+            let j: u64 = start
+            while j < i {
+                if !is_semver_ident_char(s.byte(j)) {
+                    return false
+                }
+                j += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a strict SemVer string matching `SEMVER_PATTERN` from `archive.rs`.
+pub fn parse_semver(text: str) -> Option<SemVer> {
+    if text.len == 0u64 {
+        return .None
+    }
+    // Split optional `+build` first.
+    let core_and_pre: str = text.clone()
+    let build: str = ""
+    let plus_pos: u64 = std.bytes.find_byte(text, 0u64, text.len, 43u8)
+    if plus_pos < text.len {
+        core_and_pre = text[0u64..plus_pos].clone()
+        build = text[plus_pos + 1u64..text.len].clone()
+        if !valid_ident_list(build) {
+            return .None
+        }
+    }
+    // Split optional `-prerelease`.
+    let core: str = core_and_pre.clone()
+    let pre: str = ""
+    let dash_pos: u64 = std.bytes.find_byte(core_and_pre, 0u64, core_and_pre.len, 45u8)
+    if dash_pos < core_and_pre.len {
+        core = core_and_pre[0u64..dash_pos].clone()
+        pre = core_and_pre[dash_pos + 1u64..core_and_pre.len].clone()
+        if !valid_ident_list(pre) {
+            return .None
+        }
+    }
+    // Parse `MAJOR.MINOR.PATCH`.
+    let dot1: u64 = std.bytes.find_byte(core, 0u64, core.len, 46u8)
+    if dot1 >= core.len {
+        return .None
+    }
+    let dot2: u64 = std.bytes.find_byte(core, dot1 + 1u64, core.len, 46u8)
+    if dot2 >= core.len {
+        return .None
+    }
+    // Must have no third dot.
+    if std.bytes.find_byte(core, dot2 + 1u64, core.len, 46u8) < core.len {
+        return .None
+    }
+    let .Some(major) = parse_core_num(core[0u64..dot1]) else { return .None }
+    let .Some(minor) = parse_core_num(core[dot1 + 1u64..dot2]) else { return .None }
+    let .Some(patch) = parse_core_num(core[dot2 + 1u64..core.len]) else { return .None }
+    .Some(SemVer { major, minor, patch, pre, build, raw: text.clone() })
+}
+
+/// Checks whether `text` matches `SEMVER_PATTERN`.
+pub fn is_valid_semver(text: str) -> bool {
+    parse_semver(text) is .Some(_)
+}
+
+/// Checks the strict release version contract from `release.rs:1686-1688`:
+/// `X.Y.Z` or `X.Y.Z-(alpha|beta|rc).N` where `N >= 1` and there are no leading zeros.
+pub fn is_valid_release_version(text: str) -> bool {
+    let .Some(v) = parse_semver(text) else { return false }
+    if v.build.len > 0u64 {
+        return false
+    }
+    if v.pre.len == 0u64 {
+        return true
+    }
+    let dot: u64 = std.bytes.find_byte(v.pre, 0u64, v.pre.len, 46u8)
+    if dot >= v.pre.len {
+        return false
+    }
+    let label: str = v.pre[0u64..dot]
+    let num: str = v.pre[dot + 1u64..v.pre.len]
+    if label != "alpha" && label != "beta" && label != "rc" {
+        return false
+    }
+    parse_positive_num(num) is .Some(_)
+}
+
+/// Parses a release tag of the form `v<SemVer>`.
+pub fn ReleaseTag.parse(text: str) -> Result<ReleaseTag, str> {
+    if !text.starts_with("v") {
+        return .Err("invalid tag: ${text}")
+    }
+    let rest: str = text[1u64..text.len].clone()
+    let .Some(version) = parse_semver(rest) else {
+        return .Err("invalid tag: ${text}")
+    }
+    .Ok(ReleaseTag { text: text.clone(), version })
+}
+
+/// Whether this tag denotes a prerelease.
+pub fn ReleaseTag.is_prerelease(t: ReleaseTag) -> bool {
+    t.version.pre.len > 0u64
+}
+
+/// Extracts the numeric beta index from `<base>-beta.<N>` when `N >= 1`.
+pub fn parse_beta_number(version: str, base: str) -> Option<u64> {
+    let prefix: str = "${base}-beta."
+    if !version.starts_with(prefix) {
+        return .None
+    }
+    let rest: str = version[prefix.len..version.len]
+    parse_positive_num(rest)
+}
+
+/// Returns the highest reserved beta number for `base` across `tags` (each `v<SemVer>` or `<SemVer>`).
+/// Returns `0` when no beta tag exists for `base`.
+pub fn reserved_beta_for(tags: [str], base: str) -> u64 {
+    let max_num: u64 = 0u64
+    for raw in tags {
+        let ver: str = if raw.starts_with("v") { raw[1u64..raw.len] } else { raw }
+        if parse_beta_number(ver, base) is .Some(n) {
+            if n > max_num {
+                max_num = n
+            }
+        }
+    }
+    max_num
+}
+
+/// Computes the next beta version string (`<base>-beta.<N+1>`) from existing tags.
+pub fn next_beta_version(tags: [str], base: str) -> str {
+    let next: u64 = reserved_beta_for(tags, base) + 1u64
+    "${base}-beta.${next}"
+}
+
+/// Validates an explicit beta version against `base` and already-reserved beta numbers
+/// (`crates/zerodeck-release/src/release.rs:1027-1047`).
+pub fn validate_explicit_beta(version: str, base: str, tags: [str]) -> Result<u64, str> {
+    let .Some(number) = parse_beta_number(version, base) else {
+        return .Err("an explicit beta version must be ${base}-beta.N, got ${version}")
+    }
+    let next_number: u64 = reserved_beta_for(tags, base) + 1u64
+    let tag_name: str = "v${version}"
+    let tag_exists: bool = false
+    for raw in tags {
+        if raw == tag_name || raw == version {
+            tag_exists = true
+        }
+    }
+    if number < next_number && !tag_exists {
+        return .Err("beta number ${number} is already reserved")
+    }
+    .Ok(number)
+}
+
+/// Checks whether a version string is a stable `X.Y.Z` release (no prerelease or build metadata).
+pub fn is_stable_version(text: str) -> bool {
+    let .Some(v) = parse_semver(text) else { return false }
+    v.pre.len == 0u64 && v.build.len == 0u64
+}
+
+/// Checks if a string is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_lower_hex_sha256(s: str) -> bool {
+    if s.len != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: u8 = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks if a string is a non-zero 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_nonzero_sha256(s: str) -> bool {
+    if !is_lower_hex_sha256(s) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if s.byte(i) != 48u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

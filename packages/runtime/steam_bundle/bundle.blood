@@ -1,0 +1,242 @@
+/// Pure QAM bundle injection assembly, confirmation validation, and CDP JSON codecs.
+///
+/// Mirrors the pure contracts from:
+/// - `crates/zerodeck-cef/src/tab.rs:17-97` (loopback HTTP/WS validation & authority matching)
+/// - `crates/zerodeck-cef/src/supervisor.rs:392-415` (injection wrapper)
+/// - `crates/zerodeck-cef/src/bootstrap-page.js:1-58` (page-side bootstrap reuse/replace)
+/// - `crates/zerodeck-cef/src/driver.rs:76-127` (strict `Runtime.evaluate` allowlist & reply parsing)
+/// - `crates/zerodeck-cef/src/state.rs:288-412` (legacy vs structured confirmation & bootstrap report)
+/// - `crates/zerodeck-server/src/routes/mod.rs:190-211` (`POST /cef/bootstrap`)
+/// - `crates/zerodeck-server/src/ws/dispatch.rs:438-510` (`zerodeck/cef/{confirm,heartbeat}`)
+/// - `frontend/src/bootstrap.ts:52-61,201-214` (module query tagging & `esm` incompatible outcome)
+///
+/// No I/O, no sockets, no TLS, no clock (`caps: []`). `frontend/` is untouched.
+namespace steam_bundle
+
+// Canonical bundle asset entrypoints served under `<frontend_base_url>/frontend/`.
+// (`crates/zerodeck-cef/src/bootstrap-page.js:52`, `frontend/src/bootstrap.ts:91,179`).
+pub const BUNDLE_ENTRY_SCRIPT: str = "bootstrap.js"
+pub const BUNDLE_INDEX_SCRIPT: str = "index.js"
+pub const BUNDLE_FALLBACK_SCRIPT: str = "fallback.js"
+
+// Strict CDP method allowlist (`crates/zerodeck-cef/src/driver.rs:76-85`).
+pub const CDP_ALLOWED_METHOD: str = "Runtime.evaluate"
+
+// Default upper bound on CDP diagnostic strings (`crates/zerodeck-cef/src/state.rs:46-48`).
+pub const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
+
+// Exact page-side bootstrap script from `crates/zerodeck-cef/src/bootstrap-page.js:1-58`.
+// Kept inline because `steam_bundle` has `caps: []` (no `Fs`).
+pub const BOOTSTRAP_PAGE_JS: str = r#"function zerodeckBootstrap(page) {
+  const info = page.__zerodeckCef || {};
+  const state = page.__zerodeckBootstrap;
+  const mode = typeof page.__zerodeckQamMode === 'string' ? page.__zerodeckQamMode : '';
+  const sameContext = (state?.context ?? '') === (info.context ?? '');
+  const sameInstance = (state?.instance ?? '') === (info.instance ?? '');
+  const sameMode = (state?.mode ?? '') === mode;
+
+  if (state && state.status === 'active' && sameContext && sameInstance && sameMode) {
+    state.instance = info.instance ?? state.instance;
+    state.context = info.context ?? state.context;
+    state.attempt = info.attempt ?? state.attempt;
+    state.mode = mode || state.mode;
+    page.dispatchEvent(new page.CustomEvent('zerodeck:cef-attempt', { detail: info }));
+    return;
+  }
+
+  page.__zerodeckBootstrap = {
+    status: 'pending',
+    instance: info.instance,
+    context: info.context,
+    attempt: info.attempt,
+    mode,
+  };
+  page.dispatchEvent(new page.CustomEvent('zerodeck:bootstrap-retry', { detail: info }));
+
+  const stale = page.document.querySelectorAll('script[data-zerodeck-bootstrap]');
+  for (let index = 0; index < stale.length; index += 1) {
+    if (stale[index].parentNode) {
+      stale[index].parentNode.removeChild(stale[index]);
+    }
+  }
+
+  const query =
+    `cef_instance=${encodeURIComponent(info.instance || '')}` +
+    `&cef_context=${encodeURIComponent(info.context || '')}` +
+    `&cef_attempt=${encodeURIComponent(info.attempt || '')}`;
+  const script = page.document.createElement('script');
+  script.type = 'module';
+  script.dataset.zerodeckBootstrap = info.attempt || '';
+  script.src = `${page.__zerodeckFrontendBase}bootstrap.js?${query}`;
+  page.document.documentElement.appendChild(script);
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.zerodeckBootstrap = zerodeckBootstrap;
+}"#
+
+// --- Query encoding & bundle asset assembly ---
+
+priv fn is_unreserved_uri(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x2Du8 // '-'
+        || b == 0x2Eu8 // '.'
+        || b == 0x5Fu8 // '_'
+        || b == 0x7Eu8 // '~'
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x41u8 + (n - 10u8) }
+}
+
+/// RFC 3986 percent-encoder for query parameter values (`cef_instance`, `cef_context`, `cef_attempt`).
+pub fn percent_encode_query_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if is_unreserved_uri(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8) // '%'
+            out.push_byte(hex_upper((b >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_upper(b & 0x0Fu8))
+        }
+        i = i + 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// Role of one asset in the injected QAM frontend bundle.
+@derive(Copy, Eq)
+pub enum BundleAssetKind {
+    /// Entrypoint injected by `zerodeckBootstrap` (`bootstrap.js`).
+    Entrypoint,
+    /// Main loader bundle loaded by `bootstrap.js` after Steam globals validate (`index.js`).
+    Main,
+    /// Dependency-free banner loaded when bootstrap fails or client is incompatible (`fallback.js`).
+    Fallback,
+}
+
+/// Resolved module asset URL tagged with exact attempt binding
+/// (`frontend/src/bootstrap.ts:52-61`).
+@derive(Eq)
+pub struct BundleAsset {
+    pub kind: BundleAssetKind,
+    pub name: str,
+    pub url: str,
+}
+
+/// Injection specification owned by the supervisor for one `Runtime.evaluate` call.
+@derive(Eq)
+pub struct InjectionSpec {
+    pub frontend_base_url: str,
+    pub qam_mode: steam.QamMode,
+    pub attempt: steam.InjectionAttempt,
+}
+
+/// Validates that an `InjectionSpec` targets loopback HTTP/WS and carries non-empty identity.
+pub fn validate_injection_spec(spec: InjectionSpec) -> Result<(), steam.CefError> {
+    let _ = parse_loopback_http_endpoint(spec.frontend_base_url)?
+    let _ = parse_loopback_ws_endpoint(spec.attempt.websocket_url)?
+    if spec.attempt.instance.is_empty() {
+        return .Err(.InvalidConfig { detail: "daemon instance id must not be empty" })
+    }
+    if spec.attempt.context.is_empty() {
+        return .Err(.InvalidConfig { detail: "CEF context id must not be empty" })
+    }
+    if spec.attempt.attempt.is_empty() {
+        return .Err(.InvalidConfig { detail: "CEF attempt id must not be empty" })
+    }
+    if has_ctl_bytes(spec.attempt.instance)
+        || has_ctl_bytes(spec.attempt.context)
+        || has_ctl_bytes(spec.attempt.attempt)
+    {
+        return .Err(.InvalidConfig { detail: "CEF attempt identity contains control characters" })
+    }
+    .Ok(())
+}
+
+/// Resolves the QAM bundle asset URLs tagged with the exact attempt tuple
+/// (`crates/zerodeck-cef/src/bootstrap-page.js:46-52`, `frontend/src/bootstrap.ts:52-61`).
+pub fn qam_bundle_assets(
+    frontend_base_url: str,
+    attempt: steam.InjectionAttempt,
+    mount: Option<str>,
+) -> Result<Vec<BundleAsset>, steam.CefError> {
+    let spec = InjectionSpec {
+        frontend_base_url: frontend_base_url.clone(),
+        qam_mode: .Auto,
+        attempt: attempt.clone(),
+    }
+    validate_injection_spec(spec)?
+    let base = "${trim_trailing_slashes(frontend_base_url)}/frontend/"
+    let q_inst = percent_encode_query_component(attempt.instance)
+    let q_ctx = percent_encode_query_component(attempt.context)
+    let q_att = percent_encode_query_component(attempt.attempt)
+    let base_query = "cef_instance=${q_inst}&cef_context=${q_ctx}&cef_attempt=${q_att}"
+    let mod_query = match mount {
+        .Some(m) => {
+            if m.is_empty() {
+                base_query.clone()
+            } else {
+                "${base_query}&cef_mount=${percent_encode_query_component(m)}"
+            }
+        }
+        .None => base_query.clone(),
+    }
+    let out = Vec.with_capacity<BundleAsset>(3u64)
+    out.push(BundleAsset {
+        kind: .Entrypoint,
+        name: BUNDLE_ENTRY_SCRIPT,
+        url: "${base}${BUNDLE_ENTRY_SCRIPT}?${base_query}",
+    })
+    out.push(BundleAsset {
+        kind: .Main,
+        name: BUNDLE_INDEX_SCRIPT,
+        url: "${base}${BUNDLE_INDEX_SCRIPT}?${mod_query}",
+    })
+    out.push(BundleAsset {
+        kind: .Fallback,
+        name: BUNDLE_FALLBACK_SCRIPT,
+        url: "${base}${BUNDLE_FALLBACK_SCRIPT}?${mod_query}",
+    })
+    .Ok(out)
+}
+
+/// Assembles the exact JavaScript expression injected via `Runtime.evaluate`
+/// (`crates/zerodeck-cef/src/supervisor.rs:392-415` and `bootstrap-page.js:1-58`).
+pub fn build_injection_script(spec: InjectionSpec) -> Result<str, steam.CefError> {
+    validate_injection_spec(spec)?
+    let base_url = "${trim_trailing_slashes(spec.frontend_base_url)}/frontend/"
+    let base_json = std.json.encode(base_url)
+    let mode_json = std.json.encode(steam.QamMode.as_str(spec.qam_mode))
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("instance")
+    w.str(spec.attempt.instance)
+    w.key("context")
+    w.str(spec.attempt.context)
+    w.key("attempt")
+    w.str(spec.attempt.attempt)
+    w.end_object()
+    let info_json = w.finish()
+
+    let out = std.bytes.Bytes.with_capacity(BOOTSTRAP_PAGE_JS.len() + info_json.len() + 256u64)
+    out.push_str("(() => {\n")
+    out.push_str("  window.__zerodeckFrontendBase = ")
+    out.push_str(base_json)
+    out.push_str(";\n")
+    out.push_str("  window.__zerodeckQamMode = ")
+    out.push_str(mode_json)
+    out.push_str(";\n")
+    out.push_str("  window.__zerodeckCef = ")
+    out.push_str(info_json)
+    out.push_str(";\n")
+    out.push_str(BOOTSTRAP_PAGE_JS)
+    out.push_str("\n  zerodeckBootstrap(window);\n})();")
+    .Ok(std.bytes.to_str(out.view_of()) ?? "")
+}

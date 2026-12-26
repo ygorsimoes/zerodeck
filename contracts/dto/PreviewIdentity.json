@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "PreviewIdentity",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "struct",
+  "doc": [
+    "Identity of one approved preview."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "pr",
+      "name": "pr",
+      "type": "u64",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Pull request number."
+      ]
+    },
+    {
+      "rust_name": "commit",
+      "name": "commit",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Tested commit."
+      ]
+    },
+    {
+      "rust_name": "scope",
+      "name": "scope",
+      "type": "PreviewScope",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Managed or full scope."
+      ]
+    }
+  ]
+}

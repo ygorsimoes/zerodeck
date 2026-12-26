@@ -1,0 +1,350 @@
+/// Release name validation, unit digests, and `release.json`/checksum/candidate manifests.
+namespace release
+
+/// Computes the deterministic systemd units digest (`crates/zerodeck-protocol/src/preview.rs:238-262`).
+/// Each entry is reduced to its basename, sorted lexicographically, and hashed as
+/// `name + 0x00 + bytes + 0x00`.
+pub fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
+    let base_names: Vec<str> = []
+    let order: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < names.len {
+        let full: str = names[i]
+        let slash: u64 = full.len
+        let p: u64 = 0u64
+        while p < full.len {
+            if full.byte(p) == 47u8 {
+                slash = p
+            }
+            p += 1u64
+        }
+        let leaf: str = if slash < full.len { full[slash + 1u64..full.len].clone() } else { full.clone() }
+        base_names.push(leaf)
+        order.push(i)
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < order.len() {
+        let b: u64 = a
+        while b > 0u64 && str_less(base_names[order[b]], base_names[order[b - 1u64]]) {
+            let tmp: u64 = order[b]
+            order[b] = order[b - 1u64]
+            order[b - 1u64] = tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in order {
+        buf.push_str(base_names[idx])
+        buf.push_byte(0u8)
+        buf.push_bytes(contents[idx].view_of())
+        buf.push_byte(0u8)
+    }
+    sha256_hex(buf.view_of())
+}
+
+/// Validates a target architecture string and enforces `x86_64` for managed generations
+/// (`package.rs:82-98`).
+pub fn normalize_arch_for_mode(mode: PackageMode, arch: str) -> Result<str, str> {
+    let normalized: str = if arch == "amd64" || arch == "x86_64" {
+        "x86_64"
+    } else if arch == "arm64" || arch == "aarch64" {
+        "aarch64"
+    } else {
+        return .Err("unsupported image architecture: ${arch}")
+    }
+    if (mode is .Managed) && normalized != "x86_64" {
+        return .Err("managed generations are only supported for linux-x86_64, found ${normalized}")
+    }
+    .Ok(normalized)
+}
+
+/// Verifies `tag` agrees with `version` (`package.rs:64-70`).
+pub fn verify_tag_matches_version(tag: str, version: str) -> Result<(), str> {
+    if tag.starts_with("v") {
+        let rest: str = tag[1u64..tag.len]
+        if rest != version {
+            return .Err("tag ${tag} does not match workspace version ${version}")
+        }
+    }
+    .Ok(())
+}
+
+/// Verifies `build_id` for packaging (`package.rs:71-81`).
+pub fn verify_build_id_for_tag(tag: str, build_id: str) -> Result<(), str> {
+    if build_id.trim().len == 0u64 {
+        return .Err("ZERODECK_BUILD_ID must not be empty")
+    }
+    if tag.starts_with("v") && build_id == "dev" {
+        return .Err("a real release build must set ZERODECK_BUILD_ID explicitly")
+    }
+    .Ok(())
+}
+
+/// Checks a manual archive wrapper name (`^zerodeck-.+-linux-[A-Za-z0-9_]+$`).
+pub fn is_valid_wrapper_name(name: str) -> bool {
+    if !name.starts_with("zerodeck-") {
+        return false
+    }
+    let marker: str = "-linux-"
+    let found_pos: Option<u64> = .None
+    if name.len > 9u64 + marker.len {
+        let i: u64 = 9u64
+        while i + marker.len <= name.len {
+            let match_ok: bool = true
+            let j: u64 = 0u64
+            while j < marker.len {
+                if name.byte(i + j) != marker.byte(j) {
+                    match_ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if match_ok {
+                found_pos = .Some(i)
+            }
+            i += 1u64
+        }
+    }
+    let .Some(pos) = found_pos else { return false }
+    if pos <= 9u64 {
+        return false
+    }
+    let arch: str = name[pos + marker.len..name.len]
+    if arch.len == 0u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < arch.len {
+        let b: u8 = arch.byte(k)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Extracts `v<SemVer>` from a canonical archive file name, matching `expected_version_from_name`.
+pub fn expected_version_from_archive_name(file_name: str) -> Option<str> {
+    let stem: str = if file_name.ends_with(MANAGED_SUFFIX) {
+        file_name[0u64..file_name.len - MANAGED_SUFFIX.len]
+    } else if file_name.ends_with(ARCHIVE_SUFFIX) {
+        file_name[0u64..file_name.len - ARCHIVE_SUFFIX.len]
+    } else {
+        return .None
+    }
+    if !is_valid_wrapper_name(stem) {
+        return .None
+    }
+    let marker: str = "-linux-"
+    let last_pos: u64 = 0u64
+    let i: u64 = 9u64
+    while i + marker.len <= stem.len {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < marker.len {
+            if stem.byte(i + j) != marker.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            last_pos = i
+        }
+        i += 1u64
+    }
+    let tag: str = stem[9u64..last_pos]
+    if !tag.starts_with("v") {
+        return .None
+    }
+    let ver: str = tag[1u64..tag.len].clone()
+    if is_valid_semver(ver) {
+        .Some(ver)
+    } else {
+        .None
+    }
+}
+
+/// Formats `release.json` matching `package.rs:413-423`.
+pub fn format_release_json(build_id: str, version: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("build_id")
+    w.str(build_id)
+    w.key("version")
+    w.str(version)
+    w.key("data_schema")
+    w.u64(1u64)
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Validates a `release.json` document and returns `(version, build_id)`.
+pub fn validate_release_json_text(name: str, text: str) -> Result<(str, str), str> {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("${name} is not valid JSON"),
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        return .Err("${name} must be a JSON object")
+    }
+    let schema_ok: bool = match doc.get_view("schema") {
+        .Some(std.json.Value.Number { value }) => value.text == "1" || value.text == "1.0",
+        _ => false,
+    }
+    if !schema_ok {
+        return .Err("${name} must declare schema 1")
+    }
+    let version: str = match doc.get_view("version") {
+        .Some(std.json.Value.Str(s)) => s.clone(),
+        _ => return .Err("${name} has an invalid SemVer version"),
+    }
+    if !is_valid_semver(version) {
+        return .Err("${name} has an invalid SemVer version: '${version}'")
+    }
+    let build_id: str = match doc.get_view("build_id") {
+        .Some(std.json.Value.Str(s)) => s.clone(),
+        _ => return .Err("${name} has an empty build_id"),
+    }
+    if build_id.trim().len == 0u64 {
+        return .Err("${name} has an empty build_id")
+    }
+    .Ok((version, build_id))
+}
+
+/// Formats `SHA256SUMS.txt` lines (`"<digest>  <name>\n"`).
+pub fn format_checksums(names: [str], digests: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < names.len && i < digests.len {
+        out.push("${digests[i]}  ${names[i]}\n")
+        i += 1u64
+    }
+    out
+}
+
+/// Formats `candidate.json` matching `crates/zerodeck-release/src/release.rs:1603-1616`.
+pub fn format_candidate_json(
+    tag: str,
+    version: str,
+    channel: str,
+    release_id: u64,
+    source_sha: str,
+    release_sha: str,
+    build_id: str,
+    image_digest: str,
+    profile: str,
+    units_sha256: str,
+    assets: [AssetRecord],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(1u64)
+    w.key("tag")
+    w.str(tag)
+    w.key("version")
+    w.str(version)
+    w.key("channel")
+    w.str(channel)
+    w.key("releaseId")
+    w.u64(release_id)
+    w.key("sourceSha")
+    w.str(source_sha)
+    w.key("releaseSha")
+    w.str(release_sha)
+    w.key("buildId")
+    w.str(build_id)
+    w.key("imageDigest")
+    w.str(image_digest)
+    w.key("qualificationProfile")
+    w.str(profile)
+    w.key("unitsSha256")
+    w.str(units_sha256)
+    w.key("assets")
+    w.begin_object()
+    for rec in assets {
+        w.key(rec.name)
+        w.begin_object()
+        w.key("sha256")
+        w.str(rec.sha256)
+        w.key("size")
+        w.u64(rec.size)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Parsed checksum entry `(name, digest)`.
+pub struct ChecksumEntry {
+    pub name: str,
+    pub digest: str,
+}
+
+/// Pure parser/validator for `SHA256SUMS.txt` (`archive.rs:514-565`).
+pub fn parse_checksums_text(text: str, required_name: str) -> Result<Vec<ChecksumEntry>, str> {
+    let entries: Vec<ChecksumEntry> = []
+    let seen_names: Vec<str> = []
+    let covers_required: bool = false
+    for raw_line in split_lines(text) {
+        let line: str = raw_line.trim().clone()
+        if line.len == 0u64 {
+            continue
+        }
+        let ws: u64 = 0u64
+        while ws < line.len && line.byte(ws) != 32u8 && line.byte(ws) != 9u8 {
+            ws += 1u64
+        }
+        let digest: str = line[0u64..ws].clone()
+        let rest: str = line[ws..line.len].trim().clone()
+        if rest.len == 0u64 || !is_lower_hex_sha256(digest) {
+            return .Err("malformed checksum line: '${line}'")
+        }
+        let name: str = if rest.starts_with("*") { rest[1u64..rest.len].clone() } else { rest.clone() }
+        if name.len == 0u64 || name.starts_with("/") {
+            return .Err("checksum entry must stay inside the release directory: '${name}'")
+        }
+        // Reject parent traversal (`..`) segments.
+        let seg_start: u64 = 0u64
+        let p: u64 = 0u64
+        while p <= name.len {
+            if p == name.len || name.byte(p) == 47u8 {
+                if name[seg_start..p] == ".." {
+                    return .Err("checksum entry must stay inside the release directory: '${name}'")
+                }
+                seg_start = p + 1u64
+            }
+            p += 1u64
+        }
+        for existing in seen_names {
+            if existing == name {
+                return .Err("duplicate checksum entry: ${name}")
+            }
+        }
+        seen_names.push(name.clone())
+        if name == required_name {
+            covers_required = true
+        }
+        entries.push(ChecksumEntry { name: name.clone(), digest: digest.clone() })
+    }
+    if !covers_required {
+        return .Err("checksum manifest does not cover ${required_name}")
+    }
+    .Ok(entries)
+}

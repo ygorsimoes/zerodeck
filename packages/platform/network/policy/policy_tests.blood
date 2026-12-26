@@ -1,0 +1,467 @@
+/// Pure unit tests for `network_policy`.
+///
+/// Ports all pure assertions from `crates/zerodeck-core/src/tests/http_policy.rs` and
+/// `crates/zerodeck-server/src/fetch.rs`, plus profile allowlists, DNS pinning, redirect hop
+/// rewriting (301/302/303/307/308, limit 5), and IPv4/IPv6 classification.
+namespace network_policy
+
+fn assert_blocked(policy: OutboundPolicy, raw: str) {
+    match validate_url(policy, raw) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+fn assert_allowed(policy: OutboundPolicy, raw: str) {
+    match validate_url(policy, raw) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+}
+
+test "production plugin policy blocks loopback, metadata, unspecified, multicast, creds, and bad schemes" {
+    let policy = OutboundPolicy.plugin()
+
+    for blocked in [
+        "",
+        "   ",
+        "not a url",
+        "http://example.com:0/x",
+        "ftp://example.com/file.zip",
+        "file:///etc/passwd",
+        "http://user:pass@example.com/x",
+        "http://@example.com/x",
+        "http://127.0.0.1/x",
+        "http://[::1]:8080/json",
+        "http://localhost:1337/auth/token",
+        "http://LOCALHOST./auth/token",
+        "http://sub.localhost/a",
+        "http://0.0.0.0/x",
+        "http://0.42.0.1/x",
+        "http://[::]/x",
+        "http://169.254.169.254/latest",
+        "http://169.254.170.2/v2/credentials",
+        "http://100.100.100.200/latest",
+        "http://[fe80::1]/",
+        "http://[::ffff:127.0.0.1]:1337/auth/token",
+        "http://[::ffff:169.254.169.254]/latest",
+        "http://[::127.0.0.1]/x",
+        "http://224.0.0.1/x",
+        "http://255.255.255.255/x",
+        "http://[ff02::1]/x",
+        "http://[fd00:ec2::254]/latest",
+        "http://0177.0.0.1/x",
+        "http://127.1/x",
+        "http://0x7f000001/x",
+        "http://2130706433/x",
+        "http://[fe80::1%eth0]/x",
+    ] {
+        assert_blocked(policy, blocked)
+    }
+
+    for allowed in [
+        "https://plugins.deckbrew.xyz/a.zip",
+        "http://192.168.1.50:8096",
+        "http://10.0.0.5:8123",
+        "http://172.16.4.2",
+        "http://[fd00::1]/api",
+        "http://[::ffff:192.168.1.50]/api",
+    ] {
+        assert_allowed(policy, allowed)
+    }
+}
+
+test "policy error status codes map malformed to 400 and SSRF to 403" {
+    assert policy_error_status(.EmptyUrl) == 400u16
+    assert policy_error_status(.InvalidUrl { detail: "bad" }) == 400u16
+    assert policy_error_status(.InvalidPort) == 400u16
+    assert policy_error_status(.MissingHost) == 400u16
+    assert policy_error_status(.CredentialsInUrl) == 403u16
+    assert policy_error_status(.DisallowedScheme { scheme: "ftp" }) == 403u16
+    assert policy_error_status(.BlockedAddress { addr: "127.0.0.1", kind: .Loopback }) == 403u16
+    assert policy_error_status(.HttpsDowngrade) == 403u16
+    assert policy_error_status(.TooManyRedirects { max: 5u64 }) == 403u16
+    assert policy_error_status(.DnsNameMismatch { expected: "a", got: "b" }) == 403u16
+    assert policy_error_status(.EmptyDnsResult { host: "a" }) == 403u16
+    assert policy_error_status(.NonReplayableBody) == 502u16
+}
+
+test "ip classification covers IPv4, IPv6, mapped, compatible, and metadata addresses" {
+    let .Some(pub4) = parse_ip("93.184.216.34") else { assert false; return }
+    assert classify_ip(pub4) == .Public
+
+    let .Some(priv10) = parse_ip("10.0.0.5") else { assert false; return }
+    assert classify_ip(priv10) == .Private
+
+    let .Some(priv172) = parse_ip("172.16.4.2") else { assert false; return }
+    assert classify_ip(priv172) == .Private
+
+    let .Some(priv192) = parse_ip("192.168.1.50") else { assert false; return }
+    assert classify_ip(priv192) == .Private
+
+    let .Some(loop4) = parse_ip("127.0.0.1") else { assert false; return }
+    assert classify_ip(loop4) == .Loopback
+
+    let .Some(unspec4) = parse_ip("0.42.0.1") else { assert false; return }
+    assert classify_ip(unspec4) == .Unspecified
+
+    let .Some(ll4) = parse_ip("169.254.1.2") else { assert false; return }
+    assert classify_ip(ll4) == .LinkLocal
+
+    let .Some(meta4) = parse_ip("169.254.169.254") else { assert false; return }
+    assert classify_ip(meta4) == .Metadata
+
+    let .Some(mcast4) = parse_ip("224.0.0.1") else { assert false; return }
+    assert classify_ip(mcast4) == .Multicast
+
+    let .Some(bcast4) = parse_ip("255.255.255.255") else { assert false; return }
+    assert classify_ip(bcast4) == .Broadcast
+
+    let .Some(imds6) = parse_ip("fd00:ec2::254") else { assert false; return }
+    assert classify_ip(imds6) == .Metadata
+
+    let .Some(ula6) = parse_ip("fd00::1") else { assert false; return }
+    assert classify_ip(ula6) == .Private
+
+    let .Some(mapped_loop) = parse_ip("::ffff:127.0.0.1") else { assert false; return }
+    assert classify_ip(mapped_loop) == .Loopback
+
+    let .Some(mapped_meta) = parse_ip("::ffff:169.254.169.254") else { assert false; return }
+    assert classify_ip(mapped_meta) == .Metadata
+
+    let .Some(compat_loop) = parse_ip("::127.0.0.1") else { assert false; return }
+    assert classify_ip(compat_loop) == .Loopback
+
+    let .Some(loop6) = parse_ip("::1") else { assert false; return }
+    assert classify_ip(loop6) == .Loopback
+
+    let .Some(unspec6) = parse_ip("::") else { assert false; return }
+    assert classify_ip(unspec6) == .Unspecified
+
+    let .Some(ll6) = parse_ip("fe80::1") else { assert false; return }
+    assert classify_ip(ll6) == .LinkLocal
+
+    let .Some(mcast6) = parse_ip("ff02::1") else { assert false; return }
+    assert classify_ip(mcast6) == .Multicast
+}
+
+test "staging and catalog profiles enforce https, public IPs, and host allowlists" {
+    let staging = OutboundPolicy.staging(["github.com", "*.githubusercontent.com"])
+        .with_allowed_ports([443u16])
+    assert_allowed(staging, "https://github.com/org/repo/releases/download/v1/app.tar.gz")
+    assert_allowed(staging, "https://objects.githubusercontent.com/blob/1")
+    assert_blocked(staging, "http://github.com/org/repo")
+    assert_blocked(staging, "https://github.com:8443/org/repo")
+    assert_blocked(staging, "https://evil-github.com/x")
+    assert_blocked(staging, "https://githubusercontent.com/x")
+    assert_blocked(staging, "https://192.168.1.5/x")
+    assert_blocked(staging, "https://10.0.0.1/x")
+
+    let catalog = OutboundPolicy.catalog(["plugins.deckbrew.xyz"])
+    assert_allowed(catalog, "https://plugins.deckbrew.xyz/catalog.json")
+    assert_blocked(catalog, "http://plugins.deckbrew.xyz/catalog.json")
+    assert_blocked(catalog, "https://other.example/catalog.json")
+
+    let .Some(lan_ip) = parse_ip("192.168.1.5") else { assert false; return }
+    assert (validate_ip(catalog, lan_ip)) is .Err(.BlockedAddress { kind: .Private, .. })
+    assert (validate_ip(staging, lan_ip)) is .Err(.BlockedAddress { kind: .Private, .. })
+    assert (validate_ip(OutboundPolicy.plugin(), lan_ip)) is .Ok(())
+}
+
+test "DNS pinning validates every address, rejects mismatch/empty, and preserves SNI name" {
+    let policy = OutboundPolicy.plugin()
+    let .Ok(url) = parse_url("https://Plugins.Deckbrew.XYZ./a.zip") else { assert false; return }
+    let .Some(pub_ip) = parse_ip("93.184.216.34") else { assert false; return }
+    let .Some(loop_ip) = parse_ip("127.0.0.1") else { assert false; return }
+
+    // All addresses approved -> pinned target preserves normalized domain as SNI name.
+    let .Ok(pin) = validate_and_pin(
+        policy,
+        url,
+        HostResolved { name: "plugins.deckbrew.xyz.", addrs: [pub_ip] },
+    ) else { assert false; return }
+    assert pin.sni_name == .Some("plugins.deckbrew.xyz")
+    assert is_addr_pinned(pin, pub_ip, 443u16)
+    assert !is_addr_pinned(pin, loop_ip, 443u16)
+    assert !is_addr_pinned(pin, pub_ip, 80u16)
+
+    // Mixed good + loopback answer -> fail-closed rejection.
+    let mixed = validate_and_pin(
+        policy,
+        url,
+        HostResolved { name: "plugins.deckbrew.xyz", addrs: [pub_ip, loop_ip] },
+    )
+    assert mixed is .Err(.BlockedAddress { kind: .Loopback, .. })
+
+    // Name mismatch -> refused.
+    let mismatch = validate_and_pin(
+        policy,
+        url,
+        HostResolved { name: "attacker.example", addrs: [pub_ip] },
+    )
+    assert mismatch is .Err(.DnsNameMismatch { .. })
+
+    // Empty DNS result -> refused.
+    let empty = validate_and_pin(
+        policy,
+        url,
+        HostResolved { name: "plugins.deckbrew.xyz", addrs: Vec.new<IpAddr>() },
+    )
+    assert empty is .Err(.EmptyDnsResult { .. })
+
+    // Literal IP target -> sni_name is None (RFC 6066 §3).
+    let .Ok(ip_url) = parse_url("https://93.184.216.34/file") else { assert false; return }
+    let .Ok(ip_pin) = validate_and_pin(
+        policy,
+        ip_url,
+        HostResolved { name: "93.184.216.34", addrs: [pub_ip] },
+    ) else { assert false; return }
+    assert ip_pin.sni_name is .None
+}
+
+test "redirect target validation blocks HTTPS downgrade, loopback, metadata, and resolves relative paths" {
+    let policy = OutboundPolicy.plugin()
+    let .Ok(https_origin) = parse_url("https://example.com/dir/plugin.zip") else { assert false; return }
+
+    // HTTPS -> HTTP downgrade blocked.
+    assert (validate_redirect_target(policy, https_origin, "http://example.com/plugin.zip")) is .Err(.HttpsDowngrade)
+
+    // HTTPS -> HTTPS allowed.
+    let .Ok(next_https) = validate_redirect_target(policy, https_origin, "https://cdn.example.com/plugin.zip") else { assert false; return }
+    assert next_https.host == "cdn.example.com"
+
+    // Relative resolution (`../other?a=1`).
+    let .Ok(rel) = validate_redirect_target(policy, https_origin, "../other?a=1#frag") else { assert false; return }
+    assert format_url(rel) == "https://example.com/other?a=1"
+
+    // Protocol-relative redirect to loopback blocked.
+    assert (validate_redirect_target(policy, https_origin, "//127.0.0.1:1337/auth/token")) is .Err(.BlockedAddress { kind: .Loopback, .. })
+
+    // Metadata redirect blocked.
+    assert (validate_redirect_target(policy, https_origin, "https://169.254.169.254/latest")) is .Err(.BlockedAddress { kind: .Metadata, .. })
+}
+
+test "evaluate_hop enforces 5-hop limit, method/body rules by code, and cross-origin credential stripping" {
+    let policy = OutboundPolicy.for_loopback_ports_for_testing([8001u16, 8002u16])
+    let .Ok(origin) = parse_url("http://127.0.0.1:8001/start") else { assert false; return }
+    let sensitive: Vec<HeaderPair> = [
+        HeaderPair { name: "Authorization", value: "Bearer secret" },
+        HeaderPair { name: "Cookie", value: "sid=xyz" },
+        HeaderPair { name: "Cookie2", value: "old=1" },
+        HeaderPair { name: "Host", value: "spoof.example" },
+        HeaderPair { name: "Proxy-Authorization", value: "Basic abc" },
+        HeaderPair { name: "WWW-Authenticate", value: "Bearer" },
+        HeaderPair { name: "Content-Type", value: "text/plain" },
+        HeaderPair { name: "X-Keep", value: "yes" },
+    ]
+
+    // Non-redirect -> Stop.
+    let .Ok(stop) = evaluate_hop(policy, Hop {
+        index: 0u64,
+        status: 200u16,
+        method: .Get,
+        current: origin.clone(),
+        location: "",
+        headers: sensitive.clone(),
+        has_body: false,
+        body_reusable: true,
+    }) else { assert false; return }
+    assert stop is .Stop
+
+    // Hop index == 5 (limit reached) -> TooManyRedirects.
+    let over = evaluate_hop(policy, Hop {
+        index: DEFAULT_MAX_REDIRECTS,
+        status: 302u16,
+        method: .Get,
+        current: origin.clone(),
+        location: "/loop",
+        headers: Vec.new<HeaderPair>(),
+        has_body: false,
+        body_reusable: true,
+    })
+    assert over is .Err(.TooManyRedirects { max: 5u64 })
+
+    // 307 cross-origin: preserves POST + body, strips sensitive headers.
+    let .Ok(.Follow { next_url: u307, method: m307, headers: h307, drop_body: d307, cross_origin: xo307 }) =
+        evaluate_hop(policy, Hop {
+            index: 0u64,
+            status: 307u16,
+            method: .Post,
+            current: origin.clone(),
+            location: "http://127.0.0.1:8002/echo",
+            headers: sensitive.clone(),
+            has_body: true,
+            body_reusable: true,
+        }) else { assert false; return }
+    assert u307.port == 8002u16
+    assert m307 == .Post
+    assert !d307
+    assert xo307
+    assert find_header(h307, "authorization") is .None
+    assert find_header(h307, "cookie") is .None
+    assert find_header(h307, "cookie2") is .None
+    assert find_header(h307, "host") is .None
+    assert find_header(h307, "proxy-authorization") is .None
+    assert find_header(h307, "www-authenticate") is .None
+    assert find_header(h307, "content-type") == .Some("text/plain")
+    assert find_header(h307, "x-keep") == .Some("yes")
+
+    // 308 same-origin: preserves POST + body + Authorization.
+    let .Ok(.Follow { method: m308, headers: h308, drop_body: d308, cross_origin: xo308, .. }) =
+        evaluate_hop(policy, Hop {
+            index: 0u64,
+            status: 308u16,
+            method: .Post,
+            current: origin.clone(),
+            location: "/moved",
+            headers: sensitive.clone(),
+            has_body: true,
+            body_reusable: true,
+        }) else { assert false; return }
+    assert m308 == .Post
+    assert !d308
+    assert !xo308
+    assert find_header(h308, "authorization") == .Some("Bearer secret")
+
+    // 301/302 POST -> GET, drop body & content-type.
+    for code in [301u16, 302u16] {
+        let .Ok(.Follow { method: m, headers: h, drop_body: db, .. }) =
+            evaluate_hop(policy, Hop {
+                index: 0u64,
+                status: code,
+                method: .Post,
+                current: origin.clone(),
+                location: "/after",
+                headers: sensitive.clone(),
+                has_body: true,
+                body_reusable: true,
+            }) else { assert false; return }
+        assert m == .Get
+        assert db
+        assert find_header(h, "content-type") is .None
+    }
+
+    // 303 PUT -> GET, drop body & content-type.
+    let .Ok(.Follow { method: m303, headers: h303, drop_body: db303, .. }) =
+        evaluate_hop(policy, Hop {
+            index: 0u64,
+            status: 303u16,
+            method: .Put,
+            current: origin.clone(),
+            location: "/done",
+            headers: sensitive.clone(),
+            has_body: true,
+            body_reusable: true,
+        }) else { assert false; return }
+    assert m303 == .Get
+    assert db303
+    assert find_header(h303, "content-type") is .None
+
+    // 303 HEAD stays HEAD.
+    let .Ok(.Follow { method: m303h, drop_body: db303h, .. }) =
+        evaluate_hop(policy, Hop {
+            index: 0u64,
+            status: 303u16,
+            method: .Head,
+            current: origin.clone(),
+            location: "/head",
+            headers: Vec.new<HeaderPair>(),
+            has_body: false,
+            body_reusable: true,
+        }) else { assert false; return }
+    assert m303h == .Head
+    assert db303h
+
+    // 307 with non-replayable streaming body -> NonReplayableBody.
+    let non_replay = evaluate_hop(policy, Hop {
+        index: 0u64,
+        status: 307u16,
+        method: .Post,
+        current: origin.clone(),
+        location: "/retry",
+        headers: Vec.new<HeaderPair>(),
+        has_body: true,
+        body_reusable: false,
+    })
+    assert non_replay is .Err(.NonReplayableBody)
+}
+
+test "translated headers block hop-by-hop, auth, and framing headers and filter response headers" {
+    let incoming: Vec<HeaderPair> = [
+        HeaderPair { name: "X-Decky-Header-Host", value: "evil.example" },
+        HeaderPair { name: "X-Decky-Header-X-Decky-Auth", value: "secret-token" },
+        HeaderPair { name: "X-Decky-Header-Connection", value: "keep-alive" },
+        HeaderPair { name: "X-Decky-Header-Keep-Alive", value: "timeout=5" },
+        HeaderPair { name: "X-Decky-Header-Proxy-Authenticate", value: "Basic" },
+        HeaderPair { name: "X-Decky-Header-Proxy-Authorization", value: "Basic abc" },
+        HeaderPair { name: "X-Decky-Header-TE", value: "trailers" },
+        HeaderPair { name: "X-Decky-Header-Trailers", value: "X-Checksum" },
+        HeaderPair { name: "X-Decky-Header-Transfer-Encoding", value: "chunked" },
+        HeaderPair { name: "X-Decky-Header-Upgrade", value: "websocket" },
+        HeaderPair { name: "X-Decky-Header-Content-Length", value: "999" },
+        HeaderPair { name: "X-Decky-Header-Accept-Encoding", value: "gzip" },
+        HeaderPair { name: "X-Decky-Header-User-Agent", value: "ZeroDeckTest/1.0" },
+        HeaderPair { name: "X-Decky-Header-X-Custom", value: "allowed" },
+        HeaderPair { name: "X-Decky-Header-Cookie", value: "session=ok" },
+        HeaderPair { name: "Cookie", value: "raw-dropped=1" },
+        HeaderPair { name: "Connection", value: "x-hop-secret" },
+        HeaderPair { name: "X-Hop-Secret", value: "gone" },
+        HeaderPair { name: "X-Decky-Fetch-Excluded-Headers", value: "x-drop-me" },
+        HeaderPair { name: "X-Drop-Me", value: "gone" },
+    ]
+    let upstream = build_upstream_headers(incoming)
+
+    for blocked in [
+        "host",
+        "x-decky-auth",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "accept-encoding",
+        "x-hop-secret",
+        "x-drop-me",
+        "x-decky-fetch-excluded-headers",
+    ] {
+        assert find_header(upstream, blocked) is .None
+    }
+
+    assert find_header(upstream, "user-agent") == .Some("ZeroDeckTest/1.0")
+    assert find_header(upstream, "x-custom") == .Some("allowed")
+    assert find_header(upstream, "cookie") == .Some("session=ok")
+
+    let resp_in: Vec<HeaderPair> = [
+        HeaderPair { name: "Content-Type", value: "application/json" },
+        HeaderPair { name: "Connection", value: "keep-alive, x-upstream-hop" },
+        HeaderPair { name: "X-Upstream-Hop", value: "secret" },
+        HeaderPair { name: "Transfer-Encoding", value: "chunked" },
+        HeaderPair { name: "Access-Control-Allow-Origin", value: "*" },
+        HeaderPair { name: "X-Data", value: "42" },
+    ]
+    let resp_out = filter_response_headers(resp_in)
+    assert find_header(resp_out, "content-type") == .Some("application/json")
+    assert find_header(resp_out, "x-data") == .Some("42")
+    assert find_header(resp_out, "connection") is .None
+    assert find_header(resp_out, "x-upstream-hop") is .None
+    assert find_header(resp_out, "transfer-encoding") is .None
+    assert find_header(resp_out, "access-control-allow-origin") is .None
+}
+
+test "loopback port test helper allows only listed ports" {
+    let policy = OutboundPolicy.for_loopback_ports_for_testing([41234u16])
+    assert_allowed(policy, "http://127.0.0.1:41234/ok")
+    assert_blocked(policy, "http://127.0.0.1:1337/auth/token")
+    assert_blocked(policy, "http://169.254.169.254/latest")
+    let .Some(loop4) = parse_ip("127.0.0.1") else { assert false; return }
+    assert (validate_ip(policy, loop4)) is .Err(.BlockedAddress { kind: .Loopback, .. })
+    assert (validate_ip_for_port(policy, loop4, 41234u16)) is .Ok(())
+    assert (validate_ip_for_port(policy, loop4, 1337u16)) is .Err(.BlockedAddress { kind: .Loopback, .. })
+
+    let allow_all = OutboundPolicy.plugin().with_allow_loopback_for_tests(true)
+    assert (validate_ip(allow_all, loop4)) is .Ok(())
+}

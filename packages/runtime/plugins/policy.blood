@@ -1,0 +1,308 @@
+/// Pure manifest privilege, native-backend path, and `DECKY_PLUGIN_SOCKET` policy predicates.
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-core/src/discovery.rs:120-212`
+/// - `crates/zerodeck-platform/src/privilege.rs:13-37`
+/// - `crates/zerodeck-plugin-host/src/supervisor.rs:902-942,1490-1525,1558`
+/// - `docs/architecture/adr/0007-native-plugin-backends.md`
+///
+/// Zero I/O (`caps: []`). All filesystem metadata is supplied as abstract `FileFact` values.
+namespace plugins
+
+// POSIX permission bits as decimal u32 literals (matching `packages/lifecycle/backup/manifest.blood`).
+pub const MODE_MASK: u32 = 511u32          // 0o777
+pub const MODE_EXEC_ANY: u32 = 73u32       // 0o111
+pub const MODE_GROUP_WRITE: u32 = 16u32    // 0o020
+pub const MODE_OTHER_WRITE: u32 = 2u32     // 0o002
+pub const MODE_DIR_PRIVATE: u32 = 448u32   // 0o700
+pub const MODE_DIR_ROOT_IPC: u32 = 457u32  // 0o711
+pub const MODE_DIR_PLUGIN: u32 = 493u32    // 0o755
+pub const MODE_SOCKET_PRIVATE: u32 = 384u32 // 0o600
+
+// Linux `sockaddr_un.sun_path` usable bytes excluding trailing NUL (ADR 0007).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: u64 = 107u64
+pub const ENV_PLUGIN_SOCKET: str = "DECKY_PLUGIN_SOCKET"
+
+/// Execution privilege target derived from `plugin.json` `flags` (`privilege.rs:13-37`).
+@derive(Copy, Eq)
+pub enum PrivilegeTarget {
+    HostUser,
+    Root,
+}
+
+/// Abstract file kind passed to pure policy predicates.
+@derive(Copy, Eq)
+pub enum FileKind {
+    Regular,
+    Directory,
+    Symlink,
+    Socket,
+    Other,
+}
+
+/// Abstract file descriptor facts supplied by the platform adapter.
+@derive(Copy, Eq)
+pub struct FileFact {
+    pub mode: u32,
+    pub uid: u32,
+    pub kind: FileKind,
+    pub is_symlink: bool,
+}
+
+/// Typed policy violations.
+@derive(Eq)
+pub enum PolicyViolation {
+    NativeRootPlugin,
+    RootPluginRequiresPrivileges,
+    EmptyBackendPath,
+    BackendContainsNul,
+    BackendContainsBackslash,
+    BackendMustBeRelative,
+    BackendContainsParentDir,
+    BackendMissingFileName,
+    BackendComponentCountMismatch,
+    BackendComponentIsSymlink,
+    BackendIntermediateNotDir,
+    BackendNotRegularFile,
+    BackendNotExecutable,
+    SocketPathEmpty,
+    SocketPathTooLong { len: u64, max: u64 },
+    SocketDirIsSymlink,
+    SocketDirNotDirectory,
+    SocketDirWrongOwner { expected_uid: u32, actual_uid: u32 },
+    SocketDirWrongMode { expected_mode: u32, actual_mode: u32 },
+    SocketIsSymlink,
+    SocketNotSocket,
+    SocketWrongOwner { expected_uid: u32, actual_uid: u32 },
+    SocketWrongMode { expected_mode: u32, actual_mode: u32 },
+    OwnershipIsSymlink,
+    OwnershipNotRoot { actual_uid: u32 },
+    OwnershipWritableByNonRoot { mode: u32 },
+    UnsafePermissions { mode: u32 },
+}
+
+/// Derives `PrivilegeTarget` from manifest `flags` (`privilege.rs:23-36`).
+pub fn privilege_target_for_flags(flags: Vec<str>) -> PrivilegeTarget {
+    for flag in flags {
+        if flag == "root" {
+            return .Root
+        }
+    }
+    .HostUser
+}
+
+/// Returns `PrivilegeTarget` from a boolean `requires_root` flag (`privilege.rs:23-29`).
+pub fn privilege_target(requires_root: bool) -> PrivilegeTarget {
+    if requires_root {
+        .Root
+    } else {
+        .HostUser
+    }
+}
+
+/// Validates native backend path syntax and returns normalized path components (`discovery.rs:146-184`, ADR 0007).
+///
+/// Rules: non-empty, no NUL, no backslash, relative (no leading `/`), no `..`, at least one
+/// non-`.` component.
+pub fn validate_manifest_backend_syntax(raw: str) -> Result<Vec<str>, PolicyViolation> {
+    if raw.is_empty() {
+        return .Err(.EmptyBackendPath)
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 {
+            return .Err(.BackendContainsNul)
+        }
+        if b == 92u8 {
+            return .Err(.BackendContainsBackslash)
+        }
+    }
+    if raw.starts_with("/") {
+        return .Err(.BackendMustBeRelative)
+    }
+    let components = Vec.new<str>()
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            return .Err(.BackendContainsParentDir)
+        }
+        components.push(part.clone())
+    }
+    if components.is_empty() {
+        return .Err(.BackendMissingFileName)
+    }
+    .Ok(components)
+}
+
+/// Validates a manifest-declared native backend against its component `FileFact` chain
+/// (`discovery.rs:120-126,185-212`, `supervisor.rs:902-904`, ADR 0007).
+///
+/// - Rejects `root` + `backend` before inspecting any path fact.
+/// - Rejects symlinked intermediate or final components.
+/// - Requires intermediate components to be directories.
+/// - Requires the final component to be a regular file with any execute bit (`0o111`) set.
+pub fn validate_manifest_backend(
+    requires_root: bool,
+    raw_path: str,
+    facts: Vec<FileFact>,
+) -> Result<(), PolicyViolation> {
+    if requires_root {
+        return .Err(.NativeRootPlugin)
+    }
+    let components = validate_manifest_backend_syntax(raw_path)?
+    if facts.len() != components.len() {
+        return .Err(.BackendComponentCountMismatch)
+    }
+    let last = facts.len() - 1u64
+    let i = 0u64
+    while i < facts.len() {
+        let fact = facts[i]
+        if fact.is_symlink || fact.kind == .Symlink {
+            return .Err(.BackendComponentIsSymlink)
+        }
+        if i < last {
+            if fact.kind != .Directory {
+                return .Err(.BackendIntermediateNotDir)
+            }
+        } else {
+            if fact.kind != .Regular {
+                return .Err(.BackendNotRegularFile)
+            }
+            if (fact.mode & MODE_EXEC_ANY) == 0u32 {
+                return .Err(.BackendNotExecutable)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Checks privilege feasibility for launching a plugin worker (`supervisor.rs:902-915`).
+pub fn validate_root_launch(
+    requires_root: bool,
+    has_backend: bool,
+    daemon_euid: u32,
+) -> Result<(), PolicyViolation> {
+    if requires_root && has_backend {
+        return .Err(.NativeRootPlugin)
+    }
+    if requires_root && daemon_euid != 0u32 {
+        return .Err(.RootPluginRequiresPrivileges)
+    }
+    .Ok(())
+}
+
+/// Checks that an entry in a root-only tree or ancestor chain is root-owned, not a symlink,
+/// and not writable by group or others (`supervisor.rs:914-942`, `privilege.rs`).
+pub fn validate_root_only_fact(fact: FileFact) -> Result<(), PolicyViolation> {
+    if fact.is_symlink || fact.kind == .Symlink {
+        return .Err(.OwnershipIsSymlink)
+    }
+    if fact.uid != 0u32 {
+        return .Err(.OwnershipNotRoot { actual_uid: fact.uid })
+    }
+    let perms = fact.mode & MODE_MASK
+    if (perms & (MODE_GROUP_WRITE | MODE_OTHER_WRITE)) != 0u32 {
+        return .Err(.OwnershipWritableByNonRoot { mode: perms })
+    }
+    .Ok(())
+}
+
+/// Validates a `DECKY_PLUGIN_SOCKET` path length and non-emptiness (ADR 0007).
+/// Never falls back to `/tmp` when too long.
+pub fn validate_socket_path(socket_path: str) -> Result<(), PolicyViolation> {
+    if socket_path.is_empty() {
+        return .Err(.SocketPathEmpty)
+    }
+    if socket_path.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return .Err(.SocketPathTooLong {
+            len: socket_path.len(),
+            max: MAX_UNIX_SOCKET_PATH_BYTES,
+        })
+    }
+    .Ok(())
+}
+
+/// Validates the parent directory holding `DECKY_PLUGIN_SOCKET` (`supervisor.rs:1490-1507`, ADR 0007).
+///
+/// - Root daemon running a `HostUser` native backend: root-owned (`uid == 0`), mode `0711`.
+/// - Unprivileged daemon: owned by `daemon_euid`, mode `0700`.
+pub fn validate_socket_dir_fact(
+    daemon_euid: u32,
+    target: PrivilegeTarget,
+    fact: FileFact,
+) -> Result<(), PolicyViolation> {
+    if fact.is_symlink || fact.kind == .Symlink {
+        return .Err(.SocketDirIsSymlink)
+    }
+    if fact.kind != .Directory {
+        return .Err(.SocketDirNotDirectory)
+    }
+    let (expected_uid, expected_mode) = if daemon_euid == 0u32 && target == .HostUser {
+        (0u32, MODE_DIR_ROOT_IPC)
+    } else {
+        (daemon_euid, MODE_DIR_PRIVATE)
+    }
+    if fact.uid != expected_uid {
+        return .Err(.SocketDirWrongOwner {
+            expected_uid,
+            actual_uid: fact.uid,
+        })
+    }
+    let actual_mode = fact.mode & MODE_MASK
+    if actual_mode != expected_mode {
+        return .Err(.SocketDirWrongMode {
+            expected_mode,
+            actual_mode,
+        })
+    }
+    .Ok(())
+}
+
+/// Validates the `DECKY_PLUGIN_SOCKET` file itself (`supervisor.rs:1509-1525`, ADR 0007).
+///
+/// Must be a Unix socket (not a symlink) with mode `0600`, owned by `host_uid` when dropped from
+/// a root daemon or by `daemon_euid` when unprivileged.
+pub fn validate_socket_file_fact(
+    daemon_euid: u32,
+    host_uid: u32,
+    target: PrivilegeTarget,
+    fact: FileFact,
+) -> Result<(), PolicyViolation> {
+    if fact.is_symlink || fact.kind == .Symlink {
+        return .Err(.SocketIsSymlink)
+    }
+    if fact.kind != .Socket {
+        return .Err(.SocketNotSocket)
+    }
+    let expected_uid = if daemon_euid == 0u32 && target == .HostUser {
+        host_uid
+    } else {
+        daemon_euid
+    }
+    if fact.uid != expected_uid {
+        return .Err(.SocketWrongOwner {
+            expected_uid,
+            actual_uid: fact.uid,
+        })
+    }
+    let actual_mode = fact.mode & MODE_MASK
+    if actual_mode != MODE_SOCKET_PRIVATE {
+        return .Err(.SocketWrongMode {
+            expected_mode: MODE_SOCKET_PRIVATE,
+            actual_mode,
+        })
+    }
+    .Ok(())
+}
+
+/// Enforces that installed directory/binary modes never grant group or world write (e.g. `0755`, never `0777`).
+pub fn validate_safe_install_mode(mode: u32) -> Result<(), PolicyViolation> {
+    let perms = mode & MODE_MASK
+    if (perms & (MODE_GROUP_WRITE | MODE_OTHER_WRITE)) != 0u32 {
+        return .Err(.UnsafePermissions { mode: perms })
+    }
+    .Ok(())
+}

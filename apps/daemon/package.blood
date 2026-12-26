@@ -1,0 +1,27 @@
+Package {
+    name: "daemon"
+    version: "0.1.7"
+    entry: "daemon.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "admin", caps: [] }
+        Dep { name: "archives", caps: [.Fs] }
+        Dep { name: "cef_cdp", caps: [.Clock, .Net, .Random] }
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "dns_native", caps: [.Net], allow_ffi: true }
+        Dep { name: "hash", caps: [] }
+        Dep { name: "gateway_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "inventory", caps: [] }
+        Dep { name: "notify", caps: [], allow_ffi: true }
+        Dep { name: "plugins", caps: [] }
+        Dep { name: "processes", caps: [], allow_ffi: true }
+        Dep { name: "replay", caps: [] }
+        Dep { name: "steam", caps: [] }
+        Dep { name: "steam_bundle", caps: [] }
+        Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
+        Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
+        Dep { name: "ws_session", caps: [] }
+    ]
+}

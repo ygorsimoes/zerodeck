@@ -1,0 +1,200 @@
+/// Adapter tests for `zerodeck dashboard` / `tui` using a scripted fake TTY and Stdio.Capture.
+namespace zerodeck_cli
+
+priv layer TtyFake: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows: 40u16, cols: 120u16, x_pixels: 0u16, y_pixels: 0u16 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.TtyMode { words: [0u64; 9] }
+    }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        ()
+    }
+}
+
+priv fn dash_write_exec(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.bytes.of_str(contents)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .ReadWriteCreateTrunc,
+        0o755u32,
+    )?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of())?
+}
+
+priv fn dash_flags(root: str, controller: str) -> GlobalFlags {
+    let flags = GlobalFlags.from_defaults(EnvDefaults.default())
+    flags.root = root.clone()
+    flags.controller = controller.clone()
+    flags.no_color = true
+    flags
+}
+
+priv fn dash_env() -> TargetEnv {
+    TargetEnv {
+        euid: 0u32,
+        ready_url: DEFAULT_READY_URL.clone(),
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: true,
+        stdout_tty: true,
+    }
+}
+
+const DASH_SCRIPT: str = r#"#!/bin/sh
+case "$1" in
+  status) printf '%s\n' '{"active":"gen-test","rollback":null,"candidate":null,"quarantine":[],"last_result":"ok","last_error":"none"}' ;;
+  doctor) printf '%s\n' '{"healthy":true,"checks":[{"name":"update root","status":"ok","detail":"ok"}]}' ;;
+  logs) printf '%s\n' 'log line one' ;;
+  qam) printf '%s\n' '{"mode":"auto","source":"file"}' ;;
+  *) printf '%s\n' '{}' ;;
+esac
+"#
+
+test "dashboard draws a frame, loads facts and restores the terminal on q" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, TtyFake } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let script = std.path.join(root.clone(), "zerodeckctl")
+        dash_write_exec(script.clone(), DASH_SCRIPT.clone())?
+        std.sys.Stdio.Capture.feed_text("q")
+        let out = run_dashboard_command(dash_flags(root, script), dash_env())
+        assert out.exit_code == 0u8
+        assert out.error_message is .None
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("\x1b[?1049h")
+        assert text.contains("\x1b[?25l")
+        assert text.contains("ZeroDeck")
+        assert text.contains("Dashboard")
+        assert text.contains("gen-test")
+        assert text.contains("\x1b[?25h")
+        assert text.contains("\x1b[?1049l")
+    }
+}
+
+test "dashboard reloads status and doctor after r and switches tabs on Tab" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, TtyFake } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-keys")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let script = std.path.join(root.clone(), "zerodeckctl")
+        dash_write_exec(script.clone(), DASH_SCRIPT.clone())?
+        std.sys.Stdio.Capture.feed_text("\tr\t?q")
+        let out = run_dashboard_command(dash_flags(root, script), dash_env())
+        assert out.exit_code == 0u8
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("update root")
+        assert text.contains("Reloading data...")
+        assert text.contains("Help — keys")
+        assert text.contains("Esc/? close help · q quit")
+    }
+}
+
+test "dashboard shows refresh failure when the controller status query fails" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, TtyFake } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let script = std.path.join(root.clone(), "zerodeckctl")
+        dash_write_exec(script.clone(), "#!/bin/sh\necho 'status denied' >&2\nexit 1\n")?
+        std.sys.Stdio.Capture.feed_text("rq")
+        let out = run_dashboard_command(dash_flags(root, script), dash_env())
+        assert out.exit_code == 0u8
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("Failed to load status")
+        assert text.contains("status denied")
+    }
+}
+
+test "dashboard qam tab Enter loads QAM via the controller and returns to the frame" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, TtyFake } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-qam")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let script = std.path.join(root.clone(), "zerodeckctl")
+        dash_write_exec(script.clone(), DASH_SCRIPT.clone())?
+        std.sys.Stdio.Capture.feed_text("\t\t\rq")
+        let out = run_dashboard_command(dash_flags(root, script), dash_env())
+        assert out.exit_code == 0u8
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("Mode:")
+        assert text.contains("auto")
+        assert text.contains("Source:")
+        assert text.contains("file")
+        assert text.contains("QAM")
+    }
+}
+
+test "dashboard --json returns the status snapshot while --json before subcommand stays rejected" {
+    let allowed = match parse(["--root".clone(), "/tmp/zd-root".clone(), "dashboard".clone(), "--json".clone()]) {
+        .Ok(cmd) => cmd,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match allowed {
+        .Dashboard { flags } => assert flags.json && !flags.json_before,
+        _ => assert false,
+    }
+    match parse(["--json".clone(), "dashboard".clone()]) {
+        .Err(err) => assert err.kind == .UnsupportedFlag,
+        .Ok(_) => assert false,
+    }
+    match parse(["dashboard".clone(), "--json".clone()]) {
+        .Ok(cmd) => match cmd {
+            .Dashboard { flags } => assert flags.json,
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "dashboard --json delegates the snapshot to the controller status query" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let script = std.path.join(root.clone(), "zerodeckctl")
+        dash_write_exec(script.clone(), DASH_SCRIPT.clone())?
+        let cmd = match parse(["--root".clone(), root.clone(), "--controller".clone(), script.clone(), "dashboard".clone(), "--json".clone()]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let env = TargetEnv {
+            euid: 0u32,
+            ready_url: DEFAULT_READY_URL.clone(),
+            metadata_url: .None,
+            targets_url: .None,
+            stdin_tty: false,
+            stdout_tty: false,
+        }
+        let out = execute_command(cmd, test_paths(), env)
+        assert out.exit_code == 0u8
+        assert out.stdout.contains("gen-test")
+        assert out.error_message is .None
+    }
+}
+
+test "dashboard without a terminal is rejected before raw mode or controller access" {
+    provide { std.sys.Stdio.Null, std.sys.Process.Test, std.sys.SystemEnv, TtyFake } {
+    let flags = dash_flags("/tmp/zd-dash-noroot".clone(), "/tmp/zd-dash-noctl".clone())
+    let env = TargetEnv {
+        euid: 0u32,
+        ready_url: DEFAULT_READY_URL.clone(),
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: false,
+        stdout_tty: true,
+    }
+    let out = run_dashboard_command(flags, env)
+    assert out.exit_code == 1u8
+    assert out.error_message == .Some(NOT_A_TERMINAL_MESSAGE.clone())
+    }
+}

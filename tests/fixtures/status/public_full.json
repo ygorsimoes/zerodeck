@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "controller_version": "0.1.7",
+  "current": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "last_confirmed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "rollback": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "installed_version": "0.1.7",
+  "installed_build_id": "build-public",
+  "installed_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "selected_channel": "stable",
+  "pinned": false,
+  "pending": {
+    "phase": "verifying",
+    "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "previous": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "was_running": true
+  },
+  "preview": {
+    "pr": 42,
+    "version": "0.1.8-preview",
+    "build_id": "build-preview",
+    "digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "tested_sha": "1111111111111111111111111111111111111111",
+    "scope": "managed",
+    "anchor": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "previous_preview": null,
+    "expires": 1893456000
+  },
+  "update": {
+    "checked_at": 1700000000,
+    "channel": "stable",
+    "outcome": "available",
+    "available_version": "0.2.0",
+    "available_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "valid_until": 1700003600,
+    "failure": null
+  },
+  "quarantined": 2,
+  "updated_at": 1700000100
+}

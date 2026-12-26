@@ -8,9 +8,9 @@ install and recover the loader without network access.
 |---|---|
 | `bin/zerodeckd` | The loader daemon. Started by the managed unit; do not run it by hand on a managed install. |
 | `bin/zerodeckctl` | The controller: install, update, upgrade, rollback, doctor, backup, restore and uninstall. |
-| `bin/zerodeck-install` | The Rust installer and native host transaction; used by `install.sh` and for manual recovery. |
+| `bin/zerodeck-install` | The Blood installer and native host transaction; used by `install.sh` and for manual recovery. |
 | `bin/zerodeck-recover` | Independent journal recovery binary for an interrupted host transaction. |
-| `install.sh` | The minimal release entry point; verifies the pinned Rust installer and delegates to it. |
+| `install.sh` | The minimal release entry point; verifies the pinned installer and delegates to it. |
 | `uninstall.sh` | Removes ZeroDeck through the installed public command and preserves personal data. |
 | `ZeroDeck-Install.desktop` | Opens `install.sh` from the Desktop application menu. |
 | `trusted-root.json` | The pinned channel public keys. Root-owned; never replace it with a downloaded copy outside a bootstrap. |

@@ -1,9 +1,3 @@
-# Rust
-/target/
-/coverage/
-*.profraw
-**/*.rs.bk
-
 # Frontend / pnpm
 node_modules/
 frontend/dist/
@@ -45,3 +39,6 @@ website/dist/
 website/test-results/
 website/playwright-report/
 website/public/docs/assets/
+
+# Blood build cache
+.blood/

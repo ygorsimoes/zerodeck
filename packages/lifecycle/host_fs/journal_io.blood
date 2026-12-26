@@ -1,0 +1,599 @@
+/// Durable recovery journal and commit marker adapters for `host_fs`.
+///
+/// Journal wire shape lives in the pure `journal` package; this adapter snapshots backups
+/// before the first protected mutation, writes `state/recovery-journal.json` and
+/// `state/last-committed` with mode `0600` and stable sync, and restores backups on failure.
+namespace host_fs
+
+pub const JOURNAL_FILE: str = "state/recovery-journal.json"
+pub const MARKER_FILE: str = "state/last-committed"
+pub const RECOVERY_DIR: str = "state/recovery"
+pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_UPDATE_FILE: u64 = 512u64 * 1024u64 * 1024u64
+
+pub fn journal_path(root: str) -> str {
+    host.path_join(root, JOURNAL_FILE)
+}
+
+pub fn marker_path(root: str) -> str {
+    host.path_join(root, MARKER_FILE)
+}
+
+pub fn recovery_dir(root: str, id: std.Uuid) -> str {
+    host.path_join(host.path_join(root, RECOVERY_DIR), id.text())
+}
+
+fn remove_if_exists(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let removed: Result<(), HostFsError> = try {
+        std.sys.Fs.remove_tree(path.clone())?
+        .Ok(())
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                .Ok(())
+            } else {
+                .Err(io_error(path.clone(), e))
+            }
+        }
+    }
+    removed
+}
+
+fn validate_root(root: str) -> Result<(), HostFsError> {
+    if !host.is_absolute_normalized(root.clone()) {
+        return .Err(.InvalidPath { path: root.clone(), detail: "root must be absolute and normalized" })
+    }
+    let parent_root = host.path_parent(host.path_parent(root.clone()))
+    if host.is_forbidden_host_path_in_root(root.clone(), parent_root) {
+        return .Err(.ForbiddenPath { path: root.clone() })
+    }
+    .Ok(())
+}
+
+pub fn read_marker(root: str) -> Result<Option<str>, HostFsError> needs { std.sys.Fs } {
+    let path = marker_path(root)
+    let observed = lstat_optional(path.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(.None),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: path.clone() })
+            }
+            if !(st.kind is .File) {
+                return .Err(.NotRegular { path: path.clone() })
+            }
+        }
+    }
+    let bytes_res = read_regular_bounded(path.clone(), 1024u64, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let text = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(.JournalInvalid { detail: "commit marker is not UTF-8" }),
+    }
+    .Ok(.Some(text.trim().clone()))
+}
+
+pub fn read_journal(root: str) -> Result<Option<journal.Journal>, HostFsError> needs { std.sys.Fs } {
+    let path = journal_path(root)
+    let observed = lstat_optional(path.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(.None),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: path.clone() })
+            }
+            if !(st.kind is .File) {
+                return .Err(.JournalInvalid { detail: "journal is not a regular file" })
+            }
+            if st.len > MAX_JOURNAL_BYTES {
+                return .Err(.JournalInvalid { detail: "journal exceeds 1 MiB" })
+            }
+        }
+    }
+    let bytes_res = read_regular_bounded(path.clone(), MAX_JOURNAL_BYTES, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let parsed = journal.parse_in_root(bytes, MAX_JOURNAL_BYTES, root)
+    match move parsed {
+        .Ok(j) => .Ok(.Some(j)),
+        .Err(err) => .Err(.JournalInvalid { detail: journal.JournalError.code(err) }),
+    }
+}
+
+/// Removes the committed journal file and its backup directory, keeping the marker.
+pub fn cleanup_journal(root: str, j: journal.Journal) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let dir = recovery_dir(root.clone(), j.id)
+    let dir_res = remove_if_exists(dir)
+    match move dir_res {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let file_res = remove_if_exists(journal_path(root.clone()))
+    match move file_res {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let state_dir = host.path_join(root, "state")
+    let synced: Result<(), HostFsError> = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state_dir.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(state_dir.clone(), e)),
+    }
+    match move synced {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+/// Cleans a committed leftover journal or fails closed when an uncommitted/ambiguous one exists.
+pub fn ensure_no_active_journal(root: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let existing_res = read_journal(root.clone())
+    let existing = match move existing_res {
+        .Ok(.Some(j)) => j,
+        .Ok(.None) => return .Ok(()),
+        .Err(err) => return .Err(err.clone()),
+    }
+    let marker_res = read_marker(root.clone())
+    let marker = match move marker_res {
+        .Ok(m) => m,
+        .Err(err) => return .Err(err.clone()),
+    }
+    match journal.decide(journal.State { journal: existing.clone(), marker }) {
+        .CleanupOnly => cleanup_journal(root.clone(), existing),
+        .RestoreBackups => .Err(.ActiveJournal { path: journal_path(root.clone()) }),
+        .Nothing => .Err(.JournalInvalid { detail: "commit marker is non-canonical" }),
+    }
+}
+
+fn backup_path_for(root: str, id: std.Uuid, index: u64) -> str {
+    host.path_join(recovery_dir(root, id), "${index}.backup")
+}
+
+fn backup_modes_path(backup_path: str) -> str {
+    "${backup_path}.modes"
+}
+
+struct SavedEntryMode {
+    pub path: str,
+    pub mode: u32,
+    pub directory: bool,
+}
+
+fn collect_tree_modes(
+    root: str,
+    rel: str,
+    mut out: std.json.Writer,
+) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let full = if rel.len() == 0u64 { root.clone() } else { host.path_join(root.clone(), rel.clone()) }
+    let observed = lstat_optional(full.clone())
+    let st = match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(()),
+        .Ok(.Some(s)) => s,
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: full.clone() })
+    }
+    let st_mode = st.mode.to_u32() & 0o777u32
+    let is_dir = st.kind is .Dir
+    if rel.len() > 0u64 {
+        let mode_keep = if st_mode == 0u32 {
+            if is_dir { 0o700u32 } else { 0o600u32 }
+        } else {
+            st_mode
+        }
+        out.begin_object()
+        out.key("path")
+        out.str(rel.clone())
+        out.key("mode")
+        out.u64(mode_keep.to_u64())
+        out.key("directory")
+        out.bool(is_dir)
+        out.end_object()
+    }
+    if is_dir {
+        let entries = try {
+            std.sys.Fs.list(full.clone())?
+        } catch {
+            e => return .Err(io_error(full.clone(), e)),
+        }
+        for entry in entries {
+            let child_rel = if rel.len() == 0u64 {
+                entry.name.clone()
+            } else {
+                host.path_join(rel.clone(), entry.name.clone())
+            }
+            match collect_tree_modes(root.clone(), child_rel, mut out) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn write_tree_modes(source: str, backup: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    match collect_tree_modes(source, "", mut w) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    w.end_array()
+    let text = w.finish()
+    write_secret(backup_modes_path(backup), std.bytes.of_str(text).view_of())
+}
+
+fn read_tree_modes(backup: str) -> Result<std.Map<str, u32>, HostFsError> needs { std.sys.Fs } {
+    let mpath = backup_modes_path(backup)
+    let out = std.Map.new<str, u32>()
+    let observed = lstat_optional(mpath.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(out),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: mpath.clone() })
+            }
+            if !(st.kind is .File) {
+                return .Err(.NotRegular { path: mpath.clone() })
+            }
+        }
+    }
+    let bytes_res = read_regular_bounded(mpath.clone(), MAX_JOURNAL_BYTES, false)
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let parsed = try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => return .Err(.JournalInvalid { detail: "backup modes manifest is malformed" }),
+    }
+    if !parsed.is_array() {
+        return .Err(.JournalInvalid { detail: "backup modes manifest must be an array" })
+    }
+    let map = std.Map.new<str, u32>()
+    for i in 0u64..parsed.len() {
+        let .Some(item) = parsed.at_view(i) else {
+            return .Err(.JournalInvalid { detail: "backup modes manifest contains an unreadable entry" })
+        }
+        if !item.is_object() {
+            return .Err(.JournalInvalid { detail: "backup modes manifest entry must be an object" })
+        }
+        let p = match item.get_view("path") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry path must be a string" }),
+            },
+            .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry is missing path" }),
+        }
+        let m = match item.get_view("mode") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => (n & 0o777u64).to_u32(),
+                .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry mode must be an integer" }),
+            },
+            .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry is missing mode" }),
+        }
+        let d = match item.get_view("directory") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b,
+                .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry directory must be a boolean" }),
+            },
+            .None => return .Err(.JournalInvalid { detail: "backup modes manifest entry is missing directory" }),
+        }
+        let key = if d { "d:${p}" } else { "f:${p}" }
+        if map.contains(key.clone()) {
+            return .Err(.JournalInvalid { detail: "backup modes manifest contains duplicate entry '${p}'" })
+        }
+        map.insert(key, m)
+    }
+    .Ok(map)
+}
+
+fn lookup_saved_mode(modes: std.Map<str, u32>, rel: str, is_dir: bool) -> Option<u32> {
+    let key = if is_dir { "d:${rel}" } else { "f:${rel}" }
+    try {
+        .Some(modes.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn restore_tree_with_modes(
+    source: str,
+    destination: str,
+    rel: str,
+    root_dir_mode: u32,
+    fallback_file_mode: u32,
+    modes: std.Map<str, u32>,
+) -> Result<u64, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(source.clone())
+    let st = match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Err(.OriginMissing { path: source.clone() }),
+        .Ok(.Some(s)) => s,
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: source.clone() })
+    }
+    if st.kind is .File {
+        let mode = match lookup_saved_mode(modes, rel, false) {
+            .Some(m) => m,
+            .None => fallback_file_mode,
+        }
+        return copy_file_durable(source, destination, mode, false, MAX_UPDATE_FILE)
+    }
+    if !(st.kind is .Dir) {
+        return .Err(.NotRegular { path: source.clone() })
+    }
+    let dir_mode = if rel.len() == 0u64 {
+        root_dir_mode & 0o777u32
+    } else {
+        match lookup_saved_mode(modes, rel, true) {
+            .Some(m) => m,
+            .None => 0o700u32,
+        }
+    }
+    match create_dir_mode(destination.clone(), dir_mode) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let entries = try {
+        std.sys.Fs.list(source.clone())?
+    } catch {
+        e => return .Err(io_error(source.clone(), e)),
+    }
+    let total = 0u64
+    for entry in entries {
+        let from = host.path_join(source.clone(), entry.name.clone())
+        let to = host.path_join(destination.clone(), entry.name.clone())
+        let child_rel = if rel.len() == 0u64 {
+            entry.name.clone()
+        } else {
+            host.path_join(rel.clone(), entry.name.clone())
+        }
+        match restore_tree_with_modes(from, to, child_rel, root_dir_mode, fallback_file_mode, modes) {
+            .Ok(n) => total = total + n,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    .Ok(total)
+}
+
+/// Begins a new recovery journal: backs up every path BEFORE any protected mutation, then
+/// writes the journal file with mode `0600`.
+pub fn begin_journal(
+    root: str,
+    id: std.Uuid,
+    paths: Vec<str>,
+    created_at: u64,
+) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
+    let root_ok = require_root(true)
+    match move root_ok {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let valid = validate_root(root.clone())
+    match move valid {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let clean = ensure_no_active_journal(root.clone())
+    match move clean {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let dir = recovery_dir(root.clone(), id)
+    let made = create_dir_mode(dir.clone(), 0o700u32)
+    match move made {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+
+    let entries = Vec.with_capacity<journal.Entry>(paths.len())
+    let backups = Vec.with_capacity<journal.BackupRef>(paths.len())
+    let seen_paths = std.Set.new<str>()
+    let index = 0u64
+    for raw in paths {
+        let path = host.trim_trailing_slashes(raw)
+        if !host.is_absolute_normalized(path.clone()) {
+            return .Err(.InvalidPath { path: path.clone(), detail: "journal path is not normalized" })
+        }
+        if host.is_forbidden_host_path_in_root(path.clone(), root.clone()) {
+            return .Err(.ForbiddenPath { path: path.clone() })
+        }
+        if seen_paths.contains_str(path) {
+            continue
+        }
+        let _ = seen_paths.insert_str_view(path)
+        let backup = backup_path_for(root.clone(), id, index)
+        let existed = false
+        let directory = false
+        let mode_keep = 0o600u32
+        let observed = lstat_optional(path.clone())
+        match move observed {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                existed = true
+                if st.kind is .Symlink {
+                    return .Err(.SymlinkRefused { path: path.clone() })
+                }
+                directory = st.kind is .Dir
+                let st_mode = st.mode.to_u32() & 0o777u32
+                mode_keep = if st_mode == 0u32 { 0o600u32 } else { st_mode }
+                if directory {
+                    let recorded = write_tree_modes(path.clone(), backup.clone())
+                    match move recorded {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                    let copied = copy_tree(path.clone(), backup.clone(), 0o700u32, 0o600u32, true)
+                    match move copied {
+                        .Ok(_) => {}
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                } else if st.kind is .File {
+                    let copied = copy_file_durable(path.clone(), backup.clone(), st_mode, false, MAX_UPDATE_FILE)
+                    match move copied {
+                        .Ok(_) => {}
+                        .Err(err) => return .Err(err.clone()),
+                    }
+                } else {
+                    return .Err(.NotRegular { path: path.clone() })
+                }
+            }
+            .Ok(.None) => {
+                let wrote = write_secret(backup.clone(), std.bytes.of_str("").view_of())
+                match move wrote {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+            }
+        }
+        entries.push(journal.Entry {
+            path: path.clone(),
+            mode: mode_keep,
+            existed,
+            directory,
+        })
+        backups.push(journal.BackupRef {
+            path,
+            backup,
+            mode: mode_keep,
+            existed,
+            directory,
+        })
+        index = index + 1u64
+    }
+
+    let value = journal.Journal {
+        id,
+        schema: journal.JOURNAL_SCHEMA,
+        entries,
+        backups,
+        phase: .Mutating,
+        created_at,
+    }
+    let bytes = journal.to_bytes(value.clone())
+    let jpath = journal_path(root)
+    let wrote = write_secret(jpath.clone(), bytes.view_of())
+    match move wrote {
+        .Ok(()) => .Ok(value),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+/// Updates the journal phase to `committing` before writing the commit marker.
+pub fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
+    let next = journal.Journal {
+        id: j.id,
+        schema: j.schema,
+        entries: j.entries.clone(),
+        backups: j.backups.clone(),
+        phase: .Committing,
+        created_at: j.created_at,
+    }
+    let bytes = journal.to_bytes(next.clone())
+    let wrote = write_secret(journal_path(root.clone()), bytes.view_of())
+    match move wrote {
+        .Ok(()) => .Ok(next),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+/// Writes `state/last-committed` containing the canonical transaction UUID and a newline.
+pub fn mark_committed(root: str, id: std.Uuid) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let text = "${id.text()}\n"
+    write_secret(marker_path(root), std.bytes.of_str(text).view_of())
+}
+
+/// Commits a prepared journal: publish the phase, then write the marker.
+pub fn commit_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
+    let published_res = publish_journal(root.clone(), j.clone())
+    let published = match move published_res {
+        .Ok(p) => p,
+        .Err(err) => return .Err(err.clone()),
+    }
+    let marked = mark_committed(root, j.id)
+    match move marked {
+        .Ok(()) => .Ok(published),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+/// Restores files from journal backups unless the commit marker names this transaction.
+pub fn restore_journal(root: str, j: journal.Journal) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let marker_res = read_marker(root.clone())
+    let marker = match move marker_res {
+        .Ok(m) => m,
+        .Err(err) => return .Err(err.clone()),
+    }
+    match journal.decide(journal.State { journal: j.clone(), marker }) {
+        .CleanupOnly => cleanup_journal(root, j),
+        .RestoreBackups => {
+            for backup in j.backups {
+                if !host.path_is_within(backup.backup.clone(), root.clone()) {
+                    return .Err(.InvalidPath {
+                        path: backup.backup.clone(),
+                        detail: "journal backup lies outside root",
+                    })
+                }
+                let observed = lstat_optional(backup.path.clone())
+                let removed: Result<(), HostFsError> = match move observed {
+                    .Ok(.Some(_)) => remove_if_exists(backup.path.clone()),
+                    .Ok(.None) => Result.Ok(()),
+                    .Err(err) => Result.Err(err.clone()),
+                }
+                match move removed {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err.clone()),
+                }
+                if backup.existed {
+                    if backup.directory {
+                        let modes_res = read_tree_modes(backup.backup.clone())
+                        let saved_modes = match move modes_res {
+                            .Ok(m) => m,
+                            .Err(err) => return .Err(err.clone()),
+                        }
+                        let copied = restore_tree_with_modes(
+                            backup.backup.clone(),
+                            backup.path.clone(),
+                            "",
+                            backup.mode,
+                            0o600u32,
+                            saved_modes,
+                        )
+                        match move copied {
+                            .Ok(_) => {}
+                            .Err(err) => return .Err(err.clone()),
+                        }
+                    } else {
+                        let copied = copy_file_durable(
+                            backup.backup.clone(),
+                            backup.path.clone(),
+                            backup.mode,
+                            false,
+                            MAX_UPDATE_FILE,
+                        )
+                        match move copied {
+                            .Ok(_) => {}
+                            .Err(err) => return .Err(err.clone()),
+                        }
+                    }
+                }
+            }
+            cleanup_journal(root, j)
+        }
+        .Nothing => .Err(.JournalInvalid { detail: "commit marker is ambiguous; refusing restore" }),
+    }
+}

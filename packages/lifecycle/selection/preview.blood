@@ -1,0 +1,62 @@
+/// Preview index selection outside channel and descriptor sequences.
+namespace selection
+
+// --- Preview selection (strictly outside channel sequences, `ADR 0019`) ---
+
+/// Validates a preview index against `floor` (independent `preview_sequence`, permanent local
+/// revocations) and selects the highest `release_id` unexpired, unrevoked entry for `pr`
+/// (`crates/zerodeck-updater/src/preview.rs:314-325`).
+pub fn select_preview(
+    previews: Vec<PreviewEntry>,
+    index_revocations: Vec<str>,
+    index_sequence: u64,
+    index_expires_ns: u64,
+    preview_root: str,
+    pr: u64,
+    floor: trust.TrustState,
+    now_ns: u64,
+) -> PreviewChoice {
+    let idx_cand = trust.TrustCandidate.PreviewIndex {
+        sequence: index_sequence,
+        expires_ns: index_expires_ns,
+        revocations: index_revocations.clone(),
+        preview_root: preview_root.clone(),
+    }
+    let next_floor = match trust.accept(floor.clone(), idx_cand, now_ns) {
+        .Accept(nf) => nf,
+        .Reject(reason) => return .Rejected { reason: reason.clone() },
+    }
+
+    let best_idx = 0u64
+    let best_rel = 0u64
+    let found = false
+    for i in 0u64..previews.len() {
+        let entry = previews[i]
+        if entry.pr != pr || entry.expires_ns <= now_ns {
+            continue
+        }
+        let rev_key = trust.revocation_key(entry.pr, entry.digest.clone())
+        if str_contains(next_floor.preview_revocations, rev_key) {
+            continue
+        }
+        if !found || entry.release_id > best_rel {
+            best_idx = i
+            best_rel = entry.release_id
+            found = true
+        }
+    }
+    if !found {
+        return .NoneAvailable
+    }
+    let chosen = previews[best_idx].clone()
+    let entry_cand = trust.TrustCandidate.PreviewEntry {
+        pr: chosen.pr,
+        digest: chosen.digest.clone(),
+        expires_ns: chosen.expires_ns,
+        preview_root: chosen.preview_root.clone(),
+    }
+    match trust.accept(next_floor, entry_cand, now_ns) {
+        .Accept(final_floor) => .Selected { entry: chosen, next_floor: final_floor },
+        .Reject(reason) => .Rejected { reason: reason.clone() },
+    }
+}

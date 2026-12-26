@@ -1,0 +1,279 @@
+/// Strict JSON, SemVer and primitive field decoders for UpdateState.
+namespace state
+
+// --- JSON parsing helpers ---
+
+priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, StateError> {
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}
+
+priv fn is_semver_core_part(part: str) -> bool {
+    if part.is_empty() {
+        return false
+    }
+    if part.len() > 1u64 && part.byte(0u64) == 48u8 {
+        return false
+    }
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if !(b >= 48u8 && b <= 57u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_semver_ident_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+}
+
+/// Validates prerelease identifiers: numeric identifiers must not have leading zeros.
+priv fn valid_semver_prerelease_list(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let start = 0u64
+    for i in 0u64..=text.len() {
+        if i == text.len() || text.byte(i) == 46u8 {
+            if i == start {
+                return false
+            }
+            let all_digits = true
+            for j in start..i {
+                let b = text.byte(j)
+                if !is_semver_ident_char(b) {
+                    return false
+                }
+                if !(b >= 48u8 && b <= 57u8) {
+                    all_digits = false
+                }
+            }
+            if all_digits && i - start > 1u64 && text.byte(start) == 48u8 {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
+/// Validates build metadata identifiers: numeric identifiers may carry leading zeros.
+priv fn valid_semver_build_list(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let start = 0u64
+    for i in 0u64..=text.len() {
+        if i == text.len() || text.byte(i) == 46u8 {
+            if i == start {
+                return false
+            }
+            for j in start..i {
+                if !is_semver_ident_char(text.byte(j)) {
+                    return false
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
+/// Validates SemVer 2.0.0 `major.minor.patch[-pre][+build]` (`semver::Version`).
+pub fn valid_version(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let plus = find_byte(raw.clone(), 43u8)
+    let before_build: str = match plus {
+        .Some(idx) => {
+            let build = raw[idx + 1u64..].clone()
+            if !valid_semver_build_list(build) {
+                return false
+            }
+            raw[0u64..idx].clone()
+        }
+        .None => raw.clone(),
+    }
+    let minus = find_byte(before_build.clone(), 45u8)
+    let core: str = match minus {
+        .Some(idx) => {
+            let pre = before_build[idx + 1u64..].clone()
+            if !valid_semver_prerelease_list(pre) {
+                return false
+            }
+            before_build[0u64..idx].clone()
+        }
+        .None => before_build.clone(),
+    }
+    let .Some(dot1) = find_byte(core.clone(), 46u8) else {
+        return false
+    }
+    let after1: str = core[dot1 + 1u64..].clone()
+    let .Some(dot2_rel) = find_byte(after1, 46u8) else {
+        return false
+    }
+    let dot2 = dot1 + 1u64 + dot2_rel
+    let major: str = core[0u64..dot1].clone()
+    let minor: str = core[dot1 + 1u64..dot2].clone()
+    let patch: str = core[dot2 + 1u64..].clone()
+    is_semver_core_part(major) && is_semver_core_part(minor) && is_semver_core_part(patch)
+}
+
+priv fn find_byte(text: str, byte: u8) -> Option<u64> {
+    for i in 0u64..text.len() {
+        if text.byte(i) == byte {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn validate_version_field(value: str, field: str) -> Result<(), StateError> {
+    if !valid_version(value) {
+        return .Err(.InvalidVersion { field: field.clone(), value: value.clone() })
+    }
+    .Ok(())
+}
+
+/// Rejects duplicate keys in a recognized JSON object (`std.json.Value.get_view` is last-wins).
+priv fn reject_duplicate_keys(value: std.json.Value) -> Result<(), StateError> {
+    match value {
+        .Object { keys, .. } => {
+            let i = 0u64
+            while i < keys.len() {
+                let j = i + 1u64
+                while j < keys.len() {
+                    if keys[i] == keys[j] {
+                        return .Err(.MalformedJson)
+                    }
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn req_str(value: std.json.Value, field: str) -> Result<str, StateError> {
+    let .Some(v) = value.get_view(field) else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let .Some(s) = v.as_str() else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(s.clone())
+}
+
+priv fn opt_str_value(value: std.json.Value, field: str) -> Result<Option<str>, StateError> {
+    match value.get_view(field) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            let .Some(s) = v.as_str() else {
+                return .Err(.InvalidField { field: field.clone() })
+            }
+            .Ok(.Some(s.clone()))
+        }
+    }
+}
+
+priv fn req_u64(value: std.json.Value, field: str) -> Result<u64, StateError> {
+    let .Some(v) = value.get_view(field) else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let .Some(n) = v.as_u64() else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(n)
+}
+
+priv fn opt_u64_field(value: std.json.Value, field: str, default_value: u64) -> Result<u64, StateError> {
+    match value.get_view(field) {
+        .None => .Ok(default_value),
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Ok(n),
+            .None => .Err(.InvalidField { field: field.clone() }),
+        },
+    }
+}
+
+priv fn req_u32(value: std.json.Value, field: str) -> Result<u32, StateError> {
+    let n = req_u64(value.clone(), field.clone())?
+    if n > U32_MAX {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn default_u32_field(value: std.json.Value, field: str, default_value: u32) -> Result<u32, StateError> {
+    let n = opt_u64_field(value, field.clone(), default_value.to_u64())?
+    if n > U32_MAX {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn opt_bool_field(value: std.json.Value, field: str, default_value: bool) -> Result<bool, StateError> {
+    match value.get_view(field) {
+        .None => .Ok(default_value),
+        .Some(v) => match v.as_bool() {
+            .Some(b) => .Ok(b),
+            .None => .Err(.InvalidField { field: field.clone() }),
+        },
+    }
+}
+
+priv fn req_generation(value: std.json.Value, field: str) -> Result<GenerationId, StateError> {
+    let raw = req_str(value, field.clone())?
+    match parse_generation_id(raw.clone()) {
+        .Some(id) => .Ok(id),
+        .None => .Err(.InvalidGenerationId { field: field.clone(), value: raw }),
+    }
+}
+
+priv fn opt_generation(value: std.json.Value, field: str) -> Result<Option<GenerationId>, StateError> {
+    match opt_str_value(value, field.clone())? {
+        .None => .Ok(.None),
+        .Some(raw) => match parse_generation_id(raw.clone()) {
+            .Some(id) => .Ok(.Some(id)),
+            .None => .Err(.InvalidGenerationId { field: field.clone(), value: raw }),
+        },
+    }
+}
+
+priv fn req_uuid(value: std.json.Value, field: str) -> Result<std.Uuid, StateError> {
+    let raw = req_str(value, field.clone())?
+    let parsed = try {
+        std.Uuid.parse(raw.clone())?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidUuid { value: raw }),
+    }
+    .Ok(parsed)
+}
+
+priv fn opt_uuid(value: std.json.Value, field: str) -> Result<Option<std.Uuid>, StateError> {
+    match opt_str_value(value, field.clone())? {
+        .None => .Ok(.None),
+        .Some(raw) => {
+            let parsed = try {
+                std.Uuid.parse(raw.clone())?
+            } catch {
+                std.Malformed { .. } => return .Err(.InvalidUuid { value: raw }),
+            }
+            .Ok(.Some(parsed))
+        }
+    }
+}

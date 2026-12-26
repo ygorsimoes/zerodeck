@@ -1,5 +1,7 @@
 # 0003 — Safe mode is a process flag, not a persisted setting
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 An operator needs to bring the loader up without executing third-party code while diagnosing a

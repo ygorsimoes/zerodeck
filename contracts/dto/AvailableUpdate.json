@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "AvailableUpdate",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "struct",
+  "doc": [
+    "Public identity of an eligible release, never its download location."
+  ],
+  "rename_all": null,
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "fields": [
+    {
+      "rust_name": "version",
+      "name": "version",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Signed release version."
+      ]
+    },
+    {
+      "rust_name": "digest",
+      "name": "digest",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "SHA-256 digest of the managed archive, also the generation identity."
+      ]
+    },
+    {
+      "rust_name": "channel",
+      "name": "channel",
+      "type": "string",
+      "optional": false,
+      "nullable": false,
+      "default": false,
+      "skip_serializing_if_none": false,
+      "doc": [
+        "Signed release channel."
+      ]
+    }
+  ]
+}

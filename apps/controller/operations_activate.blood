@@ -1,0 +1,380 @@
+/// Offline generation activation, readiness wait and rollback operations.
+namespace controller
+
+// ---------------------------------------------------------------------------
+// rollback and switch — offline activation against installed generations
+// ---------------------------------------------------------------------------
+
+fn ops_find_generation_by_version(root: str, version: str) -> Option<GenerationReleaseInfo> needs { std.sys.Fs } {
+    let dir = host.path_join(root.clone(), GENERATIONS_DIR)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(dir)?)
+    } catch {
+        err => .Err(err)
+    }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let .Some(id) = state.parse_generation_id(name.clone()) else { continue }
+        match read_generation_release(root.clone(), id.clone()) {
+            .Some(info) => {
+                if info.version == version {
+                    return .Some(info)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn ops_selection_unknown(selection: state.Selection) -> bool {
+    match selection {
+        .Unknown => true,
+        .Follow { .. } => false,
+        .Pinned { .. } => false,
+    }
+}
+
+fn ops_check_activate_target(state: state.UpdateState, target: state.GenerationId) -> Result<(), OpError> {
+    for q in state.quarantined.clone() {
+        if q == target {
+            return .Err(op_fail("generation ${target.as_str()} is quarantined"))
+        }
+    }
+    .Ok(())
+}
+
+fn ops_ready_error_retryable(err: gateway_fetch.ReadyFetchError) -> bool {
+    match err {
+        .Network { .. } => true,
+        .Malformed { .. } => false,
+        .InvalidEndpoint { .. } => false,
+        .Http { status, .. } => status == 408u16 || status == 429u16 || (status >= 500u16 && status <= 599u16),
+    }
+}
+
+fn ops_wait_for_ready(
+    systemctl: str,
+    expected_version: str,
+    expected_build_id: str,
+    baseline_invocation: str,
+) -> Result<(), OpError> needs {
+    std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll,
+    gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let ready_url = ops_env_nonempty("ZERODECK_READY_URL") ?? "http://127.0.0.1:1337".clone()
+    let started = std.sys.Clock.now()
+    let attempt = 0u64
+    let last_message = "daemon did not become ready".clone()
+    loop {
+        match host_fs.query_state(systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(unit) => {
+                if unit.active && unit.main_pid != 0u32 && unit.invocation_id.len() > 0u64 {
+                    let baseline: Option<str> = if baseline_invocation.len() > 0u64 {
+                        Option.Some(baseline_invocation.clone())
+                    } else {
+                        Option.None
+                    }
+                    match gateway_fetch.fetch_ready_identity(ready_url.clone()) {
+                        .Ok(observed) => match gateway_fetch.verify_ready_identity(
+                            expected_version.clone(),
+                            expected_build_id.clone(),
+                            unit.invocation_id.clone(),
+                            baseline,
+                            observed,
+                        ) {
+                            .Ok(()) => return .Ok(()),
+                            .Err(err) => {
+                                let message = gateway_fetch.ReadyFetchError.message(err.clone())
+                                if ops_ready_error_retryable(err) {
+                                    last_message = message
+                                } else {
+                                    return .Err(op_fail("daemon readiness verification failed: ${message}"))
+                                }
+                            }
+                        },
+                        .Err(err) => {
+                            let message = gateway_fetch.ReadyFetchError.message(err.clone())
+                            if ops_ready_error_retryable(err) {
+                                last_message = message
+                            } else {
+                                return .Err(op_fail("daemon readiness verification failed: ${message}"))
+                            }
+                        }
+                    }
+                } else {
+                    last_message = "daemon unit did not become active with a main PID".clone()
+                }
+            }
+            .Err(err) => {
+                last_message = "systemctl status failed: ${host_fs.HostFsError.message(err)}".clone()
+            }
+        }
+        attempt = attempt + 1u64
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= started { now - started } else { 0u64 }
+        if elapsed >= 60_000_000_000u64 || attempt >= 600u64 {
+            return .Err(op_fail("daemon did not become ready before the deadline: ${last_message}"))
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+    }
+}
+
+fn ops_activation_rollback(
+    root: str,
+    j: journal.Journal,
+    systemctl: str,
+    was_running: bool,
+    message: str,
+) -> OpError needs { std.sys.Fs, std.sys.Process } {
+    let _ = host_fs.stop(systemctl.clone(), "zerodeck.service".clone())
+    let restore = host_fs.restore_journal(root.clone(), j)
+    if was_running {
+        let _ = host_fs.daemon_reload(systemctl.clone())
+        let _ = host_fs.start(systemctl, "zerodeck.service".clone())
+    }
+    match restore {
+        .Ok(()) => op_fail(message),
+        .Err(err) => op_fail("${message}; rollback failed: ${host_fs.HostFsError.message(err)}"),
+    }
+}
+
+fn ops_activate_generation(
+    root: str,
+    state: state.UpdateState,
+    target: state.GenerationId,
+    target_info: GenerationReleaseInfo,
+    selection: state.Selection,
+    data_schema: u32,
+    clear_preview: bool,
+    result_text: str,
+    json: bool,
+    start: bool,
+) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    match ops_check_activate_target(state.clone(), target.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let previous_confirmed = state.confirmed.clone()
+    let next = state.clone()
+    next.confirmed = .Some(state.ConfirmedGeneration {
+        generation: target.clone(),
+        selection: selection.clone(),
+        data_schema,
+    })
+    match previous_confirmed.clone() {
+        .Some(prev) => {
+            if prev.generation != target {
+                next.rollback_target = .Some(prev.generation.clone())
+                next.rollback_selection = .Some(prev.selection.clone())
+                next.rollback_data_schema = prev.data_schema
+            }
+        }
+        .None => {}
+    }
+    next.pending = .None
+    if clear_preview {
+        next.preview = .None
+    }
+    let tx_uuid = match ops_new_uuid() {
+        .Ok(u) => u,
+        .Err(err) => return .Err(err),
+    };
+    next.last_committed_transaction = .Some(tx_uuid.clone())
+    next.last_result = .Some(result_text.clone())
+    next.last_error = .None
+
+    let systemctl = match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
+        .Some(v) => v,
+        .None => ops_resolve_program("systemctl".clone()),
+    }
+    let was_running = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(active) => active,
+        .Err(_) => false,
+    }
+    let should_run = was_running || start
+    let baseline = match host_fs.invocation_id(systemctl.clone(), "zerodeck.service".clone()) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    let journal_paths = Vec.with_capacity<str>(2u64)
+    journal_paths.push(current_path(root.clone()))
+    journal_paths.push(state_path(root.clone()))
+    let active_journal = match host_fs.begin_journal(root.clone(), tx_uuid, journal_paths, host_fs.now_secs()) {
+        .Ok(j) => j,
+        .Err(err) => return .Err(op_fail("cannot prepare activation journal: ${host_fs.HostFsError.message(err)}")),
+    };
+    if should_run && was_running {
+        match host_fs.stop(systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(()) => {}
+            .Err(err) => {
+                return .Err(ops_activation_rollback(
+                    root.clone(),
+                    active_journal,
+                    systemctl,
+                    was_running,
+                    "cannot stop the managed service: ${host_fs.HostFsError.message(err)}",
+                ))
+            }
+        }
+    }
+    match write_current(root.clone(), target.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            return .Err(ops_activation_rollback(
+                root.clone(),
+                active_journal,
+                systemctl,
+                was_running,
+                StoreError.message(err),
+            ))
+        }
+    }
+    match write_state(root.clone(), next.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            return .Err(ops_activation_rollback(
+                root.clone(),
+                active_journal,
+                systemctl,
+                was_running,
+                StoreError.message(err),
+            ))
+        }
+    }
+    if should_run {
+        match host_fs.start(systemctl.clone(), "zerodeck.service".clone()) {
+            .Ok(()) => {}
+            .Err(err) => {
+                return .Err(ops_activation_rollback(
+                    root.clone(),
+                    active_journal,
+                    systemctl,
+                    was_running,
+                    "cannot start the managed service: ${host_fs.HostFsError.message(err)}",
+                ))
+            }
+        }
+        match ops_wait_for_ready(
+            systemctl.clone(),
+            target_info.version.clone(),
+            target_info.build_id.clone(),
+            baseline,
+        ) {
+            .Ok(()) => {}
+            .Err(err) => {
+                return .Err(ops_activation_rollback(
+                    root.clone(),
+                    active_journal,
+                    systemctl,
+                    was_running,
+                    err.message.clone(),
+                ))
+            }
+        }
+    }
+    let rollback_journal = active_journal.clone()
+    match host_fs.commit_journal(root.clone(), active_journal) {
+        .Ok(_) => {}
+        .Err(err) => {
+            return .Err(ops_activation_rollback(
+                root.clone(),
+                rollback_journal,
+                systemctl,
+                was_running,
+                "cannot commit activation journal: ${host_fs.HostFsError.message(err)}",
+            ))
+        }
+    }
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("active")
+        w.str(target.as_str())
+        w.key("rollback")
+        match next.rollback_target.clone() {
+            .Some(r) => w.str(r.as_str()),
+            .None => w.null(),
+        }
+        w.key("changed")
+        w.bool(true)
+        w.end_object()
+        .Ok(ops_json_writer_text(move w))
+    } else {
+        let _ = selection
+        .Ok("zerodeckctl: activated ${target.as_str()}\n".clone())
+    }
+}
+
+fn ops_rollback_inner(root: str, json: bool, result_text: str, start: bool) -> Result<str, OpError> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    if !doc_dir_exists(root.clone()) {
+        return .Err(op_fail("update root not found"))
+    }
+    let state = match read_state(root.clone()) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => state.empty(),
+        .Err(err) => return .Err(op_fail(StoreError.message(err))),
+    }
+    if state.preview is .Some(_) {
+        return .Err(op_fail("a development preview is active; use `preview leave` before rolling back"))
+    }
+    if state.pending is .Some(_) {
+        return .Err(op_fail("another activation transaction is pending"))
+    }
+    let .Some(target) = state.rollback_target.clone() else {
+        return .Err(op_fail("no rollback target is retained"))
+    }
+    let .Some(info) = read_generation_release(root.clone(), target.clone()) else {
+        return .Err(op_fail("generation ${target.as_str()} is not installed"))
+    }
+    let current = read_current(root.clone())
+    let confirmed_is_target = match state.confirmed.clone() {
+        .Some(c) => c.generation == target,
+        .None => false,
+    }
+    if current == .Some(target.clone()) && confirmed_is_target {
+        return .Err(op_fail("generation ${target.as_str()} is already active"))
+    }
+    let selection: state.Selection = match state.rollback_selection.clone() {
+        .Some(sel) => {
+            if ops_selection_unknown(sel.clone()) {
+                match state.confirmed.clone() {
+                    .Some(c) => c.selection,
+                    .None => .Unknown,
+                }
+            } else {
+                sel
+            }
+        }
+        .None => match state.confirmed.clone() {
+            .Some(c) => c.selection,
+            .None => .Unknown,
+        },
+    }
+    let data_schema: u32 = match state.confirmed.clone() {
+        .Some(c) => c.data_schema,
+        .None => info.data_schema,
+    }
+    ops_activate_generation(root, state, target, info, selection, data_schema, false, result_text, json, start)
+}
+
+pub fn op_rollback(root: str, json: bool) -> OpOutcome needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    op_from_result(ops_rollback_inner(root, json, "rolled back".clone(), false))
+}

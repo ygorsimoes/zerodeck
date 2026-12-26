@@ -1,0 +1,299 @@
+/// Non-blocking loopback HTTP/1.1 GET client and CEF `/json` discovery helpers.
+namespace cef_cdp
+
+// --- Non-blocking loopback HTTP/1.1 GET client ---
+
+/// Progress result of one non-blocking HTTP GET step.
+pub enum HttpStep {
+    Pending,
+    Done { status: u16, body: Vec<u8> },
+    Failed { err: steam.CefError },
+}
+
+priv struct HttpGetState {
+    tx: Vec<u8>,
+    tx_off: u64,
+    rx: std.bytes.Bytes,
+    head: Option<HttpHead>,
+    head_end: u64,
+    max_body_bytes: u64,
+    deadline_ns: u64,
+}
+
+/// Non-blocking single-shot loopback HTTP/1.1 GET client (`Connection: close`).
+pub struct HttpGetClient {
+    priv fd: Option<i32>,
+    priv inner: Option<HttpGetState>,
+}
+
+/// Opens a non-blocking TCP connection to `base_url` and queues `GET <path>`.
+pub fn HttpGetClient.open(
+    base_url: str,
+    path: str,
+    timeout_ns: u64,
+    max_body_bytes: u64,
+    now_ns: u64,
+) -> Result<HttpGetClient, steam.CefError> needs { std.sys.Net } {
+    let ep = steam_bundle.parse_loopback_http_endpoint(base_url)?
+    let addr = socket_addr_for_loopback(ep)
+    let timeout = timeout_ns_to_timespec(timeout_ns)
+    let fd = try {
+        std.sys.Net.connect(addr, timeout)?
+    } catch {
+        err => {
+            if err.kind is .TimedOut {
+                return .Err(.CdpTimeout)
+            }
+            return .Err(.CdpResponse { detail: "CDP connect failed: ${io_error_desc(err)}" })
+        }
+    }
+    let nb_ok: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_ok is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.CdpResponse { detail: "CDP set_nonblocking failed: ${io_error_desc(err)}" })
+    }
+
+    let req_path = if path.starts_with("/") { path.clone() } else { "/${path}" }
+    let req = std.bytes.Bytes.with_capacity(req_path.len() + ep.authority.len() + 64u64)
+    req.push_str("GET ")
+    req.push_str(req_path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(ep.authority)
+    req.push_str("\r\nConnection: close\r\n\r\n")
+
+    let raw_fd = std.os.into_raw(move fd)
+    .Ok(HttpGetClient {
+        fd: .Some(raw_fd),
+        inner: .Some(HttpGetState {
+            tx: req.into_vec(),
+            tx_off: 0u64,
+            rx: std.bytes.Bytes.new(),
+            head: .None,
+            head_end: 0u64,
+            max_body_bytes,
+            deadline_ns: sat_add_ns(now_ns, timeout_ns),
+        }),
+    })
+}
+
+pub fn HttpGetClient.close(c: HttpGetClient) needs { std.sys.Net } {
+    match c.fd {
+        .Some(f) => close_raw(f),
+        .None => {}
+    }
+}
+
+/// Advances the HTTP GET state machine without blocking.
+pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs { std.sys.Net } {
+    let .Some(raw_fd) = std.mem.replace<Option<i32>>(mut c.fd, .None) else {
+        return .Failed { err: .CdpResponse { detail: "HTTP client already closed" } }
+    }
+    let .Some(st) = std.mem.replace(mut c.inner, .None) else {
+        close_raw(raw_fd)
+        return .Failed { err: .CdpResponse { detail: "HTTP client already closed" } }
+    }
+    if now_ns >= st.deadline_ns {
+        close_raw(raw_fd)
+        return .Failed { err: .CdpTimeout }
+    }
+
+    // Flush request bytes first.
+    while st.tx_off < st.tx.len() {
+        match try_send_raw(raw_fd, st.tx.view_of()[st.tx_off..st.tx.len()]) {
+            .Wrote { n } => st.tx_off = st.tx_off + n,
+            .WouldBlock => {
+                put_raw(mut c.fd, raw_fd)
+                c.inner = .Some(move st)
+                return .Pending
+            }
+            .Error { detail } => {
+                close_raw(raw_fd)
+                return .Failed { err: .CdpResponse { detail: "CDP write failed: ${detail}" } }
+            }
+        }
+    }
+
+    // Read response bytes until EOF or complete Content-Length / chunked body.
+    let eof = false
+    let r = try_recv_raw(raw_fd, mut st.rx, DEFAULT_IO_READ_CHUNK)
+    match r {
+        .Data { .. } => {}
+        .WouldBlock => {}
+        .Eof => eof = true,
+        .Error { detail } => {
+            close_raw(raw_fd)
+            return .Failed { err: .CdpResponse { detail: "CDP read failed: ${detail}" } }
+        }
+    }
+
+    if st.rx.len() > st.max_body_bytes + DEFAULT_MAX_HEADER_BYTES {
+        close_raw(raw_fd)
+        return .Failed { err: .CdpResponse { detail: "CDP HTTP response exceeded size limit" } }
+    }
+
+    if st.head is .None {
+        match find_header_end(st.rx.view_of()) {
+            .Some(end_pos) => {
+                if end_pos > DEFAULT_MAX_HEADER_BYTES {
+                    close_raw(raw_fd)
+                    return .Failed { err: .CdpResponse { detail: "CDP HTTP headers too large" } }
+                }
+                match parse_http_head(st.rx.view_range(0u64, end_pos)) {
+                    .Ok(h) => {
+                        st.head = .Some(h)
+                        st.head_end = end_pos
+                    }
+                    .Err(err) => {
+                        close_raw(raw_fd)
+                        return .Failed { err }
+                    }
+                }
+            }
+            .None => {
+                if eof {
+                    close_raw(raw_fd)
+                    return .Failed { err: .CdpResponse { detail: "CDP closed before HTTP headers completed" } }
+                }
+                put_raw(mut c.fd, raw_fd)
+                c.inner = .Some(move st)
+                return .Pending
+            }
+        }
+    }
+
+    let .Some(head) = st.head.clone() else {
+        put_raw(mut c.fd, raw_fd)
+        c.inner = .Some(move st)
+        return .Pending
+    }
+    let body_slice = st.rx.view_range(st.head_end, st.rx.len())
+
+    if head.chunked {
+        match try_decode_chunked(body_slice, st.max_body_bytes) {
+            .Ok(.Some(decoded)) => {
+                close_raw(raw_fd)
+                return .Done { status: head.status, body: decoded }
+            }
+            .Ok(.None) => {
+                if eof {
+                    close_raw(raw_fd)
+                    return .Failed { err: .CdpResponse { detail: "CDP closed mid-chunked body" } }
+                }
+                put_raw(mut c.fd, raw_fd)
+                c.inner = .Some(move st)
+                return .Pending
+            }
+            .Err(err) => {
+                close_raw(raw_fd)
+                return .Failed { err }
+            }
+        }
+    }
+
+    match head.content_length {
+        .Some(expected) => {
+            if expected > st.max_body_bytes {
+                close_raw(raw_fd)
+                return .Failed { err: .CdpResponse { detail: "CDP HTTP body exceeds size limit" } }
+            }
+            if body_slice.len() >= expected {
+                let out = std.bytes.Bytes.with_capacity(expected)
+                out.push_bytes(body_slice[0u64..expected])
+                close_raw(raw_fd)
+                return .Done { status: head.status, body: out.into_vec() }
+            }
+            if eof {
+                close_raw(raw_fd)
+                return .Failed { err: .CdpResponse { detail: "CDP closed before Content-Length satisfied" } }
+            }
+            put_raw(mut c.fd, raw_fd)
+            c.inner = .Some(move st)
+            .Pending
+        }
+        .None => {
+            if eof {
+                let out = std.bytes.Bytes.with_capacity(body_slice.len())
+                out.push_bytes(body_slice)
+                close_raw(raw_fd)
+                return .Done { status: head.status, body: out.into_vec() }
+            }
+            put_raw(mut c.fd, raw_fd)
+            c.inner = .Some(move st)
+            .Pending
+        }
+    }
+}
+
+/// Runs a loopback HTTP GET to completion until `timeout_ns` expires, backing off between
+/// pending polls instead of busy-spinning.
+pub fn http_get_loopback(
+    base_url: str,
+    path: str,
+    timeout_ns: u64,
+    max_body_bytes: u64,
+) -> Result<(u16, Vec<u8>), steam.CefError> needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let deadline_ns = sat_add_ns(start, timeout_ns)
+    let client = HttpGetClient.open(base_url, path, timeout_ns, max_body_bytes, start)?
+    let backoff_ns: u64 = INITIAL_POLL_BACKOFF_NS
+    loop {
+        let now = std.sys.Clock.now()
+        match client.step(now) {
+            .Pending => sleep_pending_backoff(now, deadline_ns, mut backoff_ns),
+            .Done { status, body } => {
+                client.close()
+                return .Ok((status, body))
+            }
+            .Failed { err } => {
+                client.close()
+                return .Err(err)
+            }
+        }
+    }
+}
+
+/// Queries CEF `GET /json/version`.
+pub fn fetch_version(cfg: CdpConfig) -> Result<steam_bundle.CdpVersionInfo, steam.CefError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    cfg.validate()?
+    let (status, body) = http_get_loopback(
+        cfg.debugger_base_url,
+        "/json/version",
+        cfg.discovery_timeout_ns,
+        cfg.max_response_bytes,
+    )?
+    if status != 200u16 {
+        return .Err(.CdpResponse { detail: "CDP /json/version returned HTTP ${status}" })
+    }
+    steam_bundle.parse_cdp_version_json(body.view_of())
+}
+
+/// Queries CEF `GET /json/list` (or any explicit path such as `/json`).
+pub fn fetch_tabs_at(cfg: CdpConfig, path: str) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    cfg.validate()?
+    let (status, body) = http_get_loopback(
+        cfg.debugger_base_url,
+        path,
+        cfg.discovery_timeout_ns,
+        cfg.max_response_bytes,
+    )?
+    if status != 200u16 {
+        return .Err(.CdpResponse { detail: "CDP ${path} returned HTTP ${status}" })
+    }
+    steam_bundle.parse_cdp_tabs_json(body.view_of())
+}
+
+/// Queries CEF `GET /json/list`.
+pub fn fetch_tabs(cfg: CdpConfig) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    fetch_tabs_at(cfg, "/json/list")
+}

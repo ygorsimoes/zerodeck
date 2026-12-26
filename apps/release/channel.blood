@@ -1,0 +1,1382 @@
+/// Signed channel documents, install manifests, release descriptors and channel reconciliation.
+///
+/// Clean-room Blood port of `crates/zerodeck-release/src/channel.rs`:
+/// - `sign-channel` verifies exact archive identity + build/qualification provenance and writes
+///   signed `<channel>.json` and `<channel>-install.json`;
+/// - `update-channels` reconciles Stable/Beta/Testing from immutable release history, verifies
+///   every existing document with `trusted-root.json`, keeps an authenticated monotonic sequence
+///   and renews descriptors before expiry;
+/// - `verify-channel` authenticates a local checkout or the `channels` branch.
+namespace release
+
+pub const CHANNEL_DAY: u64 = 86_400u64
+pub const CHANNEL_DESCRIPTOR_LIFETIME: u64 = 180u64 * CHANNEL_DAY
+pub const CHANNEL_DESCRIPTOR_RENEW: u64 = 30u64 * CHANNEL_DAY
+pub const CHANNEL_RENEW: u64 = 30u64 * CHANNEL_DAY
+pub const CHANNEL_MIN_UPDATER: str = "0.1.0"
+pub const CHANNEL_SCHEMA: u32 = 1u32
+
+pub struct InstallManifestDocument {
+    pub schema: u32,
+    pub channel: str,
+    pub sequence: u64,
+    pub expires: u64,
+    pub version: str,
+    pub build_id: str,
+    pub tag: str,
+    pub manual: NamedAsset,
+    pub managed: NamedAsset,
+}
+
+pub struct SignChannelOptions {
+    pub archive: str,
+    pub manual: str,
+    pub tag: str,
+    pub channel: str,
+    pub repository: str,
+    pub source_sha: str,
+    pub sequence: u64,
+    pub key: str,
+    pub out: str,
+    pub min_updater: str,
+    pub expires_days: u64,
+}
+
+pub struct SignChannelOutcome {
+    pub document: str,
+    pub signature: str,
+    pub install: str,
+    pub install_signature: str,
+}
+
+pub struct UpdateChannelsOptions {
+    pub repository: str,
+    pub directory: str,
+    pub key: str,
+    pub allowlist: str,
+    pub trusted_root: str,
+}
+
+pub struct UpdateChannelsOutcome {
+    pub stable: Option<str>,
+    pub beta: Option<str>,
+    pub testing: Option<str>,
+    pub changed: bool,
+}
+
+struct VerifiedRelease {
+    tag: str,
+    version: str,
+    build_id: str,
+    source_sha: str,
+    managed_name: str,
+    managed_digest: str,
+    managed_size: u64,
+    manual_name: str,
+    manual_digest: str,
+    manual_size: u64,
+    target: str,
+}
+
+priv fn ch_err(msg: str) -> ProvenanceError {
+    ProvenanceError.Invalid { message: msg.clone() }
+}
+
+pub fn ch_current_secs() -> u64 needs { std.sys.Clock } {
+    wall_secs()
+}
+
+priv fn ch_reject_symlink(path: str) -> Result<(), ProvenanceError> needs { std.sys.Fs } {
+    match (try { std.sys.Fs.lstat(path.clone())? } catch { _ => return .Ok(()) }) {
+        st => {
+            if st.kind is .Symlink {
+                return .Err(ch_err("${path} is a symbolic link"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ch_file_size(path: str) -> Result<u64, ProvenanceError> needs { std.sys.Fs } {
+    match (try { std.sys.Fs.lstat(path.clone())? } catch { err => return .Err(ch_err("cannot stat ${path}: ${err.kind}")) }) {
+        st => {
+            if !(st.kind is .File) {
+                return .Err(ch_err("${path} is not a regular file"))
+            }
+            .Ok(st.len)
+        }
+    }
+}
+
+priv fn ch_is_regular(path: str) -> bool needs { std.sys.Fs } {
+    match (try { std.sys.Fs.lstat(path.clone())? } catch { _ => return false }) {
+        st => st.kind is .File,
+    }
+}
+
+fn ch_write_text(path: str, text: str) -> Result<(), ProvenanceError> needs { std.sys.Fs } {
+    let parent: str = parent_dir(path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            err => return .Err(ch_err("cannot create ${parent}: ${err.kind}")),
+        }
+    }
+    let _ = ch_reject_symlink(path.clone())?
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err(ch_err("cannot write ${path}: ${err.kind}")),
+    }
+    .Ok(())
+}
+
+priv fn ch_named_asset_to_json(mut w: std.json.Writer, a: NamedAsset) {
+    w.begin_object()
+    w.key("name")
+    w.str(a.name)
+    w.key("digest")
+    w.str(a.digest)
+    w.key("size")
+    w.u64(a.size)
+    w.end_object()
+}
+
+pub fn channel_document_to_json(d: ChannelDocument) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(d.schema.to_u64())
+    w.key("channel")
+    w.str(d.channel)
+    w.key("sequence")
+    w.u64(d.sequence)
+    w.key("expires")
+    w.u64(d.expires)
+    w.key("version")
+    w.str(d.version)
+    w.key("digest")
+    w.str(d.digest)
+    w.key("size")
+    w.u64(d.size)
+    w.key("build_id")
+    w.str(d.build_id)
+    w.key("min_updater")
+    w.str(d.min_updater)
+    w.key("target")
+    w.str(d.target)
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+pub fn install_manifest_to_json(d: InstallManifestDocument) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(d.schema.to_u64())
+    w.key("channel")
+    w.str(d.channel)
+    w.key("sequence")
+    w.u64(d.sequence)
+    w.key("expires")
+    w.u64(d.expires)
+    w.key("version")
+    w.str(d.version)
+    w.key("build_id")
+    w.str(d.build_id)
+    w.key("tag")
+    w.str(d.tag)
+    w.key("manual")
+    ch_named_asset_to_json(mut w, d.manual)
+    w.key("managed")
+    ch_named_asset_to_json(mut w, d.managed)
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+priv fn ch_json_str(v: std.json.Value, key: str, label: str) -> Result<str, ProvenanceError> {
+    match v.get_view(key) {
+        .Some(std.json.Value.Str { value }) => .Ok(value.clone()),
+        _ => .Err(ch_err("malformed ${label}: invalid ${key}")),
+    }
+}
+
+priv fn ch_json_u64(v: std.json.Value, key: str, label: str) -> Result<u64, ProvenanceError> {
+    match v.get_view(key) {
+        .Some(std.json.Value.Number { value }) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text.clone())?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(n) => .Ok(n),
+                .None => .Err(ch_err("malformed ${label}: invalid ${key}")),
+            }
+        }
+        _ => .Err(ch_err("malformed ${label}: invalid ${key}")),
+    }
+}
+
+priv fn ch_json_asset(v: std.json.Value, label: str, field: str) -> Result<NamedAsset, ProvenanceError> {
+    let asset: std.json.Value = match v.get_view(field) {
+        .Some(a) => a.to_owned(),
+        .None => return .Err(ch_err("the ${label} install manifest has no ${field} asset")),
+    };
+    let name: str = match ch_json_str(asset.clone(), "name".clone(), "${label} ${field} asset") {
+        .Ok(s) => s,
+        .Err(_) => return .Err(ch_err("the ${label} install manifest ${field} asset has no name")),
+    };
+    let digest: str = match ch_json_str(asset.clone(), "digest".clone(), "${label} ${field} asset") {
+        .Ok(s) => s,
+        .Err(_) => return .Err(ch_err("malformed ${label} install manifest: invalid ${field} digest")),
+    };
+    let size: u64 = match ch_json_u64(asset, "size".clone(), "${label} ${field} asset") {
+        .Ok(n) => n,
+        .Err(_) => return .Err(ch_err("malformed ${label} install manifest: invalid ${field} size")),
+    };
+    .Ok(NamedAsset { name, digest, size })
+}
+
+pub fn parse_channel_document_text(text: str, label: str) -> Result<ChannelDocument, ProvenanceError> {
+    let v: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(ch_err("${label} is not valid JSON")),
+    }
+    if !v.is_object() {
+        return .Err(ch_err("${label} is not a JSON object"))
+    }
+    let schema: u64 = ch_json_u64(v.clone(), "schema".clone(), label.clone())?
+    .Ok(ChannelDocument {
+        schema: schema.to_u32(),
+        channel: ch_json_str(v.clone(), "channel".clone(), label.clone())?,
+        sequence: ch_json_u64(v.clone(), "sequence".clone(), label.clone())?,
+        expires: ch_json_u64(v.clone(), "expires".clone(), label.clone())?,
+        version: ch_json_str(v.clone(), "version".clone(), label.clone())?,
+        digest: ch_json_str(v.clone(), "digest".clone(), label.clone())?,
+        size: ch_json_u64(v.clone(), "size".clone(), label.clone())?,
+        build_id: ch_json_str(v.clone(), "build_id".clone(), label.clone())?,
+        min_updater: ch_json_str(v.clone(), "min_updater".clone(), label.clone())?,
+        target: ch_json_str(v, "target".clone(), label)?,
+    })
+}
+
+pub fn parse_install_manifest_text(text: str, label: str) -> Result<InstallManifestDocument, ProvenanceError> {
+    let v: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(ch_err("${label} is not valid JSON")),
+    }
+    if !v.is_object() {
+        return .Err(ch_err("${label} is not a JSON object"))
+    }
+    let schema: u64 = ch_json_u64(v.clone(), "schema".clone(), label.clone())?
+    .Ok(InstallManifestDocument {
+        schema: schema.to_u32(),
+        channel: ch_json_str(v.clone(), "channel".clone(), label.clone())?,
+        sequence: ch_json_u64(v.clone(), "sequence".clone(), label.clone())?,
+        expires: ch_json_u64(v.clone(), "expires".clone(), label.clone())?,
+        version: ch_json_str(v.clone(), "version".clone(), label.clone())?,
+        build_id: ch_json_str(v.clone(), "build_id".clone(), label.clone())?,
+        tag: ch_json_str(v.clone(), "tag".clone(), label.clone())?,
+        manual: ch_json_asset(v.clone(), label.clone(), "manual".clone())?,
+        managed: ch_json_asset(v, label.clone(), "managed".clone())?,
+    })
+}
+
+priv fn ch_read_verified_text(path: str, keys: Vec<[u8; 32]>) -> Result<Option<str>, ProvenanceError>
+    needs { std.sys.Fs, trust_crypto.SodiumHost }
+{
+    let sig_path: str = "${path}.sig"
+    let _ = ch_reject_symlink(path.clone())?
+    let _ = ch_reject_symlink(sig_path.clone())?
+    let doc_exists: bool = ch_is_regular(path.clone())
+    let sig_exists: bool = ch_is_regular(sig_path.clone())
+    if !doc_exists {
+        if sig_exists {
+            return .Err(ch_err("${path} has a detached signature but no document"))
+        }
+        return .Ok(.None)
+    }
+    match verify_document_with_keys(path.clone(), sig_path, keys) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(ch_err("cannot read ${path}: ${kind}")),
+        std.Malformed { .. } => return .Err(ch_err("${path} is not UTF-8")),
+    }
+    .Ok(.Some(text))
+}
+
+pub fn ch_read_verified_channel(path: str, keys: Vec<[u8; 32]>) -> Result<Option<ChannelDocument>, ProvenanceError>
+    needs { std.sys.Fs, trust_crypto.SodiumHost }
+{
+    match ch_read_verified_text(path.clone(), keys)? {
+        .None => .Ok(.None),
+        .Some(text) => .Ok(.Some(parse_channel_document_text(text, path)?)),
+    }
+}
+
+pub fn ch_read_verified_install(path: str, keys: Vec<[u8; 32]>) -> Result<Option<InstallManifestDocument>, ProvenanceError>
+    needs { std.sys.Fs, trust_crypto.SodiumHost }
+{
+    match ch_read_verified_text(path.clone(), keys)? {
+        .None => .Ok(.None),
+        .Some(text) => .Ok(.Some(parse_install_manifest_text(text, path)?)),
+    }
+}
+
+pub fn ch_read_verified_descriptor(path: str, keys: Vec<[u8; 32]>) -> Result<Option<ReleaseDescriptor>, ProvenanceError>
+    needs { std.sys.Fs, trust_crypto.SodiumHost }
+{
+    match ch_read_verified_text(path.clone(), keys)? {
+        .None => .Ok(.None),
+        .Some(text) => match parse_release_descriptor(text) {
+            .Ok(d) => .Ok(.Some(d)),
+            .Err(err) => .Err(ch_err(err)),
+        },
+    }
+}
+
+fn ch_read_text(path: str) -> Result<str, ProvenanceError> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
+    } catch {
+        err => return .Err(ch_err("cannot read ${path}: ${err.kind}")),
+    }
+    try {
+        .Ok(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err(ch_err("${path} is not UTF-8")),
+    }
+}
+
+/// Reads `release.json` from a managed archive root or a manual wrapper and returns its build id.
+pub fn archive_build_id(path: str, version: str, managed: bool) -> Result<str, ProvenanceError> needs { std.sys.Fs } {
+    let members: Vec<ArchiveMember> = match open_and_read_archive(path.clone()) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let found: Option<str> = .None
+    for member in members {
+        if member.is_dir {
+            continue
+        }
+        let matches: bool = if managed {
+            member.name == "release.json" || member.name == "./release.json"
+        } else {
+            let slashes: u64 = member.name.split("/").len() - 1u64
+            slashes == 1u64 && member.name.ends_with("/release.json")
+        }
+        if !matches {
+            continue
+        }
+        if found is .Some(_) {
+            return .Err(ch_err("the archive contains more than one release.json"))
+        }
+        let text: str = try {
+            std.bytes.to_str(member.data.view_of())?
+        } catch {
+            std.Malformed { .. } => return .Err(ch_err("release.json is not UTF-8")),
+        }
+        let document: std.json.Value = try {
+            std.json.Value.parse_bytes(text)?
+        } catch {
+            std.json.Bad { .. } => return .Err(ch_err("release.json is not valid JSON")),
+        }
+        let schema_ok: bool = match document.get_view("schema") {
+            .Some(std.json.Value.Number { value }) => value.text == "1" || value.text == "1.0",
+            _ => false,
+        }
+        let version_ok: bool = match document.get_view("version") {
+            .Some(std.json.Value.Str { value }) => value == version,
+            _ => false,
+        }
+        if !schema_ok || !version_ok {
+            return .Err(ch_err("release.json is not schema 1 for version ${version}"))
+        }
+        let build_id: str = match document.get_view("build_id") {
+            .Some(std.json.Value.Str { value }) => value.trim().clone(),
+            _ => "".clone(),
+        }
+        if build_id.len == 0u64 {
+            return .Err(ch_err("release.json has no build_id"))
+        }
+        found = .Some(build_id)
+    }
+    match found {
+        .Some(id) => .Ok(id),
+        .None => .Err(ch_err("archive has no usable release.json")),
+    }
+}
+
+/// Signs exact document bytes and writes `<document>.sig`.
+pub fn sign_channel_document(document: str, key: str) -> Result<str, ProvenanceError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let _ = ch_reject_symlink(document.clone())?
+    match sign_document_file(document.clone(), key, .None) {
+        .Ok(path) => .Ok(path),
+        .Err(err) => .Err(ch_err(err)),
+    }
+}
+
+/// Signs one release into a channel document and install manifest after verifying archive +
+/// provenance evidence.
+pub fn sign_release_channel(
+    gh_bin: str,
+    opts: SignChannelOptions,
+    qualification: Option<QualificationExpectation>,
+    allow_historical: bool,
+) -> Result<SignChannelOutcome, ProvenanceError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, trust_crypto.SodiumHost }
+{
+    if opts.channel != "stable" && opts.channel != "beta" && opts.channel != "testing" {
+        return .Err(ch_err("--channel must be stable, beta or testing"))
+    }
+    let parsed: ReleaseTag = match ReleaseTag.parse(opts.tag.clone()) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    if opts.channel == "stable" && parsed.is_prerelease() {
+        return .Err(ch_err("a prerelease cannot be signed into the stable channel"))
+    }
+    if !is_valid_source_sha(opts.source_sha.clone()) {
+        return .Err(ch_err("--source-sha must be a 40-character commit"))
+    }
+    if !ch_is_regular(opts.archive.clone()) || !ch_is_regular(opts.manual.clone()) || !ch_is_regular(opts.key.clone()) {
+        return .Err(ch_err("archive, manual archive or key not found"))
+    }
+    let version: str = parsed.version.raw.clone()
+    let managed_build: str = archive_build_id(opts.archive.clone(), version.clone(), true)?
+    let manual_build: str = archive_build_id(opts.manual.clone(), version.clone(), false)?
+    if managed_build != manual_build {
+        return .Err(ch_err("manual and managed archives were not built from the same inputs"))
+    }
+    let managed_digest: str = match sha256_file(opts.archive.clone()) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let manual_digest: str = match sha256_file(opts.manual.clone()) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let managed_st = try { std.sys.Fs.lstat(opts.archive.clone())? } catch { _ => return .Err(ch_err("cannot stat archive")) }
+    let manual_st = try { std.sys.Fs.lstat(opts.manual.clone())? } catch { _ => return .Err(ch_err("cannot stat manual archive")) }
+    let managed_size: u64 = managed_st.len
+    let manual_size: u64 = manual_st.len
+
+    let source_ref: str = "refs/tags/${opts.tag}"
+    let _ = verify_build_provenance(
+        gh_bin.clone(),
+        opts.repository.clone(),
+        opts.archive.clone(),
+        opts.tag.clone(),
+        opts.source_sha.clone(),
+        source_ref.clone(),
+    )?
+    let _ = verify_build_provenance(
+        gh_bin.clone(),
+        opts.repository.clone(),
+        opts.manual.clone(),
+        opts.tag.clone(),
+        opts.source_sha.clone(),
+        source_ref.clone(),
+    )?
+    let qualification_profile: str = if opts.channel == "stable" {
+        "full".clone()
+    } else if opts.channel == "beta" {
+        "pr".clone()
+    } else {
+        "".clone()
+    }
+    if qualification_profile.len > 0u64 && !allow_historical {
+        match qualification {
+            .Some(expected) => {
+                let _ = verify_qualification_provenance(
+                    gh_bin,
+                    opts.repository.clone(),
+                    opts.archive.clone(),
+                    opts.tag.clone(),
+                    qualification_profile,
+                    expected,
+                )?
+            }
+            .None => {
+                let expected = QualificationExpectation {
+                    source_sha: opts.source_sha.clone(),
+                    source_ref: source_ref.clone(),
+                    release_id: .None,
+                    release: .None,
+                }
+                let _ = verify_qualification_provenance(
+                    gh_bin,
+                    opts.repository.clone(),
+                    opts.archive.clone(),
+                    opts.tag.clone(),
+                    qualification_profile,
+                    expected,
+                )?
+            }
+        }
+    }
+    let _ = ch_reject_symlink(opts.out.clone())?
+    try {
+        std.sys.Fs.make_dir_all(opts.out.clone())?
+    } catch {
+        err => return .Err(ch_err("cannot create ${opts.out}: ${err.kind}")),
+    }
+    let expires: u64 = ch_current_secs() + opts.expires_days * CHANNEL_DAY
+    let managed_name: str = base_name(opts.archive.clone())
+    let document = ChannelDocument {
+        schema: CHANNEL_SCHEMA,
+        channel: opts.channel.clone(),
+        sequence: opts.sequence,
+        expires,
+        version: version.clone(),
+        digest: managed_digest.clone(),
+        size: managed_size,
+        build_id: managed_build.clone(),
+        min_updater: opts.min_updater.clone(),
+        target: "${opts.tag}/${managed_name}",
+    }
+    let document_path: str = path_join(opts.out.clone(), "${opts.channel}.json".clone())
+    ch_write_text(document_path.clone(), channel_document_to_json(document))?;
+    let signature_path: str = sign_channel_document(document_path.clone(), opts.key.clone())?
+    let install = InstallManifestDocument {
+        schema: CHANNEL_SCHEMA,
+        channel: opts.channel.clone(),
+        sequence: opts.sequence,
+        expires,
+        version,
+        build_id: managed_build,
+        tag: opts.tag.clone(),
+        manual: NamedAsset { name: base_name(opts.manual.clone()), digest: manual_digest, size: manual_size },
+        managed: NamedAsset { name: managed_name, digest: managed_digest, size: managed_size },
+    }
+    let install_path: str = path_join(opts.out.clone(), "${opts.channel}-install.json".clone())
+    ch_write_text(install_path.clone(), install_manifest_to_json(install))?;
+    let install_signature: str = sign_channel_document(install_path.clone(), opts.key.clone())?
+    .Ok(SignChannelOutcome {
+        document: document_path,
+        signature: signature_path,
+        install: install_path,
+        install_signature,
+    })
+}
+
+/// Validates the shared identity between a channel document and its install manifest.
+pub fn validate_channel_identity(document: ChannelDocument, install: InstallManifestDocument, channel: str) -> Result<(), ProvenanceError> {
+    if document.channel != channel || install.channel != channel {
+        return .Err(ch_err("the ${channel} documents name a different channel"))
+    }
+    if document.schema != CHANNEL_SCHEMA || install.schema != CHANNEL_SCHEMA {
+        return .Err(ch_err("the ${channel} documents use an unsupported schema"))
+    }
+    if document.sequence != install.sequence {
+        return .Err(ch_err("the ${channel} document and install manifest sequences differ"))
+    }
+    if document.expires != install.expires {
+        return .Err(ch_err("the ${channel} document and install manifest expiry differ"))
+    }
+    if document.version != install.version || document.build_id != install.build_id {
+        return .Err(ch_err("the ${channel} document and install manifest identity differ"))
+    }
+    if install.tag != "v${document.version}" {
+        return .Err(ch_err("the ${channel} install manifest tag does not match its version"))
+    }
+    if document.digest != install.managed.digest || document.size != install.managed.size {
+        return .Err(ch_err("the ${channel} document and install manifest managed asset differ"))
+    }
+    if document.target != "${install.tag}/${install.managed.name}" {
+        return .Err(ch_err("the ${channel} document target does not match the install manifest"))
+    }
+    .Ok(())
+}
+
+pub fn validate_channel_pair(
+    document: ChannelDocument,
+    install: InstallManifestDocument,
+    channel: str,
+    expected_tag: Option<str>,
+    now: u64,
+) -> Result<(), ProvenanceError> {
+    let _ = validate_channel_identity(document.clone(), install.clone(), channel.clone())?
+    if document.expires <= now {
+        return .Err(ch_err("the ${channel} document is expired"))
+    }
+    match expected_tag {
+        .Some(expected) => {
+            if install.tag != expected {
+                return .Err(ch_err("the ${channel} channel selects ${install.tag}, expected ${expected}"))
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Verifies a channel document pair in a local `channels` checkout.
+pub fn verify_channel_directory(
+    directory: str,
+    channel: str,
+    trusted_root: str,
+    expected_tag: Option<str>,
+) -> Result<ChannelDocument, ProvenanceError>
+    needs { std.sys.Fs, trust_crypto.SodiumHost, std.sys.Clock }
+{
+    let _ = ch_reject_symlink(directory.clone())?
+    let _ = ch_reject_symlink(trusted_root.clone())?
+    let keys: Vec<[u8; 32]> = match load_trusted_root(trusted_root) {
+        .Ok(k) => k,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let document_path: str = path_join(directory.clone(), "${channel}.json".clone())
+    let document: ChannelDocument = match ch_read_verified_channel(document_path, keys.clone())? {
+        .Some(d) => d,
+        .None => return .Err(ch_err("${channel}.json is missing")),
+    }
+    let install_path: str = path_join(directory.clone(), "${channel}-install.json".clone())
+    let install: InstallManifestDocument = match ch_read_verified_install(install_path, keys)? {
+        .Some(i) => i,
+        .None => return .Err(ch_err("${channel}-install.json is missing")),
+    }
+    let _ = validate_channel_pair(document.clone(), install, channel, expected_tag, ch_current_secs())?
+    .Ok(document)
+}
+
+/// Verifies the remote `channels` branch and optionally enforces the selected release tag.
+pub fn verify_channel_remote_checked(
+    cfg: ApiConfig,
+    channel: str,
+    trusted_root: str,
+    expected_tag: Option<str>,
+) -> Result<Option<ChannelDocument>, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    let document_opt: Option<ChannelDocument> = verify_channel_remote(cfg, channel.clone(), trusted_root)?
+    match document_opt {
+        .None => .Ok(.None),
+        .Some(document) => {
+            match expected_tag {
+                .Some(expected) => {
+                    let slash: u64 = match ops_find_char(document.target.clone(), 47u8) {
+                        .Some(p) => p,
+                        .None => return .Err("the ${channel} channel document has an invalid target"),
+                    }
+                    let selected: str = document.target[0u64..slash].clone()
+                    if selected != expected {
+                        return .Err("the ${channel} channel selects ${selected}, expected ${expected}")
+                    }
+                }
+                .None => {}
+            }
+            .Ok(.Some(document))
+        }
+    }
+}
+
+priv fn ch_previous_sequence(directory: str, channel: str, keys: Vec<[u8; 32]>) -> Result<Option<u64>, ProvenanceError>
+    needs { std.sys.Fs, trust_crypto.SodiumHost }
+{
+    let install_path: str = path_join(directory.clone(), "${channel}-install.json".clone())
+    let doc_path: str = path_join(directory.clone(), "${channel}.json".clone())
+    let install_opt: Option<InstallManifestDocument> = ch_read_verified_install(install_path, keys.clone())?
+    let doc_opt: Option<ChannelDocument> = ch_read_verified_channel(doc_path, keys)?
+    let max_seq: Option<u64> = .None
+    match install_opt {
+        .Some(install) => {
+            if install.channel != channel {
+                return .Err(ch_err("the previous ${channel} install manifest names channel ${install.channel}"))
+            }
+            max_seq = .Some(install.sequence)
+        }
+        .None => {}
+    }
+    match doc_opt {
+        .Some(document) => {
+            if document.channel != channel {
+                return .Err(ch_err("the previous ${channel} document names channel ${document.channel}"))
+            }
+            match max_seq {
+                .Some(current) => {
+                    if document.sequence > current {
+                        max_seq = .Some(document.sequence)
+                    }
+                }
+                .None => max_seq = .Some(document.sequence),
+            }
+        }
+        .None => {}
+    }
+    .Ok(max_seq)
+}
+
+priv fn ch_documents_fresh(
+    directory: str,
+    channel: str,
+    expected: VerifiedRelease,
+    keys: Vec<[u8; 32]>,
+    now: u64,
+) -> Result<bool, ProvenanceError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    let doc_path: str = path_join(directory.clone(), "${channel}.json".clone())
+    let install_path: str = path_join(directory.clone(), "${channel}-install.json".clone())
+    let document_opt: Option<ChannelDocument> = ch_read_verified_channel(doc_path, keys.clone())?
+    let .Some(channel_document) = document_opt else { return .Ok(false) }
+    let install_opt: Option<InstallManifestDocument> = ch_read_verified_install(install_path, keys)?
+    let .Some(install_document) = install_opt else { return .Ok(false) }
+    let _ = validate_channel_identity(channel_document.clone(), install_document.clone(), channel.clone())?
+    let doc_fresh: bool = u64_saturating_sub(channel_document.expires, now) > CHANNEL_RENEW
+    let install_fresh: bool = u64_saturating_sub(install_document.expires, now) > CHANNEL_RENEW
+    .Ok(doc_fresh && install_fresh
+        && channel_document.version == expected.version
+        && channel_document.digest == expected.managed_digest
+        && channel_document.size == expected.managed_size
+        && channel_document.build_id == expected.build_id
+        && channel_document.min_updater == CHANNEL_MIN_UPDATER
+        && channel_document.target == expected.target
+        && install_document.version == expected.version
+        && install_document.build_id == expected.build_id
+        && install_document.tag == expected.tag
+        && install_document.manual.name == expected.manual_name
+        && install_document.manual.digest == expected.manual_digest
+        && install_document.manual.size == expected.manual_size
+        && install_document.managed.name == expected.managed_name
+        && install_document.managed.digest == expected.managed_digest
+        && install_document.managed.size == expected.managed_size)
+}
+
+priv fn u64_saturating_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn ch_descriptor_asset_matches(asset: NamedAsset, release: GithubRelease, name: str) -> bool {
+    if asset.name != name {
+        return false
+    }
+    match release.asset(name) {
+        .None => false,
+        .Some(candidate) => {
+            if candidate.size != asset.size {
+                return false
+            }
+            match candidate.digest {
+                .Some(raw) => raw == "sha256:${asset.digest}",
+                .None => true,
+            }
+        }
+    }
+}
+
+priv fn ch_descriptor_matches(existing: ReleaseDescriptor, expected: VerifiedRelease, release: GithubRelease) -> bool {
+    existing.schema == CHANNEL_SCHEMA
+        && existing.tag == expected.tag
+        && existing.version == expected.version
+        && existing.build_id == expected.build_id
+        && existing.source_sha == expected.source_sha
+        && existing.manual.name == expected.manual_name
+        && existing.manual.digest == expected.manual_digest
+        && existing.manual.size == expected.manual_size
+        && existing.managed.name == expected.managed_name
+        && existing.managed.digest == expected.managed_digest
+        && existing.managed.size == expected.managed_size
+        && ch_descriptor_asset_matches(existing.installer.clone(), release.clone(), INSTALL.clone())
+        && ch_descriptor_asset_matches(existing.launcher.clone(), release.clone(), LAUNCHER.clone())
+        && ch_descriptor_asset_matches(existing.helper.clone(), release, installer_asset_name("x86_64".clone()))
+}
+
+priv fn ch_descriptor_assets_match(document: ReleaseDescriptor, release: GithubRelease) -> bool {
+    document.installer.name == INSTALL
+        && document.launcher.name == LAUNCHER
+        && document.helper.name == installer_asset_name("x86_64".clone())
+        && ch_descriptor_asset_matches(document.manual.clone(), release.clone(), document.manual.name.clone())
+        && ch_descriptor_asset_matches(document.managed.clone(), release.clone(), document.managed.name.clone())
+        && ch_descriptor_asset_matches(document.installer.clone(), release.clone(), document.installer.name.clone())
+        && ch_descriptor_asset_matches(document.launcher.clone(), release.clone(), document.launcher.name.clone())
+        && ch_descriptor_asset_matches(document.helper.clone(), release, document.helper.name.clone())
+}
+
+priv fn ch_download_asset(cfg: ApiConfig, asset: GithubAsset, dest: str) -> Result<(), ProvenanceError>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let bytes: Vec<u8> = match download_asset(cfg, asset.id) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let parent: str = parent_dir(dest.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            err => return .Err(ch_err("cannot create ${parent}: ${err.kind}")),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(dest, bytes.view_of(), .Stable)?
+    } catch {
+        err => return .Err(ch_err("cannot write ${dest}: ${err.kind}")),
+    }
+    .Ok(())
+}
+
+priv fn ch_download_release_asset(
+    cfg: ApiConfig,
+    release: GithubRelease,
+    name: str,
+    directory: str,
+) -> Result<str, ProvenanceError>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let asset: GithubAsset = match release.asset(name.clone()) {
+        .Some(a) => a,
+        .None => return .Err(ch_err("release ${release.tag_name} has no ${name}")),
+    }
+    let path: str = path_join(directory, name)
+    ch_download_asset(cfg, asset, path.clone())?;
+    .Ok(path)
+}
+
+priv fn ch_descriptor_matches_release_asset(asset: NamedAsset, release: GithubRelease) -> bool {
+    match release.asset(asset.name.clone()) {
+        .None => false,
+        .Some(candidate) => {
+            if candidate.size != asset.size {
+                return false
+            }
+            match candidate.digest {
+                .Some(raw) => raw == "sha256:${asset.digest}",
+                .None => true,
+            }
+        }
+    }
+}
+
+priv fn ch_write_descriptor(
+    cfg: ApiConfig,
+    opts: UpdateChannelsOptions,
+    expected: VerifiedRelease,
+    release: GithubRelease,
+    keys: Vec<[u8; 32]>,
+    sequence: u64,
+    now: u64,
+) -> Result<bool, ProvenanceError>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio,
+        trust_crypto.SodiumHost,
+    }
+{
+    let releases_dir: str = path_join(opts.directory.clone(), "releases".clone())
+    let directory: str = path_join(releases_dir.clone(), expected.tag.clone())
+    let path: str = path_join(directory.clone(), "install-release.json".clone())
+    let _ = ch_reject_symlink(releases_dir)?
+    let _ = ch_reject_symlink(directory.clone())?
+    let existing_opt: Option<ReleaseDescriptor> = ch_read_verified_descriptor(path.clone(), keys)?
+    match existing_opt {
+        .Some(existing) => {
+            if ch_descriptor_matches(existing, expected, release) {
+                return .Ok(false)
+            }
+            return .Err(ch_err("existing install descriptor for ${expected.tag} does not match the immutable release"))
+        }
+        .None => {}
+    }
+    let helper_name: str = installer_asset_name("x86_64".clone())
+    let .Some(installer_asset) = release.asset(INSTALL.clone()) else {
+        std.sys.Stdio.eprintln("update-channels: ${expected.tag} has no installer assets; channel signed without a descriptor")
+        return .Ok(false)
+    }
+    let .Some(launcher_asset) = release.asset(LAUNCHER.clone()) else {
+        std.sys.Stdio.eprintln("update-channels: ${expected.tag} has no installer assets; channel signed without a descriptor")
+        return .Ok(false)
+    }
+    let .Some(helper_asset) = release.asset(helper_name.clone()) else {
+        std.sys.Stdio.eprintln("update-channels: ${expected.tag} has no installer assets; channel signed without a descriptor")
+        return .Ok(false)
+    }
+    let work: str = match ops_temp_dir("zerodeck-descriptor".clone()) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    defer { let _ = try { std.sys.Fs.remove_tree(work.clone())?; () } catch { _ => () } }
+    let installer_path: str = ch_download_release_asset(cfg.clone(), release.clone(), installer_asset.name.clone(), work.clone())?
+    let launcher_path: str = ch_download_release_asset(cfg.clone(), release.clone(), launcher_asset.name.clone(), work.clone())?
+    let helper_path: str = ch_download_release_asset(cfg, release, helper_asset.name.clone(), work)?
+    let installer_digest: str = match sha256_file(installer_path.clone()) { .Ok(d) => d, .Err(e) => return .Err(ch_err(e)) }
+    let launcher_digest: str = match sha256_file(launcher_path.clone()) { .Ok(d) => d, .Err(e) => return .Err(ch_err(e)) }
+    let helper_digest: str = match sha256_file(helper_path.clone()) { .Ok(d) => d, .Err(e) => return .Err(ch_err(e)) }
+    let installer_size: u64 = ch_file_size(installer_path)?
+    let launcher_size: u64 = ch_file_size(launcher_path)?
+    let helper_size: u64 = ch_file_size(helper_path)?
+    let document = ReleaseDescriptor {
+        schema: CHANNEL_SCHEMA,
+        tag: expected.tag.clone(),
+        version: expected.version.clone(),
+        build_id: expected.build_id.clone(),
+        source_sha: expected.source_sha.clone(),
+        expires: now + CHANNEL_DESCRIPTOR_LIFETIME,
+        sequence,
+        manual: NamedAsset { name: expected.manual_name.clone(), digest: expected.manual_digest.clone(), size: expected.manual_size },
+        managed: NamedAsset { name: expected.managed_name.clone(), digest: expected.managed_digest.clone(), size: expected.managed_size },
+        installer: NamedAsset { name: installer_asset.name.clone(), digest: installer_digest, size: installer_size },
+        launcher: NamedAsset { name: launcher_asset.name.clone(), digest: launcher_digest, size: launcher_size },
+        helper: NamedAsset { name: helper_asset.name.clone(), digest: helper_digest, size: helper_size },
+    }
+    ch_write_text(path.clone(), document.to_json())?;
+    let _ = sign_channel_document(path, opts.key)?;
+    .Ok(true)
+}
+
+priv fn ch_sign_from_release(
+    cfg: ApiConfig,
+    opts: UpdateChannelsOptions,
+    gh_bin: str,
+    tag: str,
+    channel: str,
+    sequence: u64,
+    allowlist: Allowlist,
+    keys: Vec<[u8; 32]>,
+) -> Result<bool, ProvenanceError>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env,
+        std.sys.Stdio, trust_crypto.SodiumHost,
+    }
+{
+    let release_opt: Option<GithubRelease> = match get_release_by_tag(cfg.clone(), tag.clone()) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let release: GithubRelease = match release_opt {
+        .Some(r) => r,
+        .None => return .Err(ch_err("release ${tag} disappeared")),
+    }
+    if release.draft || !release.immutable {
+        return .Err(ch_err("${tag} is not a published immutable release"))
+    }
+    let work: str = match ops_temp_dir("zerodeck-channels".clone()) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    defer { let _ = try { std.sys.Fs.remove_tree(work.clone())?; () } catch { _ => () } }
+    let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
+    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+    let managed: str = ch_download_release_asset(cfg.clone(), release.clone(), managed_name, work.clone())?
+    let manual: str = ch_download_release_asset(cfg.clone(), release.clone(), manual_name, work.clone())?
+    let source_sha: str = match get_commit_sha(cfg.clone(), tag.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let managed_digest: str = match sha256_file(managed.clone()) { .Ok(d) => d, .Err(e) => return .Err(ch_err(e)) }
+    let manual_digest: str = match sha256_file(manual.clone()) { .Ok(d) => d, .Err(e) => return .Err(ch_err(e)) }
+    let managed_size: u64 = try { std.sys.Fs.lstat(managed.clone())? } catch { _ => return .Err(ch_err("cannot stat managed archive")) }.len
+    let manual_size: u64 = try { std.sys.Fs.lstat(manual.clone())? } catch { _ => return .Err(ch_err("cannot stat manual archive")) }.len
+    let parsed: ReleaseTag = match ReleaseTag.parse(tag.clone()) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let version: str = parsed.version.raw.clone()
+    let build_id: str = archive_build_id(managed.clone(), version.clone(), true)?
+    let managed_file: str = base_name(managed.clone())
+    let manual_file: str = base_name(manual.clone())
+    let expected = VerifiedRelease {
+        tag: tag.clone(),
+        version,
+        build_id,
+        source_sha: source_sha.clone(),
+        managed_name: managed_file,
+        managed_digest: managed_digest.clone(),
+        managed_size,
+        manual_name: manual_file,
+        manual_digest: manual_digest.clone(),
+        manual_size,
+        target: "${tag}/${base_name(managed.clone())}",
+    }
+    let now: u64 = ch_current_secs()
+    let historical: bool = channel == "stable"
+        && allowlist_contains(
+            allowlist,
+            tag.clone(),
+            expected.source_sha.clone(),
+            expected.manual_digest.clone(),
+            expected.managed_digest.clone(),
+            "full".clone(),
+        )
+    let previous: Option<u64> = ch_previous_sequence(opts.directory.clone(), channel.clone(), keys.clone())?
+    let mut_next: u64 = match previous {
+        .Some(prev) => {
+            let next: u64 = if prev == std.u64.MAX { prev } else { prev + 1u64 }
+            if next > sequence { next } else { sequence }
+        }
+        .None => sequence,
+    }
+    if ch_documents_fresh(opts.directory.clone(), channel.clone(), expected.clone(), keys.clone(), now)? {
+        let wrote_descriptor: bool = ch_write_descriptor(cfg, opts.clone(), expected, release, keys, mut_next, now)?
+        return .Ok(wrote_descriptor)
+    }
+    let source_ref: str = "refs/tags/${tag}"
+    let sign_opts = SignChannelOptions {
+        archive: managed.clone(),
+        manual: manual,
+        tag: tag.clone(),
+        channel: channel.clone(),
+        repository: opts.repository.clone(),
+        source_sha: expected.source_sha.clone(),
+        sequence: mut_next,
+        key: opts.key.clone(),
+        out: opts.directory.clone(),
+        min_updater: CHANNEL_MIN_UPDATER.clone(),
+        expires_days: 90u64,
+    }
+    let expectation = QualificationExpectation {
+        source_sha: expected.source_sha.clone(),
+        source_ref,
+        release_id: .Some("${release.id}"),
+        release: .Some(release.clone()),
+    }
+    let _ = sign_release_channel(gh_bin, sign_opts, .Some(expectation), historical)?
+    let _ = ch_write_descriptor(cfg, opts, expected, release, keys, mut_next, now)?
+    .Ok(true)
+}
+
+/// Selects Stable tags: published immutable non-prereleases, newest first.
+pub fn select_stable(releases: Vec<GithubRelease>) -> Vec<str> {
+    let tags: Vec<ReleaseTag> = []
+    for release in releases {
+        if release.draft || !release.immutable || release.prerelease {
+            continue
+        }
+        match ReleaseTag.parse(release.tag_name.clone()) {
+            .Ok(t) => {
+                if !t.is_prerelease() {
+                    tags.push(t)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    ch_sort_tags_desc(tags)
+}
+
+/// Selects Beta tags: published immutable prereleases, newest first.
+pub fn select_beta(releases: Vec<GithubRelease>) -> Vec<str> {
+    let tags: Vec<ReleaseTag> = []
+    for release in releases {
+        if release.draft || !release.immutable || !release.prerelease {
+            continue
+        }
+        match ReleaseTag.parse(release.tag_name.clone()) {
+            .Ok(t) => {
+                if t.is_prerelease() {
+                    tags.push(t)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    ch_sort_tags_desc(tags)
+}
+
+/// Selects Testing tag: newest published immutable release of any kind.
+pub fn select_testing(releases: Vec<GithubRelease>) -> Option<str> {
+    let best: Option<ReleaseTag> = .None
+    for release in releases {
+        if release.draft || !release.immutable {
+            continue
+        }
+        match ReleaseTag.parse(release.tag_name.clone()) {
+            .Ok(candidate) => {
+                let replace: bool = match best.clone() {
+                    .Some(current) => ch_cmp_semver(candidate.version.clone(), current.version) > 0,
+                    .None => true,
+                }
+                if replace {
+                    best = .Some(candidate)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    match best {
+        .Some(t) => .Some(t.text),
+        .None => .None,
+    }
+}
+
+priv fn ch_cmp_semver(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i32 } else { 1i32 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i32 } else { 1i32 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i32 } else { 1i32 }
+    }
+    let a_pre: bool = a.pre.len > 0u64
+    let b_pre: bool = b.pre.len > 0u64
+    if !a_pre && !b_pre {
+        return 0i32
+    }
+    if !a_pre {
+        return 1i32
+    }
+    if !b_pre {
+        return -1i32
+    }
+    let a_parts: Vec<str> = a.pre.split(".")
+    let b_parts: Vec<str> = b.pre.split(".")
+    let count: u64 = if a_parts.len() < b_parts.len() { a_parts.len() } else { b_parts.len() }
+    let i: u64 = 0u64
+    while i < count {
+        let ap: str = a_parts[i].clone()
+        let bp: str = b_parts[i].clone()
+        if ap != bp {
+            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { _ => .None }
+            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { _ => .None }
+            match (an, bn) {
+                (.Some(x), .Some(y)) => return if x < y { -1i32 } else { 1i32 },
+                (.Some(_), .None) => return -1i32,
+                (.None, .Some(_)) => return 1i32,
+                (.None, .None) => return if ap < bp { -1i32 } else { 1i32 },
+            }
+        }
+        i = i + 1u64
+    }
+    if a_parts.len() == b_parts.len() {
+        0i32
+    } else if a_parts.len() < b_parts.len() {
+        -1i32
+    } else {
+        1i32
+    }
+}
+
+priv fn ch_sort_tags_desc(tags_in: Vec<ReleaseTag>) -> Vec<str> {
+    let tags: Vec<ReleaseTag> = tags_in.clone()
+    // Insertion sort descending by SemVer.
+    let a: u64 = 1u64
+    while a < tags.len() {
+        let b_idx: u64 = a
+        while b_idx > 0u64 {
+            if ch_cmp_semver(tags[b_idx].version.clone(), tags[b_idx - 1u64].version.clone()) > 0 {
+                let tmp: ReleaseTag = tags[b_idx].clone()
+                tags[b_idx] = tags[b_idx - 1u64].clone()
+                tags[b_idx - 1u64] = tmp
+                b_idx = b_idx - 1u64
+            } else {
+                break
+            }
+        }
+        a = a + 1u64
+    }
+    let out: Vec<str> = []
+    for t in tags {
+        out.push(t.text.clone())
+    }
+    out
+}
+
+priv fn ch_refresh_descriptors(
+    cfg: ApiConfig,
+    opts: UpdateChannelsOptions,
+    keys: Vec<[u8; 32]>,
+) -> Result<bool, ProvenanceError>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio,
+        trust_crypto.SodiumHost,
+    }
+{
+    let releases_dir: str = path_join(opts.directory.clone(), "releases".clone())
+    let _ = ch_reject_symlink(releases_dir.clone())?
+    let entries = try {
+        std.sys.Fs.list(releases_dir.clone())?
+    } catch {
+        err => {
+            if err.kind is .NotFound {
+                return .Ok(false)
+            }
+            return .Err(ch_err("cannot list ${releases_dir}: ${err.kind}"))
+        }
+    }
+    let now: u64 = ch_current_secs()
+    let changed: bool = false
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let tag: str = entry.name.clone()
+        let directory: str = path_join(releases_dir.clone(), tag.clone())
+        let path: str = path_join(directory, "install-release.json".clone())
+        let existing_opt: Option<ReleaseDescriptor> = ch_read_verified_descriptor(path.clone(), keys.clone())?
+        let .Some(document) = existing_opt else { continue }
+        if document.tag != tag {
+            return .Err(ch_err("descriptor in releases/${tag} names ${document.tag}"))
+        }
+        let release_tag: ReleaseTag = match ReleaseTag.parse(tag.clone()) {
+            .Ok(t) => t,
+            .Err(err) => return .Err(ch_err(err)),
+        }
+        if document.version != release_tag.version.raw {
+            return .Err(ch_err("descriptor for ${tag} names version ${document.version}"))
+        }
+        if u64_saturating_sub(document.expires, now) > CHANNEL_DESCRIPTOR_RENEW {
+            continue
+        }
+        let release_opt: Option<GithubRelease> = match get_release_by_tag(cfg.clone(), tag.clone()) {
+            .Ok(r) => r,
+            .Err(err) => return .Err(ch_err(err)),
+        }
+        let release: GithubRelease = match release_opt {
+            .Some(r) => r,
+            .None => {
+                std.sys.Stdio.eprintln("update-channels: release ${tag} is unavailable; leaving its descriptor alone")
+                continue
+            }
+        }
+        if release.draft || !release.immutable {
+            std.sys.Stdio.eprintln("update-channels: ${tag} is draft or mutable; refusing renewal")
+            continue
+        }
+        let source_sha: str = match get_commit_sha(cfg.clone(), tag.clone()) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(ch_err(err)),
+        }
+        if document.source_sha != source_sha {
+            return .Err(ch_err("descriptor for ${tag} names a different source commit"))
+        }
+        if !ch_descriptor_assets_match(document.clone(), release) {
+            return .Err(ch_err("descriptor for ${tag} does not match the immutable release assets"))
+        }
+        document.expires = now + CHANNEL_DESCRIPTOR_LIFETIME
+        let next_seq: u64 = if document.sequence == std.u64.MAX { document.sequence } else { document.sequence + 1u64 }
+        document.sequence = if now > next_seq { now } else { next_seq }
+        ch_write_text(path.clone(), document.to_json())?;
+        let _ = sign_channel_document(path, opts.key.clone())?;
+        changed = true
+        std.sys.Stdio.eprintln("update-channels: renewed install descriptor for ${tag}")
+    }
+    .Ok(changed)
+}
+
+/// Reconciles signed channel documents from immutable release history.
+pub fn update_channels(
+    cfg: ApiConfig,
+    gh_bin: str,
+    opts: UpdateChannelsOptions,
+) -> Result<UpdateChannelsOutcome, ProvenanceError>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Stdio, trust_crypto.SodiumHost,
+    }
+{
+    let allowlist: Allowlist = match allowlist_load(opts.allowlist.clone()) {
+        .Ok(a) => a,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let _ = ch_reject_symlink(opts.trusted_root.clone())?
+    let keys: Vec<[u8; 32]> = match load_trusted_root(opts.trusted_root.clone()) {
+        .Ok(k) => k,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let seed: [u8; 32] = match read_private_key_secure(opts.key.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let pk_opt = trust_crypto.public_key(seed.clone())
+    std.mem.volatile_zero(mut seed)
+    let .Some(pk) = pk_opt else {
+        return .Err(ch_err("the channel signing key is not present in trusted-root.json"))
+    }
+    let trusted_key: bool = false
+    for candidate in keys.clone() {
+        if candidate == pk {
+            trusted_key = true
+        }
+    }
+    if !trusted_key {
+        return .Err(ch_err("the channel signing key is not present in trusted-root.json"))
+    }
+    let _ = ch_reject_symlink(opts.directory.clone())?
+    try {
+        std.sys.Fs.make_dir_all(opts.directory.clone())?
+    } catch {
+        err => return .Err(ch_err("cannot create ${opts.directory}: ${err.kind}")),
+    }
+    let releases: Vec<GithubRelease> = match list_releases(cfg.clone()) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(ch_err(err)),
+    }
+    let stable_tags: Vec<str> = select_stable(releases.clone())
+    let beta_tags: Vec<str> = select_beta(releases.clone())
+    let testing: Option<str> = select_testing(releases)
+    let sequence: u64 = ch_current_secs()
+    let changed: bool = false
+    let stable_signed: Option<str> = .None
+    for tag in stable_tags {
+        match ch_sign_from_release(cfg.clone(), opts.clone(), gh_bin.clone(), tag.clone(), "stable".clone(), sequence, allowlist.clone(), keys.clone()) {
+            .Ok(wrote) => {
+                stable_signed = .Some(tag.clone())
+                if wrote { changed = true }
+                break
+            }
+            .Err(err) => {
+                if err.is_missing() {
+                    std.sys.Stdio.eprintln("update-channels: ${ProvenanceError.message(err)}")
+                } else {
+                    return .Err(err)
+                }
+            }
+        }
+    }
+    if stable_signed is .None {
+        std.sys.Stdio.eprintln("update-channels: no qualified Stable release is available; leaving it unchanged")
+    }
+    let beta_signed: Option<str> = .None
+    for tag in beta_tags {
+        match ch_sign_from_release(cfg.clone(), opts.clone(), gh_bin.clone(), tag.clone(), "beta".clone(), sequence, allowlist.clone(), keys.clone()) {
+            .Ok(wrote) => {
+                beta_signed = .Some(tag.clone())
+                if wrote { changed = true }
+                break
+            }
+            .Err(err) => {
+                if err.is_missing() {
+                    std.sys.Stdio.eprintln("update-channels: ${ProvenanceError.message(err)}")
+                } else {
+                    return .Err(err)
+                }
+            }
+        }
+    }
+    if beta_signed is .None {
+        std.sys.Stdio.eprintln("update-channels: no qualified Beta release is available; leaving it unchanged")
+    }
+    let testing_signed: Option<str> = .None
+    match testing {
+        .Some(tag) => {
+            let wrote: bool = ch_sign_from_release(cfg.clone(), opts.clone(), gh_bin.clone(), tag.clone(), "testing".clone(), sequence, allowlist.clone(), keys.clone())?
+            if wrote { changed = true }
+            testing_signed = .Some(tag.clone())
+        }
+        .None => {
+            std.sys.Stdio.eprintln("update-channels: no published immutable release for Testing; leaving it alone")
+        }
+    }
+    if ch_refresh_descriptors(cfg, opts, keys)? {
+        changed = true
+    }
+    .Ok(UpdateChannelsOutcome { stable: stable_signed, beta: beta_signed, testing: testing_signed, changed })
+}

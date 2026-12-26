@@ -1,0 +1,139 @@
+/// Pure decoder from raw terminal bytes to typed keys (arrows/escape sequences/Tab/quit/r).
+namespace terminal
+
+/// Buffers incomplete CSI/SS3 escape sequences across reads.
+pub struct KeyDecoder {
+    pub pending: Vec<u8>,
+}
+
+pub fn KeyDecoder.new() -> KeyDecoder {
+    KeyDecoder { pending: Vec.new<u8>() }
+}
+
+fn ascii_key(b: u8) -> Key {
+    match b {
+        9u8 => .Tab,
+        10u8 | 13u8 => .Enter,
+        3u8 => .CtrlC,
+        _ => {
+            if b >= 32u8 && b <= 126u8 {
+                .Char(b)
+            } else {
+                .Unknown
+            }
+        }
+    }
+}
+
+fn decode_csi(seq: Vec<u8>) -> Key {
+    // `seq` includes ESC [ (or ESC O) and the final byte.
+    if seq.len() < 3u64 {
+        return .Unknown
+    }
+    let final: u8 = seq[seq.len() - 1u64]
+    let intermediate: str = seq_to_ascii(seq)
+    match final {
+        65u8 => .Up,
+        66u8 => .Down,
+        67u8 => .Right,
+        68u8 => .Left,
+        72u8 => .Home,
+        70u8 => .End,
+        90u8 => .BackTab,
+        126u8 => {
+            if intermediate == "\x1b[1~" || intermediate == "\x1b[7~" {
+                .Home
+            } else if intermediate == "\x1b[4~" || intermediate == "\x1b[8~" {
+                .End
+            } else if intermediate == "\x1b[5~" {
+                .PageUp
+            } else if intermediate == "\x1b[6~" {
+                .PageDown
+            } else {
+                .Unknown
+            }
+        }
+        _ => .Unknown,
+    }
+}
+
+fn seq_to_ascii(seq: Vec<u8>) -> str {
+    let out: str = ""
+    for b in seq {
+        let x: u8 = if b < 128u8 { b } else { 63u8 }
+        out.push_byte(x)
+    }
+    out
+}
+
+/// Feeds raw bytes and returns every complete key decoded so far.
+pub fn KeyDecoder.feed(mut d: KeyDecoder, bytes: [u8]) -> Vec<Key> {
+    for b in bytes {
+        d.pending.push(b)
+    }
+    let out = Vec.new<Key>()
+    let data = d.pending.clone()
+    let len = data.len()
+    let pos = 0u64
+    while pos < len {
+        let b: u8 = data[pos]
+        if b != 27u8 {
+            out.push(ascii_key(b))
+            pos = pos + 1u64
+            continue
+        }
+        // ESC
+        if pos + 1u64 >= len {
+            out.push(.Esc)
+            pos = pos + 1u64
+            continue
+        }
+        let next: u8 = data[pos + 1u64]
+        if next == 91u8 || next == 79u8 {
+            // CSI `[` or SS3 `O`: find final byte 0x40..0x7E
+            let j = pos + 2u64
+            let found = false
+            while j < len {
+                let c: u8 = data[j]
+                if c >= 64u8 && c <= 126u8 {
+                    found = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if !found {
+                if len - pos > 16u64 {
+                    out.push(.Unknown)
+                    pos = pos + 2u64
+                    continue
+                }
+                break // wait for more bytes, keep pending from pos
+            }
+            let seq = Vec.new<u8>()
+            let k = pos
+            while k <= j {
+                seq.push(data[k])
+                k = k + 1u64
+            }
+            out.push(decode_csi(seq))
+            pos = j + 1u64
+        } else {
+            // Alt+key: report Esc and decode the following byte next.
+            out.push(.Esc)
+            pos = pos + 1u64
+        }
+    }
+    let rest = Vec.new<u8>()
+    let r = pos
+    while r < len {
+        rest.push(data[r])
+        r = r + 1u64
+    }
+    d.pending = rest
+    out
+}
+
+/// True if any bytes remain buffered mid escape sequence.
+pub fn KeyDecoder.has_pending(d: KeyDecoder) -> bool {
+    d.pending.len() > 0u64
+}

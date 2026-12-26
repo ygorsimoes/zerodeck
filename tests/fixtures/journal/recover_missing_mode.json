@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "transaction_id": "00000000-0000-4000-8000-000000000021",
+  "phase": "mutating",
+  "created_at": 1700000021,
+  "backups": [
+    {
+      "path": "/home/.zerodeck/state/update.json",
+      "backup": "/home/.zerodeck/state/recovery/00000000-0000-4000-8000-000000000021/0.backup",
+      "existed": true,
+      "directory": false
+    }
+  ]
+}

@@ -1,0 +1,533 @@
+/// Execution tests for `apps/cli`: pure target/argv snapshots for every subcommand and real
+/// `std.sys.Process` runs against fake `zerodeckctl`/`zerodeck-install`/`systemctl` scripts in
+/// temporary directories (never systemd or a real installation).
+namespace zerodeck_cli
+
+priv fn cmd_of(args: [str]) -> Command needs { std.test.Asserts } {
+    match parse(args) {
+        .Ok(cmd) => cmd,
+        .Err(err) => {
+            std.test.fail_msg("expected parse ok, got: ${err.message}")
+            .Version { flags: GlobalFlags.from_defaults(EnvDefaults.default()) }
+        }
+    }
+}
+
+priv fn test_paths() -> TargetPaths {
+    TargetPaths {
+        config_dir: "/etc/zerodeck",
+        systemctl: "/usr/bin/systemctl",
+        logs_dir: "/home/deck/.local/state/zerodeck/logs",
+    }
+}
+
+priv fn test_env(euid: u32) -> TargetEnv {
+    TargetEnv {
+        euid,
+        ready_url: DEFAULT_READY_URL,
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: false,
+        stdout_tty: false,
+    }
+}
+
+priv fn write_exec_file(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.bytes.of_str(contents)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .ReadWriteCreateTrunc,
+        0o755u32,
+    )?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of())?
+}
+
+// --- 1. Pure target selection snapshots (all commands) ---
+
+test "resolve_target snapshots direct controller argv without sudo" {
+    let paths = test_paths()
+    let env = test_env(1000u32)
+
+    let status = cmd_of(["--json", "--quiet", "status"])
+    let .External { invocation, role, suppress_stdout, no_color_env } =
+        resolve_target(status, paths, env) else { assert false; return }
+    assert role == .Controller
+    assert !suppress_stdout
+    assert !no_color_env
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl status --json --root /home/.zerodeck"
+
+    let doctor = cmd_of(["--json", "doctor"])
+    let .External { invocation, .. } = resolve_target(doctor, paths, env) else { assert false; return }
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl doctor --json --root /home/.zerodeck"
+
+    let logs = cmd_of(["logs"])
+    let .External { invocation, .. } = resolve_target(logs, paths, env) else { assert false; return }
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl logs --lines 100 --root /home/.zerodeck"
+
+    let follow = cmd_of(["--quiet", "--offline", "logs", "--follow", "--lines", "200"])
+    let .External { invocation, role, suppress_stdout, .. } = resolve_target(follow, paths, env) else {
+        assert false; return
+    }
+    assert role == .Controller
+    assert !suppress_stdout
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl logs --lines 200 --follow --root /home/.zerodeck"
+
+    let backup = cmd_of(["backup", "--output", "/tmp/backup.tar.gz", "--homebrew", "/hb"])
+    let .External { invocation, .. } = resolve_target(backup, paths, env) else { assert false; return }
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl backup --output /tmp/backup.tar.gz --homebrew /hb --root /home/.zerodeck"
+}
+
+test "resolve_target elevates privileged controller commands and preserves NO_COLOR" {
+    let paths = test_paths()
+    let non_root = test_env(1000u32)
+    let root = test_env(0u32)
+
+    let qam = cmd_of(["--no-color", "--json", "qam", "status"])
+    let .External { invocation, role, suppress_stdout, no_color_env } =
+        resolve_target(qam, paths, non_root) else { assert false; return }
+    assert role == .Controller
+    assert !suppress_stdout
+    assert no_color_env
+    assert invocation.display() == "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl qam status --json --root /home/.zerodeck"
+
+    let update = cmd_of(["--no-color", "--offline", "--quiet", "update", "--channel", "beta"])
+    let .External { invocation, role, suppress_stdout, no_color_env } =
+        resolve_target(update, paths, non_root) else { assert false; return }
+    assert role == .Controller
+    assert suppress_stdout
+    assert no_color_env
+    assert invocation.display() == "sudo --preserve-env=NO_COLOR /home/.zerodeck/bin/zerodeckctl update --check-only --read-only --offline --quiet --channel beta --root /home/.zerodeck"
+
+    let upgrade_check = cmd_of(["--json", "--check", "upgrade"])
+    let .External { invocation, .. } = resolve_target(upgrade_check, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl update --check-only --read-only --json --root /home/.zerodeck"
+
+    let upgrade_apply = cmd_of(["upgrade", "--channel", "testing"])
+    let .External { invocation, .. } = resolve_target(upgrade_apply, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl update --apply --start --channel testing --root /home/.zerodeck"
+
+    let switch_pr = cmd_of(["switch", "pr", "7", "--full"])
+    let .External { invocation, .. } = resolve_target(switch_pr, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl switch pr 7 --start --full --root /home/.zerodeck"
+
+    let rollback_root = cmd_of(["--root", "/r", "--controller", "/c/ctl", "rollback"])
+    let .External { invocation, .. } = resolve_target(rollback_root, paths, root) else {
+        assert false; return
+    }
+    assert invocation.display() == "/c/ctl rollback --root /r"
+
+    let rollback_user = cmd_of(["--offline", "rollback"])
+    let .External { invocation, .. } = resolve_target(rollback_user, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl rollback --root /home/.zerodeck"
+
+    let restore = cmd_of(["restore", "--archive", "bak.tar.gz", "--sha256", "deadbeef"])
+    let .External { invocation, .. } = resolve_target(restore, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl restore --archive bak.tar.gz --sha256 deadbeef --homebrew /home/deck/homebrew --root /home/.zerodeck"
+
+    let uninstall = cmd_of(["--yes", "uninstall"])
+    let .External { invocation, .. } = resolve_target(uninstall, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl uninstall --yes --root /home/.zerodeck"
+
+    let uninstall_plain = cmd_of(["uninstall"])
+    let .External { invocation, .. } = resolve_target(uninstall_plain, paths, non_root) else {
+        assert false; return
+    }
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl uninstall --root /home/.zerodeck"
+}
+
+test "resolve_target repair derives installer and forwards endpoints" {
+    let paths = TargetPaths {
+        config_dir: "/cfg",
+        systemctl: "/usr/bin/systemctl",
+        logs_dir: "/logs",
+    }
+    let env = TargetEnv {
+        euid: 1000u32,
+        ready_url: DEFAULT_READY_URL,
+        metadata_url: .Some("https://meta.test/channels"),
+        targets_url: .Some("https://meta.test/releases"),
+        stdin_tty: false,
+        stdout_tty: false,
+    }
+    let cmd = cmd_of([
+        "--no-color",
+        "--root",
+        "/r",
+        "--controller",
+        "/opt/zd/bin/zerodeckctl",
+        "--check",
+        "--yes",
+        "repair",
+    ])
+    let .External { invocation, role, suppress_stdout, no_color_env } =
+        resolve_target(cmd, paths, env) else { assert false; return }
+    assert role == .Installer
+    assert !suppress_stdout
+    assert no_color_env
+    assert invocation.program == "sudo"
+    assert invocation.display() == "sudo --preserve-env=NO_COLOR /opt/zd/bin/zerodeck-install install --force-reinstall --root /r --keys /cfg/trusted-root.json --config-dir /cfg --check --yes --metadata-url https://meta.test/channels --targets-url https://meta.test/releases"
+
+    // Root execution skips sudo; quiet suppresses the installer stdout.
+    let quiet = cmd_of(["--quiet", "--root", "/r", "--controller", "/opt/zd/bin/zerodeckctl", "--yes", "repair"])
+    let .External { invocation, role, suppress_stdout, .. } =
+        resolve_target(quiet, TargetPaths { config_dir: "/cfg", systemctl: "/bin/systemctl", logs_dir: "" }, test_env(0u32)) else {
+        assert false; return
+    }
+    assert role == .Installer
+    assert suppress_stdout
+    assert invocation.program == "/opt/zd/bin/zerodeck-install"
+    assert invocation.display() == "/opt/zd/bin/zerodeck-install install --force-reinstall --root /r --keys /cfg/trusted-root.json --config-dir /cfg --yes"
+
+    // Installer path derivation matches Rust's controller.parent()/zerodeck-install and root fallback.
+    let bare = cmd_of(["--controller", "zerodeckctl", "repair"])
+    assert repair_installer_path(bare.flags()) == "zerodeck-install"
+    let root_ctl = cmd_of(["--controller", "/", "--root", "/r", "repair"])
+    assert repair_installer_path(root_ctl.flags()) == "/r/bin/zerodeck-install"
+}
+
+test "resolve_target restart uses systemctl directly as root and via sudo otherwise" {
+    let paths = TargetPaths {
+        config_dir: "/etc/zerodeck",
+        systemctl: "/tmp/fake-systemctl",
+        logs_dir: "",
+    }
+    let restart = cmd_of(["--no-color", "restart"])
+    let .External { invocation, role, suppress_stdout, no_color_env } =
+        resolve_target(restart, paths, test_env(0u32)) else { assert false; return }
+    assert role == .Systemd
+    assert !suppress_stdout
+    assert !no_color_env
+    assert invocation.program == "/tmp/fake-systemctl"
+    assert invocation.display() == "/tmp/fake-systemctl restart zerodeck.service"
+
+    let .External { invocation, role, .. } = resolve_target(restart, paths, test_env(1000u32)) else {
+        assert false; return
+    }
+    assert role == .Systemd
+    assert invocation.program == "sudo"
+    assert invocation.display() == "sudo -- /tmp/fake-systemctl restart zerodeck.service"
+}
+
+test "resolve_target maps direct local actions without external processes" {
+    let paths = TargetPaths {
+        config_dir: "/cfg",
+        systemctl: "/usr/bin/systemctl",
+        logs_dir: "/state/zerodeck/logs",
+    }
+    let env = TargetEnv {
+        euid: 1000u32,
+        ready_url: "http://127.0.0.1:9999",
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: false,
+        stdout_tty: true,
+    }
+
+    let logs_install = cmd_of(["logs", "--install"])
+    assert resolve_target(logs_install, paths, env) == .LogsInstall { logs_dir: "/state/zerodeck/logs" }
+
+    let dashboard = cmd_of(["dashboard"])
+    assert resolve_target(dashboard, paths, env) == .Dashboard { stdin_tty: false, stdout_tty: true }
+    let tui = cmd_of(["tui"])
+    assert resolve_target(tui, paths, env) == .Dashboard { stdin_tty: false, stdout_tty: true }
+
+    let reset = cmd_of(["--quiet", "reset-cef"])
+    assert resolve_target(reset, paths, env) == .ResetCef {
+        ready_url: "http://127.0.0.1:9999",
+        quiet: true,
+    }
+
+    let bash = cmd_of(["completions"])
+    assert resolve_target(bash, paths, env) == .Completions { shell: .Bash }
+    let zsh = cmd_of(["--offline", "completions", "zsh"])
+    assert resolve_target(zsh, paths, env) == .Completions { shell: .Zsh }
+
+    let help = cmd_of(["--help"])
+    assert resolve_target(help, paths, env) == .InProcess
+    let version = cmd_of(["--version"])
+    assert resolve_target(version, paths, env) == .InProcess
+}
+
+// --- 2. Real execution through std.sys.Process with fake binaries in TempDir ---
+
+test "execute_command propagates controller exit 75 and captures stdout/stderr" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-75")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let controller: str = std.path.join(dir, "zerodeckctl")
+        let recorded: str = std.path.join(dir, "controller.args")
+        let script: str = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${recorded}'\nprintf 'controller-out'\nprintf 'controller-err' >&2\nexit 75\n"
+        write_exec_file(controller, script)?
+        let root: str = std.path.join(dir, "root")
+        let cmd = cmd_of(["--controller", controller.clone(), "--root", root.clone(), "upgrade"])
+        let outcome: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
+        assert outcome.exit_code == 75u8
+        assert outcome.stdout == "controller-out"
+        assert outcome.stderr == "controller-err"
+        assert outcome.error_message is .None
+        let args: str = std.sys.Fs.read_text(recorded)?
+        assert args == "update\n--apply\n--start\n--root\n${root}\n"
+    }
+}
+
+test "execute_command quiet suppresses non-keeps_stdout stdout but preserves stderr and exit code" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-quiet")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let controller: str = std.path.join(dir, "zerodeckctl")
+        let script: str = "#!/bin/sh\nprintf 'visible-out'\nprintf 'visible-err' >&2\nexit 3\n"
+        write_exec_file(controller, script)?
+
+        let quiet_update = cmd_of(["--quiet", "--controller", controller.clone(), "update"])
+        let suppressed: ExecOutcome = execute_command(quiet_update, test_paths(), test_env(0u32))
+        assert suppressed.exit_code == 3u8
+        assert suppressed.stdout == ""
+        assert suppressed.stderr == "visible-err"
+
+        let quiet_status = cmd_of(["--quiet", "--json", "--controller", controller.clone(), "status"])
+        let kept: ExecOutcome = execute_command(quiet_status, test_paths(), test_env(0u32))
+        assert kept.exit_code == 3u8
+        assert kept.stdout == "visible-out"
+        assert kept.stderr == "visible-err"
+    }
+}
+
+test "execute_command forwards NO_COLOR for controller and installer children" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-color")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let controller: str = std.path.join(dir, "zerodeckctl")
+        let script: str = "#!/bin/sh\nprintf '%s' \"$$NO_COLOR\"\n"
+        write_exec_file(controller, script)?
+        let cmd = cmd_of(["--no-color", "--controller", controller, "status"])
+        let outcome: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
+        assert outcome.exit_code == 0u8
+        assert outcome.stdout == "1"
+
+        let installer_dir: str = std.path.join(dir, "bin")
+        std.sys.Fs.make_dir_all(installer_dir)?
+        let installer: str = std.path.join(installer_dir, "zerodeck-install")
+        write_exec_file(installer, script)?
+        let fake_controller: str = std.path.join(installer_dir, "zerodeckctl")
+        write_exec_file(fake_controller, "#!/bin/sh\nexit 0\n")?
+        let repair = cmd_of(["--no-color", "--check", "--controller", fake_controller, "repair"])
+        let repair_outcome: ExecOutcome = execute_command(repair, test_paths(), test_env(0u32))
+        assert repair_outcome.exit_code == 0u8
+        assert repair_outcome.stdout == "1"
+    }
+}
+
+test "execute_command repair enforces pin/confirmation and propagates installer exit code" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-repair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bin: str = std.path.join(dir, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let controller: str = std.path.join(bin, "zerodeckctl")
+        let installer: str = std.path.join(bin, "zerodeck-install")
+        let recorded: str = std.path.join(dir, "installer.args")
+        write_exec_file(controller, "#!/bin/sh\nexit 0\n")?
+
+        // Missing pinned installer fails before invoking anything.
+        let missing = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
+        let missing_out: ExecOutcome = execute_command(missing, test_paths(), test_env(0u32))
+        assert missing_out.exit_code == 1u8
+        let missing_msg: str = missing_out.error_message ?? ""
+        assert missing_msg.contains("repair requires the pinned installer at")
+        assert missing_msg.contains(installer)
+
+        write_exec_file(installer, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${recorded}'\nprintf 'installed'\nexit 9\n")?
+
+        // Real reinstall requires --yes before invoking the installer.
+        let refused = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
+        let refused_out: ExecOutcome = execute_command(refused, test_paths(), test_env(0u32))
+        assert refused_out.exit_code == 1u8
+        let refused_msg: str = refused_out.error_message ?? ""
+        assert refused_msg.contains("--yes")
+        assert !std.sys.Fs.exists(recorded)?
+
+        let env = TargetEnv {
+            euid: 0u32,
+            ready_url: DEFAULT_READY_URL,
+            metadata_url: .Some("https://meta.test/channels"),
+            targets_url: .Some("https://meta.test/releases"),
+            stdin_tty: false,
+            stdout_tty: false,
+        }
+        let check = cmd_of(["--check", "--controller", controller.clone(), "--root", "/r", "repair"])
+        let check_out: ExecOutcome = execute_command(check, test_paths(), env)
+        assert check_out.exit_code == 9u8
+        assert check_out.stdout == "installed"
+        assert check_out.error_message is .None
+        let args: str = std.sys.Fs.read_text(recorded)?
+        assert args == "install\n--force-reinstall\n--root\n/r\n--keys\n/etc/zerodeck/trusted-root.json\n--config-dir\n/etc/zerodeck\n--check\n--metadata-url\nhttps://meta.test/channels\n--targets-url\nhttps://meta.test/releases\n"
+    }
+}
+
+test "execute_command restart runs fake systemctl and maps failure to exit 1" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-systemd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let systemctl: str = std.path.join(dir, "systemctl")
+        let recorded: str = std.path.join(dir, "systemctl.args")
+        let paths = TargetPaths {
+            config_dir: "/etc/zerodeck",
+            systemctl: systemctl.clone(),
+            logs_dir: "",
+        }
+        write_exec_file(systemctl, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${recorded}'\nprintf 'restarted'\nprintf 'restart-err' >&2\nexit 0\n")?
+        let cmd = cmd_of(["restart"])
+        let ok_out: ExecOutcome = execute_command(cmd, paths, test_env(0u32))
+        assert ok_out.exit_code == 0u8
+        assert ok_out.stdout == "restarted"
+        assert ok_out.stderr == "restart-err"
+        assert ok_out.error_message is .None
+        assert std.sys.Fs.read_text(recorded)? == "restart\nzerodeck.service\n"
+
+        write_exec_file(systemctl, "#!/bin/sh\nprintf 'restarted'\nprintf 'restart-err' >&2\nexit 5\n")?
+        let failed_out: ExecOutcome = execute_command(cmd, paths, test_env(0u32))
+        assert failed_out.exit_code == 1u8
+        assert failed_out.stdout == "restarted"
+        assert failed_out.stderr == "restart-err"
+        let msg: str = failed_out.error_message ?? ""
+        assert msg == "daemon restart failed"
+    }
+}
+
+test "execute_command logs install reads the newest report and formats JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-logs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let logs: str = std.path.join(dir, "logs")
+        std.sys.Fs.make_dir_all(logs)?
+        std.sys.Fs.write(std.path.join(logs, "install-100-00000000-0000-0000-0000-000000000001.log"), std.bytes.of_str("{\"schema\":1,\"result\":\"failure\"}"))?
+        std.sys.Fs.write(std.path.join(logs, "install-200-00000000-0000-0000-0000-000000000002.log"), std.bytes.of_str("{\"schema\":1,\"result\":\"success\"}"))?
+        std.sys.Fs.write(std.path.join(logs, "notes.txt"), std.bytes.of_str("ignored"))?
+        let paths = TargetPaths {
+            config_dir: "/etc/zerodeck",
+            systemctl: "/usr/bin/systemctl",
+            logs_dir: logs,
+        }
+        let cmd = cmd_of(["logs", "--install"])
+        let outcome: ExecOutcome = execute_command(cmd, paths, test_env(0u32))
+        assert outcome.exit_code == 0u8
+        assert outcome.stdout == "{\n  \"schema\": 1,\n  \"result\": \"success\"\n}\n"
+        assert outcome.stderr == ""
+        assert outcome.error_message is .None
+
+        let empty_dir: str = std.path.join(dir, "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let empty_paths = TargetPaths {
+            config_dir: "/etc/zerodeck",
+            systemctl: "/usr/bin/systemctl",
+            logs_dir: empty_dir,
+        }
+        let empty_out: ExecOutcome = execute_command(cmd, empty_paths, test_env(0u32))
+        assert empty_out.exit_code == 1u8
+        let msg: str = empty_out.error_message ?? ""
+        assert msg == "no installation report"
+    }
+}
+
+test "execute_command completions emits the exact captured scripts" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let cases: [Shell] = [.Bash, .Zsh, .Fish, .Elvish, .PowerShell]
+        let lengths: [u64] = [27742u64, 24578u64, 29683u64, 17660u64, 34592u64]
+        let default_cmd = cmd_of(["completions"])
+        let default_out: ExecOutcome = execute_command(default_cmd, test_paths(), test_env(1000u32))
+        assert default_out.exit_code == 0u8
+        let no_error: bool = default_out.error_message is .None
+        assert no_error
+        let expected_default: str = completion_script(.Bash)
+        assert default_out.stdout == expected_default
+        let i: u64 = 0u64
+        while i < cases.len() {
+            let shell_name: str = cases[i].as_str()
+            let cmd = cmd_of(["completions", shell_name])
+            let outcome: ExecOutcome = execute_command(cmd, test_paths(), test_env(1000u32))
+            assert outcome.exit_code == 0u8
+            let expected: str = completion_script(cases[i])
+            assert outcome.stdout == expected
+            assert outcome.stdout.len() == lengths[i]
+            i = i + 1u64
+        }
+    }
+}
+
+test "execute_command dashboard guards non-tty and reset-cef reports the HTTP gap" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let cmd = cmd_of(["dashboard"])
+        let non_tty: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
+        assert non_tty.exit_code == 1u8
+        assert non_tty.stdout == ""
+        assert non_tty.stderr == ""
+        let msg: str = non_tty.error_message ?? ""
+        assert msg == NOT_A_TERMINAL_MESSAGE
+
+        let tty_env = TargetEnv {
+            euid: 0u32,
+            ready_url: DEFAULT_READY_URL,
+            metadata_url: .None,
+            targets_url: .None,
+            stdin_tty: true,
+            stdout_tty: true,
+        }
+        let tty: ExecOutcome = execute_command(cmd, test_paths(), tty_env)
+        assert tty.exit_code == 1u8
+        let tty_msg: str = tty.error_message ?? ""
+        assert tty_msg.contains("dashboard")
+
+        let reset = cmd_of(["reset-cef"])
+        let reset_out: ExecOutcome = execute_command(reset, test_paths(), test_env(0u32))
+        assert reset_out.exit_code == 1u8
+        let reset_msg: str = reset_out.error_message ?? ""
+        assert reset_msg.contains("reset-cef")
+    }
+}
+
+test "load_target_paths and load_target_env resolve config state paths and update.env" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-load")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td).clone()
+        let cfg: str = std.path.join(dir, "config")
+        std.sys.Fs.make_dir_all(cfg)?
+        std.sys.Fs.write(std.path.join(cfg, "update.env"), std.bytes.of_str("ZERODECK_UPDATE_METADATA_URL=https://meta.test/channels\r\nZERODECK_UPDATE_TARGETS_URL = https://meta.test/releases\n"))?
+        let map: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("ZERODECK_CONFIG_DIR", cfg.clone()),
+            ("XDG_STATE_HOME", "/xdg-state"),
+            ("HOME", "/home/deck"),
+            ("ZERODECK_READY_URL", "http://127.0.0.1:7777"),
+        ])?
+        provide { std.sys.Env.Fixed(move map) } {
+            let paths: TargetPaths = load_target_paths()
+            assert paths.config_dir == cfg
+            assert paths.systemctl == "/usr/bin/systemctl"
+            assert paths.logs_dir == "/xdg-state/zerodeck/logs"
+            let env: TargetEnv = load_target_env(paths)
+            assert env.ready_url == "http://127.0.0.1:7777"
+            assert env.metadata_url == .Some("https://meta.test/channels")
+            assert env.targets_url == .Some("https://meta.test/releases")
+            assert !env.stdin_tty && !env.stdout_tty
+        }
+    }
+}

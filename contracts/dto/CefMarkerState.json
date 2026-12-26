@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "CefMarkerState",
+  "source": "crates/zerodeck-protocol/src/environment.rs",
+  "kind": "string_enum",
+  "doc": [
+    "State of Steam's remote-debugging activation marker.",
+    "",
+    "The marker enables the loopback CEF endpoint `ZeroDeck` attaches to. Its absence is reported as",
+    "its own state instead of being inferred from a refused connection: Steam may be stopped, starting,",
+    "or using a different client root."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Present",
+      "name": "present",
+      "doc": [
+        "The marker exists under a detected Steam root as a regular file."
+      ]
+    },
+    {
+      "rust_name": "Absent",
+      "name": "absent",
+      "doc": [
+        "A Steam root exists and the marker does not."
+      ]
+    },
+    {
+      "rust_name": "Invalid",
+      "name": "invalid",
+      "doc": [
+        "The marker path exists but is not a regular file (directory, symlink or unreadable)."
+      ]
+    },
+    {
+      "rust_name": "Unknown",
+      "name": "unknown",
+      "doc": [
+        "No Steam root could be identified, so the marker cannot be judged."
+      ],
+      "default": true
+    }
+  ]
+}

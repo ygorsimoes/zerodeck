@@ -1,0 +1,89 @@
+/// `zerodeck` entry point.
+///
+/// Serves `--help`, `help [SUBCOMMAND]` and `--version` from the generated version constant
+/// and delegates every other command through `zerodeck_cli.execute_command`.
+namespace zerodeck_cli
+
+fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+fn emit_outcome(outcome: ExecOutcome) needs { std.sys.Stdio, std.sys.Process } {
+    if outcome.stdout.len > 0u64 {
+        try {
+            std.sys.Stdio.write_out(outcome.stdout)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    if outcome.stderr.len > 0u64 {
+        try {
+            std.sys.Stdio.write_err_bytes(outcome.stderr)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    match outcome.error_message {
+        .Some(message) => std.sys.Stdio.eprintln("zerodeck: ${message}"),
+        .None => {}
+    }
+    if outcome.exit_code != 0u8 {
+        std.sys.Process.exit(outcome.exit_code)
+    }
+}
+
+fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
+    let d = EnvDefaults.default()
+    EnvDefaults {
+        root: std.sys.Env.var("ZERODECK_UPDATE_ROOT").unwrap_or(d.root),
+        controller: std.sys.Env.var("ZERODECK_CONTROLLER").unwrap_or(d.controller),
+        homebrew: std.sys.Env.var("UNPRIVILEGED_PATH").unwrap_or(d.homebrew),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Tty } {
+    let args = std.os.args()
+    let env = read_env_defaults()
+    match parse_with_env(args.view_of(), env) {
+        .Ok(.Help { target, .. }) => {
+            write_stdout_line(help_text(target))
+        }
+        .Ok(.Version { .. }) => {
+            write_stdout_line(version_text(contracts.version.DECLARED_VERSION))
+        }
+        .Ok(cmd) => {
+            let paths: TargetPaths = load_target_paths()
+            let env: TargetEnv = load_target_env(paths)
+            let outcome: ExecOutcome = match cmd {
+                .Dashboard { flags: flags_view } => {
+                    let flags = flags_view.clone()
+                    if flags.json {
+                        execute_command(.Status { flags }, paths, env)
+                    } else if !env.stdin_tty || !env.stdout_tty {
+                        ExecOutcome {
+                            exit_code: 1u8,
+                            stdout: "".clone(),
+                            stderr: "".clone(),
+                            error_message: .Some(NOT_A_TERMINAL_MESSAGE.clone()),
+                        }
+                    } else {
+                        run_dashboard_command(flags, env)
+                    }
+                }
+                _ => execute_command(cmd, paths, env),
+            }
+            emit_outcome(outcome)
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln(usage_error(err))
+            std.sys.Process.exit(err.exit_code.code())
+        }
+    }
+}

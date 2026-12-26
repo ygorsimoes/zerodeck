@@ -1,0 +1,124 @@
+/// systemd `sd_notify(3)` over a Linux `AF_UNIX` datagram socket.
+///
+/// Why this file exists: the daemon runs under `Type=notify` with `NotifyAccess=main`, and systemd
+/// expects `READY=1` on the socket named by `NOTIFY_SOCKET`. Outside systemd the variable is unset
+/// and every call is a silent no-op success, matching libsystemd's `sd_notify`. The address may be
+/// a filesystem path or Linux's abstract form (`@name`, which becomes a leading NUL byte); the
+/// socket is created with `SOCK_CLOEXEC` and always closed before returning.
+namespace notify
+
+/// Linux `sockaddr_un`: two-byte family followed by `char sun_path[108]`.
+@derive(Copy)
+@repr(C)
+priv struct UnixSockAddr {
+    family: u16,
+    path: [u8; 108],
+}
+
+/// The Linux `AF_UNIX` byte and the kernel's `sockaddr_un` path capacity.
+priv const AF_UNIX_LINUX: u16 = 1u16
+priv const SUN_PATH_BYTES: u64 = 108u64
+priv const SUN_PATH_NORMAL_MAX: u64 = 107u64
+
+/// Public bundle for root wiring; consumers write `provide { notify.NotifyHost }` without naming
+/// the package-private extern service.
+pub bundle NotifyHost = { NotifySys }
+
+/// Minimal POSIX bindings used by `notify` and its tests; the whole adapter stays behind this one
+/// extern service so a consumer only wires `NotifyHost`.
+@target(os = "linux")
+priv extern service NotifySys {
+    fn socket_raw(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn close_raw(fd: i32) -> i32 = "close";
+    fn sendto(fd: i32, buf: [u8], flags: i32, addr: UnixSockAddr, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn bind_unix(fd: i32, addr: UnixSockAddr, addrlen: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn recv_dgram(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn getenv_raw(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv";
+    fn setenv_raw(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+    fn unsetenv_raw(name: std.ffi.CStr) -> i32 = "unsetenv";
+}
+
+priv fn has_nul(s: str) -> bool {
+    std.bytes.find_byte(s, 0u64, s.len, 0u8) < s.len
+}
+
+/// Builds the kernel address for `raw_path` and its `socklen_t` length. `@name` becomes a leading
+/// NUL byte plus `name`; a normal path keeps its trailing NUL (the zero-initialized tail).
+priv fn build_addr(raw_path: str) -> (UnixSockAddr, u32) fails { std.sys.IoError } {
+    if raw_path.len == 0u64 || has_nul(raw_path) || raw_path.len > SUN_PATH_BYTES {
+        fail std.sys.io(std.sys.IoKind.Invalid, raw_path)
+    }
+    let abstract: bool = raw_path.byte(0u64) == 64u8;
+    if abstract {
+        let addr: UnixSockAddr = UnixSockAddr { family: AF_UNIX_LINUX, path: [0u8; 108] };
+        for i in 1u64..raw_path.len {
+            addr.path[i] = raw_path.byte(i)
+        };
+        (addr, (2u64 + raw_path.len).to_u32())
+    } else {
+        if raw_path.len > SUN_PATH_NORMAL_MAX {
+            fail std.sys.io(std.sys.IoKind.Invalid, raw_path)
+        };
+        let addr: UnixSockAddr = UnixSockAddr { family: AF_UNIX_LINUX, path: [0u8; 108] };
+        for i in 0u64..raw_path.len {
+            addr.path[i] = raw_path.byte(i)
+        };
+        (addr, (2u64 + raw_path.len + 1u64).to_u32())
+    }
+}
+
+/// Reads `NOTIFY_SOCKET`; empty or unset both mean absence (no-op).
+priv fn notify_target() -> Option<str> needs { NotifySys } fails { std.sys.IoError } {
+    let raw: Option<std.ffi.CStr> = NotifySys.getenv_raw(c"NOTIFY_SOCKET");
+    match raw {
+        .None => .None,
+        .Some(value) => {
+            let text: str = try {
+                value.to_str()?
+            } catch {
+                std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "NOTIFY_SOCKET"),
+            };
+            if text.len == 0u64 { .None } else { .Some(text) }
+        },
+    }
+}
+
+/// Sends `message` as one datagram to `NOTIFY_SOCKET`. When `NOTIFY_SOCKET` is unset or empty
+/// this is a silent no-op that succeeds. A set but invalid socket address, or a failed socket send,
+/// fails with `IoError`. The descriptor is closed on every return path.
+pub fn notify(message: str) -> () needs { NotifySys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) {
+        fail std.sys.io_of(std.os.ENOSYS, "NOTIFY_SOCKET")
+    }
+    let target: str = match notify_target()? {
+        .Some(value) => value,
+        .None => return (),
+    };
+    let (addr, addrlen): (UnixSockAddr, u32) = build_addr(target)?;
+    let raw_fd: i32 = try {
+        NotifySys.socket_raw(std.os.AF_UNIX, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, 0i32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, target),
+    };
+    defer { let _ = NotifySys.close_raw(raw_fd) }
+    let bytes: [u8] = message;
+    let sent: i64 = try {
+        NotifySys.sendto(raw_fd, bytes, 0i32, addr, addrlen)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, target),
+    };
+    if sent < 0i64 || sent != bytes.len.to_i64() {
+        fail std.sys.io_of(std.os.EIO, target)
+    }
+}
+
+/// Convenience for the daemon's startup notification: sends `READY=1` and reports whether that
+/// succeeded (an unset `NOTIFY_SOCKET` is a successful no-op, matching `sd_notify`).
+pub fn ready() -> bool needs { NotifySys } {
+    try {
+        notify("READY=1")?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

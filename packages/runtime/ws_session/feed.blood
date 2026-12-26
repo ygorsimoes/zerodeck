@@ -1,0 +1,207 @@
+/// Inbound frame validation, message reassembly, and protocol-error handling.
+namespace ws_session
+
+/// Checks whether an incoming frame header is compatible with the current reassembly state and
+/// aggregate `max_message_bytes` limit before accumulating any payload bytes.
+fn Session.validate_header_for_message(s: Session, header: FrameHeader) -> Option<ProtocolErrorKind> {
+    if header.opcode.is_control() {
+        return .None
+    }
+    match header.opcode {
+        .Continuation => {
+            if s.frag_kind == .None {
+                return .Some(.UnexpectedContinuation)
+            }
+            let current = s.frag_buf.len()
+            if current > s.config.max_message_bytes
+                || header.payload_len > s.config.max_message_bytes - current
+            {
+                return .Some(.MessageTooBig {
+                    length: sat_add(current, header.payload_len),
+                    max: s.config.max_message_bytes,
+                })
+            }
+            .None
+        }
+        .Text | .Binary => {
+            if s.frag_kind != .None {
+                return .Some(.ExpectedContinuation)
+            }
+            if header.payload_len > s.config.max_message_bytes {
+                return .Some(.MessageTooBig {
+                    length: header.payload_len,
+                    max: s.config.max_message_bytes,
+                })
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Consumes raw bytes from the socket adapter and emits decoded events and immediate outbound
+/// control frames (pong replies, close echo, protocol-error close).
+pub fn Session.feed(mut s: Session, now_ns: u64, bytes: [u8]) -> Outcome {
+    s.ensure_clock(now_ns)
+    let events = Vec.new<Event>()
+    let outbound = Vec.new<Vec<u8>>()
+
+    if s.state == .Closed {
+        return Outcome { events: move events, outbound: move outbound }
+    }
+
+    let pos: u64 = 0u64
+    loop {
+        if pos >= bytes.len() && s.decoder.in_header() {
+            break
+        }
+        let step = s.decoder.step(bytes[pos..bytes.len()])
+        match step {
+            .NeedMore { consumed } => {
+                pos = pos + consumed
+                break
+            }
+            .Error { consumed, err } => {
+                pos = pos + consumed
+                let kind: ProtocolErrorKind = match err {
+                    .PayloadTooLarge { length, max } => .MessageTooBig { length, max },
+                    _ => .Frame { err },
+                }
+                s.fail_protocol(kind, mut events, mut outbound)
+                return Outcome { events: move events, outbound: move outbound }
+            }
+            .HeaderReady { consumed, header } => {
+                pos = pos + consumed
+                if s.state == .Open {
+                    if s.validate_header_for_message(header) is .Some(kind) {
+                        s.fail_protocol(kind, mut events, mut outbound)
+                        return Outcome { events: move events, outbound: move outbound }
+                    }
+                    // Reserve only a bounded initial chunk after frame and message limits pass,
+                    // respecting the session's retained-byte budget (header-only DoS guard).
+                    if !header.opcode.is_control() {
+                        let used = s.bytes_retained()
+                        let avail = if used >= s.config.max_queued_bytes {
+                            0u64
+                        } else {
+                            s.config.max_queued_bytes - used
+                        }
+                        let initial = std.num.min(
+                            std.num.min(header.payload_len, MAX_INITIAL_PAYLOAD_RESERVE),
+                            avail,
+                        )
+                        if initial > 0u64 {
+                            s.decoder.reserve_payload(initial)
+                        }
+                    }
+                }
+                // Continue loop immediately: zero-length frames finish on the next step without
+                // waiting for additional input bytes.
+                continue
+            }
+            .FrameReady { consumed, frame } => {
+                pos = pos + consumed
+                // While Closing, only a peer Close finishes the handshake; ignore everything else.
+                if s.state == .Closing {
+                    if frame.opcode == .Close {
+                        let (code, reason) = match parse_close_payload(frame.payload.view_of()) {
+                            .Ok(pair) => pair,
+                            .Err(_) => (CLOSE_PROTOCOL_ERROR, ""),
+                        }
+                        s.state = .Closed
+                        s.clear_all_retained()
+                        events.push(.Close { code, reason })
+                        break
+                    }
+                    continue
+                }
+
+                match frame.opcode {
+                    .Ping => {
+                        let pong_bytes = encode_pong(frame.payload.view_of())
+                        match pong_bytes {
+                            .Ok(raw) => outbound.push(move raw),
+                            .Err(_) => {}
+                        }
+                        events.push(.Ping { payload: move frame.payload })
+                    }
+                    .Pong => {
+                        s.awaiting_pong = false
+                        events.push(.Pong { payload: move frame.payload })
+                    }
+                    .Close => {
+                        match parse_close_payload(frame.payload.view_of()) {
+                            .Err(err) => {
+                                s.fail_protocol(.Frame { err }, mut events, mut outbound)
+                                return Outcome { events: move events, outbound: move outbound }
+                            }
+                            .Ok((code, reason)) => {
+                                outbound.push(encode_close_lossy(code, reason))
+                                s.state = .Closed
+                                s.clear_all_retained()
+                                events.push(.Close { code, reason })
+                                break
+                            }
+                        }
+                    }
+                    .Text => {
+                        if frame.fin {
+                            let text_opt: Option<str> = try {
+                                .Some(std.bytes.Bytes.from_vec(move frame.payload).into_str()?)
+                            } catch {
+                                std.Malformed { .. } => .None,
+                            }
+                            let .Some(text) = move text_opt else {
+                                s.fail_protocol(.InvalidUtf8, mut events, mut outbound)
+                                return Outcome { events: move events, outbound: move outbound }
+                            }
+                            events.push(.Message { text })
+                        } else {
+                            s.frag_kind = .Text
+                            s.frag_buf.push_bytes(frame.payload.view_of())
+                        }
+                    }
+                    .Binary => {
+                        if frame.fin {
+                            events.push(.Binary { data: move frame.payload })
+                        } else {
+                            s.frag_kind = .Binary
+                            s.frag_buf.push_bytes(frame.payload.view_of())
+                        }
+                    }
+                    .Continuation => {
+                        s.frag_buf.push_bytes(frame.payload.view_of())
+                        if frame.fin {
+                            let kind = s.frag_kind
+                            s.frag_kind = .None
+                            let raw = std.mem.replace(mut s.frag_buf, std.bytes.Bytes.new())
+                            match kind {
+                                .Text => {
+                                    let text_opt: Option<str> = try {
+                                        .Some(raw.into_str()?)
+                                    } catch {
+                                        std.Malformed { .. } => .None,
+                                    }
+                                    let .Some(text) = move text_opt else {
+                                        s.fail_protocol(.InvalidUtf8, mut events, mut outbound)
+                                        return Outcome { events: move events, outbound: move outbound }
+                                    }
+                                    events.push(.Message { text })
+                                }
+                                .Binary => {
+                                    events.push(.Binary { data: raw.into_vec() })
+                                }
+                                .None => {
+                                    s.fail_protocol(.UnexpectedContinuation, mut events, mut outbound)
+                                    return Outcome { events: move events, outbound: move outbound }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Outcome { events: move events, outbound: move outbound }
+}

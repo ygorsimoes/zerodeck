@@ -1,0 +1,402 @@
+/// Integration tests for host filesystem/process adapters using TempDir and fake systemctl.
+namespace host_fs
+
+fn bytes_of_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn write_text(path: str, text: str, mode: u32) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let b = bytes_of_str(text)
+    write_file_durable(path, b.view_of(), mode, false)
+}
+
+fn test_uuid(seed: str) -> std.Uuid {
+    let text = "00000000-0000-4000-8000-0000000000${seed}"
+    try {
+        std.Uuid.parse(text)?
+    } catch {
+        std.Malformed { .. } => std.Uuid.nil(),
+    }
+}
+
+layer TestSafeFs(fixed_uid: u32, fixed_gid: u32): storage.SafeFs {
+    fn open_root(_path: str) -> i32 { -std.os.ENOSYS }
+    fn open_component(_dirfd: i32, _name: str, _is_last: bool) -> i32 { -std.os.ENOSYS }
+    fn lstat_owner(_path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
+        uid_out = fixed_uid
+        gid_out = fixed_gid
+        0i32
+    }
+    fn statvfs_free_bytes(_path: str, mut free_bytes_out: u64) -> i32 {
+        free_bytes_out = 1024u64 * 1024u64 * 1024u64
+        0i32
+    }
+}
+
+test "apply plan writes modes, secret 0600, journal before mutation, marker, and keeps foreign files" {
+    provide { TestSafeFs(0u32, 0u32), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let src_dir = td.join("src")?
+        host_fs.create_dir_mode(src_dir.clone(), 0o755u32)?
+        let public_src = td.join("src/public.txt")?
+        write_text(public_src.clone(), "public-data", 0o644u32)?
+        let secret_src = td.join("src/secret.txt")?
+        write_text(secret_src.clone(), "sensitive", 0o600u32)?
+        let foreign = td.join("foreign.txt")?
+        write_text(foreign.clone(), "do not touch", 0o644u32)?
+
+        let id = test_uuid("11")
+        let plan = host_fs.InstallPlan.new(root.clone(), id, true)
+        plan.add_dir(host.path_join(root.clone(), "etc"), 0o750u32)
+        plan.add_file(public_src.clone(), host.path_join(root.clone(), "etc/public.txt"), 0o644u32, false)
+        plan.add_file(secret_src.clone(), host.path_join(root.clone(), "etc/secret.txt"), 0o644u32, true)
+        plan.add_content(host.path_join(root.clone(), "etc/state.json"), bytes_of_str("{\"ok\":true}\n"), 0o600u32, true)
+        plan.add_link(host.path_join(root.clone(), "etc/link.txt"), host.path_join(root.clone(), "etc/public.txt"))
+        plan.journal_path(host.path_join(root.clone(), "etc/state.json"))
+
+        if !is_root() {
+            assert apply_install_plan(plan, 1700000000u64) is .Err(.NotRoot)
+            assert std.sys.Fs.read_text(foreign)? == "do not touch"
+            assert !std.sys.Fs.exists(journal_path(root.clone()))?
+            assert !std.sys.Fs.exists(marker_path(root))?
+            return
+        }
+        let outcome = match apply_install_plan(plan.clone(), 1700000000u64) {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.test.fail_msg("apply failed: ${HostFsError.message(err)}")
+                return
+            }
+        }
+        assert outcome.changed
+        assert outcome.written_dirs >= 1u64
+        assert outcome.written_files == 3u64
+        assert outcome.written_links == 1u64
+
+        let dir_st = std.sys.Fs.lstat(host.path_join(root.clone(), "etc"))?
+        assert (dir_st.mode.to_u32() & 0o777u32) == 0o750u32
+        assert std.sys.Fs.read_text(host.path_join(root.clone(), "etc/public.txt"))? == "public-data"
+        let pub_mode = std.sys.Fs.lstat(host.path_join(root.clone(), "etc/public.txt"))?.mode.to_u32() & 0o777u32
+        assert pub_mode == 0o644u32
+        let sec_mode = std.sys.Fs.lstat(host.path_join(root.clone(), "etc/secret.txt"))?.mode.to_u32() & 0o777u32
+        assert sec_mode == 0o600u32
+        let state_mode = std.sys.Fs.lstat(host.path_join(root.clone(), "etc/state.json"))?.mode.to_u32() & 0o777u32
+        assert state_mode == 0o600u32
+        assert std.sys.Fs.read_link(host.path_join(root.clone(), "etc/link.txt"))? == host.path_join(root.clone(), "etc/public.txt")
+        // The foreign file was never planned and stays byte-identical.
+        assert std.sys.Fs.read_text(foreign.clone())? == "do not touch"
+
+        // Journal and commit marker exist, both mode 0600, and the marker names this tx.
+        let j_path = journal_path(root.clone())
+        let m_path = marker_path(root.clone())
+        assert std.sys.Fs.exists(j_path.clone())?
+        assert std.sys.Fs.exists(m_path.clone())?
+        assert (std.sys.Fs.lstat(j_path.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert (std.sys.Fs.lstat(m_path.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert std.sys.Fs.read_text(m_path.clone())?.trim() == id.text()
+        let parsed = match read_journal(root.clone()) {
+            .Ok(.Some(j)) => j,
+            _ => {
+                std.test.fail_msg("journal was not readable")
+                return
+            }
+        }
+        assert parsed.id == id
+        assert parsed.phase == .Committing
+
+        // Second apply is idempotent (committed journal is cleaned before beginning again).
+        let second = apply_install_plan(plan, 1700000001u64)
+        assert second.is_ok()
+        assert std.sys.Fs.read_text(host.path_join(root.clone(), "etc/public.txt"))? == "public-data"
+        assert std.sys.Fs.read_text(foreign)? == "do not touch"
+    }
+}
+
+test "begin_journal snapshots targets before mutation and restore_journal restores them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = host.path_join(root.clone(), "state/update.json")
+        write_text(target.clone(), "old-state", 0o600u32)?
+        let id = test_uuid("22")
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(target.clone())
+        if !is_root() {
+            assert begin_journal(root.clone(), id, paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(target)? == "old-state"
+            return
+        }
+        let j = match begin_journal(root.clone(), id, paths, 1700000000u64) {
+            .Ok(j) => j,
+            .Err(err) => {
+                std.test.fail_msg("begin_journal failed: ${HostFsError.message(err)}")
+                return
+            }
+        }
+        // The journal is on disk before the caller changes the target.
+        assert std.sys.Fs.exists(journal_path(root.clone()))?
+        assert std.sys.Fs.read_text(target.clone())? == "old-state"
+        write_text(target.clone(), "new-state", 0o600u32)?
+        assert restore_journal(root.clone(), j).is_ok()
+        assert std.sys.Fs.read_text(target.clone())? == "old-state"
+        assert !std.sys.Fs.exists(journal_path(root.clone()))?
+    }
+}
+
+test "active uncommitted journal fails closed and committed journal is cleaned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = host.path_join(root.clone(), "target")
+        write_text(target.clone(), "v0", 0o600u32)?
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(target.clone())
+        let id1 = test_uuid("31")
+        if !is_root() {
+            assert begin_journal(root.clone(), id1, paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(target)? == "v0"
+            return
+        }
+        let j = begin_journal(root.clone(), id1, paths.clone(), 1700000000u64)?
+        // No marker: a second begin must refuse without touching anything.
+        let refused = begin_journal(root.clone(), test_uuid("32"), paths.clone(), 1700000001u64)
+        assert refused is .Err(.ActiveJournal { .. })
+        assert std.sys.Fs.read_text(target.clone())? == "v0"
+
+        // With the matching marker, the committed journal is cleaned and a new one accepted.
+        let _ = commit_journal(root.clone(), j)?
+        assert std.sys.Fs.read_text(marker_path(root.clone()))?.trim() == id1.text()
+        let j2 = begin_journal(root.clone(), test_uuid("33"), paths, 1700000002u64)
+        assert j2.is_ok()
+    }
+}
+
+test "ownership advisory uses stat plus pure storage_pure decision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let file = td.join("owned.txt")?
+        write_text(file.clone(), "x", 0o600u32)?
+        provide { TestSafeFs(0u32, 0u32) } {
+            assert check_ownership(file.clone(), 0u32) is .Ok(())
+        }
+        provide { TestSafeFs(65534u32, 65534u32) } {
+            match check_ownership(file.clone(), 0u32) {
+                .Err(.OwnershipViolation { kind: .NotRootOwned { uid }, .. }) => assert uid == 65534u32,
+                _ => assert false,
+            }
+            assert check_ownership(file.clone(), 65534u32) is .Ok(())
+        }
+        let link = td.join("link")?
+        std.sys.Fs.symlink(file, link.clone())?
+        provide { TestSafeFs(0u32, 0u32) } {
+            match check_ownership(link, 0u32) {
+                .Err(.OwnershipViolation { kind, .. }) => assert kind == .Symlink,
+                _ => assert false,
+            }
+        }
+        assert read_boot_id().is_ok()
+    }
+}
+
+test "directory journal backup and restore preserve per-entry modes (0644 inside 0750)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dir = host.path_join(root.clone(), "cfg")
+        let nested = host.path_join(dir.clone(), "sub")
+        let pub_file = host.path_join(dir.clone(), "public.txt")
+        let sec_file = host.path_join(dir.clone(), "secret.txt")
+        let nested_file = host.path_join(nested.clone(), "run.sh")
+        create_dir_mode(dir.clone(), 0o750u32)?
+        create_dir_mode(nested.clone(), 0o755u32)?
+        write_text(pub_file.clone(), "pub", 0o644u32)?
+        write_text(sec_file.clone(), "sec", 0o600u32)?
+        write_text(nested_file.clone(), "#!/bin/sh\n", 0o755u32)?
+
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(dir.clone())
+        if !is_root() {
+            assert begin_journal(root.clone(), test_uuid("44"), paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(pub_file)? == "pub"
+            return
+        }
+        let j = begin_journal(root.clone(), test_uuid("44"), paths, 1700000000u64)?
+        // Mutate the directory before rolling back.
+        std.sys.Fs.remove_tree(dir.clone())?
+        assert restore_journal(root.clone(), j).is_ok()
+
+        assert (std.sys.Fs.lstat(dir.clone())?.mode.to_u32() & 0o777u32) == 0o750u32
+        assert (std.sys.Fs.lstat(nested.clone())?.mode.to_u32() & 0o777u32) == 0o755u32
+        assert (std.sys.Fs.lstat(pub_file.clone())?.mode.to_u32() & 0o777u32) == 0o644u32
+        assert (std.sys.Fs.lstat(sec_file.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+        assert (std.sys.Fs.lstat(nested_file.clone())?.mode.to_u32() & 0o777u32) == 0o755u32
+        assert std.sys.Fs.read_text(pub_file)? == "pub"
+    }
+}
+
+test "legacy directory restore without sidecar modes defaults files to 0600, not dir mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dir = host.path_join(root.clone(), "legacy")
+        let data_file = host.path_join(dir.clone(), "data.txt")
+        create_dir_mode(dir.clone(), 0o750u32)?
+        write_text(data_file.clone(), "old", 0o644u32)?
+
+        let paths = Vec.with_capacity<str>(1u64)
+        paths.push(dir.clone())
+        if !is_root() {
+            assert begin_journal(root.clone(), test_uuid("45"), paths, 1700000000u64) is .Err(.NotRoot)
+            assert !std.sys.Fs.exists(journal_path(root))?
+            assert std.sys.Fs.read_text(data_file)? == "old"
+            return
+        }
+        let j = begin_journal(root.clone(), test_uuid("45"), paths, 1700000000u64)?
+        // Remove the sidecar modes manifest to simulate a legacy backup.
+        let modes_file = "${j.backups[0u64].backup}.modes"
+        std.sys.Fs.remove(modes_file)?
+        std.sys.Fs.remove_tree(dir.clone())?
+        assert restore_journal(root.clone(), j).is_ok()
+
+        assert (std.sys.Fs.lstat(dir.clone())?.mode.to_u32() & 0o777u32) == 0o750u32
+        assert (std.sys.Fs.lstat(data_file.clone())?.mode.to_u32() & 0o777u32) == 0o600u32
+    }
+}
+
+test "copy_file_durable streams multi-chunk file with exact mode and enforces max_bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let src = td.join("big.bin")?
+        let dst = td.join("big-copy.bin")?
+        let payload = std.bytes.Bytes.with_capacity(262144u64)
+        for i in 0u64..262144u64 {
+            payload.push_byte((i % 251u64).to_u8())
+        }
+        write_file_durable(src.clone(), payload.view_of(), 0o644u32, false)?
+
+        let copied = copy_file_durable(src.clone(), dst.clone(), 0o644u32, false, 300000u64)?
+        assert copied == 262144u64
+        assert (std.sys.Fs.lstat(dst.clone())?.mode.to_u32() & 0o777u32) == 0o644u32
+        let read_back = std.sys.Fs.read(dst.clone())?
+        assert read_back.len() == 262144u64
+        assert read_back[0u64] == 0u8
+        assert read_back[65536u64] == (65536u64 % 251u64).to_u8()
+        assert read_back[262143u64] == (262143u64 % 251u64).to_u8()
+
+        // Enforcing max_bytes smaller than file rejects without leaving a temp file.
+        let rejected = td.join("too-big.bin")?
+        assert copy_file_durable(src, rejected.clone(), 0o644u32, false, 1024u64) is .Err(.Io { .. })
+        assert !std.sys.Fs.exists(rejected)?
+        for e in std.sys.Fs.list(td.path())? {
+            assert !std.text.contains(e.name, ".tmp.")
+        }
+    }
+}
+
+test "fake systemctl output interpretation: active, main pid, invocation id, and errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let log = td.join("systemctl.log")?
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '${log}'\ncase \"$1\" in\n  is-active)\n    if [ \"$3\" = \"--\" ]; then echo active; exit 0; fi\n    exit 0;;\n  is-enabled) exit 0;;\n  show)\n    case \"$2\" in\n      --property=MainPID) echo 4321;;\n      --property=InvocationID) echo 0123456789abcdef0123456789abcdef;;\n      *) exit 1;;\n    esac\n    exit 0;;\n  *) exit 0;;\nesac\n"
+        let fake = td.join("systemctl")?
+        write_text(fake.clone(), script, 0o755u32)?
+        assert is_active(fake.clone(), "zerodeck.service".clone()) is .Ok(true)
+        assert is_enabled(fake.clone(), "zerodeck.service".clone()) is .Ok(true)
+        assert main_pid(fake.clone(), "zerodeck.service".clone()) == .Ok(4321u32)
+        assert invocation_id(fake.clone(), "zerodeck.service".clone()) == .Ok("0123456789abcdef0123456789abcdef".clone())
+        let st = match query_state(fake.clone(), "zerodeck.service".clone()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                std.test.fail_msg("query_state failed")
+                return
+            }
+        }
+        assert st.active
+        assert st.main_pid == 4321u32
+        assert st.invocation_id == "0123456789abcdef0123456789abcdef"
+        assert daemon_reload(fake.clone()).is_ok()
+        let log_text = std.sys.Fs.read_text(log)?
+        assert std.text.contains(log_text, "is-active")
+        assert std.text.contains(log_text, "show")
+        assert std.text.contains(log_text, "--property=MainPID")
+    }
+}
+
+test "interpret_is_active pure statuses and parse_main_pid boundaries" {
+    assert interpret_is_active(.Code { code: 0u8 }, "", "", "u") == .Ok(true)
+    assert interpret_is_active(.Code { code: 3u8 }, "", "", "u") == .Ok(false)
+    assert interpret_is_active(.Code { code: 4u8 }, "", "", "u") == .Ok(false)
+    assert interpret_is_active(.Code { code: 1u8 }, "active", "", "u") == .Ok(true)
+    assert interpret_is_active(.Code { code: 1u8 }, "bogus", "boom", "u") is .Err(.Systemctl { .. })
+    assert parse_active_text("active") == .Some(true)
+    assert parse_active_text("inactive") == .Some(false)
+    assert parse_active_text("unknown") == .None
+    assert parse_main_pid("123\n") == .Ok(123u32)
+    assert parse_main_pid("MainPID=7\n") == .Ok(7u32)
+    assert parse_main_pid("not-a-pid") is .Err(.InvalidOutput { .. })
+    assert parse_main_pid("99999999999") is .Err(.InvalidOutput { .. })
+    assert parse_invocation_id("InvocationID=abc\n") == "abc"
+}
+
+test "privilege gate fails closed for non-root callers" {
+    // Exercised for real when the suite runs as a non-root user; under root the gate is a no-op.
+    assert require_root(false) is .Ok(())
+    if is_root() {
+        assert require_root(true) is .Ok(())
+    } else {
+        assert require_root(true) is .Err(.NotRoot)
+    }
+}
+
+test "read_tree_modes fails closed on malformed and duplicate entries" {
+    provide { TestSafeFs(0u32, 0u32), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let backup = td.join("bak")?
+        host_fs.create_dir_mode(backup.clone(), 0o700u32)?
+        let mpath = backup_modes_path(backup.clone())
+
+        // Valid manifest indexes cleanly.
+        write_text(mpath.clone(), "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false}]", 0o600u32)?
+        let ok_map = match read_tree_modes(backup.clone()) {
+            .Ok(m) => m,
+            .Err(err) => {
+                std.test.fail_msg("valid modes manifest failed: ${HostFsError.message(err)}")
+                return
+            }
+        }
+        assert lookup_saved_mode(ok_map, "a.txt", false) == .Some(0o644u32)
+
+        // Missing mode must fail closed.
+        write_text(mpath.clone(), "[{\"path\":\"a.txt\",\"directory\":false}]", 0o600u32)?
+        assert read_tree_modes(backup.clone()) is .Err(.JournalInvalid { .. })
+
+        // Duplicate (path, directory) must fail closed.
+        write_text(
+            mpath.clone(),
+            "[{\"path\":\"a.txt\",\"mode\":420,\"directory\":false},{\"path\":\"a.txt\",\"mode\":384,\"directory\":false}]",
+            0o600u32,
+        )?
+        assert read_tree_modes(backup.clone()) is .Err(.JournalInvalid { .. })
+    }
+}
+
+test "validate_root rejects trust.json even under data and settings segments" {
+    assert validate_root("/home/deck/data/zerodeck/state/trust.json") is .Err(.ForbiddenPath { .. })
+    assert validate_root("/home/deck/settings/zerodeck/state/trust.json") is .Err(.ForbiddenPath { .. })
+    assert validate_root("/state/trust.json") is .Err(.ForbiddenPath { .. })
+    assert validate_root("/home/deck/data/zerodeck") is .Ok(())
+    assert validate_root("/home/deck/settings/zerodeck") is .Ok(())
+}

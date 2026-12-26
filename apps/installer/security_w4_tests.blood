@@ -1,0 +1,272 @@
+/// Wave 4 security and distribution validation regression tests for `apps/installer`.
+///
+/// Covers:
+/// - P0-01: `run_install` refuses non-root elevation with `"sudo elevation is unavailable in this
+///   block; rerun as root or pass --no-sudo"`, and online `--yes`-less installs return
+///   `cancelled` / `"rerun with --yes in a noninteractive environment"` without prompting.
+/// - P1-11: `run_install_online` calls `run_host` first and only writes `state/trust.json`
+///   afterward, with no lock and no re-read/revalidation at commit time:
+///   (a) if writing `state/trust.json` fails, the host is already updated (`current` points to
+///       the new generation) while the installer returns an error;
+///   (b) if a concurrent writer advances `state/trust.json` during `run_host`, the installer
+///       blindly overwrites it with the stale `plan.next_trust`, rolling back the monotonic floor.
+namespace installer
+
+fn w4_make_trust_failing_systemctl(base: str, name: str, root: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let inner = it_stateful_systemctl(base.clone(), "${name}.inner".clone())?
+    let trust_path = host.path_join(host.path_join(root.clone(), "state".clone()), "trust.json".clone())
+    let body = "#!/bin/sh\nset -eu\n\"${inner}\" \"$$@\"\nif [ \"$${1:-}\" = \"start\" ]; then\n    rm -f \"${trust_path}\"\n    mkdir -p \"${trust_path}\"\nfi\n"
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), file_bytes(body).view_of(), 0o755u32, false)?
+    .Ok(path)
+}
+
+fn w4_make_trust_racing_systemctl(base: str, name: str, root: str, bumped_json: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+    let inner = it_stateful_systemctl(base.clone(), "${name}.inner".clone())?
+    let trust_path = host.path_join(host.path_join(root.clone(), "state".clone()), "trust.json".clone())
+    let payload_path = host.path_join(base.clone(), "bumped-trust.json".clone())
+    host_fs.write_file_durable(payload_path.clone(), file_bytes(bumped_json).view_of(), 0o600u32, false)?
+    let body = "#!/bin/sh\nset -eu\n\"${inner}\" \"$$@\"\nif [ \"$${1:-}\" = \"start\" ]; then\n    cp \"${payload_path}\" \"${trust_path}\"\n    chmod 600 \"${trust_path}\"\nfi\n"
+    let path = host.path_join(base.clone(), name)
+    host_fs.write_file_durable(path.clone(), file_bytes(body).view_of(), 0o755u32, false)?
+    .Ok(path)
+}
+
+test "W4-P0-01 run_install as root without --yes must prompt interactively or not silently cancel" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p001-online")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let seed: [u8; 32] = [9u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let root: str = host.path_join(base.clone(), "root".clone())
+        let args: Vec<str> = [
+            "install".clone(),
+            "--keys".clone(), keys,
+            "--channel".clone(), "stable".clone(),
+            "--metadata-url".clone(), "http://updates.test:9/channels".clone(),
+            "--targets-url".clone(), "http://updates.test:9/releases".clone(),
+            "--root".clone(), root,
+            "--allow-http".clone(),
+            "--no-sudo".clone(),
+        ]
+        let parsed = match parse(args) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.test.fail_msg("parse failed: ${err.message}")
+                return
+            }
+        }
+        // In non-interactive mode (blood test stdin is not a tty), online install rejects before
+        // even contacting the channel server; with a tty it returns `cancelled` without reading
+        // stdin. See `apps/installer/main.blood:440-445`.
+        match execute(parsed) {
+            .Ok(_) => {}
+            .Err(failed) => {
+                if failed.mapped.detail == "cancelled" || failed.mapped.detail == "rerun with --yes in a noninteractive environment" {
+                    std.test.fail_msg("W4-P0-01 REPRODUCED: online run_install without --yes failed at stage=${failed.mapped.stage} code=${failed.mapped.code} detail=${failed.mapped.detail}")
+                } else {
+                    std.test.fail_msg("unexpected error: ${failed.mapped.stage} ${failed.mapped.code}: ${failed.mapped.detail}")
+                }
+            }
+        }
+    }
+}
+
+test "W4-P0-01 run_install as non-root without --no-sudo must attempt elevation" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if current_euid() == 0u32 {
+            // Non-root elevation path is exercised directly by running the built zerodeck-install
+            // binary as an unprivileged user (e.g. `deck`).
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p001-nonroot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let seed: [u8; 32] = [9u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let args: Vec<str> = [
+            "install".clone(),
+            "--keys".clone(), keys,
+            "--channel".clone(), "stable".clone(),
+            "--metadata-url".clone(), "http://127.0.0.1:9/channels".clone(),
+            "--targets-url".clone(), "http://127.0.0.1:9/releases".clone(),
+            "--root".clone(), host.path_join(base.clone(), "root".clone()),
+            "--allow-http".clone(),
+            "--yes".clone(),
+        ]
+        let parsed = match parse(args) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.test.fail_msg("parse failed: ${err.message}")
+                return
+            }
+        }
+        match execute(parsed) {
+            .Ok(_) => {}
+            .Err(failed) => {
+                if std.text.contains(failed.mapped.detail.clone(), "sudo elevation is unavailable in this block") {
+                    std.test.fail_msg("W4-P0-01 REPRODUCED: non-root run_install returned stage=${failed.mapped.stage} code=${failed.mapped.code} detail=${failed.mapped.detail}")
+                }
+            }
+        }
+    }
+}
+
+test "W4-P1-11 run_install_online must not leave host updated when trust.json write fails" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p111-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-w4-p111", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-w4-p111")?
+        let manual_bytes: Vec<u8> = on_read_bytes(manual.clone())
+        let managed_bytes: Vec<u8> = on_read_bytes(managed.clone())
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [11u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 7u64, 4102444800u64, "0.1.7".clone(), "build-w4-p111".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+        let root: str = host.path_join(base.clone(), "root".clone())
+        let state_dir: str = host.path_join(root.clone(), "state".clone())
+        std.sys.Fs.make_dir_all(state_dir.clone())?
+        let trust_path: str = host.path_join(state_dir.clone(), "trust.json".clone())
+        on_write_text(trust_path.clone(), "{\"schema\":1,\"channel_sequences\":{\"stable\":3},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone(), 0o600u32)
+
+        let fake = w4_make_trust_failing_systemctl(base.clone(), "systemctl".clone(), root.clone())?
+        let controller: str = host.path_join(base.clone(), "controller".clone())
+        let systemd_dir: str = host.path_join(base.clone(), "systemd".clone())
+        let config_dir: str = host.path_join(base.clone(), "config".clone())
+        let keep_dir: str = host.path_join(base.clone(), "keep".clone())
+        let data_dir: str = host.path_join(base.clone(), "data".clone())
+
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/releases/v0.1.7/manual.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), manual_bytes.clone())
+        let routes = on_route(routes, "/releases/v0.1.7/managed.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), managed_bytes.clone())
+        let (ready_listener, ready_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move ready_listener)
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+            "--metadata-url".clone(), "http://updates.test:${port}/channels".clone(),
+            "--targets-url".clone(), "http://updates.test:${port}/releases".clone(),
+            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
+            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
+            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
+            "--systemctl".clone(), fake.clone(),
+            "--ready-url".clone(), "http://127.0.0.1:${ready_port}".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 6u64) }
+            let ready = fork { it_serve_readyz(ready_listener, "tok".clone(), "0.1.7".clone(), "build-w4-p111".clone(), "inv-new".clone(), 2u64) }
+            let parsed = match parse(args) {
+                .Ok(p) => p,
+                .Err(err) => { std.test.fail_msg("args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); let _ = std.tasks.Task.join_ok<()>(move ready); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            let _ = std.tasks.Task.join_ok<()>(move ready)
+            res
+        }
+        let current_path = host.path_join(root.clone(), "current".clone())
+        let current_exists = (try std.sys.Fs.exists(current_path.clone())) is .Ok(true)
+        match outcome {
+            .Ok(_) => std.test.fail_msg("expected trust.json write failure to fail the install"),
+            .Err(failed) => {
+                if current_exists {
+                    let cur_gen = try { std.sys.Fs.read_text(current_path.clone())? } catch { _ => "<unreadable>".clone() }
+                    std.test.fail_msg("W4-P1-11 REPRODUCED: installer returned error (${failed.mapped.code}: ${failed.mapped.detail}) AFTER committing host generation=${cur_gen.trim()}")
+                }
+            }
+        }
+    }
+}
+
+test "W4-P1-11 run_install_online must not roll back concurrent trust.json sequence floor" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+        if !host_fs.is_root() {
+            return
+        }
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p111-race")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = td.path().clone()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-w4-race", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-w4-race")?
+        let manual_bytes: Vec<u8> = on_read_bytes(manual.clone())
+        let managed_bytes: Vec<u8> = on_read_bytes(managed.clone())
+        let manual_size: u64 = on_file_size(manual.clone())
+        let managed_size: u64 = on_file_size(managed.clone())
+        let seed: [u8; 32] = [12u8; 32]
+        let keys: str = on_keys(base.clone(), seed)
+        let (doc, manifest) = on_channel_docs("stable".clone(), 7u64, 4102444800u64, "0.1.7".clone(), "build-w4-race".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let doc_sig: str = on_sign(seed, doc.clone())
+        let manifest_sig: str = on_sign(seed, manifest.clone())
+        let root: str = host.path_join(base.clone(), "root".clone())
+        let state_dir: str = host.path_join(root.clone(), "state".clone())
+        std.sys.Fs.make_dir_all(state_dir.clone())?
+        let trust_path: str = host.path_join(state_dir.clone(), "trust.json".clone())
+        on_write_text(trust_path.clone(), "{\"schema\":1,\"channel_sequences\":{\"stable\":3},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone(), 0o600u32)
+
+        let bumped = "{\"schema\":1,\"channel_sequences\":{\"stable\":99},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone()
+        let fake = w4_make_trust_racing_systemctl(base.clone(), "systemctl".clone(), root.clone(), bumped)?
+        let controller: str = host.path_join(base.clone(), "controller".clone())
+        let systemd_dir: str = host.path_join(base.clone(), "systemd".clone())
+        let config_dir: str = host.path_join(base.clone(), "config".clone())
+        let keep_dir: str = host.path_join(base.clone(), "keep".clone())
+        let data_dir: str = host.path_join(base.clone(), "data".clone())
+
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/releases/v0.1.7/manual.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), manual_bytes.clone())
+        let routes = on_route(routes, "/releases/v0.1.7/managed.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), managed_bytes.clone())
+        let (ready_listener, ready_port) = it_listen()?
+        defer std.sys.Net.close_quiet(move ready_listener)
+        let args: Vec<str> = [
+            "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+            "--metadata-url".clone(), "http://updates.test:${port}/channels".clone(),
+            "--targets-url".clone(), "http://updates.test:${port}/releases".clone(),
+            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
+            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
+            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
+            "--systemctl".clone(), fake.clone(),
+            "--ready-url".clone(), "http://127.0.0.1:${ready_port}".clone(),
+            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+        ]
+        let outcome = scope {
+            let srv = fork { on_serve(listener, routes.clone(), 6u64) }
+            let ready = fork { it_serve_readyz(ready_listener, "tok".clone(), "0.1.7".clone(), "build-w4-race".clone(), "inv-new".clone(), 2u64) }
+            let parsed = match parse(args) {
+                .Ok(p) => p,
+                .Err(err) => { std.test.fail_msg("args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); let _ = std.tasks.Task.join_ok<()>(move ready); return },
+            }
+            let res = execute(parsed)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            let _ = std.tasks.Task.join_ok<()>(move ready)
+            res
+        }
+        let trust_bytes: Vec<u8> = on_read_bytes(trust_path.clone())
+        let trust_state = match trust.parse(trust_bytes.view_of(), trust.MAX_TRUST_BYTES) {
+            .Ok(s) => s,
+            .Err(reason) => { std.test.fail_msg("trust state malformed: ${trust.RejectReason.code(reason)}"); return },
+        }
+        let final_floor = trust.channel_floor(trust_state, trust.Channel.Stable)
+        if final_floor < 99u64 {
+            let status = match outcome { .Ok(_) => "Ok", .Err(_) => "Err" }
+            std.test.fail_msg("W4-P1-11 REPRODUCED: concurrent trust.json floor=99 was overwritten back to ${final_floor} (outcome=${status})")
+        }
+    }
+}

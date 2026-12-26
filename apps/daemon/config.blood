@@ -107,10 +107,13 @@ pub fn resolve_python_host_dir(override_dir: Option<str>) -> str needs { std.sys
     for c in candidates {
         let init_path = join_path(c, "zerodeck_py_host/__init__.py")
         if (try std.sys.Fs.exists(init_path)) is .Ok(true) {
-            return c.clone()
+            match (try std.sys.Fs.resolve(c.clone())) {
+                .Ok(resolved) => return resolved.clone(),
+                .Err(_) => return c.clone(),
+            }
         }
     }
-    "hosts/python"
+    "/opt/zerodeck/python"
 }
 
 /// Resolves the Python 3 interpreter path.

@@ -11,7 +11,9 @@ ConditionPathExists=/home/.zerodeck/current
 
 # Paths default to the stock Steam Deck layout (`/home/deck/homebrew`). systemd does not expand
 # shell-style variables in WorkingDirectory=, so to use another location create a drop-in with
-# `systemctl edit zerodeck.service` and override WorkingDirectory= and both Environment= paths.
+# `systemctl edit zerodeck.service` and override both Environment= paths. The daemon runs with
+# `WorkingDirectory=/` (a root-owned, non-user-writable directory) so a planted module in the
+# plugin data tree can never shadow Python imports during probes or root workers.
 
 [Service]
 Type=notify
@@ -25,8 +27,7 @@ KillMode=process
 TimeoutStopSec=15
 TimeoutStartSec=90
 ExecStart=/home/.zerodeck/bin/zerodeckctl exec-current --root /home/.zerodeck
-# The leading `-` keeps the unit starting if the directory does not exist yet.
-WorkingDirectory=-/home/deck/homebrew/services
+WorkingDirectory=/
 Environment=UNPRIVILEGED_PATH=/home/deck/homebrew
 Environment=PRIVILEGED_PATH=/home/deck/homebrew
 Environment=DECKY_USER_HOME=/home/deck

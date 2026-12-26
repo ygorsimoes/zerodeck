@@ -587,7 +587,28 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
         }
     }
-    let python_probe = probe_python_host_detail(cfg.python_bin, cfg.python_host_dir)
+    let probe_uid: Option<u32> = .None
+    let probe_gid: Option<u32> = .None
+    let probe_groups: Vec<u32> = Vec.new<u32>()
+    if match std.os.current_euid() { .Some(0u32) => true, _ => false } {
+        match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user.clone()) {
+            .Ok(identity) => {
+                if identity.uid != 0u32 {
+                    probe_uid = .Some(identity.uid)
+                    probe_gid = .Some(identity.gid)
+                    probe_groups = identity.supplemental_gids
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let python_probe = probe_python_host_detail_for_user(
+        cfg.python_bin.clone(),
+        cfg.python_host_dir.clone(),
+        probe_uid,
+        probe_gid,
+        probe_groups,
+    )
     let python_host_ready = python_probe.is_ready()
     let discovered = if cfg.check_config {
         discover_plugins(cfg.plugins_dir.clone())

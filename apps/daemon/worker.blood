@@ -113,6 +113,11 @@ pub linear struct PluginWorker {
     pub err_log_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Filesystem socket path owned by a native backend worker (empty for Python workers).
     pub socket_path: str = "",
+    /// Asynchronous startup state: 0 running/idle, 1 Python probe, 2 native accept, 3 native observe.
+    pub startup_phase: u8 = 0u8,
+    pub startup_deadline_ns: u64 = 0u64,
+    pub startup_observe_deadline_ns: u64 = 0u64,
+    pub startup_expected_uid: u32 = 0u32,
 }
 
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
@@ -1219,12 +1224,24 @@ priv fn cleanup_native_spawn(
     cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
 }
 
-priv fn spawn_native_worker(
+/// Outcome of one non-blocking worker startup probe turn.
+pub enum WorkerStartupPoll {
+    Pending,
+    Ready,
+    Failed { reason: str },
+}
+
+priv fn startup_sat_add(a: u64, b: u64) -> u64 {
+    if b >= u64.MAX || a > u64.MAX - b { u64.MAX } else { a + b }
+}
+
+priv fn start_native_worker(
     cfg: DaemonConfig,
     plugin: DiscoveredPlugin,
     generation: str,
     euid: u32,
     is_root: bool,
+    now_ns: u64,
 ) -> Result<PluginWorker, str> needs {
     processes.SpawnHost,
     std.sys.Net,
@@ -1360,83 +1377,33 @@ priv fn spawn_native_worker(
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
     let pid = spawned.pid
     let _ = try std.sys.Net.set_nonblocking(listener, true)
-    let deadline = std.sys.Clock.now() + STARTUP_PROBE_TIMEOUT_NS
-    let conn_fd: std.os.Fd = loop {
-        if std.sys.Clock.now() >= deadline {
-            cleanup_native_spawn(move listener, move out_fd, move err_fd, pid, socket_path)
-            return .Err("native backend ${plugin.name} did not connect before startup timeout")
-        }
-        match (try std.sys.Unix.accept(listener)) {
-            .Ok(conn) => break conn,
-            .Err(e) => {
-                if e.kind is .WouldBlock {
-                    std.sys.Clock.sleep(std.time.millis(5i64))
-                } else {
-                    cleanup_native_spawn(move listener, move out_fd, move err_fd, pid, socket_path)
-                    return .Err("native backend accept failed for ${plugin.name}: ${storage.io_error_detail(e)}")
-                }
-            }
-        }
-    }
-    std.sys.Net.close_quiet(move listener)
-    let _ = try std.sys.Net.set_nonblocking(conn_fd, true)
-    match (try std.sys.Unix.peer(conn_fd)) {
-        .Ok(peer) => {
-            if peer.uid() != expected_uid {
-                std.sys.Net.close_quiet(move conn_fd)
-                cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
-                return .Err("native backend ${plugin.name} socket peer uid ${peer.uid()} does not match expected ${expected_uid}")
-            }
-        }
-        .Err(e) => {
-            std.sys.Net.close_quiet(move conn_fd)
-            cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
-            return .Err("cannot verify native backend peer credentials: ${storage.io_error_detail(e)}")
-        }
-    }
-    // Observe the process briefly after it connects so a connect-then-exit backend is not
-    // confirmed as ready (the public SDK has no Python-style StartupProbe).
-    std.sys.Clock.sleep(std.time.millis(250i64))
-    let rx_buf = std.bytes.Bytes.new()
-    match (try std.sys.Net.recv_upto(conn_fd, mut rx_buf, 4096u64)) {
-        .Ok(0u64) => {
-            std.sys.Net.close_quiet(move conn_fd)
-            cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
-            return .Err("native backend ${plugin.name} exited during readiness observation")
-        }
-        .Ok(_) => {}
-        .Err(e) => {
-            if !(e.kind is .WouldBlock) {
-                std.sys.Net.close_quiet(move conn_fd)
-                cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
-                return .Err("native backend ${plugin.name} readiness probe failed: ${storage.io_error_detail(e)}")
-            }
-        }
-    }
     .Ok(PluginWorker {
         info: plugin.clone(),
         pid,
         generation: generation.clone(),
-        state: "running",
-        sock: conn_fd,
+        state: "starting",
+        sock: listener,
         out_fd,
         err_fd,
-        rx_buf,
+        rx_buf: std.bytes.Bytes.new(),
         tx_buf: std.bytes.Bytes.new(),
         scratch: std.bytes.Bytes.with_capacity(4096u64),
         tx_off: 0u64,
         dead: false,
         socket_path,
+        startup_phase: 2u8,
+        startup_deadline_ns: startup_sat_add(now_ns, STARTUP_PROBE_TIMEOUT_NS),
+        startup_expected_uid: expected_uid,
     })
 }
 
-/// Spawns a real Python worker via `processes.spawn_c`, inheriting one end of a Unix socketpair
-/// via `--fd`, and completes the `type: 3` startup readiness probe. Native backends declared in
-/// `plugin.json` are supervised over `DECKY_PLUGIN_SOCKET` instead.
-pub fn spawn_plugin_worker(
+/// Starts a Python or native plugin worker without waiting for its readiness probe. The returned
+/// worker is in state `starting` and advances through `poll_worker_startup` on later reactor ticks.
+pub fn start_plugin_worker(
     cfg: DaemonConfig,
     plugin: DiscoveredPlugin,
     gen_seq: u64,
+    now_ns: u64,
 ) -> Result<PluginWorker, str> needs {
     processes.SpawnHost,
     std.sys.Net,
@@ -1480,7 +1447,7 @@ pub fn spawn_plugin_worker(
     }
     let generation = make_generation_id(plugin.name.clone(), gen_seq)
     if plugin.backend is .Some(_) {
-        return spawn_native_worker(cfg, plugin, generation, euid, is_root)
+        return start_native_worker(cfg, plugin, generation, euid, is_root, now_ns)
     }
     let pair = match (try std.sys.Unix.pair_nonblocking()) {
         .Ok(p) => move p,
@@ -1558,8 +1525,10 @@ pub fn spawn_plugin_worker(
     let err_fd = std.os.from_raw(spawned.err_fd)
     let _ = try std.sys.Net.set_nonblocking(out_fd, true)
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
-
-    let worker = PluginWorker {
+    let probe_line = "{\"type\":3,\"generation\":${std.json.encode(generation)},\"probe\":0}\n"
+    let tx_buf = std.bytes.Bytes.new()
+    tx_buf.push_str(probe_line)
+    .Ok(PluginWorker {
         info: plugin.clone(),
         pid: spawned.pid,
         generation,
@@ -1568,76 +1537,152 @@ pub fn spawn_plugin_worker(
         out_fd,
         err_fd,
         rx_buf: std.bytes.Bytes.new(),
-        tx_buf: std.bytes.Bytes.new(),
+        tx_buf,
         scratch: std.bytes.Bytes.with_capacity(4096u64),
         tx_off: 0u64,
         dead: false,
-    }
+        startup_phase: 1u8,
+        startup_deadline_ns: startup_sat_add(now_ns, STARTUP_PROBE_TIMEOUT_NS),
+    })
+}
 
-    // Send startup probe (type 3) and wait for matching ready response.
-    let probe_line = "{\"type\":3,\"generation\":${std.json.encode(worker.generation)},\"probe\":0}\n"
-    worker.tx_buf.push_str(probe_line)
-    let probe_start = std.sys.Clock.now()
-    let deadline = if probe_start > u64.MAX - STARTUP_PROBE_TIMEOUT_NS {
-        u64.MAX
-    } else {
-        probe_start + STARTUP_PROBE_TIMEOUT_NS
+/// Advances one starting worker's readiness probe without ever sleeping or blocking the reactor.
+pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    if w.state == "running" {
+        return .Ready
     }
-    loop {
-        let (next_off, send_dead) = send_all_nonblock(worker.sock, mut worker.tx_buf, mut worker.tx_off)
-        worker.tx_off = next_off
+    if w.dead {
+        return .Failed { reason: "worker exited during startup".clone() }
+    }
+    if w.startup_phase == 1u8 {
+        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+        w.tx_off = next_off
         if send_dead {
-            worker.dead = true
-            let _ = worker.stop()
-            return .Err("startup probe write failed")
+            return .Failed { reason: "startup probe write failed".clone() }
         }
-        match (try std.sys.Net.recv_upto(worker.sock, mut worker.rx_buf, IPC_READ_CHUNK)) {
-            .Ok(0u64) => {
-                worker.dead = true
-                let _ = worker.stop()
-                return .Err("worker exited during startup probe")
+        let budget = 0u64
+        while budget < IPC_QUERY_STARTUP_BUDGET {
+            let want = if IPC_QUERY_STARTUP_BUDGET - budget < IPC_READ_CHUNK { IPC_QUERY_STARTUP_BUDGET - budget } else { IPC_READ_CHUNK }
+            match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
+                .Ok(0u64) => return .Failed { reason: "worker exited during startup probe".clone() },
+                .Ok(n) => {
+                    budget = budget + n
+                    loop {
+                        match pop_line_bounded(mut w.rx_buf, contracts.limits.WORKER_MAX_IPC_LINE_BYTES) {
+                            .Line(line) => {
+                                if line.len() == 0u64 {
+                                    continue
+                                }
+                                match is_startup_ready(line, w.generation.clone()) {
+                                    .Ok(true) => {
+                                        w.state = "running".clone()
+                                        w.startup_phase = 0u8
+                                        return .Ready
+                                    }
+                                    .Ok(false) => {}
+                                    .Err(reason) => return .Failed { reason: reason.clone() },
+                                }
+                            }
+                            .NeedMore => break,
+                            .TooLarge => return .Failed { reason: "startup response exceeded maximum IPC line size".clone() },
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        break
+                    }
+                    return .Failed { reason: "startup probe read failed".clone() }
+                }
             }
+        }
+        if now_ns >= w.startup_deadline_ns {
+            return .Failed { reason: "startup probe timed out".clone() }
+        }
+        return .Pending
+    }
+    if w.startup_phase == 2u8 {
+        match (try std.sys.Unix.accept(w.sock)) {
+            .Ok(conn_fd) => {
+                let _ = try std.sys.Net.set_nonblocking(conn_fd, true)
+                match (try std.sys.Unix.peer(conn_fd)) {
+                    .Ok(peer) => {
+                        if peer.uid() != w.startup_expected_uid {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            return .Failed { reason: "native backend ${w.info.name} socket peer uid ${peer.uid()} does not match expected ${w.startup_expected_uid}".clone() }
+                        }
+                    }
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move conn_fd)
+                        return .Failed { reason: "cannot verify native backend peer credentials: ${storage.io_error_detail(e)}".clone() }
+                    }
+                }
+                let old_listener = std.mem.replace<std.os.Fd>(mut w.sock, move conn_fd)
+                std.sys.Net.close_quiet(move old_listener)
+                w.startup_phase = 3u8
+                w.startup_observe_deadline_ns = startup_sat_add(now_ns, NATIVE_READINESS_NS)
+                return .Pending
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if now_ns >= w.startup_deadline_ns {
+                        return .Failed { reason: "native backend ${w.info.name} did not connect before startup timeout".clone() }
+                    }
+                    return .Pending
+                }
+                return .Failed { reason: "native backend accept failed for ${w.info.name}: ${storage.io_error_detail(e)}".clone() }
+            }
+        }
+    }
+    if w.startup_phase == 3u8 {
+        match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, 4096u64)) {
+            .Ok(0u64) => return .Failed { reason: "native backend ${w.info.name} exited during readiness observation".clone() },
             .Ok(_) => {}
-            .Err(err) => {
-                if !(err.kind is .WouldBlock) {
-                    worker.dead = true
-                    let _ = worker.stop()
-                    return .Err("startup probe read failed")
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .Failed { reason: "native backend ${w.info.name} readiness probe failed: ${storage.io_error_detail(e)}".clone() }
                 }
             }
         }
-        while true {
-            match pop_line_bounded(mut worker.rx_buf, contracts.limits.WORKER_MAX_IPC_LINE_BYTES) {
-                .Line(line) => {
-                    if line.len() == 0u64 {
-                        continue
-                    }
-                    match is_startup_ready(line, worker.generation) {
-                        .Ok(true) => {
-                            worker.state = "running"
-                            return .Ok(move worker)
-                        }
-                        .Ok(false) => {}
-                        .Err(reason) => {
-                            let _ = worker.stop()
-                            return .Err(reason.clone())
-                        }
-                    }
-                }
-                .NeedMore => break,
-                .TooLarge => {
-                    let _ = worker.stop()
-                    return .Err("startup response exceeded maximum IPC line size")
-                }
+        if now_ns >= w.startup_observe_deadline_ns {
+            w.state = "running".clone()
+            w.startup_phase = 0u8
+            return .Ready
+        }
+        return .Pending
+    }
+    .Pending
+}
+
+/// Blocking compatibility wrapper used by direct API callers and legacy tests; the live reactor
+/// uses `start_plugin_worker` + `poll_worker_startup` so readiness never pauses HTTP/WS.
+pub fn spawn_plugin_worker(
+    cfg: DaemonConfig,
+    plugin: DiscoveredPlugin,
+    gen_seq: u64,
+) -> Result<PluginWorker, str> needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    storage.SafeFs,
+} {
+    let worker = start_plugin_worker(cfg, plugin, gen_seq, std.sys.Clock.now())?
+    loop {
+        match poll_worker_startup(mut worker, std.sys.Clock.now()) {
+            .Ready => return .Ok(move worker),
+            .Failed { reason } => {
+                let _ = worker.stop()
+                return .Err(reason.clone())
             }
+            .Pending => std.sys.Clock.sleep(std.time.millis(5i64)),
         }
-        if std.sys.Clock.now() >= deadline {
-            let _ = worker.stop()
-            return .Err("startup probe timed out")
-        }
-        std.sys.Clock.sleep(std.time.millis(5i64))
     }
 }
+
+priv const IPC_QUERY_STARTUP_BUDGET: u64 = 65_536u64
 
 priv fn emit_log_line(plugin: str, stream: str, bytes: [u8], truncated: bool) needs { std.sys.Stdio } {
     let text = std.text.from_utf8_lossy(bytes).trim().clone()
@@ -1858,6 +1903,10 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
         out_log_buf: _,
         err_log_buf: _,
         socket_path,
+        startup_phase: _,
+        startup_deadline_ns: _,
+        startup_observe_deadline_ns: _,
+        startup_expected_uid: _,
     } = move w
     std.sys.Net.close_quiet(move sock)
     std.sys.Net.close_quiet(move out_fd)

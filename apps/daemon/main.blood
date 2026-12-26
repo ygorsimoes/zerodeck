@@ -143,13 +143,15 @@ priv fn dispatch_invoke_plugin(
     Vec.new<OutboundWs>()
 }
 
-priv fn process_ws_message(
+priv fn process_ws_message_impl(
     mut ws_loop: gateway_http.WsLoop,
     mut workers: Vec<PluginWorker>,
     mut coord: CallCoordinator,
+    mut jobs: Vec<PluginInstallJob>,
     now_ns: u64,
     token: std.sys.Token,
     text: str,
+    async_install: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
     let scope = scope_from_session(ws_loop.session_of(token))
     match parse_ws_inbound(text) {
@@ -183,13 +185,17 @@ priv fn process_ws_message(
                     }
                 }
                 .InstallPlugin { id, req, key } => {
-                    let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
-                        .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
-                        .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                    if async_install {
+                        start_plugin_install_job(mut jobs, mut coord, req, id, key, token.raw, now_ns)
+                    } else {
+                        let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
+                            .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
+                            .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                        }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                        enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
-                    let _ = coord.cache.complete(now_ns, key, frame)
-                    flush_deferred_ws_outputs(mut coord, mut ws_loop)
-                    enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                 }
                 .Joined => {}
                 .Queued => {}
@@ -222,13 +228,17 @@ priv fn process_ws_message(
                         }
                     }
                     .InstallPlugin { id, req, key } => {
-                        let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
-                            .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
-                            .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                        if async_install {
+                            start_plugin_install_job(mut jobs, mut coord, req, id, key, token.raw, now_ns)
+                        } else {
+                            let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
+                                .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
+                                .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                            }
+                            let _ = coord.cache.complete(now_ns, key, frame)
+                            flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                            enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                         }
-                        let _ = coord.cache.complete(now_ns, key, frame)
-                        flush_deferred_ws_outputs(mut coord, mut ws_loop)
-                        enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
                     .Joined => {}
                     .Queued => {}
@@ -238,6 +248,31 @@ priv fn process_ws_message(
             }
         }
     }
+}
+
+priv fn process_ws_message(
+    mut ws_loop: gateway_http.WsLoop,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token: std.sys.Token,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    let jobs = Vec.new_linear<PluginInstallJob>()
+    process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, false)
+    dispose_plugin_install_jobs(move jobs)
+}
+
+priv fn process_ws_message_with_jobs(
+    mut ws_loop: gateway_http.WsLoop,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut jobs: Vec<PluginInstallJob>,
+    now_ns: u64,
+    token: std.sys.Token,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, true)
 }
 
 priv fn dispatch_promoted(
@@ -271,6 +306,9 @@ priv fn poll_workers(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let n = workers.len_linear()
     for i in 0u64..n {
+        if workers.items[i].state == "starting" {
+            continue
+        }
         let was_dead = workers.items[i].dead
         let replies = workers.items[i].poll()
         let events = workers.items[i].take_events()
@@ -330,6 +368,22 @@ priv fn poll_workers(
     dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
 }
 
+priv fn poll_workers_with_jobs(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut jobs: Vec<PluginInstallJob>,
+    mut ws_loop: gateway_http.WsLoop,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
+    let outs = step_plugin_install_jobs(mut jobs, mut coord, mut workers, now_ns)
+    for item in outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
+    flush_deferred_ws_outputs(mut coord, mut ws_loop)
+    dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+}
+
 priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     stop_all_workers_within(move workers, 2000u64)
 }
@@ -359,6 +413,10 @@ priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64)
             out_log_buf: _,
             err_log_buf: _,
             socket_path,
+            startup_phase: _,
+            startup_deadline_ns: _,
+            startup_observe_deadline_ns: _,
+            startup_expected_uid: _,
         } = move w
         std.sys.Net.close_quiet(move sock)
         std.sys.Net.close_quiet(move out_fd)
@@ -719,6 +777,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.host_groups = eff_cfg.host_groups.clone()
     coord.host_identity_resolved = true
     if !eff_cfg.safe_mode {
+        let boot_now = std.sys.Clock.now()
         let gen_seq: u64 = 1u64
         for idx in 0u64..coord.plugins.len() {
             let p = coord.plugins[idx].clone()
@@ -735,20 +794,32 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             if !python_host_ready && !p.has_native_backend {
                 continue
             }
-            match spawn_plugin_worker(eff_cfg.clone(), p, gen_seq) {
+            match start_plugin_worker(eff_cfg.clone(), p, gen_seq, boot_now) {
                 .Ok(w) => {
-                    note_plugin_spawned(mut coord, pname.clone(), std.sys.Clock.now())
-                    std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${pname} pid=${w.pid}")
                     workers.push_linear(move w)
                 }
                 .Err(err) => {
-                    record_plugin_crash(mut coord, pname.clone(), err.clone(), std.sys.Clock.now(), true)
+                    record_plugin_crash(mut coord, pname.clone(), err.clone(), boot_now, true)
                     std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
                 }
             }
             gen_seq = gen_seq + 1u64
         }
         coord.plugin_generation = gen_seq
+        // Start all workers before READY in parallel state-machine steps; no sequential wait and
+        // no reactor loop exists yet, so only the slowest probe bounds boot.
+        let boot_deadline = if boot_now > u64.MAX - 12_000_000_000u64 { u64.MAX } else { boot_now + 12_000_000_000u64 }
+        while has_starting_workers(workers) && std.sys.Clock.now() < boot_deadline {
+            advance_starting_workers(mut coord, mut workers, std.sys.Clock.now())
+            if has_starting_workers(workers) {
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+        }
+        for i in 0u64..workers.len_linear() {
+            if workers.items[i].state == "running" {
+                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${workers.items[i].info.name} pid=${workers.items[i].pid}")
+            }
+        }
     }
 
     let runtime = DaemonRuntime.new(move coord, move workers)
@@ -808,7 +879,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 
     let bound_port = server.port()
-    let .Some(rt_state) = runtime.take() else {
+    let (taken_state, plugin_jobs) = runtime.take_pair()
+    let .Some(rt_state) = taken_state else {
+        dispose_plugin_install_jobs(move plugin_jobs)
         plugin_cache.release()
         ws_loop.close()
         server.close()
@@ -835,7 +908,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let notified_stopping = false
     let ws_closing = false
     let shutdown_deadline_ns: u64 = 0u64
-    runtime.put(rt_state)
+    runtime.put_pair(rt_state, move plugin_jobs)
 
     provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
         loop {
@@ -843,7 +916,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 .Ok(k) => k,
                 .Err(_) => false,
             }
-            let .Some(rt_state) = runtime.take() else {
+            let (taken_state, plugin_jobs) = runtime.take_pair()
+            let .Some(rt_state) = taken_state else {
+                dispose_plugin_install_jobs(move plugin_jobs)
                 break
             }
             let now_ns = std.sys.Clock.now()
@@ -876,14 +951,14 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 }
                 for ev in report.events {
                     if ev.event is .Message { text } {
-                        process_ws_message(mut ws_loop, mut rt_state.workers, mut rt_state.coord, now_ns, ev.token, text)
+                        process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
                     }
                 }
             }
 
             // Poll Python workers, reconcile plugins, persist settings, refresh update status and
             // advance the debug hot-reload watcher.
-            poll_workers(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+            poll_workers_with_jobs(mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, mut ws_loop, now_ns)
             reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
             flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
             dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
@@ -918,7 +993,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             } else {
                 !keep_http
             }
-            runtime.put(rt_state)
+            runtime.put_pair(rt_state, move plugin_jobs)
             if stop_loop {
                 break
             }

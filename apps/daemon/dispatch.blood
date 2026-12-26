@@ -228,7 +228,7 @@ pub fn call_timeout_ns_for_route(route: str) -> u64 {
     contracts.limits.RPC_TIMEOUT_NS
 }
 
-priv fn pending_index_add_entry(
+pub fn pending_index_add_entry(
     mut coord: CallCoordinator,
     idx: u64,
     ipc_id: str,

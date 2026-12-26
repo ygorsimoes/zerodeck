@@ -1,0 +1,223 @@
+/// Independent Wave-4 validation regressions for P1-09 in `GatewayServer`:
+/// `pump_pending_fetches` never checks whether a disconnected client's `conn_id` is still alive
+/// in `s.reactor`, so abandoned `/fetch` DNS lookups keep running past `max_conns` without
+/// calling `resolve_cancel`.
+///
+/// Expected to FAIL on `refactor/zerodeck-blood` HEAD (`71a3562`).
+namespace gateway_http
+
+priv const W4_FETCH_TOKEN: str = "w4-fetch-token"
+
+priv struct W4DnsCounts {
+    priv starts: u64,
+    priv polls: u64,
+    priv cancels: u64,
+}
+
+priv struct W4DnsTracker {
+    priv inner: std.sync.Shared<std.sync.Mutex<W4DnsCounts>>,
+}
+
+priv fn W4DnsTracker.new() -> W4DnsTracker {
+    W4DnsTracker {
+        inner: std.sync.Shared.new<std.sync.Mutex<W4DnsCounts>>(
+            std.sync.Mutex.new<W4DnsCounts>(W4DnsCounts {
+                starts: 0u64,
+                polls: 0u64,
+                cancels: 0u64,
+            }),
+        ),
+    }
+}
+
+priv fn W4DnsTracker.share(t: W4DnsTracker) -> W4DnsTracker {
+    W4DnsTracker { inner: std.sync.Shared.share<std.sync.Mutex<W4DnsCounts>>(t.inner) }
+}
+
+priv fn W4DnsTracker.inc_starts(t: W4DnsTracker) {
+    std.sync.Shared.with<std.sync.Mutex<W4DnsCounts>, ()>(
+        t.inner,
+        |m: std.sync.Mutex<W4DnsCounts>| {
+            std.sync.Mutex.with<W4DnsCounts, ()>(m, |mut c: W4DnsCounts| {
+                c.starts = c.starts + 1u64
+            })
+        },
+    )
+}
+
+priv fn W4DnsTracker.inc_polls(t: W4DnsTracker) {
+    std.sync.Shared.with<std.sync.Mutex<W4DnsCounts>, ()>(
+        t.inner,
+        |m: std.sync.Mutex<W4DnsCounts>| {
+            std.sync.Mutex.with<W4DnsCounts, ()>(m, |mut c: W4DnsCounts| {
+                c.polls = c.polls + 1u64
+            })
+        },
+    )
+}
+
+priv fn W4DnsTracker.inc_cancels(t: W4DnsTracker) {
+    std.sync.Shared.with<std.sync.Mutex<W4DnsCounts>, ()>(
+        t.inner,
+        |m: std.sync.Mutex<W4DnsCounts>| {
+            std.sync.Mutex.with<W4DnsCounts, ()>(m, |mut c: W4DnsCounts| {
+                c.cancels = c.cancels + 1u64
+            })
+        },
+    )
+}
+
+priv fn W4DnsTracker.snapshot(t: W4DnsTracker) -> (u64, u64, u64) {
+    std.sync.Shared.with<std.sync.Mutex<W4DnsCounts>, (u64, u64, u64)>(
+        t.inner,
+        |m: std.sync.Mutex<W4DnsCounts>| -> (u64, u64, u64) {
+            std.sync.Mutex.with<W4DnsCounts, (u64, u64, u64)>(m, |mut c: W4DnsCounts| -> (u64, u64, u64) {
+                (c.starts, c.polls, c.cancels)
+            })
+        },
+    )
+}
+
+priv fn W4DnsTracker.release(move t: W4DnsTracker) {
+    let W4DnsTracker { inner } = move t
+    std.sync.Shared.release_with<std.sync.Mutex<W4DnsCounts>>(
+        move inner,
+        |move m: std.sync.Mutex<W4DnsCounts>| {
+            let _c = std.sync.Mutex.into_inner<W4DnsCounts>(move m)
+        },
+    )
+}
+
+priv layer W4HangingResolver(tr: W4DnsTracker): gateway_fetch.HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { gateway_fetch.ResolveError } {
+        tr.inc_starts()
+        fail gateway_fetch.ResolveError { host: host.clone(), detail: "hanging".clone() }
+    }
+
+    fn resolve_start(host: str) -> gateway_fetch.ResolveStart {
+        tr.inc_starts()
+        .Pending { job: gateway_fetch.ResolveJob { host: host.clone(), raw: 99u64 } }
+    }
+
+    fn resolve_poll(_job: gateway_fetch.ResolveJob) -> gateway_fetch.ResolvePoll {
+        tr.inc_polls()
+        .Pending
+    }
+
+    fn resolve_cancel(_job: gateway_fetch.ResolveJob) {
+        tr.inc_cancels()
+    }
+}
+
+priv fn w4_fetch_cfg() -> GatewayConfig {
+    let fcfg = gateway_fetch.FetchConfig.default()
+    fcfg.connect_timeout_ms = 50u64
+    fcfg.header_timeout_ms = 50u64
+    fcfg.idle_timeout_ms = 50u64
+    fcfg.policy = network_policy.OutboundPolicy.for_loopback_ports_for_testing([80u16])
+    GatewayConfig {
+        version: "0.1.7",
+        build_id: "w4-fetch",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "w4-invocation",
+        auth_token: W4_FETCH_TOKEN,
+        fetch_config: .Some(fcfg),
+    }
+}
+
+priv fn w4_server_cfg(max_conns: u64) -> GatewayServerConfig {
+    GatewayServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        max_conns,
+        drain_ms: 2000u64,
+        tick_ms: 5u64,
+    }
+}
+
+priv fn w4_send_fetch_and_drop(
+    mut server: GatewayServer,
+    port: u16,
+    tr: W4DnsTracker,
+    expected_starts: u64,
+) needs {
+    PluginAssetLoader,
+    GatewayBackend,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+    )?
+    let req = "GET /fetch?auth=${W4_FETCH_TOKEN}&fetch_url=http%3A%2F%2Fslow-dns.test%2F HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(fd, req)
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        match (try server.step()) {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+        let (starts, _, _) = tr.snapshot()
+        if starts >= expected_starts {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    std.sys.Net.close_quiet(move fd)
+    // Pump several turns so the reactor observes the client disconnect.
+    let i: u64 = 0u64
+    while i < 15u64 {
+        let _ = server.step()?
+        i = i + 1u64
+    }
+}
+
+test "P1-09 GatewayServer cancels pending_fetches and caps live DNS jobs past max_conns on client disconnect" {
+    let tr = W4DnsTracker.new()
+    let tr_layer = tr.share()
+    let tr_poll = tr.share()
+    defer tr.release()
+    defer tr_layer.release()
+    defer tr_poll.release()
+    provide { std.sys.Host, W4HangingResolver(tr_layer), gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server_opt: Option<GatewayServer> = try {
+            let s = GatewayServer.open(w4_server_cfg(4u64), w4_fetch_cfg(), queue)?
+            .Some(move s)
+        } catch {
+            _ => .None,
+        }
+        let .Some(server) = move server_opt else {
+            assert false
+            return
+        }
+        defer server.close()
+        let port = server.port()
+        // Send 8 sequential /fetch requests and disconnect each client (max_conns is only 4).
+        let n: u64 = 1u64
+        while n <= 8u64 {
+            w4_send_fetch_and_drop(mut server, port, tr_poll, n)?
+            n = n + 1u64
+        }
+        let (starts_mid, polls_mid, cancels_mid) = tr_poll.snapshot()
+        let pending_mid = server.pending_fetches.len_linear()
+        // Step 10 more ticks with ZERO connected clients; disconnected jobs should not be polled.
+        let j: u64 = 0u64
+        while j < 10u64 {
+            let _ = server.step()?
+            j = j + 1u64
+        }
+        let (starts_end, polls_end, cancels_end) = tr_poll.snapshot()
+        let extra_polls = polls_end - polls_mid
+        if cancels_mid < starts_mid || pending_mid > 0u64 || extra_polls > 0u64 {
+            std.test.fail_msg("P1-09 REPRODUCED: disconnected /fetch DNS jobs leaked past max_conns=4; starts=${starts_end} cancels_before_close=${cancels_mid} cancels_end=${cancels_end} pending_fetches=${pending_mid} extra_polls_with_zero_clients=${extra_polls}")
+        }
+    }
+}

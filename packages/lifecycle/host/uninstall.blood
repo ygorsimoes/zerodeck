@@ -1,0 +1,371 @@
+/// Pure uninstall planning, ordering, preservation, and confirmation rules.
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-updater/src/uninstall.rs`
+/// - `crates/zerodeck-updater/src/main.rs:589-595,3065-3130`
+///
+/// Zero I/O (`caps: []`). Preserves `/home/deck/homebrew` (plugins, settings, user data) and the
+/// retained generations tree. Missing confirmation returns exit code `2`
+/// (`EXIT_REQUIRES_CONFIRMATION`, `main.rs:592`).
+namespace host
+
+// `crates/zerodeck-updater/src/main.rs:589-595`.
+pub const EXIT_OK: i32 = 0i32
+pub const EXIT_ERROR: i32 = 1i32
+pub const EXIT_REQUIRES_CONFIRMATION: i32 = 2i32
+// `crates/zerodeck-updater/src/uninstall.rs:321,344`.
+pub const UNINSTALL_INTENT_SCHEMA: u32 = 1u32
+pub const UNINSTALL_APPLY_WAIT_NS: u64 = 240u64 * 1000000000u64
+
+/// Saved intent sidecar allowing an interrupted uninstall to resume (`uninstall.rs:116-122`).
+@derive(Eq)
+pub struct UninstallIntent {
+    pub schema: u32,
+    pub root: str,
+    pub retain: Option<str>,
+    pub created_at: u64,
+}
+
+/// Ordered removal steps executed during uninstall (`main.rs:3114-3116`, `uninstall.rs:351-419`).
+@derive(Copy, Eq)
+pub enum UninstallStep {
+    CleanupUserIntegrationAsDesktopUser,
+    RemovePublicCommandLink,
+    WriteSidecarIntent,
+    WaitForApplyService,
+    DisableCheckTimer,
+    DisableManagedServices,
+    VerifyServiceStopped,
+    RemoveUnits,
+    RemoveKeepList,
+    RemoveDropinDirs,
+    RemoveConfigDir,
+    RemovePolkitPolicy,
+    DaemonReload,
+    MoveRootToRetain,
+    RemoveSidecarIntent,
+}
+
+pub fn uninstall_step_order() -> Vec<UninstallStep> {
+    let steps = Vec.with_capacity<UninstallStep>(15u64)
+    steps.push(.CleanupUserIntegrationAsDesktopUser)
+    steps.push(.RemovePublicCommandLink)
+    steps.push(.WriteSidecarIntent)
+    steps.push(.WaitForApplyService)
+    steps.push(.DisableCheckTimer)
+    steps.push(.DisableManagedServices)
+    steps.push(.VerifyServiceStopped)
+    steps.push(.RemoveUnits)
+    steps.push(.RemoveKeepList)
+    steps.push(.RemoveDropinDirs)
+    steps.push(.RemoveConfigDir)
+    steps.push(.RemovePolkitPolicy)
+    steps.push(.DaemonReload)
+    steps.push(.MoveRootToRetain)
+    steps.push(.RemoveSidecarIntent)
+    steps
+}
+
+/// Validated, side-effect-free host uninstall plan (`uninstall.rs:42-56`).
+@derive(Eq)
+pub struct UninstallPlan {
+    pub root: str,
+    pub retain: Option<str>,
+    pub sidecar: str,
+    pub systemd_dir: str,
+    pub config_dir: str,
+    pub polkit_policy: str,
+    pub keep_list: str,
+    pub homebrew: str,
+    pub units: Vec<str>,
+    pub dropin_dirs: Vec<str>,
+    pub preserved: Vec<str>,
+    pub clear_stale_sidecar: bool,
+}
+
+/// Typed refusals for uninstall (`uninstall.rs:129-325,356-382`).
+@derive(Eq)
+pub enum UninstallRefusal {
+    NotRoot,
+    SymlinkRoot,
+    OverlapWithHomebrew { label: str },
+    OverlapWithRoot { label: str },
+    NotManagedRoot,
+    PendingActivation,
+    PendingApplyRequest,
+    UnsupportedIntentSchema { schema: u32 },
+    RetainInsideHomebrew,
+    RetainAlreadyExists,
+    ApplyStillRunning,
+    ServiceStillActive,
+}
+
+pub fn UninstallRefusal.code(r: UninstallRefusal) -> str {
+    match r {
+        .NotRoot => "not_root",
+        .SymlinkRoot => "symlink_root",
+        .OverlapWithHomebrew { .. } => "overlap_with_homebrew",
+        .OverlapWithRoot { .. } => "overlap_with_root",
+        .NotManagedRoot => "not_managed_root",
+        .PendingActivation => "pending_activation",
+        .PendingApplyRequest => "pending_apply_request",
+        .UnsupportedIntentSchema { .. } => "unsupported_intent_schema",
+        .RetainInsideHomebrew => "retain_inside_homebrew",
+        .RetainAlreadyExists => "retain_already_exists",
+        .ApplyStillRunning => "apply_still_running",
+        .ServiceStillActive => "service_still_active",
+    }
+}
+
+/// Inputs for pure uninstall planning and confirmation (`uninstall.rs:30-39`, `main.rs:3065-3115`).
+@derive(Eq)
+pub struct UninstallRequest {
+    pub euid: u32,
+    pub root: str,
+    pub retain_requested: Option<str>,
+    pub retain_exists: bool,
+    pub systemd_dir: str,
+    pub config_dir: str,
+    pub keep_list: str,
+    pub homebrew: str,
+    pub root_exists: bool,
+    pub root_is_symlink: bool,
+    pub is_managed_root: bool,
+    pub has_pending_activation: bool,
+    pub has_pending_apply_request: bool,
+    pub has_units: bool,
+    pub has_config: bool,
+    pub has_keep_list: bool,
+    pub has_polkit_policy: bool,
+    pub sidecar_exists: bool,
+    pub sidecar_intent: Option<UninstallIntent>,
+    pub sidecar_retain_exists: bool,
+    pub apply_service_active: bool,
+    pub zerodeck_service_active: bool,
+    pub elapsed_apply_wait_ns: u64,
+    pub confirmed_yes: bool,
+    pub is_tty: bool,
+    pub user_answer: Option<str>,
+    pub now_secs: u64,
+}
+
+/// Top-level uninstall decision with explicit exit code.
+@derive(Eq)
+pub enum UninstallDecision {
+    NoOp { exit_code: i32, clear_stale_sidecar: bool },
+    NeedsConfirmation { exit_code: i32, plan: UninstallPlan },
+    Execute { exit_code: i32, plan: UninstallPlan, steps: Vec<UninstallStep> },
+    Refuse { exit_code: i32, reason: UninstallRefusal },
+}
+
+/// Computes the sidecar intent path next to `root` (`uninstall.rs:297-302`).
+pub fn uninstall_sidecar_path(root: str) -> str {
+    let name = path_basename(root)
+    let parent = path_parent(root)
+    path_join(parent, ".$name.uninstall.json")
+}
+
+/// Computes the Polkit policy path derived from `config_dir` (`uninstall.rs:185-189`).
+pub fn polkit_policy_path(config_dir: str) -> str {
+    path_join(path_parent(config_dir), "polkit-1/actions/com.zerodeck.admin.policy")
+}
+
+/// Decides whether interactive/flag confirmation is satisfied (`main.rs:3096-3112`).
+pub fn is_uninstall_confirmed(confirmed_yes: bool, is_tty: bool, user_answer: Option<str>) -> bool {
+    if confirmed_yes {
+        return true
+    }
+    if !is_tty {
+        return false
+    }
+    match user_answer {
+        .Some(ans) => ans.trim() == "yes",
+        .None => false,
+    }
+}
+
+/// Builds the full uninstall plan and decision (`uninstall.rs:129-252`, `main.rs:3065-3115`).
+pub fn decide_uninstall(req: UninstallRequest) -> UninstallDecision {
+    if req.euid != 0u32 {
+        return .Refuse { exit_code: EXIT_ERROR, reason: .NotRoot }
+    }
+    if req.root_is_symlink {
+        return .Refuse { exit_code: EXIT_ERROR, reason: .SymlinkRoot }
+    }
+
+    let root = trim_trailing_slashes(req.root)
+    let homebrew = trim_trailing_slashes(req.homebrew)
+    let config_dir = trim_trailing_slashes(req.config_dir)
+    let keep_list = trim_trailing_slashes(req.keep_list)
+    let systemd_dir = trim_trailing_slashes(req.systemd_dir)
+    let polkit_policy = polkit_policy_path(config_dir)
+
+    if req.root_exists {
+        if paths_overlap(root, homebrew) {
+            return .Refuse {
+                exit_code: EXIT_ERROR,
+                reason: .OverlapWithHomebrew { label: "update root" },
+            }
+        }
+        if !req.is_managed_root {
+            return .Refuse { exit_code: EXIT_ERROR, reason: .NotManagedRoot }
+        }
+        if req.has_pending_activation {
+            return .Refuse { exit_code: EXIT_ERROR, reason: .PendingActivation }
+        }
+        if req.has_pending_apply_request {
+            return .Refuse { exit_code: EXIT_ERROR, reason: .PendingApplyRequest }
+        }
+    }
+
+    if paths_overlap(config_dir, homebrew) {
+        return .Refuse {
+            exit_code: EXIT_ERROR,
+            reason: .OverlapWithHomebrew { label: "configuration directory" },
+        }
+    }
+    if paths_overlap(keep_list, homebrew) {
+        return .Refuse {
+            exit_code: EXIT_ERROR,
+            reason: .OverlapWithHomebrew { label: "atomic-update keep-list" },
+        }
+    }
+    if paths_overlap(polkit_policy, homebrew) {
+        return .Refuse {
+            exit_code: EXIT_ERROR,
+            reason: .OverlapWithHomebrew { label: "Polkit policy" },
+        }
+    }
+    if paths_overlap(systemd_dir, homebrew) {
+        return .Refuse {
+            exit_code: EXIT_ERROR,
+            reason: .OverlapWithHomebrew { label: "systemd directory" },
+        }
+    }
+    if req.root_exists {
+        if paths_overlap(config_dir, root) {
+            return .Refuse {
+                exit_code: EXIT_ERROR,
+                reason: .OverlapWithRoot { label: "configuration directory" },
+            }
+        }
+        if paths_overlap(keep_list, root) {
+            return .Refuse {
+                exit_code: EXIT_ERROR,
+                reason: .OverlapWithRoot { label: "atomic-update keep-list" },
+            }
+        }
+        if paths_overlap(polkit_policy, root) {
+            return .Refuse {
+                exit_code: EXIT_ERROR,
+                reason: .OverlapWithRoot { label: "Polkit policy" },
+            }
+        }
+        if paths_overlap(systemd_dir, root) {
+            return .Refuse {
+                exit_code: EXIT_ERROR,
+                reason: .OverlapWithRoot { label: "systemd directory" },
+            }
+        }
+    }
+
+    let has_any_config = req.has_config || req.has_keep_list || req.has_polkit_policy
+    if !req.root_exists && !req.has_units && !has_any_config {
+        return .NoOp {
+            exit_code: EXIT_OK,
+            clear_stale_sidecar: req.sidecar_exists,
+        }
+    }
+
+    if req.sidecar_intent is .Some(intent) {
+        if intent.schema != UNINSTALL_INTENT_SCHEMA {
+            return .Refuse {
+                exit_code: EXIT_ERROR,
+                reason: .UnsupportedIntentSchema { schema: intent.schema },
+            }
+        }
+    }
+
+    // Ignore a stale sidecar from an earlier uninstall followed by a reinstall (`uninstall.rs:230-237`).
+    let clear_stale_sidecar = req.root_exists && req.sidecar_exists && req.sidecar_retain_exists
+    let retain: Option<str> = .None
+    if req.root_exists {
+        match req.retain_requested {
+            .Some(r) => {
+                let rt = trim_trailing_slashes(r)
+                if path_is_within(rt, homebrew) {
+                    return .Refuse { exit_code: EXIT_ERROR, reason: .RetainInsideHomebrew }
+                }
+                if req.retain_exists {
+                    return .Refuse { exit_code: EXIT_ERROR, reason: .RetainAlreadyExists }
+                }
+                retain = .Some(rt)
+            }
+            .None => {
+                if !clear_stale_sidecar {
+                    if req.sidecar_intent is .Some(intent) {
+                        if intent.retain is .Some(prev_r) {
+                            if req.sidecar_retain_exists {
+                                return .Refuse { exit_code: EXIT_ERROR, reason: .RetainAlreadyExists }
+                            }
+                            retain = .Some(trim_trailing_slashes(prev_r))
+                        }
+                    }
+                }
+                if retain.is_none() {
+                    let ts = req.now_secs
+                    retain = .Some("$root.removed-$ts")
+                }
+            }
+        }
+    } else if req.sidecar_intent is .Some(intent) {
+        retain = intent.retain.clone()
+    }
+
+    let units = Vec.new<str>()
+    let dropin_dirs = Vec.new<str>()
+    for unit in managed_units() {
+        units.push(path_join(systemd_dir, unit))
+        dropin_dirs.push(path_join(systemd_dir, "$unit.d"))
+    }
+    let preserved = Vec.new<str>()
+    preserved.push(homebrew.clone())
+    if retain is .Some(rt) {
+        preserved.push(rt.clone())
+    }
+
+    let plan = UninstallPlan {
+        root,
+        retain,
+        sidecar: uninstall_sidecar_path(root),
+        systemd_dir,
+        config_dir,
+        polkit_policy,
+        keep_list,
+        homebrew,
+        units,
+        dropin_dirs,
+        preserved,
+        clear_stale_sidecar,
+    }
+
+    if !is_uninstall_confirmed(req.confirmed_yes, req.is_tty, req.user_answer) {
+        return .NeedsConfirmation {
+            exit_code: EXIT_REQUIRES_CONFIRMATION,
+            plan,
+        }
+    }
+
+    if req.apply_service_active && req.elapsed_apply_wait_ns >= UNINSTALL_APPLY_WAIT_NS {
+        return .Refuse { exit_code: EXIT_ERROR, reason: .ApplyStillRunning }
+    }
+    if req.zerodeck_service_active {
+        return .Refuse { exit_code: EXIT_ERROR, reason: .ServiceStillActive }
+    }
+
+    .Execute {
+        exit_code: EXIT_OK,
+        plan,
+        steps: uninstall_step_order(),
+    }
+}

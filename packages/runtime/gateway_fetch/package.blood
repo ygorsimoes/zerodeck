@@ -1,0 +1,22 @@
+/// Streaming `/fetch` CORS proxy adapter over `pkg/http` pure framing and `network_policy`.
+///
+/// Trade-off: mirrors `gateway_http` — Blood 0.0.22 requires declared `caps` to cover every
+/// capability of direct dependency `pkg/http`, so `caps` and `test_caps` mirror `pkg/http`'s set.
+/// The code itself uses only `Net`, `Poll`, and `Clock` APIs: no `Fs`/`Process`/`Random` calls,
+/// no TLS transport usage (`http.Tls`, `tls.`, `TlsTransport`), and no `std.crypto`.
+/// Outbound `https://` routes through `packages/platform/tls_native` (OpenSSL 3, TLS 1.2+,
+/// mandatory peer/hostname verification, SNI from original hostname) over sockets dialed strictly
+/// to `network_policy`-pinned IP addresses.
+Package {
+    name: "gateway_fetch"
+    version: "0.1.7"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: false }
+        Dep { name: "network_policy", caps: [] }
+        Dep { name: "http_policy", caps: [] }
+        Dep { name: "dns_native", caps: [.Net], allow_ffi: true }
+        Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
+    ]
+}

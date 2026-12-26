@@ -1,0 +1,395 @@
+/// Pure ownership and permission decisions over caller-supplied `stat` / `lstat` snapshots.
+///
+/// No filesystem I/O and no `needs`: `std.sys.Stat` does not expose Unix `uid`/`gid`, so callers
+/// always supply ownership metadata explicitly.
+///
+/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
+/// this is a clean-room Blood restatement of the public contracts.
+namespace storage
+
+// ---------------------------------------------------------------------------
+// Root-only execution checks (`crates/zerodeck-platform/src/ownership.rs:10-68`)
+// ---------------------------------------------------------------------------
+
+/// Builds a `storage_pure.EntryMeta` from a `std.sys.Stat` plus caller-supplied `uid`
+/// (`crates/zerodeck-platform/src/ownership.rs:91-101`).
+pub fn entry_meta_from_stat(uid: u32, st: std.sys.Stat) -> storage_pure.EntryMeta {
+    storage_pure.EntryMeta {
+        uid,
+        mode: st.mode.to_u32(),
+        is_symlink: st.kind is .Symlink,
+    }
+}
+
+/// Checks whether `meta` is safe to execute as root (`ownership.rs:56-68`).
+pub fn check_entry(meta: storage_pure.EntryMeta) -> Option<storage_pure.ViolationKind> {
+    storage_pure.check_entry(meta)
+}
+
+/// Three-way adopt / refuse / quarantine decision over a root-only `EntryMeta`.
+///
+/// - `.Adopt`: root-owned, non-symlink, neither group- nor world-writable.
+/// - `.Refuse`: wrong owner (`uid != 0`) or group/world writable (`mode & 0o022 != 0`).
+/// - `.Quarantine`: symlink or uninspectable entry.
+pub fn decide_ownership(meta: storage_pure.EntryMeta) -> storage_pure.OwnershipDecision {
+    storage_pure.decide_ownership(meta)
+}
+
+/// Original message formatting from `ownership.rs:32-47`.
+pub fn ownership_violation_message(path: str, kind: storage_pure.ViolationKind) -> str {
+    storage_pure.ownership_violation_message(path, kind)
+}
+
+// ---------------------------------------------------------------------------
+// General expected-uid/gid/mode adopt / refuse / quarantine policy
+// ---------------------------------------------------------------------------
+
+/// Full ownership snapshot supplied by the caller (`uid`, `gid`, raw `st_mode`, `is_symlink`).
+@derive(Copy, Eq)
+pub struct FullEntryMeta {
+    pub uid: u32
+    pub gid: u32
+    pub mode: u32
+    pub is_symlink: bool
+}
+
+/// Builds a `FullEntryMeta` from a `std.sys.Stat` plus caller-supplied `uid`/`gid`.
+pub fn full_meta_from_stat(uid: u32, gid: u32, st: std.sys.Stat) -> FullEntryMeta {
+    FullEntryMeta {
+        uid,
+        gid,
+        mode: st.mode.to_u32(),
+        is_symlink: st.kind is .Symlink,
+    }
+}
+
+/// Expected ownership and maximum permission policy for adopting an existing file or directory.
+@derive(Copy, Eq)
+pub struct ExpectedOwnership {
+    pub uid: u32
+    pub gid: u32
+    pub check_gid: bool
+    /// Bitmask of permitted permission bits (lower 12 bits, e.g. `0o600` for secrets, `0o755` for dirs).
+    pub max_mode: u32
+    /// When `true`, rejects any mode with `0o022` (group or world write) set.
+    pub forbid_group_world_write: bool
+}
+
+/// Policy matching `ownership.rs:56-68`: root-owned, any gid, no group/world write bits.
+pub fn ExpectedOwnership.root_only() -> ExpectedOwnership {
+    ExpectedOwnership {
+        uid: 0u32,
+        gid: 0u32,
+        check_gid: false,
+        max_mode: 0o7755u32,
+        forbid_group_world_write: true,
+    }
+}
+
+/// Strict secret-file policy (e.g. `0o600` owned by `(uid, gid)`).
+pub fn ExpectedOwnership.secret(uid: u32, gid: u32) -> ExpectedOwnership {
+    ExpectedOwnership {
+        uid,
+        gid,
+        check_gid: true,
+        max_mode: 0o600u32,
+        forbid_group_world_write: true,
+    }
+}
+
+/// Explicit `(uid, gid)` and maximum permission bits.
+pub fn ExpectedOwnership.exact(uid: u32, gid: u32, max_mode: u32) -> ExpectedOwnership {
+    ExpectedOwnership {
+        uid,
+        gid,
+        check_gid: true,
+        max_mode: max_mode & 0o7777u32,
+        forbid_group_world_write: true,
+    }
+}
+
+/// Why an entry failed an `ExpectedOwnership` check.
+@derive(Eq)
+pub enum OwnershipMismatch {
+    Symlink
+    WrongUid { got: u32, want: u32 }
+    WrongGid { got: u32, want: u32 }
+    WritableByOthers { mode: u32 }
+    ModeTooOpen { got: u32, allowed: u32 }
+    Unreadable { detail: str }
+}
+
+/// Three-way decision for adopting an existing filesystem entry:
+/// - `.Adopt`: safe to use as-is.
+/// - `.Refuse`: ownership or permissions differ from expected; do not trust the entry.
+/// - `.Quarantine`: symlink redirection or unreadable entry; isolate instead of adopting.
+@derive(Eq)
+pub enum AdoptDecision {
+    Adopt
+    Refuse { reason: OwnershipMismatch }
+    Quarantine { reason: OwnershipMismatch }
+}
+
+/// Compares `meta` against `expected` without touching the filesystem.
+/// Priority: symlink -> uid -> gid (when enabled) -> group/world write bits -> `max_mode` mask.
+pub fn decide_expected(meta: FullEntryMeta, expected: ExpectedOwnership) -> AdoptDecision {
+    if meta.is_symlink {
+        return .Quarantine { reason: .Symlink }
+    }
+    if meta.uid != expected.uid {
+        return .Refuse { reason: .WrongUid { got: meta.uid, want: expected.uid } }
+    }
+    if expected.check_gid && meta.gid != expected.gid {
+        return .Refuse { reason: .WrongGid { got: meta.gid, want: expected.gid } }
+    }
+    let perm = meta.mode & 0o7777u32
+    if expected.forbid_group_world_write && perm & 0o022u32 != 0u32 {
+        return .Refuse { reason: .WritableByOthers { mode: perm } }
+    }
+    let allowed = expected.max_mode & 0o7777u32
+    if (perm & (allowed ^ 0o7777u32)) != 0u32 {
+        return .Refuse { reason: .ModeTooOpen { got: perm, allowed } }
+    }
+    .Adopt
+}
+
+/// Human-readable message describing an `OwnershipMismatch`.
+pub fn mismatch_message(reason: OwnershipMismatch) -> str {
+    match reason {
+        .Symlink => "symlink",
+        .WrongUid { got, want } => "owned by uid ${got}, expected ${want}",
+        .WrongGid { got, want } => "owned by gid ${got}, expected ${want}",
+        .WritableByOthers { mode } => "writable by group/others (mode ${fmt_octal_mode(mode)})",
+        .ModeTooOpen { got, allowed } =>
+            "mode ${fmt_octal_mode(got)} is wider than allowed ${fmt_octal_mode(allowed)}",
+        .Unreadable { detail } => "unreadable: ${detail}",
+    }
+}
+
+fn fmt_octal_mode(mode: u32) -> str {
+    let digits = std.text.with_capacity(8u64)
+    std.text.push(mut digits, "0o")
+    let n = mode
+    let started = false
+    let weights = [4096u32, 512u32, 64u32, 8u32, 1u32]
+    for w in weights {
+        let d = n / w
+        n = n % w
+        if d > 0u32 || started {
+            std.text.push(mut digits, "${d}")
+            started = true
+        }
+    }
+    if !started {
+        std.text.push(mut digits, "0")
+    }
+    digits
+}
+
+// ---------------------------------------------------------------------------
+// Tree / ancestor ownership policies over injected facts
+// (`crates/zerodeck-platform/src/ownership.rs:70-176`)
+// ---------------------------------------------------------------------------
+
+/// First unsafe entry/path found by the root-only ownership policies.
+@derive(Eq)
+pub struct OwnershipViolation {
+    pub path: str
+    pub kind: storage_pure.ViolationKind,
+}
+
+/// One injected tree node fact (`lstat` metadata plus directory listing readability).
+pub enum TreeFact {
+    Present {
+        path: str,
+        meta: storage_pure.EntryMeta,
+        is_dir: bool,
+        readable: bool,
+        children: Vec<str>,
+    }
+    Unreadable {
+        path: str,
+        detail: str,
+    }
+}
+
+/// One injected `lstat` fact for an absolute path component/ancestor.
+pub enum PathFact {
+    Present {
+        path: str,
+        meta: storage_pure.EntryMeta,
+    }
+    Unreadable {
+        path: str,
+        detail: str,
+    }
+}
+
+/// Walks the injected tree without following symlinks and returns the first entry that fails
+/// `check_entry`, an unreadable directory/file, or a missing node fact
+/// (`ownership.rs:70-90`).
+pub fn check_root_only_tree(root: str, facts: Vec<TreeFact>) -> Result<(), OwnershipViolation> {
+    let pending: Vec<str> = Vec.new<str>()
+    pending.push(root.clone())
+    while pending.len() > 0u64 {
+        let path: str = match (try { pending.pop()? } catch { std.NotFound { .. } => "" }) {
+            "" => break,
+            p => p,
+        }
+        let found = false
+        for fact in facts {
+            match fact {
+                .Unreadable { path: p, detail } => {
+                    if p == path {
+                        return .Err(OwnershipViolation {
+                            path: p.clone(),
+                            kind: .Unreadable { detail: detail.clone() },
+                        })
+                    }
+                }
+                .Present { path: p, meta, is_dir, readable, children } => {
+                    if p == path {
+                        found = true
+                        if check_entry(meta) is .Some(kind) {
+                            return .Err(OwnershipViolation { path: p.clone(), kind: kind })
+                        }
+                        if is_dir {
+                            if !readable {
+                                return .Err(OwnershipViolation {
+                                    path: p.clone(),
+                                    kind: .Unreadable { detail: "directory could not be read".clone() },
+                                })
+                            }
+                            for child in children {
+                                pending.push(child.clone())
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if !found {
+            return .Err(OwnershipViolation {
+                path: path.clone(),
+                kind: .Unreadable { detail: "not found".clone() },
+            })
+        }
+    }
+    .Ok(())
+}
+
+fn path_fact_violation(prefix: str, facts: Vec<PathFact>) -> Option<OwnershipViolation> {
+    for fact in facts {
+        match fact {
+            .Unreadable { path, detail } => {
+                if path == prefix {
+                    return .Some(OwnershipViolation {
+                        path: path.clone(),
+                        kind: .Unreadable { detail: detail.clone() },
+                    })
+                }
+            }
+            .Present { path, meta } => {
+                if path == prefix {
+                    match check_entry(meta) {
+                        .Some(kind) => {
+                            return .Some(OwnershipViolation { path: path.clone(), kind: kind })
+                        }
+                        .None => return .None,
+                    }
+                }
+            }
+        }
+    }
+    .Some(OwnershipViolation {
+        path: prefix.clone(),
+        kind: .Unreadable { detail: "not found".clone() },
+    })
+}
+
+/// Checks `path` and every ancestor from `/` down without following symlinks, failing closed on
+/// parent traversal (`..`) or unreadable/missing entries (`ownership.rs:104-130`).
+pub fn check_secure_ancestors(path: str, facts: Vec<PathFact>) -> Result<(), OwnershipViolation> {
+    for raw in std.text.split(path, "/") {
+        if raw == ".." {
+            return .Err(OwnershipViolation {
+                path: path.clone(),
+                kind: .Unreadable { detail: "parent components are not allowed".clone() },
+            })
+        }
+    }
+    let absolute: str = if std.text.starts_with(path, "/") {
+        path.clone()
+    } else {
+        let b = std.text.with_capacity(path.len() + 1u64)
+        std.text.push(mut b, "/")
+        std.text.push(mut b, path)
+        b
+    }
+    let prefixes = Vec.new<str>()
+    prefixes.push("/".clone())
+    if absolute != "/" {
+        let cur = "/".clone()
+        for raw in std.text.split(absolute, "/") {
+            if raw.len() == 0u64 || raw == "." {
+                continue
+            }
+            cur = std.path.join_in(.Posix, cur, raw)
+            prefixes.push(cur.clone())
+        }
+    }
+    for prefix in prefixes {
+        match path_fact_violation(prefix, facts) {
+            .Some(v) => return .Err(v),
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Root-only form of `check_secure_ancestors`: a non-root caller (`euid != 0`) is a no-op
+/// (`ownership.rs:134-146`).
+pub fn ensure_root_owned_ancestors(
+    path: str,
+    facts: Vec<PathFact>,
+    euid: u32,
+) -> Result<(), OwnershipViolation> {
+    if euid != 0u32 {
+        return .Ok(())
+    }
+    check_secure_ancestors(path, facts)
+}
+
+/// Lists the injected ancestors of the already-resolved `resolved_path` (leaf upward) that are
+/// non-root-owned or group/world writable; unreadable/missing entries are skipped
+/// (`ownership.rs:151-176`).
+pub fn non_root_writable_ancestors(resolved_path: str, facts: Vec<PathFact>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur: str = if resolved_path.len() == 0u64 { "/".clone() } else { resolved_path.clone() }
+    loop {
+        for fact in facts {
+            match fact {
+                .Present { path, meta } => {
+                    if path == cur && (meta.uid != 0u32 || meta.mode & 0o022u32 != 0u32) {
+                        out.push(cur.clone())
+                    }
+                }
+                .Unreadable { .. } => {}
+            }
+        }
+        if cur == "/" {
+            break
+        }
+        let parent: str = try {
+            std.path.parent_in(.Posix, cur)?
+        } catch {
+            _ => "",
+        };
+        if parent.len() == 0u64 || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    out
+}

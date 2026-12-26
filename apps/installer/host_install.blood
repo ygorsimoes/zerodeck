@@ -1,0 +1,483 @@
+/// Offline host installer flow: local archive pair → pure `host` validation → `host_fs` apply.
+namespace installer
+
+@derive(Eq)
+pub struct MappedError {
+    pub stage: str,
+    pub code: str,
+    pub title: str,
+    pub detail: str,
+    pub next_step: str,
+}
+
+@derive(Eq)
+pub struct HostOutcome {
+    pub generation: str,
+    pub version: str,
+    pub build_id: str,
+    pub changed: bool,
+    pub warnings: Vec<str>,
+}
+
+/// Monotonic trust update committed inside the host transaction under the maintenance lock.
+pub struct HostTrustUpdate {
+    pub candidate: trust.TrustCandidate,
+    pub now_ns: u64,
+}
+
+@derive(Eq)
+pub struct ArchiveScan {
+    pub entry_count: u64,
+    pub max_depth: u64,
+    pub max_entry_bytes: u64,
+    pub extracted_bytes: u64,
+}
+
+const MAX_ARCHIVE_SCAN_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+fn free_bytes_for_path(path: str) -> Result<u64, MappedError> needs { std.sys.Fs, storage.SafeFs } {
+    let probe = path.clone()
+    loop {
+        if is_dir(probe.clone()) || is_file(probe.clone()) {
+            match storage.statvfs_free_bytes(probe.clone()) {
+                .Ok(bytes) => return .Ok(bytes),
+                .Err(storage.PlatformError.Io { path: p, detail }) => {
+                    return .Err(map_fs_error(.Io { path: p, detail }))
+                }
+                .Err(_) => {
+                    return .Err(map_fs_error(.Io { path: probe, detail: "statvfs failed".clone() }))
+                }
+            }
+        }
+        let parent = host.path_parent(probe.clone())
+        if parent == probe || parent.len() == 0u64 {
+            return .Err(map_fs_error(.Io { path: path.clone(), detail: "cannot locate existing filesystem for free-space check".clone() }))
+        }
+        probe = parent
+    }
+}
+
+fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
+    let res = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    .Some(res)
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    hash.sha256_hex(bytes)
+}
+
+fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> needs { std.sys.Fs } {
+    let observed = host_fs.lstat_optional(link.clone())
+    let is_same: bool = match move observed {
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                let existing = try {
+                    std.sys.Fs.read_link(link.clone())?
+                } catch {
+                    _ => return paths.clone(),
+                }
+                existing == target
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+    if !is_same {
+        return paths.clone()
+    }
+    let out: Vec<str> = []
+    for p in paths {
+        if p != link {
+            out.push(p.clone())
+        }
+    }
+    out.clone()
+}
+
+pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+} {
+    run_host_with_trust(cli, .None)
+}
+
+fn host_acquire_lock(root: str) -> Result<std.os.Fd, MappedError> needs { std.sys.Fs } {
+    let lock_path = host.path_join(root.clone(), "maintenance.lock".clone())
+    let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path.clone()), .ReadWriteCreateNoFollow, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err))),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err)))
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(map_fs_error(.NotRegular { path: lock_path.clone() }))
+    }
+    match (try std.sys.Fs.lock(fd, .Exclusive)) {
+        .Ok(()) => .Ok(move fd),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err)))
+        }
+    }
+}
+
+fn host_commit_optional_trust(
+    root: str,
+    trust_update: Option<HostTrustUpdate>,
+) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+    match trust_update {
+        .Some(update) => online_commit_trust(root, update.candidate, update.now_ns),
+        .None => .Ok(()),
+    }
+}
+
+fn host_commit_trust_idempotent(root: str, update: HostTrustUpdate) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+    match host_fs.create_dir_mode(root.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    let fd = match host_acquire_lock(root.clone()) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(err),
+    }
+    let res = online_commit_trust(root, update.candidate, update.now_ns)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> Result<HostOutcome, MappedError> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+} {
+    // Privilege fails closed before any filesystem mutation.
+    let privileged = host_fs.require_root(true)
+    match move privileged {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+
+    // 1. Preflight source archives and extract them into a private work directory.
+    let temp_base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            if std.text.starts_with(v.clone(), "/") { v } else { "/tmp".clone() }
+        }
+        .None => "/tmp".clone(),
+    }
+    let work_uuid = new_uuid()
+    let work_id = match work_uuid {
+        .Some(u) => u.text(),
+        .None => return .Err(map_fs_error(.Io { path: temp_base.clone(), detail: "cannot generate work id" })),
+    }
+    let work = host.path_join(temp_base.clone(), "zerodeck-install-${work_id}")
+    match host_fs.create_dir_mode(work.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    defer {
+        let _ = try {
+            std.sys.Fs.remove_tree(work.clone())?
+            0u64
+        } catch {
+            _ => 0u64,
+        }
+    }
+
+    let manual_copy_path = host.path_join(work.clone(), "manual.archive")
+    let manual_verified = match copy_verified(cli.package.clone(), manual_copy_path.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    if !host.sha256_matches_ci(manual_verified.sha256.clone(), cli.sha256.clone()) {
+        return .Err(map_refusal(.DigestMismatch { label: "manual".clone() }))
+    }
+    let managed_copy_path = host.path_join(work.clone(), "managed.archive")
+    let managed_verified = match copy_verified(cli.generation.clone(), managed_copy_path.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    if !host.sha256_matches_ci(managed_verified.sha256.clone(), cli.generation_sha256.clone()) {
+        return .Err(map_refusal(.DigestMismatch { label: "managed".clone() }))
+    }
+    let manual_actual = manual_verified.sha256.clone()
+    let managed_actual = managed_verified.sha256.clone()
+
+    let manual_layout = match inspect_manual(
+        work.clone(),
+        manual_verified.path.clone(),
+        cli.package.clone(),
+        manual_verified.bytes,
+    ) {
+        .Ok(l) => l,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let managed_layout = match inspect_managed(
+        work.clone(),
+        managed_verified.path.clone(),
+        cli.generation.clone(),
+        managed_verified.bytes,
+    ) {
+        .Ok(l) => l,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let manual_identity = manual_layout.identity.clone();
+    let managed_identity = managed_layout.identity.clone();
+
+    // Managed archive must contain the generation layout markers.
+    for required in ["bin/zerodeckd", "release.json"] {
+        if !is_file(host.path_join(managed_layout.root.clone(), required.clone())) {
+            return .Err(map_fs_error(.OriginMissing { path: host.path_join(managed_layout.root.clone(), required.clone()) }))
+        }
+    }
+    for required_dir in ["python", "frontend"] {
+        if !is_dir(host.path_join(managed_layout.root.clone(), required_dir.clone())) {
+            return .Err(map_fs_error(.OriginMissing { path: host.path_join(managed_layout.root.clone(), required_dir.clone()) }))
+        }
+    }
+
+    let generation_id = cli.generation_sha256.clone()
+    if !host.is_valid_sha256(generation_id.clone()) {
+        return .Err(map_refusal(.InvalidGenerationId))
+    }
+    let destination = host.path_join(host.path_join(cli.root.clone(), "generations"), generation_id.clone())
+    let destination_existed = is_dir(destination.clone())
+    let journal_paths = host.journal_paths_for(
+        cli.root.clone(),
+        cli.controller_root.clone(),
+        cli.systemd_dir.clone(),
+        cli.config_dir.clone(),
+        cli.keep_list_dir.clone(),
+        destination.clone(),
+        false,
+        destination_existed,
+    )
+    let bin_link = host.path_join(host.path_join(cli.root.clone(), "bin"), "zerodeckctl".clone())
+    let controller_target = host.path_join(host.path_join(cli.controller_root.clone(), "bin"), "zerodeckctl".clone())
+    let journal_paths = drop_unchanged_link(journal_paths, bin_link, controller_target)
+    let work_st = match host_fs.lstat_optional(work.clone()) {
+        .Ok(.Some(st)) => st,
+        _ => return .Err(map_fs_error(.Io { path: work.clone(), detail: "work dir disappeared" })),
+    }
+    let work_free_bytes = match free_bytes_for_path(work.clone()) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    let work_dir = host.WorkDirFact {
+        path: work.clone(),
+        mode: work_st.mode.to_u32() & 0o777u32,
+        is_symlink: work_st.kind is .Symlink,
+        owner_uid: match std.os.current_euid() { .Some(uid) => uid, .None => 0u32 },
+        free_bytes: work_free_bytes,
+    }
+    let disk = match disk_state(
+        cli.clone(),
+        managed_identity.clone(),
+        manual_layout.wrapper.clone(),
+        managed_layout.root.clone(),
+        destination.clone(),
+        journal_paths.clone(),
+    ) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(err),
+    }
+    let manual_fact = archive_fact(manual_layout.clone(), cli.sha256.clone(), manual_actual, true)
+    let managed_fact = archive_fact(managed_layout.clone(), cli.generation_sha256.clone(), managed_actual, false)
+    let now_ns = host_fs.now_ns()
+
+    let service_before = if cli.check {
+        inactive_service()
+    } else {
+        match capture_service(cli.systemctl.clone()) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(map_fs_error(err)),
+        }
+    }
+
+    // Pair/digest/expectation checks run before the idempotent shortcut so a changed manual
+    // archive or a drifted expected identity can never be hidden by an existing install.
+    match host.verify_identities(
+        manual_identity.clone(),
+        managed_identity.clone(),
+        cli.expected_version.clone(),
+        cli.expected_build_id.clone(),
+    ) {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+    // Validate the archive facts (wrapper/trusted-root/bins/units/limits) before any shortcut.
+    match host.validate_archive("manual".clone(), manual_fact.clone(), true) {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+    match host.validate_archive("managed".clone(), managed_fact.clone(), false) {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+
+    // Idempotent repeat: exact same generation already current and confirmed.
+    if !cli.check && idempotent_same(
+        cli.clone(),
+        managed_identity.clone(),
+        generation_id.clone(),
+        disk.destination_exists,
+        disk.destination_integrity_ok,
+        disk.current_generation.clone(),
+        disk.confirmed_generation.clone(),
+    ) {
+        match trust_update.clone() {
+            .Some(update) => match host_commit_trust_idempotent(cli.root.clone(), update) {
+                .Ok(()) => {}
+                .Err(mapped) => return .Err(mapped),
+            },
+            .None => {}
+        }
+        return .Ok(HostOutcome {
+            generation: generation_id,
+            version: managed_identity.version,
+            build_id: managed_identity.build_id,
+            changed: false,
+            warnings: Vec.new<str>(),
+        })
+    }
+
+    let req = host.HostInstallRequest {
+        manual: manual_fact.clone(),
+        managed: managed_fact.clone(),
+        work_dir,
+        expected_version: cli.expected_version.clone(),
+        expected_build_id: cli.expected_build_id.clone(),
+        expected_generation: .None,
+        generation_id: generation_id.clone(),
+        convert: cli.convert_existing_zerodeck,
+        check_only: cli.check,
+        replace: false,
+        start_service: cli.start,
+        disk: disk.clone(),
+        service_before: service_before.clone(),
+        now_ns,
+    }
+    let validated = host.validate_host_install(req)
+    match move validated {
+        .Ok(_) => {}
+        .Err(refusal) => return .Err(map_refusal(refusal)),
+    }
+
+    if cli.check {
+        return .Ok(HostOutcome {
+            generation: generation_id,
+            version: managed_identity.version,
+            build_id: managed_identity.build_id,
+            changed: false,
+            warnings: Vec.new<str>(),
+        })
+    }
+
+    match host_fs.create_dir_mode(cli.root.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+    let lock_fd = match host_acquire_lock(cli.root.clone()) {
+        .Ok(f) => move f,
+        .Err(mapped) => return .Err(mapped),
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+
+    let txn_opt = new_uuid()
+    let transaction_id = match txn_opt {
+        .Some(u) => u,
+        .None => return .Err(map_fs_error(.Io { path: cli.root.clone(), detail: "cannot generate transaction id" })),
+    }
+    let rollback_target: Option<str> = match disk.current_generation.clone() {
+        .Some(prev) => .Some(prev),
+        .None => match disk.confirmed_generation.clone() {
+            .Some(confirmed) => {
+                if confirmed != generation_id {
+                    .Some(confirmed)
+                } else {
+                    disk.rollback_target.clone()
+                }
+            }
+            .None => disk.rollback_target.clone(),
+        },
+    }
+    let plan = match build_plan(
+        cli.clone(),
+        manual_layout.wrapper.clone(),
+        managed_layout.root.clone(),
+        generation_id.clone(),
+        managed_identity.version.clone(),
+        managed_identity.build_id.clone(),
+        destination.clone(),
+        disk.destination_exists,
+        journal_paths,
+        transaction_id,
+        host_fs.now_secs(),
+        rollback_target,
+    ) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+    let pending = match host_fs.begin_install_plan(plan, host_fs.now_secs()) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(map_fs_error(err)),
+    };
+
+    // 2. Reload systemd, enable units, and optionally start/verify the service. The journal stays
+    // uncommitted until readiness succeeds; any failure restores the previous installation.
+    let post_result: Result<(), MappedError> = match post_apply_activate(
+        cli.clone(),
+        service_before.clone(),
+        managed_identity.version.clone(),
+        managed_identity.build_id.clone(),
+    ) {
+        .Ok(()) => host_commit_optional_trust(cli.root.clone(), trust_update),
+        .Err(mapped) => .Err(mapped),
+    }
+    match post_result {
+        .Ok(()) => {}
+        .Err(mapped) => {
+            if cli.start || service_before.zerodeck_active {
+                let _ = host_fs.stop(cli.systemctl.clone(), "zerodeck.service".clone());
+            }
+            let restore = host_fs.restore_install_plan(cli.root.clone(), pending);
+            let detail = mapped.detail.clone()
+            match restore {
+                .Ok(()) => {}
+                .Err(err) => detail = "${detail}; rollback failed: ${host_fs.HostFsError.message(err)}",
+            }
+            if service_before.zerodeck_active {
+                let _ = host_fs.daemon_reload(cli.systemctl.clone());
+                let _ = host_fs.start(cli.systemctl.clone(), "zerodeck.service".clone());
+            }
+            return .Err(MappedError {
+                stage: mapped.stage.clone(),
+                code: mapped.code.clone(),
+                title: mapped.title.clone(),
+                detail,
+                next_step: mapped.next_step.clone(),
+            })
+        }
+    }
+    match host_fs.commit_install_plan(cli.root.clone(), pending) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(map_fs_error(err)),
+    }
+
+    .Ok(HostOutcome {
+        generation: generation_id,
+        version: managed_identity.version,
+        build_id: managed_identity.build_id,
+        changed: true,
+        warnings: Vec.new<str>(),
+    })
+}

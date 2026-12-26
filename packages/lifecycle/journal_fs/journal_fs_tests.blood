@@ -1,0 +1,223 @@
+/// Tests for the `journal_fs` filesystem adapter using `TempDir`.
+namespace journal_fs
+
+priv fn make_sample_journal(id_text: str, root: str) -> journal.Journal fails { std.Malformed } {
+    let id: std.Uuid = std.Uuid.parse(id_text)?
+    let target: str = std.path.join(state_dir(root), "update.json")
+    let backup: str = std.path.join(transaction_backup_dir(root, id), "0.backup")
+    let entries: Vec<journal.Entry> = Vec.new<journal.Entry>()
+    entries.push(journal.Entry {
+        path: target.clone(),
+        mode: PRIVATE_FILE_MODE,
+        existed: true,
+        directory: false,
+    })
+    let backups: Vec<journal.BackupRef> = Vec.new<journal.BackupRef>()
+    backups.push(journal.BackupRef {
+        path: target,
+        backup,
+        mode: PRIVATE_FILE_MODE,
+        existed: true,
+        directory: false,
+    })
+    journal.Journal {
+        id,
+        schema: journal.JOURNAL_SCHEMA,
+        entries,
+        backups,
+        phase: .Mutating,
+        created_at: 1700000001u64,
+    }
+}
+
+test "missing journal returns empty DiskState" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+
+        let .Ok(ds) = read_disk_state(root) else { assert false; return }
+        assert ds.journal.is_none()
+        assert ds.marker.is_none()
+        assert ds.backups.is_empty()
+        assert ds.into_state().is_none()
+    }
+}
+
+test "write and read journal and marker persist with mode 0600" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-rw")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let j: journal.Journal = make_sample_journal("00000000-0000-4000-8000-000000000001", root)?
+
+        assert write_journal(root, j.clone()).is_ok()
+        let jst: std.sys.Stat = std.sys.Fs.stat(journal_path(root))?
+        assert (jst.mode & 511u16) == 384u16
+
+        let .Ok(.Some(read_back)) = read_journal(root) else { assert false; return }
+        assert read_back == j
+
+        assert write_marker(root, j.id).is_ok()
+        let mst: std.sys.Stat = std.sys.Fs.stat(marker_path(root))?
+        assert (mst.mode & 511u16) == 384u16
+
+        let .Ok(.Some(marker)) = read_marker(root) else { assert false; return }
+        assert marker.trim() == j.id.text()
+    }
+}
+
+test "write_durable_bytes writes durably with explicit SyncMode" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-durable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "state/note.txt")?
+        assert write_durable_bytes(path, "durable-ok\n", .Stable).is_ok()
+        let got: str = std.sys.Fs.read_text(path)?
+        assert got == "durable-ok\n"
+    }
+}
+
+test "descriptor read enforces explicit byte limit and real-size compat reads past controller cap" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-limit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let j: journal.Journal = make_sample_journal("00000000-0000-4000-8000-000000000002", root)?
+        assert write_journal(root, j.clone()).is_ok()
+
+        let raw: Vec<u8> = std.sys.Fs.read(journal_path(root))?
+        let exact: u64 = raw.len()
+        assert exact > 10u64
+
+        // Below boundary: rejected as OverLimit before JSON parsing.
+        match read_journal_with_limit(root, exact - 1u64) {
+            .Err(.OverLimit { size, max, .. }) => {
+                assert size == exact
+                assert max == exact - 1u64
+            }
+            _ => assert false,
+        }
+
+        // Exact boundary: accepted.
+        let .Ok(.Some(ok_j)) = read_journal_with_limit(root, exact) else { assert false; return }
+        assert ok_j == j
+
+        // Real-size reader mirrors Rust recoverer's unbounded read.
+        let .Ok(.Some(real_j)) = read_journal_real_size(root) else { assert false; return }
+        assert real_j == j
+    }
+}
+
+test "list_backups sorts deterministically and feeds DiskState into pure journal.decide" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let j: journal.Journal = make_sample_journal("00000000-0000-4000-8000-000000000003", root)?
+        assert write_journal(root, j.clone()).is_ok()
+
+        let bdir: str = transaction_backup_dir(root, j.id)
+        std.sys.Fs.make_dir_all(bdir)?
+        assert write_durable_bytes(std.path.join(bdir, "1.backup"), "one", .Ordered).is_ok()
+        assert write_durable_bytes(std.path.join(bdir, "0.backup"), "zero", .Ordered).is_ok()
+
+        let .Ok(ds_no_marker) = read_disk_state(root) else { assert false; return }
+        assert ds_no_marker.backups.len() == 2u64
+        assert ds_no_marker.backups[0u64].ends_with("/0.backup")
+        assert ds_no_marker.backups[1u64].ends_with("/1.backup")
+        let .Some(s1) = ds_no_marker.into_state() else { assert false; return }
+        assert journal.decide(s1) == .RestoreBackups
+
+        // Matching marker -> CleanupOnly.
+        assert write_marker(root, j.id).is_ok()
+        let .Ok(ds_committed) = read_disk_state(root) else { assert false; return }
+        let .Some(s2) = ds_committed.into_state() else { assert false; return }
+        assert journal.decide(s2) == .CleanupOnly
+
+        // Different valid UUID marker -> RestoreBackups.
+        let other_id: std.Uuid = std.Uuid.parse("00000000-0000-4000-8000-000000000099")?
+        assert write_marker(root, other_id).is_ok()
+        let .Ok(ds_other) = read_disk_state(root) else { assert false; return }
+        let .Some(s3) = ds_other.into_state() else { assert false; return }
+        assert journal.decide(s3) == .RestoreBackups
+    }
+}
+
+test "symlink journal is refused and cleanup is idempotent" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-symlink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let sdir: str = state_dir(root)
+        std.sys.Fs.make_dir_all(sdir)?
+        let decoy: str = std.r#test.TempDir.join(td, "decoy.json")?
+        assert write_durable_bytes(decoy, "{}", .Ordered).is_ok()
+        std.sys.Fs.symlink(decoy, journal_path(root))?
+
+        match read_journal(root) {
+            .Err(.Io { kind, .. }) => assert kind != .NotFound,
+            .Err(.NotRegularFile { .. }) => {}
+            _ => assert false,
+        }
+
+        // write_private_atomic replaces the symlink rather than following it.
+        let j: journal.Journal = make_sample_journal("00000000-0000-4000-8000-000000000004", root)?
+        assert write_journal(root, j.clone()).is_ok()
+        assert std.sys.Fs.read_text(decoy)? == "{}"
+        let .Ok(.Some(got)) = read_journal(root) else { assert false; return }
+        assert got == j
+
+        // Cleanup twice is idempotent.
+        assert remove_journal_and_backups(root, j.id).is_ok()
+        assert remove_journal_and_backups(root, j.id).is_ok()
+        let .Ok(after) = read_journal(root) else { assert false; return }
+        assert after.is_none()
+    }
+}
+
+test "invalid UUID journal is rejected" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-baduuid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        let bad: str = "{\"schema\":1,\"transaction_id\":\"not-a-uuid\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[]}\n"
+        assert write_durable_bytes(journal_path(root), bad, .Ordered).is_ok()
+        match read_journal(root) {
+            .Err(.InvalidJournal { err }) => assert err.code() == "invalid_uuid",
+            _ => assert false,
+        }
+    }
+}
+
+test "journal_fs anchors forbidden trust.json check to canonical root under data and settings" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-jfs-rooted-trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let roots: Vec<str> = [
+            "${td.path()}/data/zerodeck",
+            "${td.path()}/settings/zerodeck",
+        ]
+        for root in roots {
+            let trust_target: str = "${root}/state/trust.json"
+            let bad: str = "{\"schema\":1,\"transaction_id\":\"00000000-0000-4000-8000-000000000010\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${trust_target}\",\"backup\":\"${root}/state/recovery/00000000-0000-4000-8000-000000000010/0.backup\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+            assert write_durable_bytes(journal_path(root.clone()), bad, .Ordered).is_ok()
+            match read_journal(root.clone()) {
+                .Err(.InvalidJournal { err }) => assert err.code() == "forbidden_path",
+                _ => assert false,
+            }
+            match read_journal_real_size(root.clone()) {
+                .Err(.InvalidJournal { err }) => assert err.code() == "forbidden_path",
+                _ => assert false,
+            }
+
+            let nested_target: str = "${root}/logs/state/trust.json"
+            let ok_doc: str = "{\"schema\":1,\"transaction_id\":\"00000000-0000-4000-8000-000000000011\",\"phase\":\"mutating\",\"created_at\":1,\"backups\":[{\"path\":\"${nested_target}\",\"backup\":\"${root}/state/recovery/00000000-0000-4000-8000-000000000011/0.backup\",\"mode\":384,\"existed\":true,\"directory\":false}]}\n"
+            assert write_durable_bytes(journal_path(root.clone()), ok_doc, .Ordered).is_ok()
+            let .Ok(.Some(got)) = read_journal(root.clone()) else { assert false; return }
+            assert got.entries.len() == 1u64
+            let .Ok(.Some(got_real)) = read_journal_real_size(root) else { assert false; return }
+            assert got_real.entries.len() == 1u64
+        }
+    }
+}

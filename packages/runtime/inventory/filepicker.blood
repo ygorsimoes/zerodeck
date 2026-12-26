@@ -1,0 +1,366 @@
+/// Pure filepicker query normalization, filter/extension matching, entry acceptance predicate,
+/// sorting, and truncation.
+///
+/// Rewritten in Blood from `crates/zerodeck-core/src/filepicker.rs`.
+/// Zero I/O (`caps: []`).
+namespace inventory
+
+// `crates/zerodeck-core/src/filepicker.rs:9-15`.
+pub const DEFAULT_FILEPICKER_MAX_ENTRIES: u64 = 5000u64
+pub const MAX_FILEPICKER_MAX_ENTRIES: u64 = 20000u64
+pub const MAX_FILTER_CHARS: u64 = 256u64
+
+/// Raw query parameters matching Decky/ZeroDeck's wire schema (`filepicker.rs:19-40`).
+@derive(Eq)
+pub struct FilePickerQuery {
+    pub path: Option<str>,
+    pub include_files: bool,
+    pub include_folders: bool,
+    pub filter: Option<str>,
+    pub extensions: Vec<str>,
+    pub show_hidden: bool,
+    pub max_entries: u64,
+}
+
+/// Default `FilePickerQuery` (`filepicker.rs:29-40`).
+pub fn FilePickerQuery.default() -> FilePickerQuery {
+    FilePickerQuery {
+        path: .None,
+        include_files: true,
+        include_folders: true,
+        filter: .None,
+        extensions: Vec.new<str>(),
+        show_hidden: false,
+        max_entries: DEFAULT_FILEPICKER_MAX_ENTRIES,
+    }
+}
+
+/// Compiled filter matcher (`filepicker.rs:228-231`).
+@derive(Eq)
+pub enum CompiledFilter {
+    Substring { text: str },
+    Glob { pattern: Vec<u8> },
+}
+
+/// Normalized, validated query ready for entry evaluation (`filepicker.rs:70-76`).
+@derive(Eq)
+pub struct NormalizedQuery {
+    pub path: Option<str>,
+    pub include_files: bool,
+    pub include_folders: bool,
+    pub filter: Option<CompiledFilter>,
+    pub extensions: Vec<str>,
+    pub show_hidden: bool,
+    pub max_entries: u64,
+}
+
+/// Abstract directory entry observed by the platform adapter (`filepicker.rs:106-148`).
+@derive(Eq)
+pub struct EntryFact {
+    pub name: str,
+    pub within_roots: bool,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub is_regular_file: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+/// Typed errors produced while normalizing a filepicker query.
+@derive(Eq)
+pub enum FilePickerError {
+    FilterTooLong { actual: u64, max: u64 },
+}
+
+priv fn fp_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn fp_to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(fp_ascii_lower_byte(s.byte(i)))
+    }
+    let lower = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return s.clone(),
+    }
+    lower
+}
+
+priv fn fp_utf8_scalar_len(s: str) -> u64 {
+    let count = 0u64
+    for i in 0u64..s.len() {
+        if (s.byte(i) & 192u8) != 128u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Strips leading `.` bytes, ASCII-lowercases, and drops empties (`filepicker.rs:204-210`).
+pub fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(extensions.len())
+    for ext in extensions {
+        let start = 0u64
+        while start < ext.len() && ext.byte(start) == 46u8 {
+            start = start + 1u64
+        }
+        if start >= ext.len() {
+            continue
+        }
+        let lowered = fp_to_ascii_lower(ext[start..ext.len()].clone())
+        if !lowered.is_empty() {
+            out.push(lowered)
+        }
+    }
+    out
+}
+
+/// Validates and compiles a raw filter string (`filepicker.rs:245-267`).
+///
+/// - `None` or `""` -> `Ok(None)`.
+/// - Longer than 256 UTF-8 scalar values -> `Err(FilterTooLong)`.
+/// - Contains `*` or `?` -> collapsed `Glob` (consecutive `*` merged).
+/// - Otherwise -> ASCII-lowercased `Substring`.
+pub fn compile_filter(filter: Option<str>) -> Result<Option<CompiledFilter>, FilePickerError> {
+    let .Some(raw) = filter else {
+        return .Ok(.None)
+    }
+    if raw.is_empty() {
+        return .Ok(.None)
+    }
+    let chars = fp_utf8_scalar_len(raw)
+    if chars > MAX_FILTER_CHARS {
+        return .Err(.FilterTooLong { actual: chars, max: MAX_FILTER_CHARS })
+    }
+    let lowered = fp_to_ascii_lower(raw)
+    let has_glob = false
+    for i in 0u64..lowered.len() {
+        let b = lowered.byte(i)
+        if b == 42u8 || b == 63u8 { // '*' or '?'
+            has_glob = true
+            break
+        }
+    }
+    if !has_glob {
+        return .Ok(.Some(.Substring { text: lowered }))
+    }
+    let pattern = Vec.with_capacity<u8>(lowered.len())
+    let prev_star = false
+    for i in 0u64..lowered.len() {
+        let b = lowered.byte(i)
+        if b == 42u8 {
+            if !prev_star {
+                pattern.push(b)
+                prev_star = true
+            }
+        } else {
+            pattern.push(b)
+            prev_star = false
+        }
+    }
+    .Ok(.Some(.Glob { pattern }))
+}
+
+/// Normalizes a raw `FilePickerQuery` (`filepicker.rs:70-81`).
+pub fn normalize_query(query: FilePickerQuery) -> Result<NormalizedQuery, FilePickerError> {
+    let filter = compile_filter(query.filter)?
+    let extensions = normalize_extensions(query.extensions)
+    let max_entries = if query.max_entries > MAX_FILEPICKER_MAX_ENTRIES {
+        MAX_FILEPICKER_MAX_ENTRIES
+    } else {
+        query.max_entries
+    }
+    let path: Option<str> = match query.path {
+        .Some(raw) => {
+            if raw.is_empty() {
+                .None
+            } else {
+                .Some(raw.clone())
+            }
+        }
+        .None => .None,
+    }
+    .Ok(NormalizedQuery {
+        path,
+        include_files: query.include_files,
+        include_folders: query.include_folders,
+        filter,
+        extensions,
+        show_hidden: query.show_hidden,
+        max_entries,
+    })
+}
+
+priv fn fp_contains_bytes(haystack: str, needle: str) -> bool {
+    let n = needle.len()
+    let h = haystack.len()
+    if n == 0u64 {
+        return true
+    }
+    if n > h {
+        return false
+    }
+    let limit = h - n + 1u64
+    let i = 0u64
+    while i < limit {
+        let matched = true
+        let j = 0u64
+        while j < n {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Byte-wise `*`/`?` glob matcher (`filepicker.rs:269-296`).
+pub fn glob_matches(pattern: Vec<u8>, text: str) -> bool {
+    let pi = 0u64
+    let ti = 0u64
+    let star_pi: Option<u64> = .None
+    let match_ti = 0u64
+    let p_len = pattern.len()
+    let t_len = text.len()
+
+    while ti < t_len {
+        if pi < p_len && (pattern[pi] == 63u8 || pattern[pi] == text.byte(ti)) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < p_len && pattern[pi] == 42u8 {
+            star_pi = .Some(pi)
+            match_ti = ti
+            pi = pi + 1u64
+        } else {
+            match star_pi {
+                .Some(sp) => {
+                    pi = sp + 1u64
+                    match_ti = match_ti + 1u64
+                    ti = match_ti
+                }
+                .None => return false,
+            }
+        }
+    }
+
+    while pi < p_len && pattern[pi] == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == p_len
+}
+
+/// Matches a filename against normalized extensions (`filepicker.rs:212-226`).
+///
+/// Requires a non-empty stem before `.ext`, so `.zip` and `myzip` do NOT match `zip`, while
+/// `alpha.tar.gz` matches `tar.gz`.
+pub fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
+    if normalized_extensions.is_empty() {
+        return true
+    }
+    let lowered = fp_to_ascii_lower(name)
+    for ext in normalized_extensions {
+        if lowered.len() > ext.len() + 1u64 && lowered.ends_with(ext) {
+            let dot_idx = lowered.len() - ext.len() - 1u64
+            if dot_idx > 0u64 && lowered.byte(dot_idx) == 46u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates a compiled filter against an entry name (`filepicker.rs:233-243`).
+pub fn filter_matches(filter: CompiledFilter, name: str) -> bool {
+    let lowered = fp_to_ascii_lower(name)
+    match filter {
+        .Substring { text } => fp_contains_bytes(lowered, text),
+        .Glob { pattern } => glob_matches(pattern, lowered),
+    }
+}
+
+/// Pure entry acceptance predicate (`filepicker.rs:106-140`).
+pub fn accepts_entry(query: NormalizedQuery, entry: EntryFact) -> bool {
+    if !query.show_hidden && entry.name.starts_with(".") {
+        return false
+    }
+    // Broken symlinks or symlinks resolving outside SafePathSet are omitted silently.
+    if !entry.within_roots || !entry.exists {
+        return false
+    }
+    if !entry.is_dir && !entry.is_regular_file {
+        return false
+    }
+    if entry.is_dir && !query.include_folders {
+        return false
+    }
+    if !entry.is_dir && !query.include_files {
+        return false
+    }
+    if !entry.is_dir && !matches_extensions(entry.name, query.extensions) {
+        return false
+    }
+    match query.filter {
+        .Some(f) => {
+            if !filter_matches(f, entry.name) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+/// Workspace for the O(n log n) sort: the lowercase name is computed once per entry instead of
+/// allocating twice inside every comparison (the old nested-loop sort was O(n^2) with clones).
+priv struct SortableEntry {
+    priv entry: EntryFact,
+    priv lower: str,
+}
+
+/// Filters, sorts (dirs first, lowercase name, raw name), and truncates entries (`filepicker.rs:152-167`).
+/// Returns `(entries, truncated)`.
+pub fn select_and_sort_entries(
+    query: NormalizedQuery,
+    candidates: Vec<EntryFact>,
+) -> (Vec<EntryFact>, bool) {
+    let kept = Vec.with_capacity<SortableEntry>(candidates.len())
+    for c in candidates {
+        if accepts_entry(query, c) {
+            kept.push(SortableEntry { entry: c.clone(), lower: fp_to_ascii_lower(c.name) })
+        }
+    }
+    kept.sort_by(|a: SortableEntry, b: SortableEntry| -> std.Ordering {
+        if a.entry.is_dir != b.entry.is_dir {
+            if a.entry.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            match std.text.cmp(a.lower, b.lower) {
+                std.Ordering.Equal => std.text.cmp(a.entry.name, b.entry.name),
+                ord => ord,
+            }
+        }
+    })
+    let truncated = kept.len() > query.max_entries
+    let limit = if truncated { query.max_entries } else { kept.len() }
+    let out = Vec.with_capacity<EntryFact>(limit)
+    // `kept` is in ascending order; pop from the end into a reversed output? Instead copy in
+    // order with zero extra sorts by iterating a reversed vector once.
+    kept.reverse()
+    let k = 0u64
+    while k < limit && !kept.is_empty() {
+        let .Some(item) = kept.try_pop() else {
+            break
+        }
+        out.push(item.entry)
+        k = k + 1u64
+    }
+    (out, truncated)
+}

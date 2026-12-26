@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "name": "ReleaseTarget",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "tagged_enum",
+  "doc": [
+    "Exact release destination the operator selected."
+  ],
+  "rename_all": "snake_case",
+  "tag": "kind",
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Stable",
+      "name": "stable",
+      "doc": [
+        "Follow the stable channel."
+      ],
+      "fields": []
+    },
+    {
+      "rust_name": "Beta",
+      "name": "beta",
+      "doc": [
+        "Follow the beta channel."
+      ],
+      "fields": []
+    },
+    {
+      "rust_name": "ExactVersion",
+      "name": "exact_version",
+      "doc": [
+        "Install and pin one exact signed version."
+      ],
+      "fields": [
+        {
+          "rust_name": "version",
+          "name": "version",
+          "type": "string",
+          "optional": false,
+          "nullable": false,
+          "default": false,
+          "skip_serializing_if_none": false,
+          "doc": [
+            "Exact version, with or without a leading `v`."
+          ]
+        }
+      ]
+    },
+    {
+      "rust_name": "Preview",
+      "name": "preview",
+      "doc": [
+        "Install one approved preview."
+      ],
+      "fields": [
+        {
+          "rust_name": "pr",
+          "name": "pr",
+          "type": "u64",
+          "optional": false,
+          "nullable": false,
+          "default": false,
+          "skip_serializing_if_none": false,
+          "doc": [
+            "Pull request number."
+          ]
+        },
+        {
+          "rust_name": "full",
+          "name": "full",
+          "type": "bool",
+          "optional": false,
+          "nullable": false,
+          "default": false,
+          "skip_serializing_if_none": false,
+          "doc": [
+            "Require the full host scope."
+          ]
+        }
+      ]
+    }
+  ]
+}

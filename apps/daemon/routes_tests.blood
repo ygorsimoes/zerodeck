@@ -1,0 +1,381 @@
+/// Parity and route-behavior tests for the frozen 25 WS route contract.
+namespace daemon
+
+priv fn reply_or_error(frame: replay.ReplyFrame) -> str {
+    match frame {
+        .Reply { .. } => "reply",
+        .Error { name, .. } => name.clone(),
+        .Discard { .. } => "discard",
+    }
+}
+
+priv fn plugin_fixture_json() -> str {
+    "[{\"name\":\"ci-echo\",\"version\":null,\"load_type\":1,\"disabled\":false,\"loadable\":true,\"passive\":false,\"state\":\"running\",\"failure_reason\":null,\"revision\":null}]"
+}
+
+priv fn valid_args_for(route: str) -> str {
+    match route {
+        "utilities/filepicker" => "[{\"include_files\":true}]"
+        "loader/call_plugin_method" => "[\"ci-echo\",\"echo\",\"hi\"]"
+        "loader/call_legacy_plugin_method" => "[\"ci-echo\",\"echo\",{\"x\":1}]"
+        "loader/reload_plugin" | "loader/enable_plugin" | "loader/disable_plugin" => "[\"ci-echo\"]"
+        "loader/install_plugin" | "utilities/install_plugin" => "[\"https://example.test/p.zip\",\"ci-echo\",\"1.0.0\",\"abcd\"]"
+        "loader/uninstall_plugin" => "[\"ci-echo\",true]"
+        "loader/set_plugin_order" => "[[\"ci-echo\"]]"
+        "loader/set_setting" => "[\"demo.setting\",42]"
+        "zerodeck/system/plan" => "[{\"kind\":\"rollback\"}]"
+        "zerodeck/cef/confirm" | "zerodeck/cef/heartbeat" => "[{\"instance\":\"i\",\"context\":\"c\",\"attempt\":\"a\",\"qam_ready\":true}]"
+        _ => "[]"
+    }
+}
+
+test "WS route table and replay allowlist match the frozen contract" {
+    assert WS_ROUTE_NAMES.len() == 25u64
+    assert contracts.routes.WS_ROUTES.len() == 25u64
+    let safe_count = 0u64
+    for i in 0u64..25u64 {
+        let name = WS_ROUTE_NAMES[i]
+        let c = contracts.routes.WS_ROUTES[i]
+        assert name == c.name
+        assert is_known_ws_route(name)
+        assert replay.is_replay_safe(name) == c.replaySafe
+        assert contracts.routes.is_replay_safe(name) == c.replaySafe
+        assert contracts.routes.call_timeout_ns(name) == c.defaultTimeoutNs
+        if c.replaySafe {
+            safe_count = safe_count + 1u64
+        }
+    }
+    assert safe_count == 8u64
+    assert contracts.routes.REPLAY_SAFE_ROUTES.len() == 8u64
+    assert !is_known_ws_route("loader/does_not_exist")
+}
+
+test "all 25 WS routes dispatch with their expected contract behavior" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    for r in contracts.routes.WS_ROUTES {
+        let coord = CallCoordinator.new()
+        let scope = replay.SyncScope.Session("routes-test")
+        let args = valid_args_for(r.name.clone())
+        let act = coord.handle_call(
+            1000u64,
+            1u64,
+            scope,
+            replay.WS_CODE_CALL,
+            ParsedCall { id: 7u64, route: r.name.clone(), args_json: args },
+            plugin_fixture_json(),
+            "[{\"name\":\"ci-echo\",\"state\":\"running\",\"pid\":123,\"rss_bytes\":1,\"cpu_seconds\":0.1}]",
+        )
+        let outcome = match act {
+            .SendNow { frame } => reply_or_error(frame),
+            .InvokePlugin { .. } => "invoke",
+            .InstallPlugin { .. } => "install",
+            .Joined => "joined",
+            .Queued => "queued",
+        }
+        if r.name == "utilities/ping" || r.name == "zerodeck/health" || r.name == "loader/get_plugins" || r.name == "loader/get_settings" || r.name == "zerodeck/update_status" {
+            assert outcome == "reply"
+        } else if r.name == "utilities/filepicker" || r.name == "loader/reload_plugin" || r.name == "loader/enable_plugin" || r.name == "loader/disable_plugin" || r.name == "loader/set_plugin_order" || r.name == "loader/set_setting" {
+            assert outcome == "reply"
+        } else if r.name == "loader/call_plugin_method" || r.name == "loader/call_legacy_plugin_method" {
+            assert outcome == "invoke"
+        } else if r.name == "loader/install_plugin" || r.name == "utilities/install_plugin" || r.name == "loader/uninstall_plugin" {
+            assert outcome == "BackendError"
+        } else if r.name == "zerodeck/system/status" {
+            assert outcome == "reply"
+        } else if r.name == "zerodeck/system/check" || r.name == "zerodeck/system/plan" {
+            assert outcome == "AdminUnavailableError"
+        } else if r.name == "zerodeck/system/authorize" || r.name == "zerodeck/system/apply" || r.name == "zerodeck/system/operation" || r.name == "zerodeck/system/cancel" {
+            assert outcome == "ValueError"
+        } else {
+            assert r.name == "zerodeck/cef/confirm" || r.name == "zerodeck/cef/heartbeat"
+            assert outcome == "CefUnavailableError"
+        }
+    }
+
+    }
+}
+
+test "FULL_SYNC re-executes only the 8 frozen replay-safe routes" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    for r in contracts.routes.WS_ROUTES {
+        let coord = CallCoordinator.new()
+        let scope = replay.SyncScope.Session("fullsync-test")
+        let act = coord.handle_call(
+            1000u64,
+            1u64,
+            scope,
+            replay.WS_CODE_FULL_SYNC,
+            ParsedCall { id: 11u64, route: r.name.clone(), args_json: "[]" },
+            plugin_fixture_json(),
+            "[]",
+        )
+        let outcome = match act {
+            .SendNow { frame } => reply_or_error(frame),
+            .InvokePlugin { .. } => "invoke",
+            .InstallPlugin { .. } => "install",
+            .Joined => "joined",
+            .Queued => "queued",
+        }
+        if r.replaySafe {
+            assert outcome != "IndeterminateCallOutcome"
+        } else {
+            assert outcome == "IndeterminateCallOutcome"
+        }
+    }
+
+    }
+}
+
+test "argument parsers mirror args.rs validation and error messages" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    let coord = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("args-test")
+
+    let fp_type = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "utilities/filepicker", args_json: "[{\"path\":123}]" }, "[]", "[]")
+    assert fp_type is .SendNow { frame: .Error { name: "ValueError", message: "`path` must be a string", .. } }
+
+    let fp_bool = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 2u64, route: "utilities/filepicker", args_json: "[null,\"yes\"]" }, "[]", "[]")
+    assert fp_bool is .SendNow { frame: .Error { name: "ValueError", message: "`include_files` must be a boolean", .. } }
+
+    let fp_usize = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 3u64, route: "utilities/filepicker", args_json: "[{\"max_entries\":-1}]" }, "[]", "[]")
+    assert fp_usize is .SendNow { frame: .Error { name: "ValueError", message: "`max_entries` must be a non-negative integer", .. } }
+
+    let fp_vec = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 4u64, route: "utilities/filepicker", args_json: "[{\"extensions\":[1]}]" }, "[]", "[]")
+    assert fp_vec is .SendNow { frame: .Error { name: "ValueError", message: "`extensions` elements must be strings", .. } }
+
+    let rpc_missing = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 5u64, route: "loader/call_plugin_method", args_json: "[]" }, "[]", "[]")
+    assert rpc_missing is .SendNow { frame: .Error { name: "ValueError", message: "missing plugin_name argument", .. } }
+
+    let rpc_private = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 6u64, route: "loader/call_plugin_method", args_json: "[\"ci-echo\",\"_secret\"]" }, "[]", "[]")
+    assert rpc_private is .SendNow { frame: .Error { name: "PermissionError", .. } }
+
+    let legacy_bad = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 7u64, route: "loader/call_legacy_plugin_method", args_json: "[\"ci-echo\",\"echo\",[1,2]]" }, "[]", "[]")
+    assert legacy_bad is .SendNow { frame: .Error { name: "ValueError", message: "legacy plugin call kwargs must be a JSON object", .. } }
+
+    let reload_missing = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 8u64, route: "loader/reload_plugin", args_json: "[]" }, plugin_fixture_json(), "[]")
+    assert reload_missing is .SendNow { frame: .Error { name: "ValueError", message: "missing plugin_name argument", .. } }
+
+    let reload_unknown = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 9u64, route: "loader/reload_plugin", args_json: "[\"nope\"]" }, plugin_fixture_json(), "[]")
+    assert reload_unknown is .SendNow { frame: .Error { name: "PluginNotFoundError", .. } }
+
+    let install_bad = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 10u64, route: "loader/install_plugin", args_json: "[]" }, plugin_fixture_json(), "[]")
+    assert install_bad is .SendNow { frame: .Error { name: "ValueError", message: "missing `url_or_path` argument", .. } }
+
+    let install_conflict = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 11u64, route: "utilities/install_plugin", args_json: "[\"http://example.test/a.zip\",null,null,null,\"local\"]" }, plugin_fixture_json(), "[]")
+    assert install_conflict is .SendNow { frame: .Error { name: "ValueError", .. } }
+
+    let uninstall_bad = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 12u64, route: "loader/uninstall_plugin", args_json: "[\"ci-echo\",\"yes\"]" }, plugin_fixture_json(), "[]")
+    assert uninstall_bad is .SendNow { frame: .Error { name: "ValueError", message: "`purge_data` must be a boolean", .. } }
+
+    let uninstall_unknown = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 13u64, route: "loader/uninstall_plugin", args_json: "[\"absent\"]" }, plugin_fixture_json(), "[]")
+    assert uninstall_unknown is .SendNow { frame: .Error { name: "PluginNotFoundError", .. } }
+
+    let order_bad = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 14u64, route: "loader/set_plugin_order", args_json: "[[1]]" }, plugin_fixture_json(), "[]")
+    assert order_bad is .SendNow { frame: .Error { name: "ValueError", message: "`plugin_order` elements must be strings", .. } }
+
+    let setting_managed = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 15u64, route: "loader/set_setting", args_json: "[\"pluginOrder\",[]]" }, plugin_fixture_json(), "[]")
+    assert setting_managed is .SendNow { frame: .Error { name: "ValueError", .. } }
+
+    let setting_missing_value = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 16u64, route: "loader/set_setting", args_json: "[\"demo.key\"]" }, plugin_fixture_json(), "[]")
+    assert setting_missing_value is .SendNow { frame: .Error { name: "ValueError", message: "missing setting value", .. } }
+
+    let unknown = coord.handle_call(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+        ParsedCall { id: 17u64, route: "nope/route", args_json: "[]" }, plugin_fixture_json(), "[]")
+    assert unknown is .SendNow { frame: .Error { name: "RouteNotFoundError", .. } }
+
+    }
+}
+
+test "settings routes read, write dotted paths and reject managed keys" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    let coord = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("settings-test")
+    let set_act = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "loader/set_setting", args_json: "[\"demo.theme\",\"dark\"]" }, "[]", "[]")
+    assert set_act is .SendNow { frame: .Reply { result_json: "true", .. } }
+    let get_one = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 2u64, route: "loader/get_settings", args_json: "[\"demo.theme\"]" }, "[]", "[]")
+    assert get_one is .SendNow { frame: .Reply { result_json: "\"dark\"", .. } }
+    let get_missing = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 3u64, route: "loader/get_settings", args_json: "[\"demo.absent\"]" }, "[]", "[]")
+    assert get_missing is .SendNow { frame: .Reply { result_json: "null", .. } }
+    let get_all = coord.handle_call(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+        ParsedCall { id: 4u64, route: "loader/get_settings", args_json: "[]" }, "[]", "[]")
+    assert get_all is .SendNow { frame: .Reply { result_json: "{\"demo\":{\"theme\":\"dark\"}}", .. } }
+    assert coord.settings_dirty
+
+    }
+}
+
+test "update_status reports installed identity and handles never/checked/unreadable" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    let coord = CallCoordinator.new()
+    coord.version = "1.2.3"
+    coord.build_id = "build-9"
+    coord.safe_mode = true
+    coord.python_host_ready = true
+    let scope = replay.SyncScope.Session("update-test")
+    let never = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "zerodeck/update_status", args_json: "[]" }, "[]", "[]")
+    match never {
+        .SendNow { frame: .Reply { result_json, .. } } => {
+            assert result_json.contains("\"version\":\"1.2.3\"")
+            assert result_json.contains("\"build_id\":\"build-9\"")
+            assert result_json.contains("\"safe_mode\":true")
+            assert result_json.contains("\"outcome\":\"never\"")
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    coord.update_status_raw = .Some("{\"schema\":1,\"outcome\":\"never\"}")
+    let checked = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 2u64, route: "zerodeck/update_status", args_json: "[]" }, "[]", "[]")
+    match checked {
+        .SendNow { frame: .Reply { result_json, .. } } => assert result_json.contains("\"schema\":1"),
+        _ => assert false,
+    }
+    coord.update_status_raw = .Some("{\"schema\":9}")
+    let unreadable = coord.handle_call(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+        ParsedCall { id: 3u64, route: "zerodeck/update_status", args_json: "[]" }, "[]", "[]")
+    match unreadable {
+        .SendNow { frame: .Reply { result_json, .. } } => assert result_json.contains("\"outcome\":\"unreadable\""),
+        _ => assert false,
+    }
+
+    }
+}
+
+test "admin status is typed without controller probe and admin plan/apply validate contract" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    let coord = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("admin-test")
+    let status = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 2u64, route: "zerodeck/system/status", args_json: "[]" }, "[]", "[]")
+    match status {
+        .SendNow { frame: .Reply { result_json, .. } } => {
+            assert result_json.contains("\"schema\":1")
+            assert result_json.contains("\"admin_authorization\":\"unavailable\"")
+            assert result_json.contains("\"capabilities\":[\"qam-status-v2\"]")
+            assert result_json.contains("\"version\":\"0.1.7\"")
+        }
+        _ => assert false,
+    }
+    let bad_id = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 3u64, route: "zerodeck/system/apply", args_json: "[\"not-a-uuid\"]" }, "[]", "[]")
+    assert bad_id is .SendNow { frame: .Error { name: "ValueError", message: "invalid plan id", .. } }
+    let missing_id = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 4u64, route: "zerodeck/system/authorize", args_json: "[]" }, "[]", "[]")
+    assert missing_id is .SendNow { frame: .Error { name: "ValueError", message: "missing plan id", .. } }
+    let apply = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 5u64, route: "zerodeck/system/apply", args_json: "[\"7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4\"]" }, "[]", "[]")
+    assert apply is .SendNow { frame: .Error { name: "AdminUnavailableError", .. } }
+    let cancel = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 6u64, route: "zerodeck/system/cancel", args_json: "[\"7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4\"]" }, "[]", "[]")
+    assert cancel is .SendNow { frame: .Error { name: "AdminUnavailableError", .. } }
+    let operation = coord.handle_call(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+        ParsedCall { id: 7u64, route: "zerodeck/system/operation", args_json: "[\"7a2c9f15-3b62-4f1e-9f3a-45c2b6d8a1e4\"]" }, "[]", "[]")
+    assert operation is .SendNow { frame: .Reply { result_json: "null", .. } }
+    }
+}
+
+test "cef routes report CefUnavailableError and validate confirmations when enabled" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    let unavailable = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("cef-test")
+    let act = unavailable.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "zerodeck/cef/confirm", args_json: "[]" }, "[]", "[]")
+    assert act is .SendNow { frame: .Error { name: "CefUnavailableError", .. } }
+
+    let available = CallCoordinator.new()
+    available.cef_available = true
+    available.cef_machine = .Some(steam.CefMachine.new("i".clone(), steam.CefTiming.default(), true, .Auto, 1000u64))
+    let missing = available.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 2u64, route: "zerodeck/cef/confirm", args_json: "[]" }, "[]", "[]")
+    assert missing is .SendNow { frame: .Error { name: "ValueError", message: "missing confirmation object", .. } }
+    let invalid = available.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 3u64, route: "zerodeck/cef/heartbeat", args_json: "[{\"instance\":1}]" }, "[]", "[]")
+    assert invalid is .SendNow { frame: .Error { name: "ValueError", .. } }
+    let stale = available.handle_call(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+        ParsedCall { id: 4u64, route: "zerodeck/cef/confirm", args_json: "[{\"instance\":\"i\",\"context\":\"c\",\"attempt\":\"a\",\"qam_ready\":true}]" }, "[]", "[]")
+    assert stale is .SendNow { frame: .Error { name: "StaleCefConfirmation", .. } }
+    }
+}
+
+test "enable and disable routes update coordinator state for loaded plugins" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+
+    let coord = CallCoordinator.new()
+    let scope = replay.SyncScope.Session("enable-disable-test")
+    let disable = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 1u64, route: "loader/disable_plugin", args_json: "[\"ci-echo\"]" }, plugin_fixture_json(), "[]")
+    assert disable is .SendNow { frame: .Reply { result_json: "true", .. } }
+    assert coord.disabled_plugins.len() == 1u64
+    assert coord.disabled_plugins[0u64] == "ci-echo"
+    let enable = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+        ParsedCall { id: 2u64, route: "loader/enable_plugin", args_json: "[\"ci-echo\"]" }, plugin_fixture_json(), "[]")
+    assert enable is .SendNow { frame: .Reply { result_json: "true", .. } }
+    assert coord.disabled_plugins.len() == 0u64
+    let order = coord.handle_call(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+        ParsedCall { id: 3u64, route: "loader/set_plugin_order", args_json: "[[\"ci-echo\"]]" }, plugin_fixture_json(), "[]")
+    assert order is .SendNow { frame: .Reply { result_json: "true", .. } }
+    assert coord.plugin_order.len() == 1u64
+
+    }
+}
+
+test "filepicker route lists jailed entries and rejects path escape" {
+    provide { storage.SafeFsHost, std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-filepicker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        std.sys.Fs.create_dir("${root}/alpha")?
+        std.sys.Fs.write("${root}/notes.txt", std.bytes.of_str("hello"))?
+        let coord = CallCoordinator.new()
+        coord.filepicker_home = root.clone()
+        coord.filepicker_roots = [root.clone()]
+        let scope = replay.SyncScope.Session("filepicker-test")
+        let (fp_json, fp_err) = precompute_filepicker(coord, "utilities/filepicker", "[{\"path\":${std.json.encode(root.clone())}}]")
+        assert fp_err is .None
+        let act = coord.handle_call_with(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+            ParsedCall { id: 1u64, route: "utilities/filepicker", args_json: "[{\"path\":${std.json.encode(root.clone())}}]" },
+            "[]", "[]", fp_json, .None)
+        match act {
+            .SendNow { frame: .Reply { result_json, .. } } => {
+                assert result_json.contains("\"name\":\"alpha\"")
+                assert result_json.contains("\"name\":\"notes.txt\"")
+                assert result_json.contains("\"truncated\":false")
+            }
+            _ => assert false,
+        }
+        let (esc_json, esc_err) = precompute_filepicker(coord, "utilities/filepicker", "[{\"path\":\"/etc\"}]")
+        assert esc_json is .None
+        assert esc_err is .Some(_)
+        let escape = coord.handle_call_with(1000u64, 1u64, scope, replay.WS_CODE_CALL,
+            ParsedCall { id: 2u64, route: "utilities/filepicker", args_json: "[{\"path\":\"/etc\"}]" },
+            "[]", "[]", esc_json, esc_err)
+        assert escape is .SendNow { frame: .Error { name: "BackendError", .. } }
+    }
+}

@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-const source = readFileSync(
-  new URL('../../crates/zerodeck-cef/src/bootstrap-page.js', import.meta.url),
+const bundleSource = readFileSync(
+  new URL('../../packages/runtime/steam_bundle/bundle.blood', import.meta.url),
   'utf8',
 );
+const sourceMatch = bundleSource.match(/pub const BOOTSTRAP_PAGE_JS: str = r#"([\s\S]*?)"#/);
+assert.ok(sourceMatch, 'could not locate BOOTSTRAP_PAGE_JS in steam_bundle/bundle.blood');
+const source = sourceMatch[1];
 
 interface FakeScript {
   type: string;

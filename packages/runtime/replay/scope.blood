@@ -1,0 +1,85 @@
+/// WebSocket session namespace validation for replay deduplication.
+///
+/// Authority:
+/// - `crates/zerodeck-server/src/ws_sync.rs:10-20` (`SyncScope`: `Legacy` vs `Session(String)`)
+/// - `crates/zerodeck-server/src/ws_sync.rs:36-56` (`MAX_SESSION_LEN = 64`, `parse_session_param`)
+/// - `docs/architecture/wire-protocol.md` §1 (`session` query parameter: 1-64 `[A-Za-z0-9-]`)
+///
+/// Pure domain module (`caps: []`, no I/O, no `needs`).
+namespace replay
+
+/// Maximum allowed length (in ASCII bytes) for a `session` identifier
+/// (`crates/zerodeck-server/src/ws_sync.rs:36`).
+pub const MAX_SESSION_LEN: u64 = 64u64
+
+/// Namespace isolating call ids per client page load
+/// (`crates/zerodeck-server/src/ws_sync.rs:14-19`).
+///
+/// The frontend restarts call ids at 1 on every page load, so each session receives its own
+/// namespace; clients that omit `session` share `Legacy`.
+@derive(Eq, Hash)
+pub enum SyncScope {
+    Legacy,
+    Session(str),
+}
+
+/// Validation failure for a present `session` parameter
+/// (`crates/zerodeck-server/src/ws_sync.rs:43-56`).
+@derive(Copy, Eq)
+pub enum ScopeError {
+    /// Present `session` value was empty, longer than 64 bytes, or contained a byte outside
+    /// `[A-Za-z0-9-]`.
+    InvalidSession,
+}
+
+/// Returns `true` iff `b` is in ASCII `[A-Za-z0-9-]`
+/// (`crates/zerodeck-server/src/ws_sync.rs:51`).
+priv fn is_session_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+}
+
+/// Returns `true` iff `raw` is a valid non-empty session identifier (1..=64 `[A-Za-z0-9-]`).
+pub fn is_valid_session(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_SESSION_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_session_byte(raw.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses the optional `session` query parameter:
+/// - `None` -> `Ok(.Legacy)`
+/// - `Some(raw)` with 1..=64 bytes in `[A-Za-z0-9-]` -> `Ok(.Session(raw))`
+/// - any other `Some(raw)` -> `Err(.InvalidSession)`
+///
+/// Matches `parse_session_param` (`crates/zerodeck-server/src/ws_sync.rs:43-56`).
+pub fn parse_session_param(raw: Option<str>) -> Result<SyncScope, ScopeError> {
+    match raw {
+        .None => .Ok(.Legacy),
+        .Some(value) => {
+            if is_valid_session(value) {
+                .Ok(.Session(value.clone()))
+            } else {
+                .Err(.InvalidSession)
+            }
+        }
+    }
+}
+
+/// Returns a collision-free string representation of `scope` for diagnostics.
+/// `<legacy>` cannot collide with any valid session id because `<` and `>` are outside
+/// `[A-Za-z0-9-]`.
+pub fn SyncScope.label(scope: SyncScope) -> str {
+    match scope {
+        .Legacy => "<legacy>",
+        .Session(id) => "session:${id}",
+    }
+}

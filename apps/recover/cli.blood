@@ -1,0 +1,129 @@
+/// Pure CLI parser for `zerodeck-recover` and `recover-boot`.
+///
+/// Ported from `crates/zerodeck-recover/src/main.rs` (`Cli`) plus the `recover-boot` subcommand
+/// called by `deploy/systemd/zerodeck-recovery.service`:
+/// - `zerodeck-recover [--root <PATH>] [--check]`
+/// - `zerodeck-recover recover-boot [--root <PATH>] [--check]`
+/// - Flags may appear in any order; `--root=<PATH>` is accepted alongside `--root <PATH>`.
+/// - `--help` / `-h` and `--version` / `-V` exit `0`.
+/// - Runtime/recovery failures exit `1`.
+/// - CLI usage errors exit `2`.
+namespace recover
+
+pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+
+pub const EXIT_OK: i32 = 0i32
+pub const EXIT_ERROR: i32 = 1i32
+pub const EXIT_USAGE: i32 = 2i32
+
+@derive(Copy, Eq)
+pub enum CliMode {
+    Standalone,
+    RecoverBoot,
+}
+
+@derive(Eq)
+pub struct RunOptions {
+    pub mode: CliMode,
+    pub root: str,
+    pub check: bool,
+}
+
+@derive(Eq)
+pub enum CliCommand {
+    Run { opts: RunOptions },
+    Help,
+    Version,
+}
+
+@derive(Eq)
+pub struct CliError {
+    pub message: str,
+    pub exit_code: i32,
+}
+
+pub fn help_text() -> str {
+    "Restore an interrupted ZeroDeck transaction\n\nUsage: zerodeck-recover [recover-boot] [OPTIONS]\n\nOptions:\n      --root <ROOT>  Root-owned update root [default: /home/.zerodeck]\n      --check        Print the plan without restoring files\n  -h, --help         Print help\n  -V, --version      Print version"
+}
+
+pub fn version_text() -> str {
+    "zerodeck-recover ${DECLARED_VERSION}"
+}
+
+priv fn usage_err(msg: str) -> CliError {
+    CliError { message: msg.clone(), exit_code: EXIT_USAGE }
+}
+
+/// Parses CLI arguments (excluding argv[0]).
+pub fn parse_cli(args: [str]) -> Result<CliCommand, CliError> {
+    let mode: CliMode = .Standalone
+    let mode_set: bool = false
+    let root: str = DEFAULT_ROOT
+    let root_set: bool = false
+    let check: bool = false
+    let after_double_dash: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true
+            i = i + 1u64
+            continue
+        }
+        if !after_double_dash && (arg == "-h" || arg == "--help") {
+            return .Ok(.Help)
+        }
+        if !after_double_dash && (arg == "-V" || arg == "--version") {
+            return .Ok(.Version)
+        }
+        if !after_double_dash && arg == "--check" {
+            check = true
+            i = i + 1u64
+            continue
+        }
+        if !after_double_dash && arg == "--root" {
+            if root_set {
+                return .Err(usage_err("the argument '--root <ROOT>' cannot be used multiple times"))
+            }
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("a value is required for '--root <ROOT>' but none was supplied"))
+            }
+            let val: str = args[i + 1u64]
+            if val.is_empty() {
+                return .Err(usage_err("a non-empty value is required for '--root <ROOT>'"))
+            }
+            root = val.clone()
+            root_set = true
+            i = i + 2u64
+            continue
+        }
+        if !after_double_dash && arg.starts_with("--root=") {
+            if root_set {
+                return .Err(usage_err("the argument '--root <ROOT>' cannot be used multiple times"))
+            }
+            let val: str = arg[7u64..arg.len()].clone()
+            if val.is_empty() {
+                return .Err(usage_err("a non-empty value is required for '--root <ROOT>'"))
+            }
+            root = val
+            root_set = true
+            i = i + 1u64
+            continue
+        }
+        if !after_double_dash && arg.starts_with("-") {
+            return .Err(usage_err("unexpected argument '${arg}' found"))
+        }
+        if !mode_set && arg == "recover-boot" {
+            mode = .RecoverBoot
+            mode_set = true
+            i = i + 1u64
+            continue
+        }
+        return .Err(usage_err("unexpected argument '${arg}' found"))
+    }
+
+    .Ok(.Run {
+        opts: RunOptions { mode, root, check },
+    })
+}

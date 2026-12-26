@@ -1,0 +1,17 @@
+/// `zerodeck-sign` — offline release/document signer.
+///
+/// `Fs` reads the private key from a 0600 file (refusing group/other access) and reads/writes
+/// documents and signatures; `Random` backs `keygen` test/offline key creation; `Stdio`/`Env`/
+/// `Process` serve the CLI. Signing/verification itself lives in the isolated `trust_crypto`
+/// boundary (no second crypto implementation and no network capability).
+Package {
+    name: "signer"
+    version: "0.1.7"
+    entry: "signer.main"
+    caps: [.Stdio, .Fs, .Env, .Process, .Random]
+    test_caps: [.Fs, .Env, .Random, .Stdio]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "trust_crypto", caps: [], allow_ffi: true }
+    ]
+}

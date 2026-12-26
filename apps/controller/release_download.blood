@@ -1,0 +1,474 @@
+/// Streamed, bounded release/preview archive download, SHA-256 verification and generation
+/// extraction for the controller network path.
+namespace controller
+
+/// Result of a verified streamed download to an exclusive temporary file.
+@derive(Eq)
+pub struct NetDownloaded {
+    pub path: str,
+    pub digest: str,
+    pub size: u64,
+}
+
+fn net_open_create(path: str) -> Result<std.os.Fd, OpError> needs { std.sys.Fs } {
+    net_open_create_mode(path, 0o600u32)
+}
+
+fn net_open_create_mode(path: str, mode: u32) -> Result<std.os.Fd, OpError> needs { std.sys.Fs } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(path.clone()),
+            .ReadWriteCreateNew,
+            mode,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(fd) => .Ok(fd),
+        .Err(err) => .Err(op_fail("cannot create temporary download file: ${err.kind}")),
+    }
+}
+
+fn net_set_fd_mode(fd: std.os.Fd, mode: u32) -> Result<(), OpError> needs { std.sys.Fs } {
+    if std.sys.Fs.native_fd(fd) is .None {
+        return .Ok(())
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot set release file mode: ${err.kind}")),
+    }
+}
+
+fn net_close_fd(move fd: std.os.Fd) -> Result<(), OpError> needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.close(move fd)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot close temporary download file: ${err.kind}")),
+    }
+}
+
+fn net_remove_quiet(path: str) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove(path.clone())?)
+    } catch {
+        _ => .Err(std.sys.IoError { path: "", kind: .NotFound })
+    }
+    match res {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+fn net_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.remove_tree(path.clone())?)
+    } catch {
+        _ => .Err(std.sys.IoError { path: "", kind: .NotFound })
+    }
+    match res {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Streams `url` into a new private temp file under `root`, hashing incrementally and enforcing
+/// the SHA-256 digest and length before returning. No state or generation mutation occurs.
+///
+/// The effective deadlines come from the pure `staging.plan`: a `ReleaseArchive`/preview archive
+/// plan has no total deadline (only the 30 s per-chunk idle timeout, bounded by the 512 MiB
+/// compressed ceiling), while catalog plans carry their own 60 s total ceiling.
+pub fn net_download_verified(
+    root: str,
+    url: str,
+    expected_size: u64,
+    expected_digest: str,
+    total_timeout_ns: u64,
+) -> Result<NetDownloaded, OpError> needs {
+    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tls_native.TlsClient
+} {
+    if !net_valid_sha256(expected_digest.clone()) {
+        return .Err(op_fail("authorized release digest is invalid"))
+    }
+    let plan = match staging.plan(staging.StageRequest {
+        kind: .ReleaseArchive,
+        source: url.clone(),
+        declared_size: .Some(expected_size),
+        expected_sha256: .Some(expected_digest.clone()),
+        allow_unverified: false,
+        user_confirmed: false,
+    }) {
+        .Plan(p) => p,
+        .Refused(_) => return .Err(op_fail("release download rejected by staging policy")),
+    }
+    let idle_ms = match plan.idle_timeout_ns {
+        .Some(ns) => ns / 1_000_000u64,
+        .None => NET_IDLE_TIMEOUT_MS,
+    }
+    let connect_ms = plan.connect_timeout_ns / 1_000_000u64
+    let total_ns = match plan.total_timeout_ns {
+        .Some(plan_ns) => if total_timeout_ns > 0u64 && total_timeout_ns < plan_ns {
+            total_timeout_ns
+        } else {
+            plan_ns
+        },
+        .None => 0u64,
+    }
+    let cap = plan.max_download_bytes
+    let policy = match net_url_policy(url.clone()) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(err),
+    }
+    let header_ms = if total_ns > 0u64 && total_ns / 1_000_000u64 < NET_HEADER_TIMEOUT_MS {
+        total_ns / 1_000_000u64
+    } else {
+        NET_HEADER_TIMEOUT_MS
+    }
+    let cfg = gateway_fetch.FetchConfig {
+        policy,
+        max_request_body_bytes: 0u64,
+        max_redirects: network_policy.DEFAULT_MAX_REDIRECTS,
+        connect_timeout_ms: if connect_ms == 0u64 { NET_CONNECT_TIMEOUT_MS } else { connect_ms },
+        header_timeout_ms: if header_ms == 0u64 { 1u64 } else { header_ms },
+        idle_timeout_ms: if idle_ms == 0u64 { NET_IDLE_TIMEOUT_MS } else { idle_ms },
+        stream_chunk_bytes: 65_536u64,
+        auth_token: "",
+        enforce_auth: false,
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = if total_ns > 0u64 { start_ns + total_ns } else { 0u64 }
+    let upstream = match (try gateway_fetch.open_upstream_pinned(
+        cfg,
+        .Get,
+        url.clone(),
+        Vec.new<network_policy.HeaderPair>(),
+        Vec.new<u8>(),
+    )) {
+        .Ok(u) => u,
+        .Err(err) => return .Err(net_map_fetch_error(err)),
+    }
+    let status = upstream.status
+    let failed: Option<OpError> = .None
+    if status < 200u16 || status >= 300u16 {
+        failed = .Some(op_fail("release download returned HTTP status ${status}"))
+    }
+    let tx = match ops_new_uuid() {
+        .Ok(id) => id.text(),
+        .Err(err) => {
+            upstream.close()
+            return .Err(err)
+        }
+    }
+    let temp_path = host.path_join(root.clone(), ".release-download-${tx}")
+    let fd = match net_open_create(temp_path.clone()) {
+        .Ok(f) => f,
+        .Err(err) => {
+            upstream.close()
+            return .Err(err)
+        }
+    }
+    let hasher = hash.Sha256.new()
+    let written = 0u64
+    if failed is .None && upstream.has_body() {
+        loop {
+            if deadline_ns > 0u64 && std.sys.Clock.now() > deadline_ns {
+                failed = .Some(op_fail("release download timed out"))
+                break
+            }
+            match (try upstream.read_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    if written + chunk.len() > cap {
+                        failed = .Some(op_fail("release download exceeds the ${cap}-byte limit"))
+                        break
+                    }
+                    let write_err: Result<(), std.sys.IoError> = try {
+                        std.sys.Fs.write_all(fd, chunk.view_of())?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
+                    }
+                    match write_err {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            failed = .Some(op_fail("cannot write release download: ${err.kind}"))
+                            break
+                        }
+                    }
+                    hasher = hasher.update(chunk.view_of())
+                    written = written + chunk.len()
+                }
+                .Ok(.None) => break,
+                .Err(err) => {
+                    failed = .Some(net_map_fetch_error(err))
+                    break
+                }
+            }
+        }
+    }
+    if failed is .None {
+        if deadline_ns > 0u64 && std.sys.Clock.now() > deadline_ns {
+            failed = .Some(op_fail("release download timed out"))
+        }
+    }
+    let sync_err: Result<(), std.sys.IoError> = if failed is .None {
+        try {
+            std.sys.Fs.sync(fd, .Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+    } else {
+        .Ok(())
+    }
+    if sync_err is .Err(err) {
+        failed = .Some(op_fail("cannot sync release download: ${err.kind}"))
+    }
+    match net_close_fd(move fd) {
+        .Ok(()) => {}
+        .Err(err) => {
+            if failed is .None {
+                failed = .Some(err)
+            }
+        }
+    }
+    upstream.close()
+    if failed is .Some(err) {
+        net_remove_quiet(temp_path)
+        return .Err(err)
+    }
+    let actual = hasher.hex()
+    if written != expected_size {
+        net_remove_quiet(temp_path)
+        return .Err(op_fail("release archive size ${written} does not match the authorized ${expected_size}"))
+    }
+    if actual != expected_digest {
+        net_remove_quiet(temp_path)
+        return .Err(op_fail("release archive digest ${actual} does not match the authorized ${expected_digest}"))
+    }
+    .Ok(NetDownloaded {
+        path: temp_path,
+        digest: actual,
+        size: written,
+    })
+}
+
+/// Extracts a verified TAR/gzip release archive into `<root>/generations/<digest>` after
+/// validating the embedded release manifest identity. The active reference is never changed.
+pub fn net_extract_release_archive(
+    root: str,
+    archive_path: str,
+    digest: str,
+    expected_version: str,
+    expected_build_id: str,
+) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let generation = match ops_parse_generation_id(digest.clone()) {
+        .Some(id) => id,
+        .None => return .Err(op_fail("authorized release digest is invalid")),
+    }
+    let generations = host.path_join(root.clone(), GENERATIONS_DIR)
+    match host_fs.create_dir_mode(generations.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let final_dir = generation_dir(root.clone(), generation.clone())
+    if doc_dir_exists(final_dir.clone()) {
+        return .Ok(())
+    }
+    let tx = match ops_new_uuid() {
+        .Ok(id) => id.text(),
+        .Err(err) => return .Err(err),
+    }
+    let stage_dir = host.path_join(generations.clone(), ".staging-extract-${tx}")
+    match host_fs.create_dir_mode(stage_dir.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+    }
+    let outcome = net_extract_into(stage_dir.clone(), archive_path.clone())?;
+    match outcome {
+        .Ok(()) => {}
+        .Err(msg) => {
+            net_remove_tree_quiet(stage_dir)
+            return .Err(op_fail(msg))
+        }
+    }
+    // Validate release.json identity before promoting the tree.
+    let manifest_path = host.path_join(stage_dir.clone(), "release.json")
+    let manifest_bytes = match net_read_bounded(manifest_path.clone(), 64u64 * 1024u64) {
+        .Ok(b) => b,
+        .Err(err) => {
+            net_remove_tree_quiet(stage_dir)
+            return .Err(err)
+        }
+    }
+    let parsed = parse_generation_manifest(manifest_bytes.view_of())
+    let .Some((version, build_id, _schema)) = parsed else {
+        net_remove_tree_quiet(stage_dir)
+        return .Err(op_fail("release archive has no valid release.json manifest"))
+    }
+    if version != expected_version || build_id != expected_build_id {
+        net_remove_tree_quiet(stage_dir)
+        return .Err(op_fail("release manifest identity (${version} ${build_id}) does not match the signed target (${expected_version} ${expected_build_id})"))
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.rename(stage_dir.clone(), final_dir.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match renamed {
+        .Ok(()) => {}
+        .Err(err) => {
+            net_remove_tree_quiet(stage_dir)
+            return .Err(op_fail("cannot promote staged release generation: ${err.kind}"))
+        }
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(generations.clone()))?)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = res
+    .Ok(())
+}
+
+fn net_read_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
+    let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
+    } catch {
+        err => .Err(err)
+    }
+    match raw {
+        .Ok(bytes) => .Ok(std.bytes.Bytes.into_vec(move bytes)),
+        .Err(err) => .Err(op_fail("cannot read '${path}': ${err.kind}")),
+    }
+}
+
+fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(), str>, OpError> needs { std.sys.Fs } {
+    let opened: Result<archives.TarReader, str> = try {
+        .Ok(archives.TarReader.open(archive_path.clone())?)
+    } catch {
+        _ => .Err("release archive is not a valid TAR/gzip archive".clone()),
+    }
+    let reader = match opened {
+        .Ok(r) => r,
+        .Err(msg) => return .Ok(.Err(msg)),
+    }
+    defer archives.TarReader.close(move reader)
+    loop {
+        let next: Result<Option<archives.TarEntry>, str> = try {
+            .Ok(reader.next_entry()?)
+        } catch {
+            _ => .Err("release archive is corrupt or contains an unsafe entry".clone()),
+        }
+        let entry = match next {
+            .Ok(.Some(e)) => e,
+            .Ok(.None) => break,
+            .Err(msg) => return .Ok(.Err(msg)),
+        }
+        let normalized = match archives.normalize_entry_path(entry.path.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return .Ok(.Err("release archive contains an unsafe path".clone())),
+        }
+        let dest = host.path_join(stage_dir.clone(), normalized.clone())
+        let mode = entry.mode & 0o777u32
+        match entry.kind {
+            .Directory => {
+                let dir_mode = if mode == 0u32 { 0o755u32 } else { mode }
+                if dir_mode & 0o022u32 != 0u32 {
+                    return .Ok(.Err("release archive directory is group/other writable".clone()))
+                }
+                match host_fs.create_dir_mode(dest.clone(), dir_mode) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Ok(.Err(host_fs.HostFsError.message(err))),
+                }
+            }
+            .File => {
+                let file_mode = if mode == 0u32 { 0o644u32 } else { mode }
+                if file_mode & 0o022u32 != 0u32 {
+                    return .Ok(.Err("release archive file is group/other writable".clone()))
+                }
+                let parent = host.path_parent(dest.clone())
+                if parent != "." && parent != "/" && parent != host.path_parent(parent.clone()) {
+                    match host_fs.create_dir_mode(parent.clone(), 0o755u32) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Ok(.Err(host_fs.HostFsError.message(err))),
+                    }
+                }
+                let fd = match net_open_create_mode(dest.clone(), file_mode) {
+                    .Ok(f) => f,
+                    .Err(err) => return .Ok(.Err(err.message)),
+                }
+                match net_set_fd_mode(fd, file_mode) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        let _ = net_close_fd(move fd)
+                        return .Ok(.Err(err.message))
+                    }
+                }
+                let io_fail: Option<str> = .None
+                loop {
+                    let part = Vec.new<u8>()
+                    let data_res: Result<Option<u64>, str> = try {
+                        .Ok(reader.next_data(mut part, 65_536u64)?)
+                    } catch {
+                        _ => .Err("release archive entry data is corrupt".clone()),
+                    }
+                    match data_res {
+                        .Ok(.Some(_)) => {
+                            let wr: Result<(), std.sys.IoError> = try {
+                                std.sys.Fs.write_all(fd, part.view_of())?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err)
+                            }
+                            match wr {
+                                .Ok(()) => {}
+                                .Err(err) => {
+                                    io_fail = .Some("cannot write release entry: ${err.kind}")
+                                    break
+                                }
+                            }
+                        }
+                        .Ok(.None) => break,
+                        .Err(msg) => {
+                            io_fail = .Some(msg.clone())
+                            break
+                        }
+                    }
+                }
+                if io_fail is .None {
+                    let sync_res: Result<(), std.sys.IoError> = try {
+                        std.sys.Fs.sync(fd, .Stable)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
+                    }
+                    if sync_res is .Err(err) {
+                        io_fail = .Some("cannot sync release entry: ${err.kind}")
+                    }
+                }
+                match net_close_fd(move fd) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        if io_fail is .None {
+                            io_fail = .Some(err.message)
+                        }
+                    }
+                }
+                if io_fail is .Some(msg) {
+                    return .Ok(.Err(msg))
+                }
+            }
+        }
+    }
+    .Ok(.Ok(()))
+}

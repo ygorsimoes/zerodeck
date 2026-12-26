@@ -1,0 +1,328 @@
+/// Tests for `SafePath`, `SafePathSet`, `OpenedPath`, `enclosed`, and path-jail invariants.
+///
+/// Covers `crates/zerodeck-platform/src/lib.rs:64-230` (cases 1-7) plus NUL, Windows prefix,
+/// broken symlink, `SafePathSet.from_existing`, `EmptyRootSet`, and `is_under` boundary cases.
+namespace storage
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.into_vec()
+}
+
+fn str_of(v: Vec<u8>) -> str fails { std.Malformed } {
+    std.bytes.to_str(v.view_of())?
+}
+
+fn is_open_escape(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.sys.Fs } {
+    match move res {
+        .Ok(o) => {
+            o.close()
+            false
+        }
+        .Err(.PathEscape { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+fn is_open_io(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.sys.Fs } {
+    match move res {
+        .Ok(o) => {
+            o.close()
+            false
+        }
+        .Err(.Io { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+test "safe_path rejects parent traversal, absolute paths, NUL, and Windows prefixes" {
+    provide { SafeFsHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jail")?
+        let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
+
+        assert jail.resolve("../secret") is .Err(.PathEscape { .. })
+        assert jail.resolve("sub/../../secret") is .Err(.PathEscape { .. })
+        assert jail.resolve("/etc/passwd") is .Err(.PathEscape { .. })
+        assert jail.resolve("\\etc\\passwd") is .Err(.PathEscape { .. })
+        assert jail.resolve("C:\\Windows\\win.ini") is .Err(.PathEscape { .. })
+        assert jail.resolve("\\\\server\\share\\file") is .Err(.PathEscape { .. })
+        let nul = "good\0bad"
+        assert jail.resolve(nul) is .Err(.PathEscape { .. })
+
+        // Message format matches `error.rs:9-10`.
+        let .Err(err) = jail.resolve("../secret") else { assert false; return }
+        assert platform_error_message(err) == "path `../secret` escapes allowed root `/jail`"
+    }
+}
+
+test "safe_path accepts normal relative paths and rejects symlink pointing outside root" {
+    provide { SafeFsHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jail/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/jail/sub/ok.txt", bytes_of("ok"))?
+        std.sys.Fs.write("/outside/secret.txt", bytes_of("top-secret"))?
+        std.sys.Fs.symlink("/outside/secret.txt", "/jail/escape.txt")?
+        std.sys.Fs.symlink("/jail/sub/ok.txt", "/jail/internal-link.txt")?
+
+        let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
+        let .Ok(ok_path) = jail.resolve("./sub//ok.txt") else { assert false; return }
+        assert ok_path == "/jail/sub/ok.txt"
+
+        // In-jail symlink resolves inside root for `resolve`, but `open` still rejects symlinks.
+        let .Ok(in_link) = jail.resolve("internal-link.txt") else { assert false; return }
+        assert in_link == "/jail/sub/ok.txt"
+
+        // Symlink pointing outside root must fail `resolve` with PathEscape.
+        assert jail.resolve("escape.txt") is .Err(.PathEscape { .. })
+
+        // Missing file inside the jail must fail `resolve` with Io (like `fs::canonicalize`).
+        assert jail.resolve("missing.txt") is .Err(.Io { .. })
+    }
+}
+
+test "safe_path open serves exact regular file inside jail (MemFs and TempDir)" {
+    provide { SafeFsHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jail/assets")?
+        std.sys.Fs.write("/jail/assets/icon.svg", bytes_of("<svg/>"))?
+
+        let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
+        let .Ok(opened) = jail.open("assets/icon.svg") else { assert false; return }
+        assert opened.stat.len == 6u64
+        assert opened.path == "/jail/assets/icon.svg"
+        let .Ok(raw) = opened.read_all(1024u64) else {
+            opened.close()
+            assert false
+            return
+        }
+        opened.close()
+        assert str_of(raw)? == "<svg/>"
+    }
+
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let assets = dir.join("assets")?
+        std.sys.Fs.make_dir_all(assets)?
+        let icon = dir.join("assets/icon.svg")?
+        std.sys.Fs.write(icon, bytes_of("<svg/>"))?
+
+        let .Ok(jail) = SafePath.new(root) else {
+            assert false
+            return
+        }
+        let .Ok(opened) = jail.open("assets/icon.svg") else {
+            assert false
+            return
+        }
+        assert opened.stat.len == 6u64
+        assert opened.path == std.path.join_in(.Posix, jail.root(), "assets/icon.svg")
+        let .Ok(raw) = opened.read_all(1024u64) else {
+            opened.close()
+            assert false
+            return
+        }
+        opened.close()
+        assert str_of(raw)? == "<svg/>"
+    }
+}
+
+test "safe_path open rejects symlinks, symlinked parents, parent traversal, and broken symlink as Io" {
+    provide { SafeFsHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jail/real")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret", bytes_of("secret"))?
+        std.sys.Fs.write("/jail/real/data.txt", bytes_of("data"))?
+        std.sys.Fs.symlink("/outside/secret", "/jail/escape")?
+        std.sys.Fs.symlink("/outside", "/jail/dir-link")?
+        std.sys.Fs.symlink("/jail/missing-target", "/jail/dangling")?
+
+        let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
+        assert is_open_escape(move jail.open("escape"))
+        assert is_open_escape(move jail.open("dir-link/secret"))
+        assert is_open_escape(move jail.open("../outside"))
+        assert is_open_escape(move jail.open("/etc/passwd"))
+        assert is_open_escape(move jail.open("a\0b"))
+        assert is_open_io(move jail.open("."))
+        // Dangling symlink is classified as missing (`Io`), matching `safe_path.rs:165-171`.
+        assert is_open_io(move jail.open("dangling"))
+    }
+
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root_dir)
+        let outside_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside_dir)
+        let secret = outside_dir.join("secret")?
+        std.sys.Fs.write(secret, bytes_of("secret"))?
+        let escape_link = root_dir.join("escape")?
+        std.sys.Fs.symlink(secret, escape_link)?
+
+        let .Ok(jail) = SafePath.new(root_dir.path()) else {
+            assert false
+            return
+        }
+        assert jail.resolve("escape") is .Err(.PathEscape { .. })
+        assert is_open_escape(move jail.open("escape"))
+        assert is_open_escape(move jail.open("../outside"))
+    }
+}
+
+test "safe_path open rejects directories" {
+    provide { SafeFsHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jail/assets")?
+        let .Ok(jail) = SafePath.new("/jail") else { assert false; return }
+        assert is_open_io(move jail.open("assets"))
+    }
+
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let assets = dir.join("assets")?
+        std.sys.Fs.make_dir_all(assets)?
+        let .Ok(jail) = SafePath.new(dir.path()) else {
+            assert false
+            return
+        }
+        // Note: `storage` intentionally omits `.Process`, so FIFO creation via `mkfifo`
+        // is deferred to integration tests; `open` already checks `ReadNonBlockNoFollow` +
+        // `stat_fd.kind is .File` to reject FIFOs/sockets/devices identically.
+        assert is_open_io(move jail.open("assets"))
+    }
+}
+
+test "safe_path_set allows multiple roots, blocks outside, and lists every root on error" {
+    provide { SafeFsHost, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/deck")?
+        std.sys.Fs.make_dir_all("/run/media")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/run/media/plugin.zip", bytes_of("zip"))?
+        std.sys.Fs.write("/outside/other.zip", bytes_of("nope"))?
+        std.sys.Fs.make_dir_all("/run/media2")?
+        std.sys.Fs.write("/run/media2/sneaky.zip", bytes_of("nope"))?
+
+        assert SafePathSet.new(Vec.new<str>()) is .Err(.EmptyRootSet)
+
+        let .Ok(set) = SafePathSet.new(["/home/deck", "/run/media"].to_vec()) else {
+            assert false
+            return
+        }
+        let .Ok(ok) = set.resolve("/run/media/plugin.zip") else { assert false; return }
+        assert ok == "/run/media/plugin.zip"
+
+        // Sibling prefix `/run/media2` must NOT match `/run/media`.
+        assert set.resolve("/run/media2/sneaky.zip") is .Err(.PathOutsideRoots { .. })
+
+        match set.resolve("/outside/other.zip") {
+            .Err(.PathOutsideRoots { candidate, roots }) => {
+                assert candidate == "/outside/other.zip"
+                assert roots.len() == 2u64
+                assert roots[0u64] == "/home/deck"
+                assert roots[1u64] == "/run/media"
+            }
+            _ => assert false,
+        }
+
+        // `from_existing` drops missing roots and fails EmptyRootSet when none exist.
+        let .Ok(partial) = SafePathSet.from_existing(["/missing", "/run/media"].to_vec()) else {
+            assert false
+            return
+        }
+        assert partial.roots().len() == 1u64
+        assert partial.roots()[0u64] == "/run/media"
+        assert SafePathSet.from_existing(["/missing1", "/missing2"].to_vec()) is .Err(.EmptyRootSet)
+    }
+}
+
+test "enclosed mirrors zip Zip-Slip checks and is_under respects component boundaries" {
+    assert enclosed("assets/icon.svg") == .Some("assets/icon.svg")
+    assert enclosed("./a//b/./c") == .Some("a/b/c")
+    assert enclosed("") is .None
+    assert enclosed(".") is .None
+    assert enclosed("../evil") is .None
+    assert enclosed("a/../../evil") is .None
+    assert enclosed("/etc/passwd") is .None
+    assert enclosed("\\etc\\passwd") is .None
+    assert enclosed("C:\\evil") is .None
+    assert enclosed("\\\\srv\\share\\evil") is .None
+    assert enclosed("a\0b") is .None
+
+    assert storage_pure.is_under("/", "/")
+    assert storage_pure.is_under("/a/b", "/")
+    assert storage_pure.is_under("/a/b", "/a/b")
+    assert storage_pure.is_under("/a/b/c", "/a/b")
+    assert !storage_pure.is_under("/a/bc", "/a/b")
+    assert !storage_pure.is_under("relative", "/")
+}
+
+test "safe_path open rejects a parent or root exchanged for a symlink after jail creation" {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move base_dir)
+        let outside_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move outside_dir)
+        let jail_path = base_dir.join("jail")?
+        let assets = std.path.join_in(.Posix, jail_path, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let inside = base_dir.join("jail/assets/icon.svg")?
+        let secret = outside_dir.join("secret.svg")?
+        std.sys.Fs.write(inside, bytes_of("<svg/>"))?
+        std.sys.Fs.write(secret, bytes_of("secret"))?
+
+        let .Ok(jail) = SafePath.new(jail_path) else {
+            assert false
+            return
+        }
+        let .Ok(valid) = jail.open("assets/icon.svg") else {
+            assert false
+            return
+        }
+        valid.close()
+
+        // Adversarial swap: replace the validated parent directory with a symlink to outside.
+        let moved = base_dir.join("jail/assets-real")?
+        std.sys.Fs.rename(assets, moved)?
+        std.sys.Fs.symlink(outside_dir.path(), assets)?
+        assert is_open_escape(move jail.open("assets/secret.svg"))
+
+        // Root replacement: exchange the jail root itself for a symlink to another tree.
+        let root_jail_path = base_dir.join("root-jail")?
+        std.sys.Fs.make_dir_all(root_jail_path)?
+        std.sys.Fs.write(base_dir.join("root-jail/icon.svg")?, bytes_of("ok"))?
+        let .Ok(root_jail) = SafePath.new(root_jail_path) else {
+            assert false
+            return
+        }
+        let moved_root = base_dir.join("root-jail-real")?
+        std.sys.Fs.rename(root_jail_path, moved_root)?
+        std.sys.Fs.symlink(outside_dir.path(), root_jail_path)?
+        assert is_open_escape(move root_jail.open("icon.svg"))
+    }
+}
+
+test "statvfs_free_bytes returns real available space and fails closed on missing path" {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base_dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move base_dir)
+        let free = match statvfs_free_bytes(base_dir.path()) {
+            .Ok(bytes) => bytes,
+            .Err(err) => {
+                let msg = match err {
+                    .Io { detail, .. } => detail,
+                    _ => "unexpected platform error".clone(),
+                }
+                std.test.fail_msg("statvfs_free_bytes failed: ${msg}")
+                return
+            }
+        }
+        assert free > 0u64
+
+        let missing = base_dir.join("does-not-exist-statvfs")?
+        match statvfs_free_bytes(missing) {
+            .Ok(_) => assert false,
+            .Err(.Io { .. }) => assert true,
+            .Err(_) => assert false,
+        }
+    }
+}

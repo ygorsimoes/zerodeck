@@ -1,0 +1,449 @@
+/// Contract WS route semantics beyond the four sync/plugin-RPC routes in `dispatch.blood`.
+namespace daemon
+
+pub fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn plugin_loaded(plugins_json: str, name: str) -> bool {
+    let parsed = match (try std.json.Value.parse(plugins_json)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if parsed is .List(items) {
+        for i in 0u64..items.len() {
+            let item = items[i].clone()
+            if item is .Object { keys, values } {
+                for j in 0u64..keys.len() {
+                    if keys[j] == "name" && values[j] is .Str(s) && s == name {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn settings_get(settings_json: str, key: Option<str>) -> str {
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => return "{}",
+    }
+    let .Some(dotted) = key else {
+        return std.json.encode(root)
+    }
+    let .Ok(segments) = inventory.parse_dotted_segments(dotted) else {
+        return "null"
+    }
+    let current = root
+    for segment in segments {
+        let .Some(child) = current.get_view(segment) else {
+            return "null"
+        }
+        current = child.to_owned()
+    }
+    std.json.encode(current)
+}
+
+priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: std.json.Value, full_path: str) -> Result<std.json.Value, str> {
+    let .Object { keys, values } = cur else {
+        return .Err("invalid setting: `${full_path}` traverses a non-object")
+    }
+    let key = segments[idx]
+    let final_seg = idx + 1u64 == segments.len()
+    let ob = std.json.object()
+    let found = false
+    for i in 0u64..keys.len() {
+        if keys[i] == key {
+            found = true
+            if final_seg {
+                ob.push(key.clone(), value.clone())
+            } else {
+                let child = values[i].clone()
+                if !(child is .Object { .. }) {
+                    return .Err("invalid setting: `${full_path}` traverses a non-object")
+                }
+                let updated = json_set_path(child, segments.clone(), idx + 1u64, value.clone(), full_path.clone())?
+                ob.push(key.clone(), updated)
+            }
+        } else {
+            ob.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    if !found {
+        if final_seg {
+            ob.push(key.clone(), value.clone())
+        } else {
+            let empty = std.json.object().finish()
+            let updated = json_set_path(empty, segments.clone(), idx + 1u64, value.clone(), full_path.clone())?
+            ob.push(key.clone(), updated)
+        }
+    }
+    .Ok(ob.finish())
+}
+
+pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
+    let .Ok(segments) = inventory.parse_dotted_segments(key) else {
+        return .Err("invalid setting: `${key}`")
+    }
+    let value = match (try std.json.Value.parse(value_json)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid JSON value for setting `${key}`"),
+    }
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.object().finish(),
+    }
+    let obj_root = if root is .Object { .. } {
+        root
+    } else {
+        std.json.object().finish()
+    }
+    let updated = json_set_path(obj_root, segments, 0u64, value, key.clone())?
+    .Ok(std.json.encode(updated))
+}
+
+/// Removes a top-level key from the settings object (used to retire legacy managed keys).
+pub fn settings_remove_top_key(settings_json: str, key: str) -> str {
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => return "{}".clone(),
+    }
+    if root is .Object { keys, values } {
+        let ob = std.json.object()
+        for i in 0u64..keys.len() {
+            if keys[i] != key {
+                ob.push(keys[i].clone(), values[i].clone())
+            }
+        }
+        return std.json.encode(ob.finish())
+    }
+    "{}".clone()
+}
+
+priv fn settings_set(settings_json: str, key: str, value: std.json.Value) -> Result<str, str> {
+    if inventory.is_managed_loader_key(key) {
+        return .Err("setting `${key}` is managed by loader lifecycle methods; use set_plugin_order / enable_plugin / disable_plugin")
+    }
+    let .Ok(segments) = inventory.parse_dotted_segments(key) else {
+        return .Err("invalid setting: `${key}`")
+    }
+    let root = match (try std.json.Value.parse(settings_json)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.object().finish(),
+    }
+    let obj_root = if root is .Object { .. } {
+        root
+    } else {
+        std.json.object().finish()
+    }
+    let updated = json_set_path(obj_root, segments, 0u64, value, key.clone())?
+    .Ok(std.json.encode(updated))
+}
+
+priv fn update_status_reply_json(coord: CallCoordinator) -> str {
+    let update_json = match coord.update_status_raw {
+        .None => "{\"outcome\":\"never\"}",
+        .Some(raw) => {
+            let parsed_opt: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(raw.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let update = match parsed_opt {
+                .Some(parsed) => {
+                    let schema_ok = match parsed.get_view("schema") {
+                        .Some(s) => s.as_u64() is .Some(1u64),
+                        .None => false,
+                    }
+                    if schema_ok {
+                        std.json.encode(parsed)
+                    } else {
+                        "{\"outcome\":\"unreadable\"}"
+                    }
+                }
+                .None => "{\"outcome\":\"unreadable\"}",
+            }
+            update
+        }
+    }
+    "{\"installed\":{\"version\":${std.json.encode(coord.version)},\"build_id\":${std.json.encode(coord.build_id)},\"safe_mode\":${json_bool(coord.safe_mode)},\"python_host_ready\":${json_bool(coord.python_host_ready)}},\"update\":${update_json}}"
+}
+
+priv fn default_filepicker_json(args_json: str) -> Result<str, (str, str)> {
+    let query = match parse_filepicker_query(args_json) {
+        .Ok(q) => q,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    let path = query.path ?? ""
+    .Ok("{\"path\":${std.json.encode(path)},\"realpath\":\"\",\"files\":[],\"truncated\":false}")
+}
+
+priv fn is_valid_uuid(raw: str) -> bool {
+    if raw.len() != 36u64 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        let b = raw.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else {
+            let hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+            if !hex {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_plan_id_arg(args_json: str) -> Result<str, (str, str)> {
+    let args = match parse_args_array(args_json) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err(("ValueError", msg)),
+    }
+    let .Some(first) = (if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }) else {
+        return .Err(("ValueError", "missing plan id"))
+    }
+    let .Str(id) = first else {
+        return .Err(("ValueError", "missing plan id"))
+    }
+    if !is_valid_uuid(id) {
+        return .Err(("ValueError", "invalid plan id"))
+    }
+    .Ok(id)
+}
+
+/// Dispatches the non-RPC routes among the 25 frozen WS routes. Returns either the JSON result
+/// text or a wire `(error_name, message)` pair.
+pub fn dispatch_route(
+    mut coord: CallCoordinator,
+    route: str,
+    args_json: str,
+    id: u64,
+    plugins_json: str,
+    filepicker_json: Option<str>,
+    filepicker_error: Option<(str, str)>,
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if route == "utilities/filepicker" {
+        if filepicker_error is .Some(err) {
+            return .Err((err.0.clone(), err.1.clone()))
+        }
+        match filepicker_json {
+            .Some(json) => {
+                // Validate the query arguments even when a listing was precomputed.
+                match parse_filepicker_query(args_json) {
+                    .Ok(_) => {
+                        let _ = id
+                        return .Ok(json.clone())
+                    }
+                    .Err(msg) => return .Err(("ValueError", msg)),
+                }
+            }
+            .None => return default_filepicker_json(args_json),
+        }
+    }
+    if route == "loader/reload_plugin" {
+        let name = match parse_plugin_name_arg(args_json) {
+            .Ok(n) => n,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if coord.plugin_manager_ready {
+            match reload_plugin_managed(mut coord, name, now_ns) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
+        if !plugin_loaded(plugins_json, name.clone()) {
+            return .Err(("PluginNotFoundError", "plugin `${name}` is not loaded"))
+        }
+        return .Ok("true")
+    }
+    if route == "loader/install_plugin" || route == "utilities/install_plugin" {
+        let _ = match parse_install_request(args_json) {
+            .Ok(r) => r,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if !coord.plugin_manager_ready {
+            return .Err(("BackendError", "plugin manager is not initialized"))
+        }
+        // Installs run transactionally against the live worker table via `DispatchAction.InstallPlugin`.
+        return .Err(("BackendError", "plugin install must run through the daemon worker loop"))
+    }
+    if route == "loader/uninstall_plugin" {
+        let parsed = match parse_uninstall_args(args_json) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if coord.plugin_manager_ready {
+            match uninstall_plugin_managed(mut coord, parsed.0, parsed.1, now_ns) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
+        if !plugin_loaded(plugins_json, parsed.0.clone()) {
+            return .Err(("PluginNotFoundError", "plugin `${parsed.0}` is not loaded"))
+        }
+        return .Err(("BackendError", "plugin manager is not initialized"))
+    }
+    if route == "loader/enable_plugin" || route == "loader/disable_plugin" {
+        let name = match parse_plugin_name_arg(args_json) {
+            .Ok(n) => n,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        let disabling = route == "loader/disable_plugin"
+        if coord.plugin_manager_ready {
+            match set_plugin_disabled(mut coord, name, disabling, now_ns) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
+        if !plugin_loaded(plugins_json, name.clone()) {
+            return .Err(("PluginNotFoundError", "plugin `${name}` is not loaded"))
+        }
+        let next = Vec.new<str>()
+        let already = false
+        for p in coord.disabled_plugins {
+            if p == name {
+                if disabling {
+                    already = true
+                }
+                next.push(p.clone())
+            } else {
+                next.push(p.clone())
+            }
+        }
+        if disabling && !already {
+            next.push(name.clone())
+        }
+        if !disabling {
+            let filtered = Vec.new<str>()
+            for p in next {
+                if p != name {
+                    filtered.push(p.clone())
+                }
+            }
+            coord.disabled_plugins = filtered
+        } else {
+            coord.disabled_plugins = next
+        }
+        return .Ok("true")
+    }
+    if route == "loader/set_plugin_order" {
+        let order = match parse_plugin_order_args(args_json) {
+            .Ok(o) => o,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if coord.plugin_manager_ready {
+            match set_plugin_order_managed(mut coord, order) {
+                .Ok(result) => return .Ok(result),
+                .Err(err) => return .Err(err),
+            }
+        }
+        coord.plugin_order = order
+        return .Ok("true")
+    }
+    if route == "loader/get_settings" {
+        let key = match parse_get_settings_key(args_json) {
+            .Ok(k) => k,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        return .Ok(settings_get(coord.settings_json.clone(), key))
+    }
+    if route == "loader/set_setting" {
+        let parsed = match parse_set_setting_args(args_json) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        match settings_set(coord.settings_json.clone(), parsed.0, parsed.1) {
+            .Ok(next_json) => {
+                coord.settings_json = next_json
+                coord.settings_dirty = true
+                if coord.plugin_manager_ready {
+                    match persist_loader_settings(mut coord) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err),
+                    }
+                }
+                return .Ok("true")
+            }
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+    }
+    if route == "zerodeck/update_status" {
+        refresh_update_status_at(mut coord, now_ns, true)
+        return .Ok(update_status_reply_json(coord))
+    }
+    if route == "zerodeck/system/status" {
+        return .Ok(admin_status_json(coord, now_ns))
+    }
+    if route == "zerodeck/system/check" {
+        match admin_check_json(coord) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/plan" {
+        let args = match parse_args_array(args_json) {
+            .Ok(a) => a,
+            .Err(msg) => return .Err(("ValueError", msg)),
+        }
+        if args.len() == 0u64 || args[0u64] is .Null {
+            return .Err(("ValueError", "missing admin action"))
+        }
+        if !(args[0u64] is .Object { .. }) {
+            return .Err(("ValueError", "invalid admin action"))
+        }
+        match admin_plan_json(coord, args[0u64].clone(), now_ns) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/authorize" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        match admin_authorize_json(coord, plan_id) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/apply" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        match admin_apply_json(coord, plan_id) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/system/operation" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        return .Ok(admin_operation_json(coord, plan_id))
+    }
+    if route == "zerodeck/system/cancel" {
+        let plan_id = parse_plan_id_arg(args_json)?
+        match admin_cancel_json(coord, plan_id) {
+            .Ok(result) => return .Ok(result),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if route == "zerodeck/cef/confirm" || route == "zerodeck/cef/heartbeat" {
+        let confirm = route == "zerodeck/cef/confirm"
+        return cef_confirmation_route(mut coord, args_json, confirm, now_ns)
+    }
+    if !is_known_ws_route(route) {
+        return .Err(("RouteNotFoundError", "Route `${route}` does not exist."))
+    }
+    .Err(("BackendError", "Route `${route}` handler is unavailable"))
+}

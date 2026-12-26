@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "PreviewScope",
+  "source": "crates/zerodeck-protocol/src/preview.rs",
+  "kind": "string_enum",
+  "doc": [
+    "What a preview replaces."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Managed",
+      "name": "managed",
+      "doc": [
+        "Daemon, frontend and Python host only."
+      ]
+    },
+    {
+      "rust_name": "Full",
+      "name": "full",
+      "doc": [
+        "Controller, units, recovery binary and managed generation."
+      ]
+    }
+  ]
+}

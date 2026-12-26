@@ -1,0 +1,461 @@
+/// Strict state JSON parsing, preview invariants and differential v1/v2 fixtures.
+namespace state
+
+const STRICT_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const STRICT_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const STRICT_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+fn strict_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let path = "tests/fixtures/state/$name"
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return Vec.new<u8>()
+        }
+    }
+    return bytes
+}
+
+fn strict_gen(value: str) -> GenerationId {
+    let .Some(id) = parse_generation_id(value.clone()) else {
+        assert false
+        return GenerationId { value: STRICT_SHA_A.clone() }
+    }
+    id
+}
+
+fn strict_preview_json(
+    schema: u64,
+    pr: u64,
+    tested_sha: str,
+    scope: str,
+    version: str,
+    build_id: str,
+    digest: str,
+    assets: str,
+    anchor: str,
+    anchor_host_backup: str,
+    previous_preview: str,
+    entered_at: u64,
+    expires: u64,
+) -> Vec<u8> {
+    let text = "{\"schema\":2,\"preview\":{\"schema\":${schema},\"pr\":${pr},\"tested_sha\":\"${tested_sha}\",\"scope\":\"${scope}\",\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"digest\":\"${digest}\",\"assets\":${assets},\"anchor\":${anchor},\"anchor_host\":null,\"anchor_host_backup\":${anchor_host_backup},\"previous_preview\":${previous_preview},\"entered_at\":${entered_at},\"expires\":${expires}}}"
+    std.bytes.of_str(text)
+}
+
+fn strict_assets(managed_digest: str, managed_name: str, managed_size: u64, units: str) -> str {
+    "{\"managed\":{\"name\":\"${managed_name}\",\"digest\":\"${managed_digest}\",\"size\":${managed_size}},\"manual\":{\"name\":\"manual.tar.gz\",\"digest\":\"${STRICT_SHA_B}\",\"size\":2},\"installer\":{\"name\":\"installer\",\"digest\":\"${STRICT_SHA_C}\",\"size\":3},\"recover\":{\"name\":\"recover\",\"digest\":\"${STRICT_SHA_A}\",\"size\":4},\"units\":\"${units}\"}"
+}
+
+test "differential v2 fixture accepts SemVer build metadata with leading zeros" {
+    provide { std.sys.Host } {
+        let bytes = strict_fixture("v2_build_metadata.json")
+        let .Ok(parsed) = parse_v2(bytes.view_of()) else {
+            assert false
+            return
+        }
+        let .Some(host) = parsed.host.clone() else {
+            assert false
+            return
+        }
+        assert host.version == "1.2.3+001"
+        assert host.min_controller == "1.2.3-alpha.1+build.001"
+        assert to_bytes(parsed.clone()) == bytes
+    }
+}
+
+test "differential v1 fixture migrates preview build metadata and roundtrips v2" {
+    provide { std.sys.Host } {
+        let bytes = strict_fixture("v1_build_metadata.json")
+        let .Ok(migrated) = migrate_v1(bytes.view_of(), .Some(strict_gen(STRICT_SHA_A))) else {
+            assert false
+            return
+        }
+        let .Some(pending) = migrated.pending.clone() else {
+            assert false
+            return
+        }
+        let .Some(preview) = pending.preview.clone() else {
+            assert false
+            return
+        }
+        assert preview.version == "1.2.3+001"
+        let .Some(anchor) = preview.anchor.clone() else {
+            assert false
+            return
+        }
+        assert anchor.selection == .Follow { channel: .Beta }
+        let encoded = to_bytes(migrated.clone())
+        let .Ok(reparsed) = parse_document(encoded.view_of(), .None) else {
+            assert false
+            return
+        }
+        assert reparsed == migrated
+    }
+}
+
+test "strict JSON rejects duplicate keys in v2 documents and nested objects" {
+    provide { std.sys.Host } {
+        let bytes = strict_fixture("invalid_duplicate_key_v2.json")
+        assert parse_v2(bytes.view_of()) == .Err(.MalformedJson)
+        assert parse_document(bytes.view_of(), .None) == .Err(.MalformedJson)
+
+        let nested = "{\"schema\":2,\"host\":{\"version\":\"1.2.3\",\"version\":\"1.2.4\",\"digest\":\"${STRICT_SHA_A}\",\"units_digest\":\"u\",\"min_controller\":\"1.2.3\"}}"
+        let nested_bytes = std.bytes.of_str(nested)
+        assert parse_v2(nested_bytes.view_of()) == .Err(.MalformedJson)
+
+        let dup_selection = "{\"schema\":2,\"confirmed\":{\"generation\":\"${STRICT_SHA_A}\",\"selection\":{\"follow\":\"stable\",\"follow\":\"beta\"}}}"
+        let selection_bytes = std.bytes.of_str(dup_selection)
+        assert parse_v2(selection_bytes.view_of()) == .Err(.MalformedJson)
+    }
+}
+
+test "strict JSON rejects duplicate keys in v1 migration documents" {
+    provide { std.sys.Host } {
+        let bytes = strict_fixture("invalid_duplicate_key_v1.json")
+        assert migrate_v1(bytes.view_of(), .None) == .Err(.MalformedJson)
+        assert parse_document(bytes.view_of(), .None) == .Err(.MalformedJson)
+    }
+}
+
+test "strict preview session validates schema, identity and commit fields" {
+    let good = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3+001",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    let .Ok(parsed) = parse_v2(good.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(preview) = parsed.preview.clone() else {
+        assert false
+        return
+    }
+    assert preview.schema == PREVIEW_SESSION_SCHEMA
+    assert preview.version == "1.2.3+001"
+
+    let bad_schema = strict_preview_json(
+        2u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(bad_schema.view_of()) == .Err(.InvalidField { field: "schema" })
+
+    let zero_pr = strict_preview_json(
+        1u64,
+        0u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(zero_pr.view_of()) == .Err(.InvalidField { field: "pr" })
+
+    let bad_sha = strict_preview_json(
+        1u64,
+        7u64,
+        "ABCDEF",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(bad_sha.view_of()) == .Err(.InvalidField { field: "tested_sha" })
+
+    let bad_version = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "01.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(bad_version.view_of()) == .Err(.InvalidVersion {
+        field: "version",
+        value: "01.2.3",
+    })
+
+    let empty_build = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(empty_build.view_of()) == .Err(.InvalidField { field: "build_id" })
+}
+
+test "strict preview session validates temporal and cross-field invariants" {
+    let assets = strict_assets(STRICT_SHA_A, "managed.tar.gz", 1u64, "units-digest")
+    let anchor = "{\"generation\":\"${STRICT_SHA_B}\",\"selection\":\"unknown\",\"data_schema\":1}"
+    let valid_full = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "full",
+        "1.2.3",
+        "build-full",
+        STRICT_SHA_A,
+        assets.clone(),
+        anchor.clone(),
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    let .Ok(parsed) = parse_v2(valid_full.view_of()) else {
+        assert false
+        return
+    }
+    assert parsed.preview.is_some()
+
+    let bad_window = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "null",
+        10u64,
+        10u64,
+    )
+    assert parse_v2(bad_window.view_of()) == .Err(.InvalidField { field: "expires" })
+
+    let full_without_assets = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "full",
+        "1.2.3",
+        "build-full",
+        STRICT_SHA_A,
+        "null",
+        anchor.clone(),
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(full_without_assets.view_of()) == .Err(.InvalidField { field: "assets" })
+
+    let mismatched_assets = strict_assets(STRICT_SHA_B, "managed.tar.gz", 1u64, "units-digest")
+    let bad_assets = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "full",
+        "1.2.3",
+        "build-full",
+        STRICT_SHA_A,
+        mismatched_assets,
+        anchor.clone(),
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(bad_assets.view_of()) == .Err(.InvalidField { field: "assets" })
+
+    let self_previous = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "null",
+        "\"${STRICT_SHA_A}\"",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(self_previous.view_of()) == .Err(.InvalidField { field: "previous_preview" })
+
+    let self_anchor = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "{\"generation\":\"${STRICT_SHA_A}\",\"selection\":\"unknown\",\"data_schema\":1}",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(self_anchor.view_of()) == .Err(.InvalidField { field: "anchor" })
+}
+
+test "strict preview session validates asset tables and anchor backup paths" {
+    let bad_name_assets = strict_assets(STRICT_SHA_A, "../managed", 1u64, "units-digest")
+    let bad_name = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "full",
+        "1.2.3",
+        "build-full",
+        STRICT_SHA_A,
+        bad_name_assets,
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(bad_name.view_of()) == .Err(.InvalidField { field: "managed" })
+
+    let zero_size_assets = strict_assets(STRICT_SHA_A, "managed.tar.gz", 0u64, "units-digest")
+    let zero_size = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "full",
+        "1.2.3",
+        "build-full",
+        STRICT_SHA_A,
+        zero_size_assets,
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(zero_size.view_of()) == .Err(.InvalidField { field: "managed" })
+
+    let empty_units_assets = strict_assets(STRICT_SHA_A, "managed.tar.gz", 1u64, "")
+    let empty_units = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "full",
+        "1.2.3",
+        "build-full",
+        STRICT_SHA_A,
+        empty_units_assets,
+        "null",
+        "null",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(empty_units.view_of()) == .Err(.InvalidField { field: "units" })
+
+    let empty_backup = strict_preview_json(
+        1u64,
+        7u64,
+        "1111111111111111111111111111111111111111",
+        "managed",
+        "1.2.3",
+        "build-preview",
+        STRICT_SHA_A,
+        "null",
+        "null",
+        "\"\"",
+        "null",
+        10u64,
+        20u64,
+    )
+    assert parse_v2(empty_backup.view_of()) == .Err(.InvalidField { field: "anchor_host_backup" })
+}
+
+test "state valid_version matches SemVer 2.0.0 oracle vectors" {
+    for raw in [
+        "0.0.0",
+        "1.2.3",
+        "1.2.3+001",
+        "1.2.3-0a",
+        "1.2.3-alpha-1",
+        "1.2.3+build.001",
+        "1.2.3-alpha.1+build.001",
+        "1.2.3--",
+    ] {
+        assert valid_version(raw)
+    }
+    for raw in [
+        "",
+        "1.2",
+        "1.2.3.4",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-01",
+        "1.2.3-alpha.01",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3+bad!",
+        "1.2.3-01.alpha",
+        "1.2.3+build..1",
+        "v1.2.3",
+    ] {
+        assert !valid_version(raw)
+    }
+}
+
+test "invalid preview cross-field fixture fails closed" {
+    provide { std.sys.Host } {
+        let bytes = strict_fixture("invalid_preview_cross_fields.json")
+        assert parse_v2(bytes.view_of()) == .Err(.InvalidField { field: "assets" })
+    }
+}

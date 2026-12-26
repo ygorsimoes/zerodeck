@@ -1,0 +1,1093 @@
+/// `zerodeckd` — Blood vertical slice daemon entrypoint.
+///
+/// Wires:
+/// - `config`: CLI/env parsing + `std.sys.Random` ephemeral `X-Decky-Auth` token
+/// - `assets`: `storage.SafePath`-jailed `GET /plugins/{name}/*path`
+/// - `worker`: `processes.spawn_c` Python workers (`hosts/python/zerodeck_py_host --fd`)
+/// - `dispatch`: `replay.ReplayCache` + 4 live WS routes (`utilities/ping`, `zerodeck/health`,
+///   `loader/get_plugins`, `loader/call_plugin_method`) + wire error for remaining routes
+/// - `gateway_http`: `http.Reactor` + `http.SignalCycle` (`SIGTERM`/`SIGINT`) + `WsLoop`
+/// - `notify`: `sd_notify("READY=1")` on start, `sd_notify("STOPPING=1")` on shutdown
+namespace daemon
+
+priv fn build_plugins_json(workers: Vec<PluginWorker>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8) // '['
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        out.push_str(std.json.encode(workers.items[i].summary()))
+    }
+    out.push_byte(93u8) // ']'
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]",
+    }
+}
+
+priv fn live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str {
+    if coord.plugin_manager_ready {
+        return build_live_plugins_json(coord, workers)
+    }
+    build_plugins_json(workers)
+}
+
+priv fn live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+    if coord.plugin_manager_ready {
+        return build_live_health_json(coord, workers)
+    }
+    build_health_json(workers)
+}
+
+priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8) // '['
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        out.push_str(std.json.encode(workers.items[i].health()))
+    }
+    out.push_byte(93u8) // ']'
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]",
+    }
+}
+
+priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+priv const MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES: u64 = 1_048_576u64
+
+priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
+    match move raw {
+        .Some(value) => {
+            if replay.is_valid_session(value) {
+                .Session(value)
+            } else {
+                .Legacy
+            }
+        }
+        .None => .Legacy,
+    }
+}
+
+priv fn enqueue_to_token(mut ws_loop: gateway_http.WsLoop, token_raw: u64, text: str) needs { std.sys.Net, std.sys.Poll } {
+    let _ = ws_loop.enqueue_text(std.sys.Token { raw: token_raw }, text)
+}
+
+priv fn flush_deferred_ws_outputs(
+    mut coord: CallCoordinator,
+    mut ws_loop: gateway_http.WsLoop,
+) needs { std.sys.Net, std.sys.Poll } {
+    let outs = coord.take_deferred_ws_outputs()
+    for item in outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
+}
+
+priv fn dispatch_invoke_plugin(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    ipc_id: str,
+    plugin_name: str,
+    method_name: str,
+    args_json: str,
+    legacy: bool = false,
+) -> Vec<OutboundWs> needs { std.sys.Net, std.sys.Process } {
+    if coord.safe_mode {
+        return coord.fail_ipc(now_ns, ipc_id, "SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins")
+    }
+    for d in coord.disabled_plugins.clone() {
+        if d == plugin_name {
+            return coord.fail_ipc(now_ns, ipc_id, "PluginDisabledError", "plugin `${plugin_name}` is disabled")
+        }
+    }
+    for idx in 0u64..coord.plugins.len() {
+        let p = coord.plugins[idx].clone()
+        if p.name == plugin_name {
+            if p.passive {
+                return coord.fail_ipc(now_ns, ipc_id, "PassivePluginError", "plugin `${plugin_name}` has no backend worker")
+            }
+            break
+        }
+    }
+    match plugin_failure_reason(coord.clone(), plugin_name.clone()) {
+        .Some(reason) => {
+            return coord.fail_ipc(now_ns, ipc_id, "PluginBlockedError", "plugin `${plugin_name}` cannot start: ${reason}")
+        }
+        .None => {}
+    }
+    let found = false
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].info.name == plugin_name {
+            found = true
+            if workers.items[i].dead {
+                return coord.fail_ipc(now_ns, ipc_id, "PluginFailedError", "plugin `${plugin_name}` worker is stopped")
+            }
+            if !workers.items[i].enqueue_call(ipc_id, method_name, args_json, legacy) {
+                return coord.fail_ipc(now_ns, ipc_id, "WorkerStopped", "failed to write IPC call to `${plugin_name}`")
+            }
+            break
+        }
+    }
+    if !found {
+        return coord.fail_ipc(now_ns, ipc_id, "PluginNotFoundError", "plugin `${plugin_name}` is not loaded")
+    }
+    Vec.new<OutboundWs>()
+}
+
+priv fn process_ws_message_impl(
+    mut ws_loop: gateway_http.WsLoop,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut jobs: Vec<PluginInstallJob>,
+    now_ns: u64,
+    token: std.sys.Token,
+    text: str,
+    async_install: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    let scope = scope_from_session(ws_loop.session_of(token))
+    match parse_ws_inbound(text) {
+        .Invalid { id, code: _, message } => {
+            enqueue_to_token(mut ws_loop, token.raw, encode_ws_error(id, "ValueError", message))
+        }
+        .Ack { id } => {
+            let _ = coord.handle_ack(now_ns, scope, id)
+        }
+        .Call { call } => {
+            let plugins_json = if call.route == "loader/get_plugins" {
+                live_plugins_json(coord, workers)
+            } else {
+                "[]"
+            }
+            let health_json = if call.route == "zerodeck/health" {
+                live_health_json(coord, workers)
+            } else {
+                "[]"
+            }
+            let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
+            match coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json, fp_json, fp_err) {
+                .SendNow { frame } => {
+                    flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                    enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                }
+                .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _, legacy } => {
+                    let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json, legacy)
+                    for item in errs {
+                        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+                    }
+                }
+                .InstallPlugin { id, req, key } => {
+                    if async_install {
+                        start_plugin_install_job(mut jobs, mut coord, req, id, key, token.raw, now_ns)
+                    } else {
+                        let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
+                            .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
+                            .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                        }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                        enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                    }
+                }
+                .Joined => {}
+                .Queued => {}
+            }
+            flush_deferred_ws_outputs(mut coord, mut ws_loop)
+            dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+        }
+        .FullSync { calls } => {
+            for call in calls {
+                let plugins_json = if call.route == "loader/get_plugins" {
+                    live_plugins_json(coord, workers)
+                } else {
+                    "[]"
+                }
+                let health_json = if call.route == "zerodeck/health" {
+                    live_health_json(coord, workers)
+                } else {
+                    "[]"
+                }
+                let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
+                match coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, fp_json, fp_err) {
+                    .SendNow { frame } => {
+                        flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                        enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                    }
+                    .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _, legacy } => {
+                        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, plugin_name, method_name, args_json, legacy)
+                        for item in errs {
+                            enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+                        }
+                    }
+                    .InstallPlugin { id, req, key } => {
+                        if async_install {
+                            start_plugin_install_job(mut jobs, mut coord, req, id, key, token.raw, now_ns)
+                        } else {
+                            let frame = match install_plugin_managed_with_workers(mut coord, mut workers, req, true, now_ns) {
+                                .Ok(result_json) => replay.ReplyFrame.Reply { id, result_json },
+                                .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
+                            }
+                            let _ = coord.cache.complete(now_ns, key, frame)
+                            flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                            enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
+                        }
+                    }
+                    .Joined => {}
+                    .Queued => {}
+                }
+                flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+            }
+        }
+    }
+}
+
+priv fn process_ws_message(
+    mut ws_loop: gateway_http.WsLoop,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token: std.sys.Token,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    let jobs = Vec.new_linear<PluginInstallJob>()
+    process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, false)
+    dispose_plugin_install_jobs(move jobs)
+}
+
+priv fn process_ws_message_with_jobs(
+    mut ws_loop: gateway_http.WsLoop,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut jobs: Vec<PluginInstallJob>,
+    now_ns: u64,
+    token: std.sys.Token,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, true)
+}
+
+priv fn dispatch_promoted(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut ws_loop: gateway_http.WsLoop,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let invs = coord.take_invocations()
+    for inv in invs {
+        let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json, inv.legacy)
+        for item in errs {
+            enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+        }
+    }
+}
+
+priv fn encode_ws_event(event: str, args_json: str) -> str {
+    "{\"type\":${replay.WS_CODE_EVENT},\"event\":${std.json.encode(event)},\"args\":${args_json}}"
+}
+
+priv fn encode_plugin_event(ev: PluginEvent) -> str {
+    "[{\"plugin\":${std.json.encode(ev.plugin)},\"event\":${std.json.encode(ev.event)},\"args\":${ev.args_json}}]"
+}
+
+priv fn poll_workers(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut ws_loop: gateway_http.WsLoop,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].state == "starting" {
+            continue
+        }
+        let was_dead = workers.items[i].dead
+        let replies = workers.items[i].poll()
+        let events = workers.items[i].take_events()
+        if !replies.is_empty() {
+            let pname = workers.items[i].info.name.clone()
+            for rep in replies {
+                let outs = coord.complete_ipc(now_ns, pname, rep)
+                for item in outs {
+                    enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+                }
+                dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+            }
+        }
+        if !events.is_empty() {
+            for ev in events {
+                let args_json = encode_plugin_event(ev)
+                let event_text = encode_ws_event("loader/plugin_event".clone(), args_json)
+                let lagged = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
+                if !lagged.is_empty() {
+                    let revision = coord.inventory_revision
+                    let plugins_json = build_live_plugins_json(coord.clone(), workers)
+                    for item in lagged {
+                        let resync_args = "[{\"source\":\"loader/plugin_event\",\"skipped\":${item.1},\"revision\":${revision},\"plugins\":${plugins_json}}]"
+                        let resync_text = encode_ws_event("zerodeck/resync".clone(), resync_args)
+                        enqueue_to_token(mut ws_loop, item.0, resync_text)
+                    }
+                }
+            }
+        }
+        if !was_dead && workers.items[i].dead {
+            let pname = workers.items[i].info.name.clone()
+            workers.items[i].crash_recorded = true
+            record_plugin_crash(
+                mut coord,
+                pname.clone(),
+                "plugin worker exited unexpectedly".clone(),
+                now_ns,
+                false,
+            )
+            let outs = coord.discard_plugin_calls(now_ns, pname)
+            for item in outs {
+                enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+            }
+        }
+    }
+    let admin_outs = step_admin_jobs(mut coord, now_ns)
+    for item in admin_outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
+    flush_deferred_ws_outputs(mut coord, mut ws_loop)
+    let expired_outs = coord.expire_pending_calls(now_ns)
+    if !expired_outs.is_empty() {
+        for item in expired_outs {
+            enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+        }
+    }
+    dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+}
+
+priv fn poll_workers_with_jobs(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut jobs: Vec<PluginInstallJob>,
+    mut ws_loop: gateway_http.WsLoop,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+    poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
+    let outs = step_plugin_install_jobs(mut jobs, mut coord, mut workers, now_ns)
+    for item in outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
+    flush_deferred_ws_outputs(mut coord, mut ws_loop)
+    dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+}
+
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    stop_all_workers_within(move workers, 2000u64)
+}
+
+/// Stops every worker in parallel under one shared SIGTERM budget, escalating remaining process
+/// groups to SIGKILL once the shared deadline passes.
+priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let pids = Vec.new<i32>()
+    let done = Vec.new<bool>()
+    for w in move workers {
+        let PluginWorker {
+            info: _,
+            pid,
+            generation: _,
+            state: _,
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: _,
+            tx_buf: _,
+            scratch: _,
+            tx_off: _,
+            dead: _,
+            crash_recorded: _,
+            pending_events: _,
+            in_flight_calls: _,
+            out_log_buf: _,
+            err_log_buf: _,
+            socket_path,
+            startup_phase: _,
+            startup_deadline_ns: _,
+            startup_observe_deadline_ns: _,
+            startup_expected_uid: _,
+        } = move w
+        std.sys.Net.close_quiet(move sock)
+        std.sys.Net.close_quiet(move out_fd)
+        std.sys.Net.close_quiet(move err_fd)
+        native_remove_path_quiet(socket_path)
+        if pid > 0i32 {
+            let _ = processes.signal_group(pid, 15i32)
+            pids.push(pid)
+            done.push(false)
+        }
+    }
+    let n = pids.len()
+    if n == 0u64 {
+        return
+    }
+    let start = std.sys.Clock.now()
+    let budget_ns = budget_ms * 1_000_000u64
+    let deadline = if start > u64.MAX - budget_ns { u64.MAX } else { start + budget_ns }
+    let remaining = n
+    while remaining > 0u64 && std.sys.Clock.now() < deadline {
+        for i in 0u64..n {
+            if !done[i] {
+                match (try processes.wait_try(pids[i])) {
+                    .Ok(.Some(_)) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                }
+            }
+        }
+        if remaining > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    if remaining > 0u64 {
+        for i in 0u64..n {
+            if !done[i] {
+                let _ = processes.signal_group(pids[i], 9i32)
+            }
+        }
+        let kill_start = std.sys.Clock.now()
+        let kill_deadline = if kill_start > u64.MAX - 1_000_000_000u64 { u64.MAX } else { kill_start + 1_000_000_000u64 }
+        while remaining > 0u64 && std.sys.Clock.now() < kill_deadline {
+            for i in 0u64..n {
+                if !done[i] {
+                    match (try processes.wait_try(pids[i])) {
+                        .Ok(.Some(_)) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                        .Ok(.None) => {}
+                        .Err(_) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                    }
+                }
+            }
+            if remaining > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+    }
+}
+
+priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers(move workers)
+}
+
+priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers_within(move workers, budget_ms)
+}
+
+/// Maps a wildcard bind host to the matching loopback host for the `--healthcheck` probe.
+///
+/// The server's `Host` guard only accepts loopback names, so a runtime that binds `0.0.0.0`
+/// must still be probed through `127.0.0.1` (and `::` through `::1`).
+pub fn healthcheck_probe_host(host: str) -> str {
+    if host == "0.0.0.0" {
+        return "127.0.0.1"
+    }
+    if host == "::" || host == "[::]" {
+        return "::1"
+    }
+    if host.len() >= 2u64 && host.byte(0u64) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        return host[1u64..host.len() - 1u64].clone()
+    }
+    host.clone()
+}
+
+/// Formats the loopback-safe HTTP `Host` header for the healthcheck probe.
+pub fn healthcheck_host_header(host: str, port: u16) -> str {
+    let probe_host = healthcheck_probe_host(host)
+    if probe_host.contains(":") {
+        return "[${probe_host}]:${port}"
+    }
+    "${probe_host}:${port}"
+}
+
+pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
+    let probe_host = healthcheck_probe_host(host)
+    let host_header = healthcheck_host_header(host, port)
+    let addr = "${probe_host}:${port}"
+    let target: std.sys.SocketAddr = if probe_host == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        match (try std.sys.SocketAddr.parse_ip(probe_host, port)) {
+            .Ok(a) => a,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("healthcheck failed: invalid address ${addr}")
+                return 1i32
+            }
+        }
+    }
+    let fd = match (try std.sys.Net.connect(target, .None)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("healthcheck failed: connect ${addr}")
+            return 1i32
+        }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET /healthz HTTP/1.1\r\nHost: ${host_header}\r\nConnection: close\r\n\r\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(req)
+    let _ = try std.sys.Net.send_from(fd, buf, 0u64)
+    let rx = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+    let text = try {
+        rx.to_str()?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+    if text.contains("200") && text.contains("ok") {
+        return 0i32
+    }
+    std.sys.Stdio.eprintln("healthcheck failed: unexpected response")
+    1i32
+}
+
+priv fn filepicker_roots_for(cfg: DaemonConfig) -> Vec<str> {
+    let roots = Vec.new<str>()
+    let candidates: [str; 3] = [cfg.user_home.clone(), "/run/media".clone(), cfg.unprivileged_path.clone()]
+    for candidate in candidates {
+        if candidate.len() == 0u64 {
+            continue
+        }
+        let exists = false
+        for existing in roots.clone() {
+            if existing == candidate {
+                exists = true
+            }
+        }
+        if !exists {
+            roots.push(candidate.clone())
+        }
+    }
+    roots
+}
+
+priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
+    let path = "${settings_dir}/loader.json"
+    let text: str = try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => return "{}"
+    }
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => if v is .Object { .. } { std.json.encode(v) } else { "{}" },
+        .Err(_) => "{}",
+    }
+}
+
+priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str) needs { std.sys.Fs } {
+    if !coord.settings_dirty {
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(settings_dir)
+    let path = "${settings_dir}/loader.json"
+    let res = try std.sys.Fs.write_durable(path, coord.settings_json, .Stable)
+    match res {
+        .Ok(()) => {
+            coord.settings_dirty = false
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} {
+    run_daemon_with_ready(cfg, -1i32)
+}
+
+/// Runs the daemon and, when `ready_raw` is open, writes `READY\n` to it and closes it right after
+/// `sd_notify("READY=1")`. Tests pass one end of an inherited socketpair so the helper sends
+/// SIGTERM only after the signal watcher and listener are live, instead of racing a startup sleep.
+priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} {
+    let ready_raw = ready_raw_in
+    defer {
+        if ready_raw >= 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
+        }
+    }
+    let probe_uid: Option<u32> = .None
+    let probe_gid: Option<u32> = .None
+    let probe_groups: Vec<u32> = Vec.new<u32>()
+    if match std.os.current_euid() { .Some(0u32) => true, _ => false } {
+        // When the python host tree is owner-only for a non-root uid X (e.g. a CI checkout or
+        // Steam Deck repo owned by `deck`), drop the probe to X instead of failing or requiring
+        // root ownership; root plugins remain rejected by `validate_root_plugin_trust`.
+        match classify_python_host_dir(cfg.python_host_dir.clone()) {
+            .OwnerOnly { uid, gid } => {
+                let (resolved_gid, resolved_groups) = resolve_drop_identity_for_uid(uid, gid)
+                probe_uid = .Some(uid)
+                probe_gid = .Some(resolved_gid)
+                probe_groups = resolved_groups
+            }
+            .RootSafe => {
+                match (cfg.host_uid, cfg.host_gid) {
+                    (.Some(u), .Some(g)) => {
+                        if u != 0u32 {
+                            probe_uid = .Some(u)
+                            probe_gid = .Some(g)
+                            probe_groups = cfg.host_groups.clone()
+                        }
+                    }
+                    _ => {}
+                }
+                if probe_uid is .None {
+                    match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user.clone()) {
+                        .Ok(identity) => {
+                            if identity.uid != 0u32 {
+                                probe_uid = .Some(identity.uid)
+                                probe_gid = .Some(identity.gid)
+                                probe_groups = identity.supplemental_gids
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Unsafe { .. } => {}
+        }
+    }
+    let python_probe = probe_python_host_detail_for_user(
+        cfg.python_bin.clone(),
+        cfg.python_host_dir.clone(),
+        probe_uid,
+        probe_gid,
+        probe_groups,
+    )
+    let python_host_ready = python_probe.is_ready()
+    if !python_host_ready {
+        std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+    }
+    let discovered = if cfg.check_config {
+        discover_plugins(cfg.plugins_dir.clone())
+    } else {
+        match reconcile_plugin_installations(cfg.plugins_dir.clone()) {
+            .Ok(()) => discover_plugins(cfg.plugins_dir.clone()),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeckd plugin installation reconciliation failed: ${err}")
+                return 1i32
+            }
+        }
+    }
+    std.sys.Stdio.eprintln(
+        "zerodeckd starting version=${cfg.version} plugins_dir=${cfg.plugins_dir} discovered=${discovered.len()} python_host_ready=${python_host_ready}",
+    )
+
+    if cfg.check_config {
+        if !python_host_ready {
+            std.sys.Stdio.eprintln("check-config failed: python host unusable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+            return 1i32
+        }
+        return 0i32
+    }
+
+    let auth_token = match (try generate_auth_token()) {
+        .Ok(tok) => tok,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("zerodeckd failed to generate auth token from Random")
+            return 1i32
+        }
+    }
+
+    let coord = CallCoordinator.new()
+    coord.version = cfg.version.clone()
+    coord.build_id = cfg.build_id.clone()
+    coord.safe_mode = cfg.safe_mode
+    coord.python_host_ready = python_host_ready
+    coord.invocation_id = cfg.invocation_id.clone()
+    coord.settings_json = load_settings_json(cfg.settings_dir.clone())
+    init_update_status(mut coord, cfg.update_status_path.clone(), std.sys.Clock.now())
+    coord.filepicker_home = cfg.user_home.clone()
+    coord.filepicker_roots = filepicker_roots_for(cfg.clone())
+    coord.plugins = discovered.clone()
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = cfg.plugins_dir.clone()
+    coord.settings_dir = cfg.settings_dir.clone()
+    coord.data_dir = cfg.runtime_dir.clone()
+    coord.log_dir = cfg.log_dir.clone()
+    coord.python_bin = cfg.python_bin.clone()
+    coord.python_host_dir = cfg.python_host_dir.clone()
+    coord.user_home = cfg.user_home.clone()
+    coord.update_root = cfg.update_root.clone()
+    coord.controller_path = cfg.controller_path.clone()
+    match std.sys.Env.var("ZERODECK_SYSTEMCTL") {
+        .Some(v) => if v.len() > 0u64 {
+            coord.systemctl_path = v
+        }
+        .None => {}
+    }
+    apply_loader_settings(mut coord)
+    init_admin(mut coord)
+
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => {
+            std.sys.Stdio.eprintln("zerodeckd cannot determine effective uid; refusing to start")
+            return 1i32
+        }
+    }
+    let workers = Vec.new_linear<PluginWorker>()
+    let eff_cfg = cfg.clone()
+    if is_root && (eff_cfg.host_uid is .None || eff_cfg.host_gid is .None) {
+        match storage.resolve_host_user(eff_cfg.user_home, eff_cfg.host_user) {
+            .Ok(identity) => {
+                eff_cfg.host_uid = .Some(identity.uid)
+                eff_cfg.host_gid = .Some(identity.gid)
+                eff_cfg.host_groups = identity.supplemental_gids
+                std.sys.Stdio.eprintln("zerodeckd non-root worker identity resolved user=${identity.username} uid=${identity.uid} gid=${identity.gid}")
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeckd cannot resolve non-root host user (non-root plugins will be refused): ${err}")
+            }
+        }
+    }
+    coord.host_uid = eff_cfg.host_uid
+    coord.host_gid = eff_cfg.host_gid
+    coord.host_groups = eff_cfg.host_groups.clone()
+    coord.host_identity_resolved = true
+    if !eff_cfg.safe_mode {
+        let boot_now = std.sys.Clock.now()
+        let gen_seq: u64 = 1u64
+        for idx in 0u64..coord.plugins.len() {
+            let p = coord.plugins[idx].clone()
+            let pname = p.name.clone()
+            let disabled = false
+            for d in coord.disabled_plugins.clone() {
+                if d == pname {
+                    disabled = true
+                }
+            }
+            if p.passive || disabled {
+                continue
+            }
+            if !python_host_ready && !p.has_native_backend {
+                continue
+            }
+            match start_plugin_worker(eff_cfg.clone(), p, gen_seq, boot_now) {
+                .Ok(w) => {
+                    workers.push_linear(move w)
+                }
+                .Err(err) => {
+                    record_plugin_crash(mut coord, pname.clone(), err.clone(), boot_now, true)
+                    std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
+                }
+            }
+            gen_seq = gen_seq + 1u64
+        }
+        coord.plugin_generation = gen_seq
+        // Start all workers before READY in parallel state-machine steps; no sequential wait and
+        // no reactor loop exists yet, so only the slowest probe bounds boot.
+        let boot_deadline = if boot_now > u64.MAX - 12_000_000_000u64 { u64.MAX } else { boot_now + 12_000_000_000u64 }
+        while has_starting_workers(workers) && std.sys.Clock.now() < boot_deadline {
+            advance_starting_workers(mut coord, mut workers, std.sys.Clock.now())
+            if has_starting_workers(workers) {
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+        }
+        for i in 0u64..workers.len_linear() {
+            if workers.items[i].state == "running" {
+                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${workers.items[i].info.name} pid=${workers.items[i].pid}")
+            }
+        }
+    }
+
+    let runtime = DaemonRuntime.new(move coord, move workers)
+    let queue = gateway_http.WsDetachQueue.new()
+    let ws_cfg = ws_session.Config.default()
+    let ws_loop = match (try gateway_http.WsLoop.open(ws_cfg, gateway_http.DEFAULT_WS_READ_BYTES)) {
+        .Ok(l) => l,
+        .Err(_) => {
+            stop_runtime_leftover(runtime.take())
+            runtime.release()
+            queue.release()
+            std.sys.Stdio.eprintln("zerodeckd failed to open WsLoop poller")
+            return 1i32
+        }
+    }
+
+    let gw_cfg = gateway_http.GatewayConfig {
+        version: cfg.version.clone(),
+        build_id: cfg.build_id.clone(),
+        python_host_ready,
+        safe_mode: cfg.safe_mode,
+        invocation_id: cfg.invocation_id.clone(),
+        auth_token,
+        now_secs: .Some(std.sys.Clock.now() / 1_000_000_000u64),
+    }
+    let srv_cfg = gateway_http.GatewayServerConfig {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        max_conns: 256u64,
+        drain_ms: SHUTDOWN_BUDGET_MS,
+        tick_ms: 5u64,
+    }
+
+    let plugin_cache = PluginDirCache.new(cfg.plugins_dir.clone())
+    let server_opt: Option<gateway_http.GatewayServer> = provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
+        try {
+            let s = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
+            .Some(move s)
+        } catch {
+            std.sys.IoError { path: _, kind: _ } => {
+                std.sys.Stdio.eprintln("zerodeckd failed to bind ${cfg.host}:${cfg.port}")
+                .None
+            }
+            _ => {
+                std.sys.Stdio.eprintln("zerodeckd route conflict while starting server")
+                .None
+            }
+        }
+    }
+    let .Some(server) = move server_opt else {
+        plugin_cache.release()
+        ws_loop.close()
+        stop_runtime_leftover(runtime.take())
+        runtime.release()
+        queue.release()
+        return 1i32
+    }
+
+    let bound_port = server.port()
+    let (taken_state, plugin_jobs) = runtime.take_pair()
+    let .Some(rt_state) = taken_state else {
+        dispose_plugin_install_jobs(move plugin_jobs)
+        plugin_cache.release()
+        ws_loop.close()
+        server.close()
+        runtime.release()
+        queue.release()
+        return 1i32
+    }
+    init_cef(mut rt_state.coord, cfg.clone(), bound_port)
+    std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
+    let _ = notify.ready()
+    if ready_raw >= 0i32 {
+        let fd = std.os.from_raw(ready_raw)
+        ready_raw = -1i32
+        let ready_msg: [u8] = "READY\n"
+        let _ = try {
+            std.sys.Fs.write_all(fd, ready_msg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let notified_stopping = false
+    let ws_closing = false
+    let shutdown_deadline_ns: u64 = 0u64
+    runtime.put_pair(rt_state, move plugin_jobs)
+
+    provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
+        loop {
+            let keep_http = match (try server.step()) {
+                .Ok(k) => k,
+                .Err(_) => false,
+            }
+            let (taken_state, plugin_jobs) = runtime.take_pair()
+            let .Some(rt_state) = taken_state else {
+                dispose_plugin_install_jobs(move plugin_jobs)
+                break
+            }
+            let now_ns = std.sys.Clock.now()
+            step_cef(mut rt_state.coord, now_ns)
+
+            if server.is_draining() && !notified_stopping {
+                notified_stopping = true
+                rt_state.coord.shutting_down = true
+                let budget_ns: u64 = SHUTDOWN_BUDGET_MS * 1_000_000u64
+                shutdown_deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
+                let _ = try notify.notify("STOPPING=1")
+                std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
+            }
+
+            // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
+            // global retained-byte budget across all WS sessions).
+            if ws_loop.total_retained_bytes() < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
+                let _ = queue.drain_into(mut ws_loop, now_ns)
+            }
+
+            // Drive WebSocket I/O (short wait so worker replies and HTTP stay responsive).
+            let ws_wait_ns: Option<u64> = if ws_loop.active_count() > 0u64 || rt_state.coord.pending.len() > 0u64 {
+                .Some(1_000_000u64)
+            } else {
+                .Some(0u64)
+            }
+            if (try ws_loop.step_at(now_ns, ws_wait_ns)) is .Ok(report) {
+                for closed in report.closed {
+                    rt_state.coord.on_disconnect(closed.token.raw)
+                }
+                for ev in report.events {
+                    if ev.event is .Message { text } {
+                        process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+                    }
+                }
+            }
+
+            // Poll Python workers, reconcile plugins, persist settings, refresh update status and
+            // advance the debug hot-reload watcher.
+            poll_workers_with_jobs(mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, mut ws_loop, now_ns)
+            reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
+            flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+            dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir)
+            refresh_update_status_at(mut rt_state.coord, now_ns, false)
+            let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
+            flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+            dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+            for wev in watch_events {
+                let args_json = "[{\"plugin\":${std.json.encode(wev.plugin)},\"directory\":${std.json.encode(wev.directory)}}]"
+                let event_text = encode_ws_event(wev.event, args_json)
+                let _ = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
+            }
+
+            // Drain until HTTP is done, no WS/IPC replies remain pending, and Close frames
+            // have flushed; the 12 s budget bounds the whole shutdown.
+            let stop_loop = if notified_stopping {
+                if now_ns >= shutdown_deadline_ns {
+                    true
+                } else {
+                    let done_now = server.is_drained() && rt_state.coord.pending.len() == 0u64
+                    if done_now {
+                        if !ws_closing {
+                            let _ = ws_loop.begin_shutdown(now_ns, 1001u16, "server shutting down")
+                            ws_closing = true
+                        }
+                        ws_loop.active_count() == 0u64
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                !keep_http
+            }
+            runtime.put_pair(rt_state, move plugin_jobs)
+            if stop_loop {
+                break
+            }
+        }
+    }
+
+    ws_loop.close()
+    server.close()
+    plugin_cache.release()
+    queue.release()
+    let stop_budget_ms: u64 = if notified_stopping && shutdown_deadline_ns != 0u64 {
+        let now_end = std.sys.Clock.now()
+        let rem_ns = if shutdown_deadline_ns > now_end { shutdown_deadline_ns - now_end } else { 0u64 }
+        let rem_ms = rem_ns / 1_000_000u64
+        if rem_ms < 2000u64 { rem_ms } else { 2000u64 }
+    } else {
+        2000u64
+    }
+    if stop_budget_ms == 0u64 {
+        stop_runtime_leftover_within(runtime.take(), 200u64)
+    } else {
+        stop_runtime_leftover_within(runtime.take(), stop_budget_ms)
+    }
+    runtime.release()
+    std.sys.Stdio.eprintln("zerodeckd stopped")
+    0i32
+}
+
+pub fn main() needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Process,
+    std.sys.Unix,
+} {
+    let raw_args = std.os.args()
+    let cli_args = Vec.new<str>()
+    let argn = raw_args.len()
+    let ai = 0u64
+    while ai < argn {
+        cli_args.push(raw_args[ai].clone())
+        ai = ai + 1u64
+    }
+    let cfg = match load_config(cli_args.view_of()) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("zerodeckd: ${err}")
+            std.sys.Process.exit(2u8)
+            return
+        }
+    }
+    if cfg.healthcheck {
+        let code = run_healthcheck(cfg.host, cfg.port)
+        std.sys.Process.exit(code.to_u8())
+        return
+    }
+    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        run_daemon(cfg)
+    }
+    if exit_code != 0i32 {
+        std.sys.Process.exit(exit_code.to_u8())
+    }
+}

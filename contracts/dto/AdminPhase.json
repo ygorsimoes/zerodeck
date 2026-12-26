@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "name": "AdminPhase",
+  "source": "crates/zerodeck-protocol/src/admin.rs",
+  "kind": "string_enum",
+  "doc": [
+    "Current phase of a persisted administrative operation."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Idle",
+      "name": "idle",
+      "doc": [
+        "No operation is running."
+      ],
+      "default": true
+    },
+    {
+      "rust_name": "Checking",
+      "name": "checking",
+      "doc": [
+        "Checking the signed catalog."
+      ]
+    },
+    {
+      "rust_name": "Downloading",
+      "name": "downloading",
+      "doc": [
+        "Downloading an archive."
+      ]
+    },
+    {
+      "rust_name": "Verifying",
+      "name": "verifying",
+      "doc": [
+        "Verifying signatures, digests and identity."
+      ]
+    },
+    {
+      "rust_name": "Applying",
+      "name": "applying",
+      "doc": [
+        "Activating the generation."
+      ]
+    },
+    {
+      "rust_name": "Reconnecting",
+      "name": "reconnecting",
+      "doc": [
+        "Waiting for the daemon to become ready again."
+      ]
+    },
+    {
+      "rust_name": "Succeeded",
+      "name": "succeeded",
+      "doc": [
+        "Operation finished successfully."
+      ]
+    },
+    {
+      "rust_name": "Failed",
+      "name": "failed",
+      "doc": [
+        "Operation failed."
+      ]
+    },
+    {
+      "rust_name": "RolledBack",
+      "name": "rolled_back",
+      "doc": [
+        "Operation was rolled back."
+      ]
+    }
+  ]
+}

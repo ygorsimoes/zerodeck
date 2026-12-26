@@ -28,22 +28,22 @@
 
 ## 🧩 Affected Areas
 
-- [ ] 🦀 **Rust Workspace** (`crates/*`)
+- [ ] 🩸 **Blood Workspace** (`packages/*`, `apps/*`, `workspace.blood`)
 - [ ] 🐍 **Python Plugin Host** (`hosts/python`)
 - [ ] 🎮 **Frontend / TypeScript** (`frontend`)
 - [ ] 🐳 **Docker / Compose** (`Dockerfile`, `compose.yaml`)
-- [ ] ⚙️ **CI / Automation** (`.github/*`, `justfile`, `deny.toml`, `.devcontainer/`)
+- [ ] ⚙️ **CI / Automation** (`.github/*`, `justfile`, `tools/check-graph.sh`, `.devcontainer/`)
 
 ## 🧪 Verification & Quality Checklist
 
 > [!TIP]
-> Run `just check` before pushing: it validates Rust, Python, cargo-deny and the frontend inside the same Docker image CI uses. Run `just ci` for the full CI set (Python matrix, infra lint, runtime smoke test, root-only `test-privileged`).
+> Run `just check` before pushing: it validates Blood, Python, the package graph and the frontend inside the same Docker image CI uses. Run `just ci` for the full CI set (Python matrix, infra lint, runtime smoke test, root-only `test-privileged`).
 
-- [ ] 🦀 **Rust:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass (Rust `1.100.0`)
+- [ ] 🩸 **Blood:** `blood check`, `blood lint`, and `blood test --engine native` pass (Blood `0.0.22`)
 - [ ] 🐍 **Python:** `unittest`, `ruff check hosts/python`, and `pyright --project hosts/python` (strict) pass
 - [ ] 🎮 **Frontend:** `pnpm --dir frontend exec biome check .`, `tsc --noEmit`, `build`, and `node --test` pass
 - [ ] 🐳 **Docker / CI:** `just ci` passes (when `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/` or `.github/**` changed)
-- [ ] 🛡️ **Safety & Licensing:** Any `unsafe` code is minimized and documented with `// SAFETY:` invariants; clean-room **MIT** boundaries are strictly respected (no GPL code copied)
+- [ ] 🛡️ **Safety & Licensing:** Any FFI/C shim is limited to `packages/platform/*` with explicit symbols and `allow_ffi`; clean-room **MIT** boundaries are strictly respected (no GPL code copied)
 
 ## 📸 Optional on-device evidence
 

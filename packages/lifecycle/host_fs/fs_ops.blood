@@ -1,0 +1,661 @@
+/// Low-level `std.sys.Fs` primitives for durable copies, privilege checks, ownership and boot id.
+namespace host_fs
+
+pub const MAX_DURABLE_TEMP_ATTEMPTS: u64 = 16u64
+pub const COPY_CHUNK_BYTES: u64 = 65536u64
+pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+
+pub fn io_detail(err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid input",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "would block",
+        .Other { code } => "os error ${code}",
+    }
+}
+
+pub fn io_error(path: str, err: std.sys.IoError) -> HostFsError {
+    let target = if path.len() > 0u64 { path.clone() } else { err.path.clone() }
+    .Io { path: target, detail: io_detail(err) }
+}
+
+pub fn current_euid() -> Option<u32> {
+    std.os.current_euid()
+}
+
+pub fn is_root() -> bool {
+    match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+}
+
+/// Privilege gate: fails closed before any mutation when `requires_root` and euid != 0.
+pub fn require_root(requires_root: bool) -> Result<(), HostFsError> {
+    if !requires_root {
+        return .Ok(())
+    }
+    if !is_root() {
+        return .Err(.NotRoot)
+    }
+    .Ok(())
+}
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0u64
+    }
+    ns.to_u64()
+}
+
+pub fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, HostFsError> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        .Ok(.Some(st))
+    } catch {
+        e => if e.kind is .NotFound { .Ok(.None) } else { .Err(io_error(path.clone(), e)) },
+    }
+}
+
+pub fn path_exists(path: str) -> Result<bool, HostFsError> needs { std.sys.Fs } {
+    let res = lstat_optional(path.clone())
+    match move res {
+        .Ok(.Some(_)) => .Ok(true),
+        .Ok(.None) => .Ok(false),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+fn sync_dir(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let target = if path.len() == 0u64 { "." } else { path }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(target.clone(), e)),
+    }
+}
+
+/// Applies `mode` directly to a native descriptor so it survives process `umask`.
+/// Virtual layers (`MemFs`, `SimFs`) have no POSIX mode bits and return `None` from `native_fd`.
+fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    if std.sys.Fs.native_fd(fd) is .None {
+        return .Ok(())
+    }
+    try {
+        std.sys.set_file_mode(fd, mode & 0o777u32)?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(path, e)),
+    }
+}
+
+fn apply_dir_mode(path: str, mode: u32) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let safe_mode = mode & 0o777u32
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .Read, safe_mode)?
+    } catch {
+        e => return .Err(io_error(path.clone(), e)),
+    }
+    let res = apply_file_mode(fd, safe_mode, path.clone())
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+/// Creates `path` and missing ancestors with explicit POSIX mode, rejecting symlinks.
+/// Newly created directories have their exact mode applied via `std.sys.set_file_mode` so
+/// process `umask` cannot mask the requested bits; existing directories are left intact.
+pub fn create_dir_mode(path: str, mode: u32) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let safe_mode = mode & 0o777u32
+    let first = lstat_optional(path.clone())
+    match move first {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: path.clone() })
+            }
+            if !(st.kind is .Dir) {
+                return .Err(.NotRegular { path: path.clone() })
+            }
+            return .Ok(())
+        }
+        .Ok(.None) => {}
+    }
+
+    let missing = Vec.new<str>()
+    let cur = path.clone()
+    loop {
+        let observed = lstat_optional(cur.clone())
+        match move observed {
+            .Err(err) => return .Err(err.clone()),
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink {
+                    return .Err(.SymlinkRefused { path: cur.clone() })
+                }
+                if !(st.kind is .Dir) {
+                    return .Err(.NotRegular { path: cur.clone() })
+                }
+                break
+            }
+            .Ok(.None) => {}
+        }
+        missing.push(cur.clone())
+        let parent = host.path_parent(cur.clone())
+        if parent == cur || parent == "." {
+            break
+        }
+        cur = parent
+    }
+
+    let n = missing.len()
+    if n == 0u64 {
+        return .Ok(())
+    }
+    for offset in 0u64..n {
+        let idx = n - 1u64 - offset
+        let dir = missing[idx]
+        let created_now = false
+        try {
+            std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir.clone()), safe_mode)?
+            created_now = true
+        } catch {
+            e => {
+                if !(e.kind is .Exists) {
+                    return .Err(io_error(dir.clone(), e))
+                }
+            }
+        }
+        if created_now {
+            match apply_dir_mode(dir.clone(), safe_mode) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+    }
+    sync_dir(host.path_parent(path))
+}
+
+fn write_sync_close_fd(
+    move fd: std.os.Fd,
+    path: str,
+    bytes: [u8],
+    file_mode: u32,
+) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let mode_res = apply_file_mode(fd, file_mode, path.clone())
+    if mode_res is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(err.clone())
+    }
+    let io_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let close_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if io_err is .Some(e) {
+        return .Err(io_error(path.clone(), e))
+    }
+    if close_err is .Some(e) {
+        return .Err(io_error(path.clone(), e))
+    }
+    .Ok(())
+}
+
+/// Opens a unique exclusive sibling temp file with explicit `file_mode`.
+fn open_unique_temp(
+    parent: str,
+    leaf: str,
+    file_mode: u32,
+) -> Result<(str, std.os.Fd), HostFsError> needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf.clone())
+    for attempt in 0u64..MAX_DURABLE_TEMP_ATTEMPTS {
+        let candidate = host.path_join(parent.clone(), ".${leaf}.tmp.${pid}.${seed + attempt}")
+        let opened: Result<Option<std.os.Fd>, HostFsError> = try {
+            let fd = std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(candidate.clone()),
+                .CreateNew,
+                file_mode,
+            )?
+            .Ok(.Some(move fd))
+        } catch {
+            e => {
+                if e.kind is .Exists {
+                    .Ok(.None)
+                } else {
+                    .Err(io_error(candidate.clone(), e))
+                }
+            }
+        }
+        match move opened {
+            .Ok(.Some(fd)) => return .Ok((candidate, move fd)),
+            .Ok(.None) => continue,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    .Err(.InvalidPlan { detail: "could not allocate exclusive temp file" })
+}
+
+/// Durable replacement of `path` with `bytes` using an exclusive sibling temp opened with
+/// `open_mode_os(.CreateNew, mode)`, `write_all`, `sync(.Stable)`, close-before-rename,
+/// `rename_os`, and parent directory sync. Secrets pass `0o600` and can never be widened.
+pub fn write_file_durable(
+    path: str,
+    bytes: [u8],
+    file_mode: u32,
+    secret: bool,
+) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    let mode = if secret { 0o600u32 } else { file_mode }
+    let parent = host.path_parent(path.clone())
+    if parent != "." && parent != host.path_parent(parent.clone()) {
+        let made = create_dir_mode(parent.clone(), 0o755u32)
+        match move made {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    let leaf = host.path_basename(path.clone())
+    let opened = open_unique_temp(parent.clone(), leaf, mode)
+    let (tmp_path, fd) = match move opened {
+        .Ok((p, f)) => (p, f),
+        .Err(err) => return .Err(err.clone()),
+    }
+    let write_res = write_sync_close_fd(move fd, tmp_path.clone(), bytes, mode)
+    match move write_res {
+        .Ok(()) => {}
+        .Err(err) => {
+            let _ = try {
+                std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_path.clone()))?
+                0u64
+            } catch {
+                _ => 0u64,
+            }
+            return .Err(err.clone())
+        }
+    }
+    let renamed: Result<(), HostFsError> = try {
+        std.sys.Fs.rename_os(
+            std.path.OsPath.from_str(tmp_path.clone()),
+            std.path.OsPath.from_str(path.clone()),
+        )?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(path.clone(), e)),
+    }
+    match move renamed {
+        .Ok(()) => {}
+        .Err(err) => {
+            let _ = try {
+                std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_path.clone()))?
+                0u64
+            } catch {
+                _ => 0u64,
+            }
+            return .Err(err.clone())
+        }
+    }
+    sync_dir(parent)
+}
+
+pub fn write_secret(path: str, bytes: [u8]) -> Result<(), HostFsError> needs { std.sys.Fs } {
+    write_file_durable(path, bytes, 0o600u32, true)
+}
+
+/// Reads a regular, non-symlink file with an explicit size bound.
+pub fn read_regular_bounded(
+    path: str,
+    max_bytes: u64,
+    missing_is_origin: bool,
+) -> Result<Vec<u8>, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(path.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => {
+            if missing_is_origin {
+                return .Err(.OriginMissing { path: path.clone() })
+            }
+            return .Err(.Io { path: path.clone(), detail: "not found" })
+        }
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: path.clone() })
+            }
+            if !(st.kind is .File) {
+                return .Err(.NotRegular { path: path.clone() })
+            }
+            if st.len > max_bytes {
+                return .Err(.Io { path: path.clone(), detail: "file exceeds size limit" })
+            }
+        }
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?
+    } catch {
+        e => return .Err(io_error(path.clone(), e)),
+    }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Copies a regular file to `destination` durably by streaming in fixed chunks through an
+/// exclusive sibling temp with exact `mode` (`0600` when `secret`), `sync(.Stable)`, close before
+/// rename, and parent-directory sync.
+pub fn copy_file_durable(
+    source: str,
+    destination: str,
+    mode: u32,
+    secret: bool,
+    max_bytes: u64,
+) -> Result<u64, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(source.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Err(.OriginMissing { path: source.clone() }),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: source.clone() })
+            }
+            if !(st.kind is .File) {
+                return .Err(.NotRegular { path: source.clone() })
+            }
+            if st.len > max_bytes {
+                return .Err(.Io { path: source.clone(), detail: "file exceeds size limit" })
+            }
+        }
+    }
+
+    let src_fd = try {
+        std.sys.Fs.open(source.clone(), .ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(io_error(source.clone(), e)),
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move src_fd)?; () } catch { _ => () }
+    }
+    let src_st = try {
+        std.sys.Fs.stat_fd(src_fd)?
+    } catch {
+        e => return .Err(io_error(source.clone(), e)),
+    }
+    if !(src_st.kind is .File) {
+        return .Err(.NotRegular { path: source.clone() })
+    }
+    if src_st.len > max_bytes {
+        return .Err(.Io { path: source.clone(), detail: "file exceeds size limit" })
+    }
+
+    let final_mode = if secret { 0o600u32 } else { mode & 0o777u32 }
+    let parent = host.path_parent(destination.clone())
+    if parent != "." && parent != host.path_parent(parent.clone()) {
+        match create_dir_mode(parent.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    let leaf = host.path_basename(destination.clone())
+    let opened = open_unique_temp(parent.clone(), leaf, final_mode)
+    let (tmp_path, dst_fd) = match move opened {
+        .Ok((p, f)) => (p, f),
+        .Err(err) => return .Err(err.clone()),
+    }
+    let tmp_os = std.path.OsPath.from_str(tmp_path.clone())
+
+    let failed: Option<HostFsError> = .None
+    let mode_res = apply_file_mode(dst_fd, final_mode, tmp_path.clone())
+    if mode_res is .Err(err) {
+        failed = .Some(err.clone())
+    }
+    let total = 0u64
+    if failed is .None {
+        loop {
+            let remaining = if total > max_bytes { 0u64 } else { max_bytes - total }
+            let want = if remaining < COPY_CHUNK_BYTES {
+                if remaining == std.sys.MAX_FILE_LEN { remaining } else { remaining + 1u64 }
+            } else {
+                COPY_CHUNK_BYTES
+            }
+            let chunk = std.bytes.Bytes.with_capacity(if want < COPY_CHUNK_BYTES { want } else { COPY_CHUNK_BYTES })
+            let read_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.read_some_max(src_fd, mut chunk, want)?)
+            } catch {
+                e => .Err(e),
+            }
+            let n = match read_res {
+                .Ok(bytes_read) => bytes_read,
+                .Err(e) => {
+                    failed = .Some(io_error(source.clone(), e))
+                    break
+                }
+            }
+            if n == 0u64 {
+                break
+            }
+            if total > max_bytes - n {
+                failed = .Some(.Io { path: source.clone(), detail: "file exceeds size limit" })
+                break
+            }
+            total = total + n
+            let wrote: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            if wrote is .Err(e) {
+                failed = .Some(io_error(tmp_path.clone(), e))
+                break
+            }
+        }
+    }
+    if failed is .None {
+        let synced: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.sync(dst_fd, .Stable)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if synced is .Err(e) {
+            failed = .Some(io_error(tmp_path.clone(), e))
+        }
+    }
+    let stream_err = failed
+    let close_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.close(move dst_fd)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if stream_err is .Some(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { _ => 0u64 }
+        return .Err(err.clone())
+    }
+    if close_err is .Some(e) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { _ => 0u64 }
+        return .Err(io_error(tmp_path.clone(), e))
+    }
+    let renamed: Result<(), HostFsError> = try {
+        std.sys.Fs.rename_os(tmp_os, std.path.OsPath.from_str(destination.clone()))?
+        .Ok(())
+    } catch {
+        e => .Err(io_error(destination.clone(), e)),
+    }
+    if renamed is .Err(err) {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { _ => 0u64 }
+        return .Err(err.clone())
+    }
+    match sync_dir(parent) {
+        .Ok(()) => .Ok(total),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+/// Sums file bytes recursively, rejecting symlinks and special files.
+pub fn tree_bytes(path: str) -> Result<u64, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(path.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(0u64),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.SymlinkRefused { path: path.clone() })
+            }
+            if st.kind is .File {
+                return .Ok(st.len)
+            }
+            if !(st.kind is .Dir) {
+                return .Ok(0u64)
+            }
+        }
+    }
+    let total = 0u64
+    let entries = try {
+        std.sys.Fs.list(path.clone())?
+    } catch {
+        e => return .Err(io_error(path.clone(), e)),
+    }
+    for entry in entries {
+        let child = host.path_join(path.clone(), entry.name)
+        match tree_bytes(child) {
+            .Ok(n) => total = total + n,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    .Ok(total)
+}
+
+/// Copies a file or directory tree recursively (no symlinks/special files).
+pub fn copy_tree(
+    source: str,
+    destination: str,
+    dir_mode: u32,
+    file_mode: u32,
+    secret_files: bool,
+) -> Result<u64, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(source.clone())
+    let st = match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Err(.OriginMissing { path: source.clone() }),
+        .Ok(.Some(s)) => s,
+    }
+    if st.kind is .Symlink {
+        return .Err(.SymlinkRefused { path: source.clone() })
+    }
+    if st.kind is .File {
+        return copy_file_durable(source, destination, file_mode, secret_files, 512u64 * 1024u64 * 1024u64)
+    }
+    if !(st.kind is .Dir) {
+        return .Err(.NotRegular { path: source.clone() })
+    }
+    match create_dir_mode(destination.clone(), dir_mode) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err.clone()),
+    }
+    let entries = try {
+        std.sys.Fs.list(source.clone())?
+    } catch {
+        e => return .Err(io_error(source.clone(), e)),
+    }
+    let total = 0u64
+    for entry in entries {
+        let from = host.path_join(source.clone(), entry.name)
+        let to = host.path_join(destination.clone(), entry.name)
+        match copy_tree(from, to, dir_mode, file_mode, secret_files) {
+            .Ok(n) => total = total + n,
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    .Ok(total)
+}
+
+/// Checks an existing entry against the expected owner uid and pure `storage_pure` policy,
+/// observing the real `st_uid` through `storage.lstat_owner`.
+pub fn check_ownership(path: str, expected_uid: u32) -> Result<(), HostFsError> needs { std.sys.Fs, storage.SafeFs } {
+    let observed = lstat_optional(path.clone())
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(()),
+        .Ok(.Some(st)) => {
+            if st.kind is .Symlink {
+                return .Err(.OwnershipViolation { path: path.clone(), kind: .Symlink })
+            }
+            let owner = match storage.lstat_owner(path.clone()) {
+                .Ok(.Some(o)) => o,
+                .Ok(.None) => {
+                    return .Err(.OwnershipViolation {
+                        path: path.clone(),
+                        kind: .Unreadable { detail: "file owner uid unavailable" },
+                    })
+                }
+                .Err(err) => {
+                    return .Err(.OwnershipViolation {
+                        path: path.clone(),
+                        kind: .Unreadable { detail: storage.platform_error_message(err) },
+                    })
+                }
+            }
+            if owner.uid != expected_uid {
+                return .Err(.OwnershipViolation {
+                    path: path.clone(),
+                    kind: .NotRootOwned { uid: owner.uid },
+                })
+            }
+            let meta = storage_pure.EntryMeta {
+                uid: if expected_uid == 0u32 { owner.uid } else { 0u32 },
+                mode: st.mode.to_u32(),
+                is_symlink: false,
+            }
+            match storage_pure.decide_ownership(meta) {
+                .Adopt => .Ok(()),
+                .Refuse { kind } => .Err(.OwnershipViolation { path: path.clone(), kind }),
+                .Quarantine { kind } => .Err(.OwnershipViolation { path: path.clone(), kind }),
+            }
+        }
+    }
+}
+
+/// Reads `/proc/sys/kernel/random/boot_id`; a missing or empty file returns `Ok(None)`.
+pub fn read_boot_id() -> Result<Option<str>, HostFsError> needs { std.sys.Fs } {
+    let observed = lstat_optional(BOOT_ID_PATH)
+    match move observed {
+        .Err(err) => return .Err(err.clone()),
+        .Ok(.None) => return .Ok(.None),
+        .Ok(.Some(_)) => {}
+    }
+    let bytes = match read_regular_bounded(BOOT_ID_PATH, 256u64, false) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.BootIdUnavailable),
+    }
+    let raw = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(.BootIdUnavailable),
+    }
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(trimmed.clone()))
+    }
+}

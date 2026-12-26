@@ -1,0 +1,100 @@
+/// Generic IP address parsing, formatting, classification, and loopback checks.
+namespace network_policy
+
+/// Parses a bare canonical IPv4 or IPv6 literal (no brackets, no port, no zone ID, no leading zeros).
+pub fn parse_ip(raw: str) -> Option<IpAddr> {
+    if raw.is_empty() {
+        return .None
+    }
+    if raw.contains(":") {
+        parse_ipv6(raw)
+    } else {
+        parse_ipv4(raw)
+    }
+}
+
+/// Formats `ip` as a bare canonical IPv4 or IPv6 literal (no brackets).
+pub fn format_ip(ip: IpAddr) -> str {
+    match ip {
+        .V4 { a, b, c, d } => {
+            let out = std.text.with_capacity(15u64)
+            out.push_u64(a.to_u64())
+            out.push(".")
+            out.push_u64(b.to_u64())
+            out.push(".")
+            out.push_u64(c.to_u64())
+            out.push(".")
+            out.push_u64(d.to_u64())
+            out
+        }
+        .V6 { s0, s1, s2, s3, s4, s5, s6, s7 } => {
+            let out = std.text.with_capacity(39u64)
+            let segs: [u16; 8] = [s0, s1, s2, s3, s4, s5, s6, s7]
+            for i in 0u64..8u64 {
+                if i > 0u64 {
+                    out.push(":")
+                }
+                push_hex_u16(mut out, segs[i])
+            }
+            out
+        }
+    }
+}
+
+/// Classifies an IPv4 or IPv6 address (unwrapping IPv4-mapped `::ffff:0:0/96` and
+/// deprecated IPv4-compatible `::/96` addresses).
+pub fn classify_ip(ip: IpAddr) -> IpClass {
+    match ip {
+        .V4 { a, b, c, d } => classify_ipv4(a, b, c, d),
+        .V6 { s0, s1, s2, s3, s4, s5, s6, s7 } => {
+            // IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+            if s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0xffffu16 {
+                return classify_ipv4(
+                    (s6 >> 8u16).to_u8(),
+                    (s6 & 0xffu16).to_u8(),
+                    (s7 >> 8u16).to_u8(),
+                    (s7 & 0xffu16).to_u8(),
+                )
+            }
+            // All zeros -> `::` unspecified; `::1` -> loopback.
+            let prefix_zero = s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16
+            if prefix_zero && s6 == 0u16 && s7 == 0u16 {
+                return .Unspecified
+            }
+            if prefix_zero && s6 == 0u16 && s7 == 1u16 {
+                return .Loopback
+            }
+            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`).
+            if prefix_zero {
+                return classify_ipv4(
+                    (s6 >> 8u16).to_u8(),
+                    (s6 & 0xffu16).to_u8(),
+                    (s7 >> 8u16).to_u8(),
+                    (s7 & 0xffu16).to_u8(),
+                )
+            }
+            // Link-local `fe80::/10`.
+            if (s0 & 0xffc0u16) == 0xfe80u16 {
+                return .LinkLocal
+            }
+            // Multicast `ff00::/8`.
+            if (s0 & 0xff00u16) == 0xff00u16 {
+                return .Multicast
+            }
+            // AWS IPv6 EC2 IMDS (`fd00:ec2::254`) sits inside ULA `fc00::/7`.
+            if s0 == 0xfd00u16 && s1 == 0x0ec2u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16 && s6 == 0u16 && s7 == 0x0254u16 {
+                return .Metadata
+            }
+            // Unique Local Address `fc00::/7`.
+            if (s0 & 0xfe00u16) == 0xfc00u16 {
+                return .Private
+            }
+            .Public
+        }
+    }
+}
+
+/// True when `ip` is a loopback address (including IPv4-mapped/compatible loopback).
+pub fn is_loopback(ip: IpAddr) -> bool {
+    classify_ip(ip) == .Loopback
+}

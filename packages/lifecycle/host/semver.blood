@@ -1,0 +1,153 @@
+/// Minimal SemVer parser and ordering for manifest checks.
+namespace host
+
+// --- Minimal SemVer parser and ordering (`major.minor.patch[-pre][+build]`) ---
+
+@derive(Eq)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: str,
+}
+
+priv fn parse_uint_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == 48u8 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let digit = (b - 48u8).to_u64()
+        if acc > (U64_MAX - digit) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+/// Parses `major.minor.patch[-prerelease][+build]` without allowing leading `v`.
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    if raw.is_empty() || has_control_char(raw) {
+        return .None
+    }
+    // Strip optional `+build` metadata (ignored for precedence).
+    let no_build = raw.clone()
+    let plus_pos = 0u64
+    let has_plus = false
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 43u8 {
+            plus_pos = i
+            has_plus = true
+            break
+        }
+    }
+    if has_plus {
+        if plus_pos + 1u64 >= raw.len() {
+            return .None
+        }
+        no_build = str_slice(raw, 0u64, plus_pos)
+    }
+    let core = no_build.clone()
+    let pre = ""
+    let dash_pos = 0u64
+    let has_dash = false
+    for i in 0u64..no_build.len() {
+        if no_build.byte(i) == 45u8 {
+            dash_pos = i
+            has_dash = true
+            break
+        }
+    }
+    if has_dash {
+        if dash_pos + 1u64 >= no_build.len() {
+            return .None
+        }
+        core = str_slice(no_build, 0u64, dash_pos)
+        pre = str_slice(no_build, dash_pos + 1u64, no_build.len())
+    }
+    let parts = Vec.new<str>()
+    for part in core.split(".") {
+        parts.push(part.clone())
+    }
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(major) = parse_uint_strict(parts[0u64]) else { return .None }
+    let .Some(minor) = parse_uint_strict(parts[1u64]) else { return .None }
+    let .Some(patch) = parse_uint_strict(parts[2u64]) else { return .None }
+    .Some(SemVer { major, minor, patch, pre })
+}
+
+priv fn compare_str_lex(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return -1i32
+        }
+        if ab > bb {
+            return 1i32
+        }
+    }
+    if a.len() < b.len() {
+        -1i32
+    } else if a.len() > b.len() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Returns `-1` if `a < b`, `0` if equal precedence, `1` if `a > b`.
+pub fn compare_semver(a: SemVer, b: SemVer) -> i32 {
+    if a.major < b.major { return -1i32 }
+    if a.major > b.major { return 1i32 }
+    if a.minor < b.minor { return -1i32 }
+    if a.minor > b.minor { return 1i32 }
+    if a.patch < b.patch { return -1i32 }
+    if a.patch > b.patch { return 1i32 }
+    if a.pre.is_empty() && b.pre.is_empty() { return 0i32 }
+    if a.pre.is_empty() { return 1i32 }
+    if b.pre.is_empty() { return -1i32 }
+    let ap = Vec.new<str>()
+    let bp = Vec.new<str>()
+    for part in a.pre.split(".") { ap.push(part.clone()) }
+    for part in b.pre.split(".") { bp.push(part.clone()) }
+    let n = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..n {
+        let an = parse_uint_strict(ap[i])
+        let bn = parse_uint_strict(bp[i])
+        match an {
+            .Some(av) => match bn {
+                .Some(bv) => {
+                    if av < bv { return -1i32 }
+                    if av > bv { return 1i32 }
+                }
+                .None => return -1i32,
+            },
+            .None => match bn {
+                .Some(_) => return 1i32,
+                .None => {
+                    let c = compare_str_lex(ap[i], bp[i])
+                    if c != 0i32 { return c }
+                }
+            },
+        }
+    }
+    if ap.len() < bp.len() {
+        -1i32
+    } else if ap.len() > bp.len() {
+        1i32
+    } else {
+        0i32
+    }
+}

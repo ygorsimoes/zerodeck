@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "UpdateUnreadableOutcome",
+  "source": "crates/zerodeck-protocol/src/update.rs",
+  "kind": "string_enum",
+  "doc": [
+    "Outcome marker for a check snapshot this build cannot read."
+  ],
+  "rename_all": "snake_case",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Unreadable",
+      "name": "unreadable",
+      "doc": [
+        "The snapshot is malformed or has an unsupported schema."
+      ]
+    }
+  ]
+}

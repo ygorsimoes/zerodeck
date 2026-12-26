@@ -1,0 +1,17 @@
+/// Shell completion script dispatch for `zerodeck completions <SHELL>`.
+///
+/// The byte-exact scripts captured from the Rust `zerodeck` binary
+/// (`crates/zerodeck-updater/src/bin/zerodeck.rs` `clap_complete::generate`) live in the
+/// `completions/` folder, one file per shell, so the dispatch stays separate from the data.
+namespace zerodeck_cli
+
+/// Returns the completion script for `shell` byte-for-byte as clap_complete emits it.
+pub fn completion_script(shell: Shell) -> str {
+    match shell {
+        .Bash => BASH,
+        .Zsh => ZSH,
+        .Fish => FISH,
+        .Elvish => ELVISH,
+        .PowerShell => POWERSHELL,
+    }
+}

@@ -38,45 +38,46 @@ path.
 
 ## Install
 
-### One command (Konsole)
+### Online channel install (Konsole)
 
-Open **Konsole** in Desktop Mode as your normal desktop user and run:
+Open **Konsole** in Desktop Mode as your normal desktop user and run the signed channel installer:
 
 ```bash
 curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
 ```
 
-The script verifies and runs the pinned Rust installer from the release. The installer requests
-elevation once; the elevated helper verifies the signed plan, downloads and checks the archives,
-shows the plan, asks for confirmation and performs the host transaction with the recovery journal.
-Extra flags go after `bash -s --`:
+The installer defaults to **Stable**. Use `--channel stable|beta|testing` (or `--beta`),
+`--version vX.Y.Z` to pin one exact signed release descriptor, and `--pr N [--full]` to install
+the official baseline and switch to an approved preview. Add `--check`/`--dry-run` to verify the
+signed metadata and print the plan without changing the host. `install.sh` verifies the pinned
+Blood helper and signed channel/install metadata, bounds every archive download by its signed
+size, verifies SHA-256 before extraction and delegates the host transaction to
+`zerodeck-install`.
+
+### Local verified archive install (Konsole)
+
+For offline or manual installs, pass both verified release archives and their SHA-256 digests to
+the checkout entry point:
 
 ```bash
-# Opt into Testing for this install.
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --channel testing
-
-# Install one exact signed release, or a verified PR preview.
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --version v0.1.9
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh \
-  | bash -s -- --pr 123
+./deploy/update/install.sh \
+  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
+  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
 ```
+
+You can also pass `--manifest` and `--signature` together to verify the signed local manifest
+before installation.
 
 ### With the desktop launcher
 
-1. Download `ZeroDeck-Install.desktop` from the
-   [latest release](https://github.com/ygorsimoes/zerodeck/releases/latest).
-2. Open it from **Dolphin**. If KDE asks whether to execute or open it, choose **Execute**.
-3. Read the summary (installer version, channel and selected release), approve it and enter your
-   desktop password. The input is invisible.
-4. When it finishes, return to Gaming Mode. The installer publishes the public `zerodeck` command and
-   a `~/.local/bin/zerodeck` link for the installing user.
+The release train publishes `ZeroDeck-Install.desktop` with each release. It runs the signed
+online `install.sh` flow from the release assets.
 
 ### What the installer verifies
 
-- Both the signed install manifest and the archives, including their shared build identity, before
-  changing anything.
+- The trusted root, signed channel or exact-release metadata and signatures, monotonic sequence
+  and expiry before trusting any release target.
+- Both archives' bytes and hashes, including their shared build identity, before changing anything.
 - Free space on the update and temporary filesystems, including extraction and recovery copies.
 - The managed systemd service and the authenticated `/readyz` identity before reporting success.
 - A journaled rollback on failure: the previous generation stays selectable and every journaled
@@ -193,7 +194,8 @@ prompt.
 | `q` / `Ctrl-C` | Quit the dashboard. |
 
 `NO_COLOR=1` (or `zerodeck --no-color dashboard`) uses a monochrome fallback with reversed, bold
-and dim attributes instead of colors. `--json` is not supported by the dashboard.
+and dim attributes instead of colors. `zerodeck dashboard --json` prints the controller status
+snapshot as JSON; placing global `--json` before the subcommand is rejected.
 
 ### QAM mode
 

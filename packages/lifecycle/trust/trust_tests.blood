@@ -1,0 +1,483 @@
+/// Pure unit tests for monotonic trust floor (`state/trust.json`, schema v1).
+///
+/// Covers the trust invariants from `crates/zerodeck-updater/src/{catalog.rs,preview.rs,state.rs}`
+/// and `crates/zerodeck-updater/tests/{catalog.rs,preview_switch.rs}`.
+namespace trust
+
+const ROOT_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const ROOT_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const DIG_1: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const DIG_2: str = "2222222222222222222222222222222222222222222222222222222222222222"
+
+const T0_S: u64 = 1800000000u64
+const T0_NS: u64 = 1800000000u64 * NS_PER_SEC
+const T1_NS: u64 = 1800000100u64 * NS_PER_SEC
+const EXP_NS: u64 = 1800003600u64 * NS_PER_SEC
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out.into_vec()
+}
+
+fn chan_candidate(
+    channel: Channel,
+    sequence: u64,
+    version: str,
+    min_updater: str,
+    updater_version: str,
+    installed: Option<str>,
+    allow_downgrade: bool,
+) -> TrustCandidate {
+    TrustCandidate.ChannelUpdate {
+        channel,
+        sequence,
+        expires_ns: EXP_NS,
+        version: version.clone(),
+        min_updater: min_updater.clone(),
+        updater_version: updater_version.clone(),
+        trusted_root: ROOT_A.clone(),
+        installed_version: installed.clone(),
+        allow_downgrade,
+    }
+}
+
+test "sequence floor: equal accepted, lower rejected, higher accepted" {
+    let s0 = empty_state()
+    let c5 = chan_candidate(.Stable, 5u64, "0.2.0", "0.1.0", "0.1.7", .None, false)
+    let .Accept(s1) = accept(s0, c5, T0_NS) else {
+        assert false
+        return
+    }
+    assert channel_floor(s1.clone(), .Stable) == 5u64
+    assert s1.trusted_time == .Some(T0_S)
+
+    // Equal sequence is accepted like Rust catalog.rs:465 / preview.rs:187 (floor unchanged).
+    let c5_again = chan_candidate(.Stable, 5u64, "0.2.1", "0.1.0", "0.1.7", .None, false)
+    let .Accept(s1_same) = accept(s1.clone(), c5_again, T1_NS) else {
+        assert false
+        return
+    }
+    assert channel_floor(s1_same.clone(), .Stable) == 5u64
+    assert s1_same.trusted_time == .Some(1800000100u64)
+
+    // Lower sequence is rejected (current floor > candidate).
+    let c4 = chan_candidate(.Stable, 4u64, "0.2.1", "0.1.0", "0.1.7", .None, false)
+    assert accept(s1.clone(), c4, T1_NS) == .Reject(.SequenceNotAdvancing {
+        scope: "stable",
+        candidate: 4u64,
+        floor: 5u64,
+    })
+
+    // Higher sequence is accepted and advances the floor.
+    let c6 = chan_candidate(.Stable, 6u64, "0.2.2", "0.1.0", "0.1.7", .None, false)
+    let .Accept(s2) = accept(s1, c6, T1_NS) else {
+        assert false
+        return
+    }
+    assert channel_floor(s2.clone(), .Stable) == 6u64
+    assert s2.trusted_time == .Some(1800000100u64)
+}
+
+test "revocation is permanent and dropping a known revocation is rejected" {
+    let rev = revocation_key(7u64, DIG_1)
+    let revs = Vec.new<str>()
+    revs.push(rev.clone())
+
+    let idx1 = TrustCandidate.PreviewIndex {
+        sequence: 1u64,
+        expires_ns: EXP_NS,
+        revocations: revs.clone(),
+        preview_root: ROOT_B.clone(),
+    }
+    let .Accept(s1) = accept(empty_state(), idx1, T0_NS) else {
+        assert false
+        return
+    }
+    assert s1.preview_revocations.len() == 1u64
+    assert s1.preview_sequence == 1u64
+
+    // Revoked preview entry is permanently rejected.
+    let entry_revoked = TrustCandidate.PreviewEntry {
+        pr: 7u64,
+        digest: DIG_1.clone(),
+        expires_ns: EXP_NS,
+        preview_root: ROOT_B.clone(),
+    }
+    assert accept(s1.clone(), entry_revoked, T1_NS) == .Reject(.Revoked { revocation: rev.clone() })
+
+    // Unrevoked preview entry is still allowed.
+    let entry_ok = TrustCandidate.PreviewEntry {
+        pr: 7u64,
+        digest: DIG_2.clone(),
+        expires_ns: EXP_NS,
+        preview_root: ROOT_B.clone(),
+    }
+    assert match accept(s1.clone(), entry_ok, T1_NS) {
+        .Accept(_) => true,
+        .Reject(_) => false,
+    }
+
+    // Newer index that drops the known revocation MUST be rejected.
+    let idx_dropped = TrustCandidate.PreviewIndex {
+        sequence: 2u64,
+        expires_ns: EXP_NS,
+        revocations: Vec.new<str>(),
+        preview_root: ROOT_B.clone(),
+    }
+    assert accept(s1.clone(), idx_dropped, T1_NS) == .Reject(.RevocationDropped { revocation: rev })
+
+    // Invalid revocation format is rejected.
+    let bad_revs = Vec.new<str>()
+    bad_revs.push("0/not-a-digest")
+    let idx_bad = TrustCandidate.PreviewIndex {
+        sequence: 2u64,
+        expires_ns: EXP_NS,
+        revocations: bad_revs,
+        preview_root: ROOT_B.clone(),
+    }
+    assert accept(s1, idx_bad, T1_NS) == .Reject(.InvalidRevocation { value: "0/not-a-digest" })
+}
+
+test "clock rollback is rejected and trusted time never retreats" {
+    let s0 = empty_state()
+    let c1 = chan_candidate(.Stable, 1u64, "0.2.0", "0.1.0", "0.1.7", .None, false)
+    let .Accept(s1) = accept(s0, c1, T1_NS) else {
+        assert false
+        return
+    }
+    assert s1.trusted_time == .Some(1800000100u64)
+
+    // Clock moves back by 100s -> rejected, not retreated.
+    let c2 = chan_candidate(.Stable, 2u64, "0.2.1", "0.1.0", "0.1.7", .None, false)
+    assert accept(s1.clone(), c2, T0_NS) == .Reject(.ClockRollback {
+        now_s: T0_S,
+        floor_s: 1800000100u64,
+    })
+    assert s1.trusted_time == .Some(1800000100u64)
+}
+
+test "metadata expiration fails closed at and past expiry" {
+    let s0 = empty_state()
+    let at_expiry = TrustCandidate.ChannelUpdate {
+        channel: .Stable,
+        sequence: 1u64,
+        expires_ns: T0_NS,
+        version: "0.2.0",
+        min_updater: "0.1.0",
+        updater_version: "0.1.7",
+        trusted_root: ROOT_A.clone(),
+        installed_version: .None,
+        allow_downgrade: false,
+    }
+    assert accept(s0.clone(), at_expiry, T0_NS) == .Reject(.MetadataExpired {
+        expires_s: T0_S,
+        now_s: T0_S,
+    })
+
+    let past_expiry = TrustCandidate.ChannelUpdate {
+        channel: .Stable,
+        sequence: 1u64,
+        expires_ns: T0_NS - 1u64,
+        version: "0.2.0",
+        min_updater: "0.1.0",
+        updater_version: "0.1.7",
+        trusted_root: ROOT_A.clone(),
+        installed_version: .None,
+        allow_downgrade: false,
+    }
+    assert accept(s0, past_expiry, T0_NS) == .Reject(.MetadataExpired {
+        expires_s: T0_S - 1u64,
+        now_s: T0_S,
+    })
+}
+
+test "min_updater is enforced and downgrade never lowers the trust floor" {
+    let s0 = empty_state()
+    let too_new = chan_candidate(.Stable, 1u64, "0.3.0", "0.2.0", "0.1.7", .None, false)
+    assert accept(s0.clone(), too_new, T0_NS) == .Reject(.UpdaterTooOld {
+        required: "0.2.0",
+        current: "0.1.7",
+    })
+
+    // First accept seq 10 on stable.
+    let c10 = chan_candidate(.Stable, 10u64, "0.3.0-beta.1", "0.1.0", "0.1.7", .None, false)
+    let .Accept(s1) = accept(s0, c10, T0_NS) else {
+        assert false
+        return
+    }
+    assert channel_floor(s1.clone(), .Stable) == 10u64
+
+    // Automatic downgrade from 0.3.0-beta.1 to 0.2.0 is blocked.
+    let auto_down = chan_candidate(
+        .Stable,
+        11u64,
+        "0.2.0",
+        "0.1.0",
+        "0.1.7",
+        .Some("0.3.0-beta.1"),
+        false,
+    )
+    assert accept(s1.clone(), auto_down, T1_NS) == .Reject(.DowngradeBlocked {
+        candidate: "0.2.0",
+        installed: "0.3.0-beta.1",
+    })
+
+    // Explicit switch downgrade is allowed with a HIGHER sequence, and never lowers the floor.
+    let explicit_down = chan_candidate(
+        .Stable,
+        11u64,
+        "0.2.0",
+        "0.1.0",
+        "0.1.7",
+        .Some("0.3.0-beta.1"),
+        true,
+    )
+    let .Accept(s2) = accept(s1, explicit_down, T1_NS) else {
+        assert false
+        return
+    }
+    assert channel_floor(s2.clone(), .Stable) == 11u64
+    assert s2.trusted_time == .Some(1800000100u64)
+}
+
+test "stable, beta, and testing channels are independent and previews sit outside channel sequences" {
+    let s0 = empty_state()
+    let .Accept(s1) = accept(
+        s0,
+        chan_candidate(.Stable, 10u64, "0.2.0", "0.1.0", "0.1.7", .None, false),
+        T0_NS,
+    ) else { assert false; return }
+
+    let .Accept(s2) = accept(
+        s1,
+        chan_candidate(.Beta, 1u64, "0.3.0-beta.1", "0.1.0", "0.1.7", .None, false),
+        T0_NS,
+    ) else { assert false; return }
+
+    let .Accept(s3) = accept(
+        s2,
+        chan_candidate(.Testing, 2u64, "0.3.0-rc.1", "0.1.0", "0.1.7", .None, false),
+        T0_NS,
+    ) else { assert false; return }
+
+    // Preview sequence starts at 1 independently of stable=10, beta=1, testing=2.
+    let .Accept(s4) = accept(
+        s3,
+        .PreviewIndex {
+            sequence: 1u64,
+            expires_ns: EXP_NS,
+            revocations: Vec.new<str>(),
+            preview_root: ROOT_B,
+        },
+        T0_NS,
+    ) else { assert false; return }
+
+    assert channel_floor(s4.clone(), .Stable) == 10u64
+    assert channel_floor(s4.clone(), .Beta) == 1u64
+    assert channel_floor(s4.clone(), .Testing) == 2u64
+    assert s4.preview_sequence == 1u64
+
+    // Advancing preview does not move any channel sequence.
+    let .Accept(s5) = accept(
+        s4,
+        .PreviewIndex {
+            sequence: 50u64,
+            expires_ns: EXP_NS,
+            revocations: Vec.new<str>(),
+            preview_root: ROOT_B,
+        },
+        T1_NS,
+    ) else { assert false; return }
+
+    assert channel_floor(s5.clone(), .Stable) == 10u64
+    assert channel_floor(s5.clone(), .Beta) == 1u64
+    assert channel_floor(s5.clone(), .Testing) == 2u64
+    assert s5.preview_sequence == 50u64
+
+    // Channel floor > candidate is rejected even when another channel has a lower floor.
+    let stable_replay = chan_candidate(.Stable, 9u64, "0.2.1", "0.1.0", "0.1.7", .None, false)
+    assert accept(s5, stable_replay, T1_NS) == .Reject(.SequenceNotAdvancing {
+        scope: "stable",
+        candidate: 9u64,
+        floor: 10u64,
+    })
+}
+
+test "explicit pin overrides channel selection but never bypasses the floor" {
+    let s0 = empty_state()
+    let .Accept(s1) = accept(
+        s0,
+        .ExactDescriptor {
+            tag: "v0.1.7",
+            sequence: 3u64,
+            expires_ns: EXP_NS,
+            version: "0.1.7",
+            min_updater: "0.1.0",
+            updater_version: "0.1.7",
+            trusted_root: ROOT_A,
+            pinned: true,
+        },
+        T0_NS,
+    ) else { assert false; return }
+    assert descriptor_floor(s1.clone(), "v0.1.7") == 3u64
+
+    let pin_selection = Selection.Pinned {
+        tag: "v0.1.7",
+        version: "0.1.7",
+        build_id: "build-a",
+    }
+
+    // Channel candidate would have passed, yet pin wins and MUST be evaluated.
+    let ch_ok = chan_candidate(.Stable, 99u64, "0.9.0", "0.1.0", "0.1.7", .None, false)
+    let pin_stale = TrustCandidate.ExactDescriptor {
+        tag: "v0.1.7",
+        sequence: 2u64,
+        expires_ns: EXP_NS,
+        version: "0.1.7",
+        min_updater: "0.1.0",
+        updater_version: "0.1.7",
+        trusted_root: ROOT_A.clone(),
+        pinned: true,
+    }
+    assert resolve_selection(
+        s1.clone(),
+        pin_selection.clone(),
+        .Some(ch_ok.clone()),
+        .Some(pin_stale),
+        T1_NS,
+    ) == .Reject(.SequenceNotAdvancing {
+        scope: "v0.1.7",
+        candidate: 2u64,
+        floor: 3u64,
+    })
+
+    // Pin with advancing sequence succeeds and leaves channel floor untouched.
+    let pin_fresh = TrustCandidate.ExactDescriptor {
+        tag: "v0.1.7",
+        sequence: 4u64,
+        expires_ns: EXP_NS,
+        version: "0.1.7",
+        min_updater: "0.1.0",
+        updater_version: "0.1.7",
+        trusted_root: ROOT_A.clone(),
+        pinned: true,
+    }
+    let .Accept(s2) = resolve_selection(
+        s1,
+        pin_selection,
+        .Some(ch_ok),
+        .Some(pin_fresh),
+        T1_NS,
+    ) else { assert false; return }
+    assert descriptor_floor(s2.clone(), "v0.1.7") == 4u64
+    assert channel_floor(s2, .Stable) == 0u64
+}
+
+test "changed trusted root or preview root is rejected" {
+    let .Accept(s1) = accept(
+        empty_state(),
+        chan_candidate(.Stable, 1u64, "0.2.0", "0.1.0", "0.1.7", .None, false),
+        T0_NS,
+    ) else { assert false; return }
+
+    let rotated = TrustCandidate.ChannelUpdate {
+        channel: .Stable,
+        sequence: 2u64,
+        expires_ns: EXP_NS,
+        version: "0.2.1",
+        min_updater: "0.1.0",
+        updater_version: "0.1.7",
+        trusted_root: ROOT_B.clone(),
+        installed_version: .None,
+        allow_downgrade: false,
+    }
+    assert accept(s1, rotated, T1_NS) == .Reject(.RootChanged {
+        kind: "trusted_root",
+        expected: ROOT_A,
+        actual: ROOT_B,
+    })
+}
+
+test "trust state JSON roundtrips deterministically and rejects unknown schemas" {
+    let .Accept(s1) = accept(
+        empty_state(),
+        chan_candidate(.Stable, 5u64, "0.2.0", "0.1.0", "0.1.7", .None, false),
+        T0_NS,
+    ) else { assert false; return }
+    let revs = Vec.new<str>()
+    revs.push(revocation_key(7u64, DIG_1))
+    let .Accept(s2) = accept(
+        s1,
+        .PreviewIndex {
+            sequence: 4u64,
+            expires_ns: EXP_NS,
+            revocations: revs,
+            preview_root: ROOT_B,
+        },
+        T1_NS,
+    ) else { assert false; return }
+
+    let bytes1 = to_bytes(s2.clone())
+    let bytes2 = to_bytes(s2.clone())
+    assert bytes1 == bytes2
+    let .Ok(decoded) = parse(bytes1.view_of(), MAX_TRUST_BYTES) else {
+        assert false
+        return
+    }
+    assert decoded == s2
+
+    let future = str_to_bytes("{\"schema\":2}")
+    assert parse(future.view_of(), MAX_TRUST_BYTES) == .Err(.UnsupportedSchema { schema: 2u64 })
+    let zero = str_to_bytes("{\"schema\":0}")
+    assert parse(zero.view_of(), MAX_TRUST_BYTES) == .Err(.UnsupportedSchema { schema: 0u64 })
+}
+
+test "preview index equal sequence accepted and revocations preserve order and duplicates" {
+    let revs = Vec.new<str>()
+    revs.push(revocation_key(7u64, DIG_1))
+    let .Accept(s1) = accept(
+        empty_state(),
+        .PreviewIndex {
+            sequence: 1u64,
+            expires_ns: EXP_NS,
+            revocations: revs.clone(),
+            preview_root: ROOT_B.clone(),
+        },
+        T0_NS,
+    ) else { assert false; return }
+
+    let .Accept(s2) = accept(
+        s1,
+        .PreviewIndex {
+            sequence: 1u64,
+            expires_ns: EXP_NS,
+            revocations: revs,
+            preview_root: ROOT_B,
+        },
+        T1_NS,
+    ) else { assert false; return }
+    assert s2.preview_sequence == 1u64
+    assert s2.preview_revocations.len() == 1u64
+
+    // TrustState serde preserves arbitrary strings, order and duplicates (no validation here;
+    // signed index processing validates and deduplicates on admission only).
+    let raw = "{\"schema\":1,\"preview_revocations\":[\"z\",\"a\",\"z\",\"0/not-a-digest\"],\"trusted_root\":\"not-a-digest\",\"preview_root\":\"also-not\"}"
+    let .Ok(parsed) = parse(str_to_bytes(raw).view_of(), MAX_TRUST_BYTES) else {
+        assert false
+        return
+    }
+    assert parsed.preview_revocations.len() == 4u64
+    assert parsed.preview_revocations[0u64] == "z"
+    assert parsed.preview_revocations[1u64] == "a"
+    assert parsed.preview_revocations[2u64] == "z"
+    assert parsed.preview_revocations[3u64] == "0/not-a-digest"
+    assert parsed.trusted_root == .Some("not-a-digest")
+    assert parsed.preview_root == .Some("also-not")
+    let encoded = to_bytes(parsed.clone())
+    let .Ok(decoded) = parse(encoded.view_of(), MAX_TRUST_BYTES) else {
+        assert false
+        return
+    }
+    assert decoded == parsed
+}

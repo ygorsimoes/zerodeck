@@ -1,0 +1,324 @@
+/// Pure privileged-plugin adoption decision rules.
+///
+/// Rewritten in Blood from `crates/zerodeck-updater/src/plugin_adoption.rs`.
+/// Zero I/O (`caps: []`). Decides whether a plugin tree/archive should be adopted, replaced
+/// (after reconciling interrupted replacement artifacts), left intact (belongs to another plugin
+/// or lacks matching ownership marker), or refused.
+namespace host
+
+// `crates/zerodeck-updater/src/plugin_adoption.rs:23`.
+pub const MAX_ADOPTION_ARCHIVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64 // 128 MiB
+
+/// Action for interrupted `.{dir}.previous-*` and `*.extract-staging` entries
+/// (`plugin_adoption.rs:171-213`).
+@derive(Eq)
+pub enum PreviousReconcile {
+    Nothing,
+    RestoreSingle { backup: str, remove_staging: Vec<str> },
+    RemoveAll { remove_previous: Vec<str>, remove_staging: Vec<str> },
+    RefuseMultiple,
+}
+
+/// Typed refusal reasons for `adopt-plugin` (`plugin_adoption.rs:50-296`).
+@derive(Eq)
+pub enum AdoptionRefusal {
+    NotRoot,
+    ServiceActive,
+    RootNotAbsolute,
+    RootSymlink,
+    RootNotDirectory,
+    RootInsideLoaderGenerations,
+    RootInsecureAncestors,
+    RootWrongOwner { uid: u32 },
+    RootWritableByGroupOrWorld { mode: u32 },
+    PluginsDirUnsafe,
+    InvalidDirectoryName { name: str },
+    ArchiveNotAbsolute,
+    ArchiveNotRegularFile,
+    ArchiveTooLarge { size: u64 },
+    DigestMismatch,
+    UnsafeArchiveEntry,
+    RemoteBinaryDisallowed,
+    ManifestNameMismatch { expected: str, found: str },
+    MultipleInterruptedReplacements,
+}
+
+pub fn AdoptionRefusal.code(r: AdoptionRefusal) -> str {
+    match r {
+        .NotRoot => "not_root",
+        .ServiceActive => "service_active",
+        .RootNotAbsolute => "root_not_absolute",
+        .RootSymlink => "root_symlink",
+        .RootNotDirectory => "root_not_directory",
+        .RootInsideLoaderGenerations => "root_inside_loader_generations",
+        .RootInsecureAncestors => "root_insecure_ancestors",
+        .RootWrongOwner { .. } => "root_wrong_owner",
+        .RootWritableByGroupOrWorld { .. } => "root_writable_by_group_or_world",
+        .PluginsDirUnsafe => "plugins_dir_unsafe",
+        .InvalidDirectoryName { .. } => "invalid_directory_name",
+        .ArchiveNotAbsolute => "archive_not_absolute",
+        .ArchiveNotRegularFile => "archive_not_regular_file",
+        .ArchiveTooLarge { .. } => "archive_too_large",
+        .DigestMismatch => "digest_mismatch",
+        .UnsafeArchiveEntry => "unsafe_archive_entry",
+        .RemoteBinaryDisallowed => "remote_binary_disallowed",
+        .ManifestNameMismatch { .. } => "manifest_name_mismatch",
+        .MultipleInterruptedReplacements => "multiple_interrupted_replacements",
+    }
+}
+
+/// Outcome of deciding adoption of an archive into an existing or new plugin directory.
+@derive(Eq)
+pub enum AdoptionDecision {
+    /// Target directory does not exist (and no single backup to restore); install fresh.
+    Adopt { directory: str, name: str, sha256: str, remove_staging: Vec<str> },
+    /// Target directory belongs to the same plugin (or single backup reconciled); atomically replace.
+    Replace {
+        directory: str,
+        name: str,
+        sha256: str,
+        restore_backup: Option<str>,
+        remove_previous: Vec<str>,
+        remove_staging: Vec<str>,
+    },
+    /// Existing target belongs to another plugin or lacks a readable matching `plugin.json`;
+    /// leave the tree untouched.
+    LeaveIntact { directory: str, reason: str },
+    /// Hard policy or safety refusal before touching the tree.
+    Refuse { reason: AdoptionRefusal },
+}
+
+/// All observed facts needed to decide adoption (`plugin_adoption.rs:86-308`).
+@derive(Eq)
+pub struct AdoptionFacts {
+    pub euid: u32,
+    pub service_active: bool,
+    pub plugin_root: str,
+    pub plugin_root_canonical: str,
+    pub plugin_root_is_symlink: bool,
+    pub plugin_root_is_dir: bool,
+    pub plugin_root_uid: u32,
+    pub plugin_root_mode: u32,
+    pub ancestors_secure: bool,
+    pub loader_root_canonical: Option<str>,
+    pub plugins_dir_exists: bool,
+    pub plugins_dir_is_symlink: bool,
+    pub plugins_dir_is_dir: bool,
+    pub plugins_dir_uid: u32,
+    pub plugins_dir_mode: u32,
+    pub plugins_dir_ancestors_secure: bool,
+    pub directory: str,
+    pub expected_name: str,
+    pub archive_path: str,
+    pub archive_is_regular: bool,
+    pub archive_bytes: u64,
+    pub archive_sha256_actual: str,
+    pub archive_sha256_expected: str,
+    pub archive_manifest_name: Option<str>,
+    pub archive_has_unsafe_entry: bool,
+    pub archive_has_remote_binary: bool,
+    pub previous_backups: Vec<str>,
+    pub stale_staging: Vec<str>,
+    pub target_exists: bool,
+    pub target_manifest_name: Option<str>,
+}
+
+/// Validates that `name` is one plain directory component (`plugin_adoption.rs:55-61`).
+pub fn validate_adoption_directory(name: str) -> Result<(), AdoptionRefusal> {
+    if !is_plain_component(name) {
+        return .Err(.InvalidDirectoryName { name: name.clone() })
+    }
+    .Ok(())
+}
+
+/// Validates the privileged plugin root (`plugin_adoption.rs:86-131`).
+pub fn validate_plugin_root(facts: AdoptionFacts) -> Result<(), AdoptionRefusal> {
+    if !facts.plugin_root.starts_with("/") {
+        return .Err(.RootNotAbsolute)
+    }
+    if facts.plugin_root_is_symlink {
+        return .Err(.RootSymlink)
+    }
+    if !facts.plugin_root_is_dir {
+        return .Err(.RootNotDirectory)
+    }
+    if facts.loader_root_canonical is .Some(loader) {
+        if path_is_within(facts.plugin_root_canonical, loader) {
+            return .Err(.RootInsideLoaderGenerations)
+        }
+    }
+    if !facts.ancestors_secure {
+        return .Err(.RootInsecureAncestors)
+    }
+    if facts.plugin_root_uid != 0u32 {
+        return .Err(.RootWrongOwner { uid: facts.plugin_root_uid })
+    }
+    if (facts.plugin_root_mode & 18u32) != 0u32 {
+        // 0o022 = 18: reject group- or world-writable roots.
+        return .Err(.RootWritableByGroupOrWorld { mode: facts.plugin_root_mode })
+    }
+    if facts.plugins_dir_exists {
+        if facts.plugins_dir_is_symlink
+            || !facts.plugins_dir_is_dir
+            || facts.plugins_dir_uid != 0u32
+            || (facts.plugins_dir_mode & 18u32) != 0u32
+            || !facts.plugins_dir_ancestors_secure
+        {
+            return .Err(.PluginsDirUnsafe)
+        }
+    }
+    .Ok(())
+}
+
+/// Plans reconciliation of interrupted `.{directory}.previous-*` and `*.extract-staging` entries
+/// (`plugin_adoption.rs:171-213`).
+pub fn reconcile_previous(
+    target_exists: bool,
+    previous_backups: Vec<str>,
+    stale_staging: Vec<str>,
+) -> PreviousReconcile {
+    if target_exists {
+        if previous_backups.is_empty() && stale_staging.is_empty() {
+            return .Nothing
+        }
+        return .RemoveAll {
+            remove_previous: previous_backups.clone(),
+            remove_staging: stale_staging.clone(),
+        }
+    }
+    if previous_backups.is_empty() {
+        if stale_staging.is_empty() {
+            .Nothing
+        } else {
+            .RemoveAll {
+                remove_previous: Vec.new<str>(),
+                remove_staging: stale_staging.clone(),
+            }
+        }
+    } else if previous_backups.len() == 1u64 {
+        .RestoreSingle {
+            backup: previous_backups[0u64].clone(),
+            remove_staging: stale_staging.clone(),
+        }
+    } else {
+        .RefuseMultiple
+    }
+}
+
+/// Decides whether to adopt, replace, leave intact, or refuse (`plugin_adoption.rs:215-315`).
+pub fn decide_adoption(facts: AdoptionFacts) -> AdoptionDecision {
+    if facts.euid != 0u32 {
+        return .Refuse { reason: .NotRoot }
+    }
+    if facts.service_active {
+        return .Refuse { reason: .ServiceActive }
+    }
+    if validate_plugin_root(facts.clone()) is .Err(reason) {
+        return .Refuse { reason }
+    }
+    if validate_adoption_directory(facts.directory) is .Err(reason) {
+        return .Refuse { reason }
+    }
+    if !facts.archive_path.starts_with("/") {
+        return .Refuse { reason: .ArchiveNotAbsolute }
+    }
+    if !facts.archive_is_regular {
+        return .Refuse { reason: .ArchiveNotRegularFile }
+    }
+    if facts.archive_bytes > MAX_ADOPTION_ARCHIVE_BYTES {
+        return .Refuse { reason: .ArchiveTooLarge { size: facts.archive_bytes } }
+    }
+    if !sha256_matches_ci(facts.archive_sha256_actual, facts.archive_sha256_expected) {
+        return .Refuse { reason: .DigestMismatch }
+    }
+    if facts.archive_has_unsafe_entry {
+        return .Refuse { reason: .UnsafeArchiveEntry }
+    }
+    if facts.archive_has_remote_binary {
+        return .Refuse { reason: .RemoteBinaryDisallowed }
+    }
+    match facts.archive_manifest_name {
+        .Some(name) => {
+            if name != facts.expected_name {
+                return .Refuse {
+                    reason: .ManifestNameMismatch {
+                        expected: facts.expected_name.clone(),
+                        found: name.clone(),
+                    },
+                }
+            }
+        }
+        .None => return .Refuse {
+            reason: .ManifestNameMismatch {
+                expected: facts.expected_name.clone(),
+                found: "",
+            },
+        },
+    }
+
+    let reconcile = reconcile_previous(
+        facts.target_exists,
+        facts.previous_backups,
+        facts.stale_staging,
+    )
+    let restore_backup: Option<str> = .None
+    let remove_previous = Vec.new<str>()
+    let remove_staging = Vec.new<str>()
+    match reconcile {
+        .RefuseMultiple => return .Refuse { reason: .MultipleInterruptedReplacements },
+        .Nothing => {}
+        .RestoreSingle { backup, remove_staging: st } => {
+            restore_backup = .Some(backup)
+            remove_staging = st
+        }
+        .RemoveAll { remove_previous: prev, remove_staging: st } => {
+            remove_previous = prev
+            remove_staging = st
+        }
+    }
+
+    // Never overwrite another plugin's directory or an unmarked tree (`plugin_adoption.rs:265-282`).
+    if facts.target_exists {
+        match facts.target_manifest_name {
+            .Some(existing_name) => {
+                if existing_name != facts.expected_name {
+                    return .LeaveIntact {
+                        directory: facts.directory.clone(),
+                        reason: "directory belongs to plugin $existing_name",
+                    }
+                }
+            }
+            .None => return .LeaveIntact {
+                directory: facts.directory.clone(),
+                reason: "directory exists without a readable matching plugin.json",
+            },
+        }
+        return .Replace {
+            directory: facts.directory.clone(),
+            name: facts.expected_name.clone(),
+            sha256: facts.archive_sha256_actual.clone(),
+            restore_backup: .None,
+            remove_previous,
+            remove_staging,
+        }
+    }
+
+    // A single interrupted replacement backup proves this directory was already owned/replaced.
+    if restore_backup.is_some() {
+        return .Replace {
+            directory: facts.directory.clone(),
+            name: facts.expected_name.clone(),
+            sha256: facts.archive_sha256_actual.clone(),
+            restore_backup,
+            remove_previous,
+            remove_staging,
+        }
+    }
+
+    .Adopt {
+        directory: facts.directory.clone(),
+        name: facts.expected_name.clone(),
+        sha256: facts.archive_sha256_actual.clone(),
+        remove_staging,
+    }
+}

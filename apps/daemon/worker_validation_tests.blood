@@ -1,0 +1,874 @@
+/// Independent validation regressions for the wave-3 plugin worker runtime findings
+/// (`apps/daemon/worker.blood`: type 2 events, native backends, remote_binary, IPC limits and
+/// stdout/stderr logging). Every test in this file is written to FAIL on the current pre-fix head.
+namespace daemon
+
+priv const WV_EVENT_PLUGIN: str = "import decky\nclass Plugin:\n    async def trigger(self):\n        await decky.emit(\"tick\", 42)\n        return \"ok\"\n"
+
+priv const WV_NATIVE_BACKEND: str = "#!/usr/bin/python3\nimport json, os, socket\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect(os.environ[\"DECKY_PLUGIN_SOCKET\"])\nf = s.makefile(\"rwb\", buffering=0)\nfor line in f:\n    msg = json.loads(line)\n    if msg.get(\"type\") == 0:\n        rep = {\"type\": 1, \"id\": msg.get(\"id\"), \"success\": True, \"res\": {\"backend\": \"native\", \"method\": msg.get(\"method\")}}\n        f.write((json.dumps(rep) + \"\\n\").encode())\n"
+
+priv const WV_MAKE_ZIP_PY: str = "import json, sys, zipfile\npath, url, sha = sys.argv[1], sys.argv[2], sys.argv[3]\nwith zipfile.ZipFile(path, 'w') as z:\n    z.writestr('plugin.json', json.dumps({'name': 'RemoteBin', 'author': 'Tests', 'api_version': 1, 'flags': []}))\n    z.writestr('package.json', json.dumps({'version': '1.0.0', 'type': 'module', 'remote_binary': [{'name': 'helper', 'url': url, 'sha256hash': sha}]}))\n    z.writestr('main.py', 'class Plugin:\\n    async def ping(self):\\n        return \"ok\"\\n')\n"
+
+priv const WV_LOG_PLUGIN: str = "import sys\nclass Plugin:\n    async def noisy(self):\n        sys.stdout.write(\"W3-STDOUT-MARKER\\n\")\n        sys.stdout.flush()\n        sys.stderr.write(\"W3-STDERR-MARKER\\n\")\n        sys.stderr.flush()\n        return \"ok\"\n"
+
+priv fn wv_plugin_info(name: str, dir: str) -> DiscoveredPlugin {
+    DiscoveredPlugin {
+        name: name.clone(),
+        dir: dir.clone(),
+        entrypoint: "${dir}/main.py",
+        version: .None,
+        api_version: 1i64,
+        passive: false,
+        root_flag: false,
+    }
+}
+
+
+priv const WV_WS_MASK: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+priv linear struct WvClient {
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+}
+
+priv fn WvClient.close(move c: WvClient) needs { std.sys.Net } {
+    let WvClient { fd, rx: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn wv_open_client(port: u16) -> WvClient needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    match (try std.sys.Net.set_nonblocking(fd, true)) {
+        .Ok(_) => WvClient { fd, rx: std.bytes.Bytes.new() },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn wv_client_send_nb(mut c: WvClient, data: [u8]) -> bool needs { std.sys.Net } {
+    let off = 0u64
+    while off < data.len() {
+        match (try std.sys.Net.send_vectored2(c.fd, data[off..data.len()], b"")) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn wv_client_recv(mut c: WvClient, max_bytes: u64) -> u64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, max_bytes)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn wv_bytes_to_str(data: [u8]) -> str {
+    try {
+        std.bytes.to_str(data)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn wv_client_send_text(mut c: WvClient, text: str) -> bool needs { std.sys.Net } {
+    let .Ok(frame) = ws_session.encode_masked_frame(.Text, true, WV_WS_MASK, text) else {
+        return false
+    }
+    wv_client_send_nb(mut c, frame.view_of())
+}
+
+priv fn wv_client_next_frame(mut c: WvClient) -> Option<str> {
+    loop {
+        let n = c.rx.len()
+        if n < 2u64 {
+            return .None
+        }
+        let b0 = c.rx.view_of()[0u64]
+        let b1 = c.rx.view_of()[1u64]
+        let op = b0 & 15u8
+        if (b1 & 128u8) != 0u8 {
+            return .None
+        }
+        let len7 = (b1 & 127u8).to_u64()
+        if len7 == 127u64 {
+            return .None
+        }
+        let header_len: u64 = if len7 == 126u64 { 4u64 } else { 2u64 }
+        let payload_len: u64 = if len7 == 126u64 {
+            if n < 4u64 {
+                return .None
+            }
+            let v = c.rx.view_of()
+            (v[2u64].to_u64() << 8u64) | v[3u64].to_u64()
+        } else {
+            len7
+        }
+        if n < header_len + payload_len {
+            return .None
+        }
+        if op == 1u8 {
+            let text = wv_bytes_to_str(c.rx.view_range(header_len, header_len + payload_len))
+            c.rx.consume(header_len + payload_len)
+            return .Some(text)
+        }
+        c.rx.consume(header_len + payload_len)
+        if op == 8u8 {
+            return .None
+        }
+    }
+}
+
+priv fn wv_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn wv_make_upgrade_request(path_and_query: str, extra_headers: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET ")
+    b.push_str(path_and_query)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    b.push_str(extra_headers)
+    b.push_str("\r\n")
+    b
+}
+
+priv fn wv_upgrade(
+    mut server: gateway_http.GatewayServer,
+    mut ws_loop: gateway_http.WsLoop,
+    queue: gateway_http.WsDetachQueue,
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    mut client: WvClient,
+    path_and_query: str,
+    extra_headers: str,
+    drain_workers: bool,
+) -> str needs {
+    gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Fs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Unix,
+    storage.SafeFs,
+    processes.SpawnHost,
+} {
+    let req = wv_make_upgrade_request(path_and_query, extra_headers)
+    let _ = wv_client_send_nb(mut client, req.view_of())
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    while true {
+        pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, drain_workers)
+        let _ = wv_client_recv(mut client, 65536u64)
+        if wv_find_header_end(client.rx.view_of()) is .Some(_) {
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+    }
+    match wv_find_header_end(client.rx.view_of()) {
+        .Some(end) => {
+            let text = wv_bytes_to_str(client.rx.view_range(0u64, end))
+            client.rx.consume(end)
+            text
+        }
+        .None => "",
+    }
+}
+
+priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(root.clone())) {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let entry = entries[i].clone()
+                let path = "${root}/${entry.name}"
+                if entry.kind is .Dir {
+                    match (try std.sys.Fs.list(path.clone())) {
+                        .Ok(inner) => {
+                            for j in 0u64..inner.len() {
+                                let child = inner[j].clone()
+                                let child_path = "${path}/${child.name}"
+                                if child.kind is .File {
+                                    let child_text: Option<str> = try {
+                                        .Some(std.sys.Fs.read_text(child_path.clone())?)
+                                    } catch {
+                                        _ => .None
+                                    }
+                                    if child_text is .Some(text) {
+                                        if text.contains(marker.clone()) { return true }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                } else if entry.kind is .File {
+                    let text_opt: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(path.clone())?)
+                    } catch {
+                        _ => .None
+                    }
+                    if text_opt is .Some(text) {
+                        if text.contains(marker.clone()) { return true }
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    false
+}
+
+test "W3-2.1 decky.emit type 2 events reach WebSocket clients as loader/plugin_event" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, gateway_http.NoGatewayBackend } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-events")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins = "${root}/plugins"
+        let plugin_dir = "${plugins}/emit-probe"
+        std.sys.Fs.make_dir_all(plugin_dir.clone())?
+        std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(WV_EVENT_PLUGIN))?
+        prepare_worker_dirs(root)?
+        chmod_path(root, 0o755u32)
+        chmod_path(plugins, 0o755u32)
+        chmod_path(plugin_dir, 0o755u32)
+        chmod_path("${plugin_dir}/main.py", 0o644u32)
+        let cfg = integration_config(root)
+        provide { FsPluginAssetLoader(cfg.plugins_dir), gateway_http.NoGatewayBackend } {
+            let queue = gateway_http.WsDetachQueue.new()
+            defer queue.release()
+            let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
+            defer ws_loop.close()
+            let workers = Vec.new_linear<PluginWorker>()
+            let plugin = wv_plugin_info("emit-probe", plugin_dir.clone())
+            let spawned = spawn_plugin_worker(cfg, plugin, 1u64)
+            let w = match spawned {
+                .Ok(worker) => worker,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            workers.push_linear(move w)
+            defer stop_all_workers(move workers)
+            let coord = CallCoordinator.new()
+            let .Some(server) = move open_test_server(queue) else {
+                assert false
+                return
+            }
+            defer server.close()
+            let port = server.port()
+            let client = wv_open_client(port)?
+            defer client.close()
+            let head = wv_upgrade(mut server, mut ws_loop, queue, mut workers, mut coord, mut client, "/ws?auth=${IT_AUTH}&session=w3-events", "", true)
+            assert head.starts_with("HTTP/1.1 101 ")
+
+            assert wv_client_send_text(mut client, "{\"type\":0,\"id\":1,\"route\":\"loader/call_plugin_method\",\"args\":[\"emit-probe\",\"trigger\"]}")
+            let frames = Vec.new<str>()
+            let deadline = std.sys.Clock.now() + 6_000_000_000u64
+            let saw_reply = false
+            let saw_event = false
+            while std.sys.Clock.now() < deadline {
+                let _ = wv_client_recv(mut client, 65536u64)
+                loop {
+                    match wv_client_next_frame(mut client) {
+                        .Some(text) => {
+                            frames.push(text.clone())
+                            let v = parse_json_or_null(text.clone())
+                            if json_i64(v.clone(), "type") == 1i64 {
+                                saw_reply = true
+                            }
+                            if json_i64(v, "type") == 5i64 {
+                                saw_event = true
+                            }
+                        }
+                        .None => break,
+                    }
+                }
+                pump_daemon(mut server, mut ws_loop, queue, mut workers, mut coord, 1u64, true)
+                if saw_reply && saw_event {
+                    break
+                }
+            }
+            let _ = wv_client_recv(mut client, 65536u64)
+            loop {
+                match wv_client_next_frame(mut client) {
+                    .Some(text) => frames.push(text.clone()),
+                    .None => break,
+                }
+            }
+            let event_frame = ""
+            for i in 0u64..frames.len() {
+                let v = parse_json_or_null(frames[i].clone())
+                if json_i64(v, "type") == 5i64 {
+                    saw_event = true
+                    event_frame = frames[i].clone()
+                }
+                if json_i64(parse_json_or_null(frames[i].clone()), "type") == 1i64 {
+                    saw_reply = true
+                }
+            }
+            if !saw_event {
+                let dump = ""
+                for i in 0u64..frames.len() {
+                    dump = "${dump} || ${frames[i]}"
+                }
+                std.test.fail_msg("decky.emit type 2 event was not broadcast as WS type 5; frames=${dump}")
+                return
+            }
+            assert saw_reply
+            assert event_frame.contains("loader/plugin_event")
+            assert event_frame.contains("\"plugin\":\"emit-probe\"")
+            assert event_frame.contains("\"event\":\"tick\"")
+            assert event_frame.contains("42")
+        }
+    }
+}
+
+test "W3-2.3 manifest backend executes native binary over DECKY_PLUGIN_SOCKET without main.py" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, gateway_http.NoGatewayBackend } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-native")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins = "${root}/plugins"
+        let plugin_dir = "${plugins}/native-probe"
+        let bin_dir = "${plugin_dir}/bin"
+        std.sys.Fs.make_dir_all(bin_dir.clone())?
+        std.sys.Fs.write(
+            "${plugin_dir}/plugin.json",
+            std.bytes.of_str("{\"name\":\"native-probe\",\"author\":\"Tests\",\"api_version\":1,\"flags\":[],\"backend\":\"bin/backend\"}"),
+        )?
+        std.sys.Fs.write("${bin_dir}/backend", std.bytes.of_str(WV_NATIVE_BACKEND))?
+        prepare_worker_dirs(root)?
+        chmod_path(root, 0o755u32)
+        chmod_path(plugins, 0o755u32)
+        chmod_path(plugin_dir, 0o755u32)
+        chmod_path(bin_dir, 0o755u32)
+        chmod_path("${bin_dir}/backend", 0o755u32)
+        let plugin = match discover_single_plugin(plugin_dir.clone(), "native-probe".clone()) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.test.fail_msg("native backend manifest did not discover")
+                return
+            }
+        }
+        assert !plugin.passive
+        assert plugin.has_native_backend
+        assert plugin.backend is .Some(_)
+        let cfg = integration_config(root)
+        let spawned = spawn_plugin_worker(cfg, plugin, 1u64)
+        let w = match spawned {
+            .Ok(worker) => worker,
+            .Err(err) => {
+                std.test.fail_msg("native backend plugin did not start (Python host was spawned instead): ${err}")
+                return
+            }
+        }
+        defer w.stop()
+        assert w.enqueue_call("1", "ping", "[]")
+        let got: Option<IpcReply> = .None
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while got is .None && std.sys.Clock.now() < deadline {
+            let replies = w.poll()
+            if replies.len() > 0u64 {
+                got = .Some(replies[0u64].clone())
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        let .Some(rep) = got else {
+            std.test.fail_msg("native backend worker did not answer IPC call")
+            return
+        }
+        assert rep.success
+        assert rep.res_json.contains("native")
+        assert rep.res_json.contains("ping")
+    }
+}
+
+test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and verified bytes" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-remotebin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let serve_dir = "${root}/serve"
+        std.sys.Fs.make_dir_all(plugins_dir.clone())?
+        std.sys.Fs.make_dir_all(serve_dir.clone())?
+        chmod_path(root, 0o755u32)
+        chmod_path(serve_dir, 0o755u32)
+        let helper_content = "#!/bin/sh\necho remote-helper-ok\n"
+        let helper_path = "${serve_dir}/helper.bin"
+        std.sys.Fs.write(helper_path.clone(), std.bytes.of_str(helper_content))?
+        chmod_path(helper_path.clone(), 0o644u32)
+        let helper_sha = w_sha256(helper_path.clone())?
+
+        let port_file = "${root}/http.port"
+        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
+        req.arg("-u".clone())
+        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
+        req.arg(port_file.clone())
+        req.arg(serve_dir.clone())
+        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        req.new_pgroup()
+        let child = req.spawn()?
+        let child_pid = child.pid
+        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+        defer {
+            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
+        }
+        let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
+            assert false
+            return
+        }
+        let helper_url = "http://127.0.0.1:${http_port}/helper.bin"
+        let make_zip_path = "${root}/make_zip.py"
+        std.sys.Fs.write(make_zip_path.clone(), std.bytes.of_str(WV_MAKE_ZIP_PY))?
+        let zip_path = "${serve_dir}/plugin.zip"
+        let argv = Vec.new<str>()
+        argv.push(resolve_python_bin(.None))
+        argv.push(make_zip_path)
+        argv.push(zip_path.clone())
+        argv.push(helper_url)
+        argv.push(helper_sha)
+        let cmd = std.sys.argv_command(argv)
+        let _ = try std.sys.Process.run_status(cmd)
+        let zip_sha = w_sha256(zip_path)?
+
+        let coord = CallCoordinator.new()
+        coord.plugins_dir = plugins_dir.clone()
+        coord.settings_dir = "${root}/settings"
+        coord.data_dir = "${root}/data"
+        coord.log_dir = "${root}/logs"
+        coord.filepicker_home = root.clone()
+        coord.filepicker_roots = [root.clone()]
+        coord.settings_json = "{}"
+        coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
+        let install_req = InstallRequest {
+            url_or_path: "http://127.0.0.1:${http_port}/plugin.zip",
+            is_remote: true,
+            expected_name: .Some("RemoteBin".clone()),
+            expected_version: .Some("1.0.0".clone()),
+            sha256: .Some(zip_sha),
+            install_type: "any".clone(),
+            user_confirmed: false,
+            directory_hint: .None,
+        }
+        match install_plugin_managed(mut coord, install_req) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.test.fail_msg("plugin archive install failed before remote_binary assertion")
+                return
+            }
+        }
+        let staged = "${plugins_dir}/RemoteBin/bin/helper"
+        let exists = match (try std.sys.Fs.exists(staged.clone())) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !exists {
+            std.test.fail_msg("remote_binary was not downloaded/staged at ${staged}")
+            return
+        }
+        let bytes = std.sys.Fs.read(staged.clone())?
+        let actual = match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(text) => text.clone(),
+            .Err(_) => "",
+        }
+        assert actual == helper_content
+        let st = std.sys.Fs.lstat(staged)?
+        assert (st.mode.to_u32() & 0o777u32) == 0o755u32
+    }
+}
+
+priv fn wv_send_nb(fd: std.os.Fd, data: [u8]) -> u64 needs { std.sys.Net } {
+    let off = 0u64
+    while off < data.len() {
+        match (try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                off = off + n
+            }
+            .Err(_) => break,
+        }
+    }
+    off
+}
+
+test "W3-2.8 unterminated >4MiB worker stream is bounded and kills the worker" {
+    provide { std.sys.Host, processes.SpawnHost } {
+        let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (out_fd, out_peer) = move out_pair
+        std.sys.Net.close_quiet(move out_peer)
+        let err_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                assert false
+                return
+            }
+        }
+        let (err_fd, err_peer) = move err_pair
+        std.sys.Net.close_quiet(move err_peer)
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                std.sys.Net.close_quiet(move err_fd)
+                assert false
+                return
+            }
+        }
+        let (sock, peer) = move pair
+        let w = PluginWorker {
+            info: wv_plugin_info("fake", "/var/tmp"),
+            pid: -1i32,
+            generation: "gen-fake-1",
+            state: "running",
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            dead: false,
+        }
+        let chunk_buf = Vec.with_capacity<u8>(65536u64)
+        for _ in 0u64..65536u64 {
+            chunk_buf.push(97u8)
+        }
+        let chunk = chunk_buf.view_of()
+        let sent = 0u64
+        let steps = 0u64
+        while sent < 4_400_000u64 && steps < 500u64 && !w.dead {
+            let wrote = wv_send_nb(peer, chunk)
+            sent = sent + wrote
+            let _ = w.poll()
+            if wrote == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            steps = steps + 1u64
+        }
+        let _ = w.poll()
+        let dead = w.dead
+        let rx_len = w.rx_buf.len()
+        let stop_code = w.stop()
+        let _ = stop_code
+        std.sys.Net.close_quiet(move peer)
+        if dead {
+            return
+        }
+        if rx_len > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+            std.test.fail_msg("unterminated stream was buffered without the 4 MiB cap: sent=${sent} rx_buf=${rx_len} dead=${dead}")
+            return
+        }
+        std.test.fail_msg("worker stayed alive after receiving >4 MiB without a newline: sent=${sent} rx_buf=${rx_len}")
+    }
+}
+
+test "W3-2.8 complete IPC line larger than 4MiB is rejected instead of parsed as a reply" {
+    provide { std.sys.Host, processes.SpawnHost } {
+        let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (out_fd, out_peer) = move out_pair
+        std.sys.Net.close_quiet(move out_peer)
+        let err_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                assert false
+                return
+            }
+        }
+        let (err_fd, err_peer) = move err_pair
+        std.sys.Net.close_quiet(move err_peer)
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                std.sys.Net.close_quiet(move err_fd)
+                assert false
+                return
+            }
+        }
+        let (sock, peer) = move pair
+        let w = PluginWorker {
+            info: wv_plugin_info("fake", "/var/tmp"),
+            pid: -1i32,
+            generation: "gen-fake-1",
+            state: "running",
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            dead: false,
+        }
+        let header = "{\"type\":1,\"id\":\"big\",\"success\":true,\"res\":\""
+        let _ = wv_send_nb(peer, std.bytes.of_str(header).view_of())
+        let chunk_buf = Vec.with_capacity<u8>(65536u64)
+        for _ in 0u64..65536u64 {
+            chunk_buf.push(98u8)
+        }
+        let chunk = chunk_buf.view_of()
+        let payload_sent = 0u64
+        let steps = 0u64
+        let reply_count = 0u64
+        while payload_sent < 4_300_000u64 && steps < 500u64 && !w.dead {
+            let wrote = wv_send_nb(peer, chunk)
+            payload_sent = payload_sent + wrote
+            let reps = w.poll()
+            reply_count = reply_count + reps.len()
+            if wrote == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            steps = steps + 1u64
+        }
+        if !w.dead {
+            let _ = wv_send_nb(peer, std.bytes.of_str("\"}\n").view_of())
+            let extra = 0u64
+            while extra < 50u64 && !w.dead {
+                let reps = w.poll()
+                reply_count = reply_count + reps.len()
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                extra = extra + 1u64
+            }
+        }
+        let dead = w.dead
+        let rx_len = w.rx_buf.len()
+        let stop_code = w.stop()
+        let _ = stop_code
+        std.sys.Net.close_quiet(move peer)
+        if reply_count > 0u64 {
+            std.test.fail_msg("an IPC line larger than 4 MiB was accepted as ${reply_count} reply(ies)")
+            return
+        }
+        if !dead && rx_len > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+            std.test.fail_msg("oversized line was retained unbounded: rx_buf=${rx_len}")
+            return
+        }
+    }
+}
+
+test "W3-2.8 enqueue_call refuses a single IPC call line larger than 4MiB" {
+    provide { std.sys.Host, processes.SpawnHost } {
+        let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (out_fd, out_peer) = move out_pair
+        std.sys.Net.close_quiet(move out_peer)
+        let err_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                assert false
+                return
+            }
+        }
+        let (err_fd, err_peer) = move err_pair
+        std.sys.Net.close_quiet(move err_peer)
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                std.sys.Net.close_quiet(move err_fd)
+                assert false
+                return
+            }
+        }
+        let (sock, peer) = move pair
+        let w = PluginWorker {
+            info: wv_plugin_info("fake", "/var/tmp"),
+            pid: -1i32,
+            generation: "gen-fake-1",
+            state: "running",
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            dead: false,
+        }
+        let filler = std.text.repeat("a".clone(), 4_200_000u64)
+        let big_args = "[\"${filler}\"]"
+        let accepted = w.enqueue_call("big", "echo", big_args)
+        let tx_len = w.tx_buf.len()
+        let stop_code = w.stop()
+        let _ = stop_code
+        std.sys.Net.close_quiet(move peer)
+        if accepted {
+            std.test.fail_msg("enqueue_call accepted an IPC call line larger than 4 MiB (tx_buf=${tx_len})")
+            return
+        }
+    }
+}
+
+test "W3-2.8 enqueue_call bounds queued caller IPC bytes to 8MiB per plugin" {
+    provide { std.sys.Host, processes.SpawnHost } {
+        let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (out_fd, out_peer) = move out_pair
+        std.sys.Net.close_quiet(move out_peer)
+        let err_pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                assert false
+                return
+            }
+        }
+        let (err_fd, err_peer) = move err_pair
+        std.sys.Net.close_quiet(move err_peer)
+        let pair = match (try std.sys.Unix.pair_nonblocking()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move out_fd)
+                std.sys.Net.close_quiet(move err_fd)
+                assert false
+                return
+            }
+        }
+        let (sock, peer) = move pair
+        let w = PluginWorker {
+            info: wv_plugin_info("fake", "/var/tmp"),
+            pid: -1i32,
+            generation: "gen-fake-1",
+            state: "running",
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: std.bytes.Bytes.new(),
+            tx_buf: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            dead: false,
+        }
+        let filler = std.text.repeat("b".clone(), 1_000_000u64)
+        let one_mb_args = "[\"${filler}\"]"
+        let rejected = false
+        let calls = 0u64
+        while calls < 12u64 {
+            if !w.enqueue_call("call-${calls}", "echo", one_mb_args.clone()) {
+                rejected = true
+                break
+            }
+            calls = calls + 1u64
+        }
+        let tx_len = w.tx_buf.len()
+        let stop_code = w.stop()
+        let _ = stop_code
+        std.sys.Net.close_quiet(move peer)
+        if !rejected {
+            std.test.fail_msg("enqueue_call accepted ${calls} x 1 MiB without enforcing the 8 MiB queued-byte budget (tx_buf=${tx_len})")
+            return
+        }
+        if tx_len > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES {
+            std.test.fail_msg("tx_buf exceeded the 8 MiB queued-byte budget: ${tx_len}")
+        }
+    }
+}
+
+test "W3-3.x raw plugin stdout/stderr lines are logged instead of drained and discarded" {
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.Stdio.Capture, std.sys.Random.Live, std.sys.TlsRoots.Live, processes.SpawnHost } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-logs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins = "${root}/plugins"
+        let plugin_dir = "${plugins}/log-probe"
+        std.sys.Fs.make_dir_all(plugin_dir.clone())?
+        std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(WV_LOG_PLUGIN))?
+        prepare_worker_dirs(root)?
+        chmod_path(root, 0o755u32)
+        chmod_path(plugins, 0o755u32)
+        chmod_path(plugin_dir, 0o755u32)
+        chmod_path("${plugin_dir}/main.py", 0o644u32)
+        let cfg = integration_config(root)
+        let plugin = wv_plugin_info("log-probe", plugin_dir.clone())
+        let spawned = spawn_plugin_worker(cfg, plugin, 1u64)
+        let w = match spawned {
+            .Ok(worker) => worker,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer w.stop()
+        assert w.enqueue_call("1", "noisy", "[]")
+        let got: Option<IpcReply> = .None
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while got is .None && std.sys.Clock.now() < deadline {
+            let replies = w.poll()
+            if replies.len() > 0u64 {
+                got = .Some(replies[0u64].clone())
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        let extra = 0u64
+        while extra < 30u64 {
+            let _ = w.poll()
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            extra = extra + 1u64
+        }
+        let captured_out = std.sys.Stdio.Capture.stdout_text()?
+        let captured_err = std.sys.Stdio.Capture.stderr_text()?
+        let stdout_logged = captured_out.contains("W3-STDOUT-MARKER") || captured_err.contains("W3-STDOUT-MARKER") || wv_log_dir_contains("${root}/logs/log-probe", "W3-STDOUT-MARKER")
+        let stderr_logged = captured_out.contains("W3-STDERR-MARKER") || captured_err.contains("W3-STDERR-MARKER") || wv_log_dir_contains("${root}/logs/log-probe", "W3-STDERR-MARKER")
+        if !stdout_logged || !stderr_logged {
+            std.test.fail_msg("plugin stdout/stderr were discarded: stdout_logged=${stdout_logged} stderr_logged=${stderr_logged} captured_err_len=${captured_err.len()}")
+            return
+        }
+    }
+}

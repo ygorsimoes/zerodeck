@@ -1,0 +1,330 @@
+/// Pure ZIP container metadata parser plus the limits/errors shared with `zip_reader`.
+///
+/// Limits and their Rust origins:
+/// - compressed archive cap 128 MiB: `DEFAULT_MAX_ZIP_DOWNLOAD_BYTES` in
+///   `crates/zerodeck-core/src/installer.rs:26-27`.
+/// - entry cap 10,000: `DEFAULT_MAX_ARCHIVE_ENTRIES` in
+///   `crates/zerodeck-core/src/archive.rs:15-16`.
+/// - total uncompressed cap 512 MiB: `DEFAULT_MAX_ARCHIVE_BYTES` in
+///   `crates/zerodeck-core/src/archive.rs:12-13`.
+/// - per-entry cap 64 MiB and the 16,384-entry reference ceiling come from the Blood
+///   `pkg/zip` README table (`std/compress` reference reader, `pkg/zip/README.md`) and are
+///   enforced as defence in depth; the project defaults above are tighter.
+namespace archives
+
+pub const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
+pub const ZIP_SIG_CENTRAL: u32 = 0x0201_4b50u32
+pub const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
+
+/// `installer.rs:27`: remote plugin ZIP download limit (128 MiB).
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+/// `archive.rs:16`: maximum entries accepted in a plugin archive.
+pub const DEFAULT_MAX_ENTRIES: u64 = 10_000u64
+/// `archive.rs:13`: maximum total uncompressed bytes across all entries (512 MiB).
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+/// `pkg/zip` reference limit: one entry's declared uncompressed size (64 MiB).
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+/// `pkg/zip` reference ceiling (16,384 entries); kept as a named constant for parity checks.
+pub const PKG_ZIP_REFERENCE_MAX_ENTRIES: u64 = 16_384u64
+
+/// Knobs for `ZipReader`; defaults match the project limits above.
+@derive(Eq, Show, Copy)
+pub struct ZipLimits {
+    pub max_archive_bytes: u64 = DEFAULT_MAX_ARCHIVE_BYTES
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES
+    pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
+}
+
+pub fn ZipLimits.default() -> ZipLimits { ZipLimits {} }
+
+/// Compression methods supported by the streaming reader. ZIP64 and other methods are refused.
+@derive(Eq, Show, Copy)
+pub enum ZipMethod {
+    Stored,
+    Deflated,
+}
+
+/// Central-directory entry metadata and the validated payload location.
+@derive(Eq, Show)
+pub struct ZipEntry {
+    /// Raw UTF-8 name from the central directory.
+    pub raw_name: str,
+    /// Canonical safe relative path (`path_guard.normalize_entry_path`).
+    pub path: str,
+    pub method: ZipMethod,
+    pub flags: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: u64,
+    pub data_offset: u64,
+    pub is_dir: bool,
+    pub unix_mode: Option<u32>,
+}
+
+/// Typed failures from the bounded ZIP parser/streamer.
+@derive(Eq, Show)
+pub enum ZipError {
+    MissingEocd,
+    Truncated,
+    Malformed,
+    UnsupportedZip64,
+    UnsupportedMultiDisk,
+    Encrypted,
+    UnsupportedFlags { flags: u16 },
+    UnsupportedCompression { method: u16 },
+    InvalidName,
+    UnsafePath { name: str },
+    SymlinkEntry { name: str },
+    TooManyEntries { count: u64, max: u64 },
+    ArchiveTooLarge { size: u64, max: u64 },
+    EntryTooLarge { name: str, size: u64, max: u64 },
+    TotalTooLarge { size: u64, max: u64 },
+    HeaderMismatch { name: str },
+    EntryOutOfRange { index: u64 },
+    CrcMismatch { expected: u32, actual: u32 },
+    SizeMismatch { expected: u64, actual: u64 },
+    CorruptDeflate,
+    DeflateLimit,
+}
+
+/// Parsed EOCD fields needed to read the central directory.
+@derive(Eq, Show, Copy)
+pub struct ZipEocd {
+    pub central_offset: u64,
+    pub central_size: u64,
+    pub entries: u64,
+    pub eocd_offset: u64,
+    pub comment_len: u64,
+}
+
+/// Local fixed header fields returned after cross-checking against the central directory.
+@derive(Eq, Show, Copy)
+pub struct ZipLocalHeader {
+    pub name_len: u64,
+    pub extra_len: u64,
+}
+
+/// Finds and validates the end-of-central-directory record in `tail` (the last at most
+/// 22 + 65,535 bytes of the archive). `file_size` is the full descriptor size.
+pub fn parse_eocd(tail: [u8], file_size: u64, limits: ZipLimits) -> Result<ZipEocd, ZipError> {
+    if file_size > limits.max_archive_bytes {
+        return .Err(.ArchiveTooLarge { size: file_size, max: limits.max_archive_bytes })
+    }
+    if file_size < 22u64 || tail.len < 22u64 {
+        return .Err(.MissingEocd)
+    }
+    let n: u64 = tail.len
+    let i: u64 = n - 22u64
+    let found: Option<u64> = .None
+    loop {
+        if std.bytes.load_u32_le(tail, i) == ZIP_SIG_EOCD {
+            let comment_len: u64 = std.bytes.load_u16_le(tail, i + 20u64).to_u64()
+            if i + 22u64 + comment_len == n {
+                found = .Some(i)
+                break
+            }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    let .Some(pos) = found else {
+        return .Err(.MissingEocd)
+    }
+    let disk: u64 = std.bytes.load_u16_le(tail, pos + 4u64).to_u64()
+    let cd_disk: u64 = std.bytes.load_u16_le(tail, pos + 6u64).to_u64()
+    let disk_entries: u64 = std.bytes.load_u16_le(tail, pos + 8u64).to_u64()
+    let total_entries: u64 = std.bytes.load_u16_le(tail, pos + 10u64).to_u64()
+    let cd_size_raw: u64 = std.bytes.load_u32_le(tail, pos + 12u64).to_u64()
+    let cd_offset_raw: u64 = std.bytes.load_u32_le(tail, pos + 16u64).to_u64()
+    let comment_len: u64 = std.bytes.load_u16_le(tail, pos + 20u64).to_u64()
+    if disk != 0u64 || cd_disk != 0u64 || disk_entries != total_entries {
+        return .Err(.UnsupportedMultiDisk)
+    }
+    if total_entries == 0xffffu64 || cd_size_raw == 0xffff_ffffu64 || cd_offset_raw == 0xffff_ffffu64 {
+        return .Err(.UnsupportedZip64)
+    }
+    if total_entries > limits.max_entries {
+        return .Err(.TooManyEntries { count: total_entries, max: limits.max_entries })
+    }
+    let eocd_offset: u64 = file_size - n + pos
+    if cd_offset_raw > eocd_offset || cd_size_raw > eocd_offset - cd_offset_raw {
+        return .Err(.Malformed)
+    }
+    if cd_offset_raw + cd_size_raw != eocd_offset {
+        return .Err(.Malformed)
+    }
+    .Ok(ZipEocd {
+        central_offset: cd_offset_raw,
+        central_size: cd_size_raw,
+        entries: total_entries,
+        eocd_offset,
+        comment_len,
+    })
+}
+
+priv fn unsupported_flags(flags: u16) -> bool {
+    // APPNOTE known bits: 0 encryption, 1/2 compression options, 3 descriptor, 4 enhanced
+    // deflate, 5 patched data, 6 strong encryption, 11 UTF-8, 13 central encryption.
+    let allowed: u16 = 0x0006u16 | 0x0008u16 | 0x0800u16
+    (flags & (0xffffu16 ^ allowed)) != 0u16
+}
+
+/// Parses and validates every central-directory header without touching entry payloads.
+/// Duplicate names are accepted (matching Rust `zip::ZipArchive` / `validate_entries` in
+/// `crates/zerodeck-core/src/archive.rs:191-217`, which has no duplicate check); TAR release
+/// staging rejects duplicates instead (`crates/zerodeck-release/src/archive.rs:293-296`).
+pub fn parse_central_directory(cd: [u8], eocd: ZipEocd, limits: ZipLimits) -> Result<Vec<ZipEntry>, ZipError> {
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(eocd.entries)
+    let pos: u64 = 0u64
+    let declared_total: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < eocd.entries {
+        if pos > cd.len || cd.len - pos < 46u64 {
+            return .Err(.Truncated)
+        }
+        if std.bytes.load_u32_le(cd, pos) != ZIP_SIG_CENTRAL {
+            return .Err(.Malformed)
+        }
+        let flags: u16 = std.bytes.load_u16_le(cd, pos + 8u64)
+        let method_raw: u16 = std.bytes.load_u16_le(cd, pos + 10u64)
+        let crc32: u32 = std.bytes.load_u32_le(cd, pos + 16u64)
+        let comp_raw: u64 = std.bytes.load_u32_le(cd, pos + 20u64).to_u64()
+        let uncomp_raw: u64 = std.bytes.load_u32_le(cd, pos + 24u64).to_u64()
+        let name_len: u64 = std.bytes.load_u16_le(cd, pos + 28u64).to_u64()
+        let extra_len: u64 = std.bytes.load_u16_le(cd, pos + 30u64).to_u64()
+        let comment_len: u64 = std.bytes.load_u16_le(cd, pos + 32u64).to_u64()
+        let disk_start: u64 = std.bytes.load_u16_le(cd, pos + 34u64).to_u64()
+        let external_attrs: u32 = std.bytes.load_u32_le(cd, pos + 38u64)
+        let local_raw: u64 = std.bytes.load_u32_le(cd, pos + 42u64).to_u64()
+        if (flags & 0x0001u16) != 0u16 || (flags & 0x0040u16) != 0u16 || (flags & 0x2000u16) != 0u16 {
+            return .Err(.Encrypted)
+        }
+        if unsupported_flags(flags) {
+            return .Err(.UnsupportedFlags { flags })
+        }
+        let method: ZipMethod = if method_raw == 0u16 {
+            .Stored
+        } else if method_raw == 8u16 {
+            .Deflated
+        } else {
+            return .Err(.UnsupportedCompression { method: method_raw })
+        }
+        if disk_start != 0u64 {
+            return .Err(.UnsupportedMultiDisk)
+        }
+        if comp_raw == 0xffff_ffffu64 || uncomp_raw == 0xffff_ffffu64 || local_raw == 0xffff_ffffu64 {
+            return .Err(.UnsupportedZip64)
+        }
+        let end: u64 = pos + 46u64 + name_len + extra_len + comment_len
+        if end > cd.len || end < pos {
+            return .Err(.Truncated)
+        }
+        let name_bytes: [u8] = cd[pos + 46u64..pos + 46u64 + name_len]
+        let raw_name: str = try {
+            std.bytes.to_str(name_bytes)?
+        } catch {
+            std.Malformed { .. } => return .Err(.InvalidName),
+        }
+        let is_dir: bool = raw_name.len > 0u64 && raw_name.byte(raw_name.len - 1u64) == 47u8
+        let unix_mode_u32: u32 = external_attrs >> 16u32
+        let file_type: u32 = unix_mode_u32 & 0o170000u32
+        if file_type == 0o120000u32 {
+            return .Err(.SymlinkEntry { name: raw_name })
+        }
+        let path_res = normalize_entry_path(raw_name)
+        let path: str = match path_res {
+            .Ok(value) => value,
+            .Err(_) => return .Err(.UnsafePath { name: raw_name }),
+        }
+        if method is .Stored && comp_raw != uncomp_raw {
+            return .Err(.Malformed)
+        }
+        if uncomp_raw > limits.max_entry_bytes {
+            return .Err(.EntryTooLarge { name: raw_name, size: uncomp_raw, max: limits.max_entry_bytes })
+        }
+        let next_total: u64 = if declared_total > std.u64.MAX - uncomp_raw {
+            std.u64.MAX
+        } else {
+            declared_total + uncomp_raw
+        }
+        if next_total > limits.max_total_bytes {
+            return .Err(.TotalTooLarge { size: next_total, max: limits.max_total_bytes })
+        }
+        entries.push(ZipEntry {
+            raw_name,
+            path,
+            method,
+            flags,
+            crc32,
+            compressed_size: comp_raw,
+            uncompressed_size: uncomp_raw,
+            local_header_offset: local_raw,
+            data_offset: 0u64,
+            is_dir,
+            unix_mode: .Some(unix_mode_u32),
+        })
+        declared_total = next_total
+        pos = end
+        idx += 1u64
+    }
+    if pos != cd.len {
+        return .Err(.Malformed)
+    }
+    .Ok(entries)
+}
+
+/// Cross-checks the 30-byte local fixed header against its central-directory record.
+/// Data-descriptor local headers (bit 3) may carry zero CRC/sizes or repeat the central values.
+pub fn validate_local_header(header: [u8], central: ZipEntry) -> Result<ZipLocalHeader, ZipError> {
+    if header.len < 30u64 {
+        return .Err(.Truncated)
+    }
+    if std.bytes.load_u32_le(header, 0u64) != ZIP_SIG_LOCAL {
+        return .Err(.Malformed)
+    }
+    let flags: u16 = std.bytes.load_u16_le(header, 6u64)
+    let method: u16 = std.bytes.load_u16_le(header, 8u64)
+    let local_crc: u32 = std.bytes.load_u32_le(header, 14u64)
+    let local_comp: u64 = std.bytes.load_u32_le(header, 18u64).to_u64()
+    let local_uncomp: u64 = std.bytes.load_u32_le(header, 22u64).to_u64()
+    let name_len: u64 = std.bytes.load_u16_le(header, 26u64).to_u64()
+    let extra_len: u64 = std.bytes.load_u16_le(header, 28u64).to_u64()
+    if flags != central.flags || method != (if central.method is .Stored { 0u16 } else { 8u16 }) {
+        return .Err(.HeaderMismatch { name: central.raw_name.clone() })
+    }
+    if local_comp == 0xffff_ffffu64 || local_uncomp == 0xffff_ffffu64 {
+        return .Err(.UnsupportedZip64)
+    }
+    if (flags & 0x0008u16) != 0u16 {
+        if (local_crc != 0u32 && local_crc != central.crc32)
+            || (local_comp != 0u64 && local_comp != central.compressed_size)
+            || (local_uncomp != 0u64 && local_uncomp != central.uncompressed_size)
+        {
+            return .Err(.HeaderMismatch { name: central.raw_name.clone() })
+        }
+    } else if local_crc != central.crc32
+        || local_comp != central.compressed_size
+        || local_uncomp != central.uncompressed_size
+    {
+        return .Err(.HeaderMismatch { name: central.raw_name.clone() })
+    }
+    .Ok(ZipLocalHeader { name_len, extra_len })
+}
+
+/// True when the local header's raw name bytes equal the central directory's raw UTF-8 name.
+pub fn local_name_matches(local_name: [u8], raw_name: str) -> bool {
+    let expected: [u8] = raw_name
+    if local_name.len != expected.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < expected.len {
+        if local_name[i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

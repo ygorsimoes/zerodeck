@@ -1,0 +1,2200 @@
+/// Plugin discovery and real Python worker supervision over `processes.spawn_c` and
+/// inherited Unix `socketpair()` descriptors (`hosts/python/zerodeck_py_host`).
+namespace daemon
+
+priv const SIGTERM: i32 = 15i32
+priv const SIGKILL: i32 = 9i32
+priv const WORKER_STOP_TIMEOUT_MS: u64 = 2000u64
+priv const PYTHON_PROBE_TIMEOUT_MS: u64 = 5000u64
+priv const PYTHON_PROBE_STDERR_MAX: u64 = 512u64
+priv const STARTUP_PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const IPC_READ_CHUNK: u64 = 65536u64
+/// Maximum bytes read from one worker IPC socket per poll turn (keeps the reactor responsive).
+priv const IPC_READ_BUDGET_PER_POLL: u64 = 262_144u64
+/// Maximum logical plugin log line length (matches Rust `MAX_LOG_LINE_BYTES`).
+priv const MAX_LOG_LINE_BYTES: u64 = 16_384u64
+priv const LOG_DRAIN_CHUNK: u64 = 4096u64
+priv const LOG_DRAIN_MAX_CHUNKS: u64 = 32u64
+/// Native backend socket readiness observation window (matches Rust `NATIVE_READINESS_WINDOW`).
+priv const NATIVE_READINESS_NS: u64 = 250_000_000u64
+priv const NATIVE_SOCKET_BACKLOG: i32 = 16i32
+
+/// Discovered plugin metadata from `UNPRIVILEGED_PATH/plugins/<dir>`.
+@derive(Eq)
+pub struct DiscoveredPlugin {
+    pub name: str,
+    pub dir: str,
+    pub entrypoint: str,
+    pub version: Option<str>,
+    pub api_version: i64,
+    pub passive: bool,
+    pub root_flag: bool,
+    /// Directory entry name under `plugins_dir` (not the full path).
+    pub directory: str = "",
+    /// Frontend module loading mode: `0` legacy eval IIFE, `1` ES module v1.
+    pub load_type: u8 = 1u8,
+    /// Optional `.zerodeck-revision` marker (artifact identity recorded at install time).
+    pub revision: Option<str> = Option<str>.None,
+    /// True when `plugin.json` declares a native backend path.
+    pub has_native_backend: bool = false,
+    /// Manifest author (`plugin.json` `author`).
+    pub author: str = "",
+    /// Normalized native backend relative path, when declared.
+    pub backend: Option<str> = Option<str>.None,
+    /// True when `plugin.json` declares the `"debug"` flag (hot reload watcher eligible).
+    pub is_debug: bool = false,
+    /// `package.json` `remote_binary` declarations, when present.
+    pub remote_binary: Vec<contracts.plugin.RemoteBinarySpec> = Vec.new<contracts.plugin.RemoteBinarySpec>(),
+}
+
+/// Serialized outcome received from a Python worker for one IPC call.
+@derive(Eq)
+pub struct IpcReply {
+    pub ipc_id: str,
+    pub success: bool,
+    pub res_json: str,
+    pub error_name: str,
+    pub error_message: str,
+}
+
+/// Wire JSON DTO for `loader/get_plugins` (`PluginSummary`).
+@derive(std.Json, Eq)
+pub struct PluginSummaryDto {
+    pub name: str,
+    pub version: Option<str>,
+    pub load_type: u8,
+    pub disabled: bool,
+    pub loadable: bool,
+    pub passive: bool,
+    pub state: str,
+    pub failure_reason: Option<str>,
+    pub revision: Option<str>,
+}
+
+/// Wire JSON DTO for `zerodeck/health` (`PluginHealthEntry`).
+@derive(std.Json, Eq)
+pub struct PluginHealthDto {
+    pub name: str,
+    pub state: str,
+    pub pid: Option<u32>,
+    pub rss_bytes: Option<u64>,
+    pub cpu_seconds: Option<f64>,
+}
+
+/// One `decky.emit(...)` event parsed from worker IPC (`type: 2`).
+@derive(Eq)
+pub struct PluginEvent {
+    pub plugin: str,
+    pub event: str,
+    pub args_json: str,
+}
+
+/// One live plugin worker owning its IPC endpoint and child PID.
+pub linear struct PluginWorker {
+    pub info: DiscoveredPlugin,
+    pub pid: i32,
+    pub generation: str,
+    pub state: str,
+    pub sock: std.os.Fd,
+    pub out_fd: std.os.Fd,
+    pub err_fd: std.os.Fd,
+    pub rx_buf: std.bytes.Bytes,
+    pub tx_buf: std.bytes.Bytes,
+    pub scratch: std.bytes.Bytes,
+    pub tx_off: u64,
+    pub dead: bool,
+    pub crash_recorded: bool = false,
+    /// Pending `decky.emit` events parsed from worker IPC lines.
+    pub pending_events: Vec<PluginEvent> = Vec.new<PluginEvent>(),
+    /// IPC calls sent to this worker and not yet answered.
+    pub in_flight_calls: u64 = 0u64,
+    /// Per-stream partial line buffers for bounded stdout/stderr logging.
+    pub out_log_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub err_log_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Filesystem socket path owned by a native backend worker (empty for Python workers).
+    pub socket_path: str = "",
+    /// Asynchronous startup state: 0 running/idle, 1 Python probe, 2 native accept, 3 native observe.
+    pub startup_phase: u8 = 0u8,
+    pub startup_deadline_ns: u64 = 0u64,
+    pub startup_observe_deadline_ns: u64 = 0u64,
+    pub startup_expected_uid: u32 = 0u32,
+}
+
+pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
+pub const MAX_PLUGIN_REVISION_BYTES: u64 = 256u64
+
+/// Reads a bounded regular file without following symlinks, returning UTF-8 text.
+pub fn read_manifest_text(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move raw {
+        .Ok(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
+            .Ok(text) => .Ok(text.clone()),
+            .Err(_) => .Err("manifest is not valid UTF-8".clone()),
+        },
+        .Err(e) => .Err("cannot read `${path}`: ${storage.io_error_detail(e)}"),
+    }
+}
+
+priv fn parse_manifest_fields(parsed: std.json.Value) -> Result<(str, str, Vec<str>, i64, Option<str>), str> {
+    if !(parsed is .Object { .. }) {
+        return .Err("plugin.json must be a JSON object".clone())
+    }
+    let name: Option<str> = .None
+    let author: Option<str> = .None
+    let flags = Vec.new<str>()
+    let api_version: i64 = 1i64
+    let backend: Option<str> = .None
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "name" {
+                match v.as_str() {
+                    .Some(s) => if s.trim().len() > 0u64 { name = .Some(s.clone()) },
+                    .None => {}
+                }
+            } else if k == "author" {
+                match v.as_str() {
+                    .Some(s) => author = .Some(s.clone()),
+                    .None => {}
+                }
+            } else if k == "api_version" {
+                match v.as_i64() {
+                    .Some(n) => if n >= 0i64 && n <= 4294967295i64 { api_version = n },
+                    .None => {}
+                }
+            } else if k == "backend" {
+                if v.is_null() {
+                    backend = .None
+                } else {
+                    match v.as_str() {
+                        .Some(s) => backend = .Some(s.clone()),
+                        .None => return .Err("plugin.json `backend` must be a string or null".clone()),
+                    }
+                }
+            } else if k == "flags" {
+                if v is .List(items) {
+                    for i in 0u64..items.len() {
+                        let item = items[i].clone()
+                        match item.as_str() {
+                            .Some(s) => flags.push(s.clone()),
+                            .None => return .Err("plugin.json `flags` elements must be strings".clone()),
+                        }
+                    }
+                } else if !v.is_null() {
+                    return .Err("plugin.json `flags` must be an array of strings".clone())
+                }
+            }
+        }
+    }
+    let .Some(plugin_name) = name else {
+        return .Err("plugin.json has no non-empty `name`".clone())
+    }
+    .Ok((plugin_name, author ?? "".clone(), flags, api_version, backend))
+}
+
+priv fn parse_remote_binary_entry(item: std.json.Value) -> Result<contracts.plugin.RemoteBinarySpec, str> {
+    if !(item is .Object { .. }) {
+        return .Err("package.json `remote_binary` entries must be objects".clone())
+    }
+    let name: Option<str> = .None
+    let url: Option<str> = .None
+    let sha256hash: Option<str> = .None
+    if item is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "name" {
+                match v.as_str() {
+                    .Some(s) => if s.len() > 0u64 { name = .Some(s.clone()) },
+                    .None => return .Err("package.json `remote_binary.name` must be a non-empty string".clone()),
+                }
+            } else if k == "url" {
+                match v.as_str() {
+                    .Some(s) => if s.len() > 0u64 { url = .Some(s.clone()) },
+                    .None => return .Err("package.json `remote_binary.url` must be a non-empty string".clone()),
+                }
+            } else if k == "sha256hash" {
+                if v.is_null() {
+                    sha256hash = .None
+                } else {
+                    match v.as_str() {
+                        .Some(s) => sha256hash = .Some(s.clone()),
+                        .None => return .Err("package.json `remote_binary.sha256hash` must be a string or null".clone()),
+                    }
+                }
+            }
+        }
+    }
+    let .Some(entry_name) = name else {
+        return .Err("package.json `remote_binary` entry is missing `name`".clone())
+    }
+    let .Some(entry_url) = url else {
+        return .Err("package.json `remote_binary` entry is missing `url`".clone())
+    }
+    .Ok(contracts.plugin.RemoteBinarySpec {
+        name: entry_name,
+        url: entry_url,
+        sha256hash,
+    })
+}
+
+priv fn parse_package_fields(
+    parsed: std.json.Value,
+) -> Result<(Option<str>, u8, Vec<contracts.plugin.RemoteBinarySpec>), str> {
+    if !(parsed is .Object { .. }) {
+        return .Err("package.json must be a JSON object".clone())
+    }
+    let version: Option<str> = .None
+    let load_type: u8 = 0u8
+    let remote_binaries = Vec.new<contracts.plugin.RemoteBinarySpec>()
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "version" {
+                if v.is_null() {
+                    version = .None
+                } else {
+                    match v.as_str() {
+                        .Some(s) => if s.len() > 0u64 { version = .Some(s.clone()) },
+                        .None => return .Err("package.json `version` must be a string or null".clone()),
+                    }
+                }
+            } else if k == "type" {
+                match v.as_str() {
+                    .Some(s) => load_type = if s == "module" { 1u8 } else { 0u8 },
+                    .None => if v.is_null() { load_type = 0u8 } else { return .Err("package.json `type` must be a string or null".clone()) },
+                }
+            } else if k == "remote_binary" {
+                if v is .List(items) {
+                    for j in 0u64..items.len() {
+                        match parse_remote_binary_entry(items[j].clone()) {
+                            .Ok(spec) => remote_binaries.push(spec),
+                            .Err(msg) => return .Err(msg),
+                        }
+                    }
+                } else if !v.is_null() {
+                    return .Err("package.json `remote_binary` must be an array".clone())
+                }
+            }
+        }
+    }
+    .Ok((version, load_type, remote_binaries))
+}
+
+priv fn discover_single_plugin_with_manifest(
+    dir_path: str,
+    directory: str,
+    raw: str,
+) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
+    let parsed = match (try std.json.Value.parse(raw)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("plugin.json is not valid JSON".clone()),
+    }
+    let (name, author, flags, api_version, backend) = parse_manifest_fields(parsed)?
+    let root_flag = false
+    let is_debug = false
+    for flag in flags {
+        if flag == "root" {
+            root_flag = true
+        }
+        if flag == "debug" {
+            is_debug = true
+        }
+    }
+    if backend.clone() is .Some(raw_backend) {
+        if root_flag {
+            return .Err("`root` plugins cannot declare a native backend".clone())
+        }
+        match plugins.validate_manifest_backend_syntax(raw_backend.clone()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("invalid native backend path `${raw_backend}`".clone()),
+        }
+    }
+
+    let package_path = "${dir_path}/package.json"
+    let version: Option<str> = .None
+    let load_type: u8 = 0u8
+    let remote_binaries = Vec.new<contracts.plugin.RemoteBinarySpec>()
+    let has_package = false
+    let pkg_exists = match (try std.sys.Fs.lstat(package_path.clone())) {
+        .Ok(st) => if st.kind is .File { true } else if st.kind is .Dir { return .Err("package.json is a directory".clone()) } else { return .Err("package.json is not a regular file".clone()) },
+        .Err(e) => if e.kind is .NotFound { false } else { return .Err("cannot inspect package.json".clone()) },
+    }
+    if pkg_exists {
+        has_package = true
+        let pkg_raw = read_manifest_text(package_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
+        let pkg_parsed = match (try std.json.Value.parse(pkg_raw)) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("package.json is not valid JSON".clone()),
+        }
+        let (v, lt, remotes) = parse_package_fields(pkg_parsed)?
+        version = v
+        load_type = lt
+        remote_binaries = remotes
+    }
+    let main_py = "${dir_path}/main.py"
+    let main_exists = match (try std.sys.Fs.lstat(main_py.clone())) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    let has_backend = backend is .Some(_)
+    let passive = !(main_exists || has_backend)
+    let revision: Option<str> = .None
+    let rev_path = "${dir_path}/${plugins.PLUGIN_REVISION_FILE}"
+    let rev_exists = match (try std.sys.Fs.lstat(rev_path.clone())) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    if rev_exists {
+        match read_manifest_text(rev_path, MAX_PLUGIN_REVISION_BYTES) {
+            .Ok(raw_rev) => {
+                let trimmed = raw_rev.trim().clone()
+                if trimmed.len() > 0u64 && trimmed.len() <= plugins.MAX_REVISION_CHARS {
+                    revision = .Some(trimmed)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .Ok(DiscoveredPlugin {
+        name,
+        dir: dir_path.clone(),
+        entrypoint: main_py,
+        version,
+        api_version,
+        passive,
+        root_flag,
+        directory: directory.clone(),
+        load_type,
+        revision,
+        has_native_backend: has_backend,
+        author,
+        backend,
+        is_debug,
+        remote_binary: remote_binaries,
+    })
+}
+
+/// Discovers and validates one plugin directory (`plugin.json` + optional `package.json`).
+pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
+    let manifest_path = "${dir_path}/plugin.json"
+    let raw = read_manifest_text(manifest_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
+    discover_single_plugin_with_manifest(dir_path, directory, raw)
+}
+
+/// Discovers runnable plugins under `plugins_dir` (non-hidden directories with a valid
+/// `plugin.json` read through `SafePath` + `O_NOFOLLOW` and a 64 KiB cap), sorted by directory
+/// and deduplicated by manifest name.
+pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs, storage.SafeFs } {
+    let out = Vec.new<DiscoveredPlugin>()
+    let entries = match (try std.sys.Fs.list(plugins_dir)) {
+        .Ok(list) => list,
+        .Err(_) => return out,
+    }
+    for entry in entries {
+        let entry_name = entry.name.clone()
+        if entry_name.len() == 0u64 || entry_name.byte(0u64) == 46u8 || !(entry.kind is .Dir) {
+            continue
+        }
+        let dir = "${plugins_dir}/${entry_name}"
+        let .Some(manifest_raw) = read_jailed_manifest_text(plugins_dir, entry_name.clone()) else {
+            continue
+        }
+        match discover_single_plugin_with_manifest(dir, entry_name, manifest_raw) {
+            .Ok(p) => out.push(p),
+            .Err(_) => {}
+        }
+    }
+    out.sort_by(|a: DiscoveredPlugin, b: DiscoveredPlugin| -> std.Ordering {
+        std.text.cmp(a.directory, b.directory)
+    })
+    let seen = std.Set.new<str>()
+    let unique = Vec.new<DiscoveredPlugin>()
+    for i in 0u64..out.len() {
+        let p = out[i].clone()
+        if !seen.contains_str(p.name.clone()) {
+            let _ = seen.insert_str_view(p.name.clone())
+            unique.push(p)
+        }
+    }
+    unique
+}
+
+/// Outcome of running `python_bin -c "import zerodeck_py_host"` with a bounded timeout.
+@derive(Eq, Show)
+pub enum PythonHostProbe {
+    Ready,
+    MissingBinary,
+    MissingPackage,
+    SpawnFailed { detail: str },
+    TimedOut,
+    ImportFailed { exit_code: i32, stderr: str },
+}
+
+pub fn PythonHostProbe.is_ready(p: PythonHostProbe) -> bool {
+    p is .Ready
+}
+
+pub fn PythonHostProbe.describe(p: PythonHostProbe) -> str {
+    match p {
+        .Ready => "ready".clone(),
+        .MissingBinary => "python interpreter binary not found".clone(),
+        .MissingPackage => "zerodeck_py_host package (__init__.py) not found".clone(),
+        .SpawnFailed { detail } => "failed to execute python interpreter: ${detail}",
+        .TimedOut => "python import probe timed out".clone(),
+        .ImportFailed { exit_code, stderr } => {
+            if stderr.len() > 0u64 {
+                "python import failed (exit ${exit_code}): ${stderr}"
+            } else {
+                "python import failed (exit ${exit_code})"
+            }
+        }
+    }
+}
+
+/// Trust classification of `python_host_dir` and its ancestors when probing from root.
+@derive(Eq, Show)
+pub enum PythonHostTrust {
+    RootSafe,
+    OwnerOnly { uid: u32, gid: u32 },
+    Unsafe { reason: str },
+}
+
+priv fn normalize_abs_no_parent(path: str) -> Result<(str, Vec<str>), str> {
+    if path.len() == 0u64 || path.byte(0u64) != 47u8 {
+        return .Err("python_host_dir is not an absolute real directory".clone())
+    }
+    let prefixes = Vec.new<str>()
+    prefixes.push("/".clone())
+    let cur = "/".clone()
+    for raw in std.text.split(path, "/") {
+        if raw.len() == 0u64 || raw == "." {
+            continue
+        }
+        if raw == ".." {
+            return .Err("python_host_dir contains parent traversal".clone())
+        }
+        cur = std.path.join_in(.Posix, cur, raw)
+        prefixes.push(cur.clone())
+    }
+    .Ok((cur, prefixes))
+}
+
+/// Classifies `python_host_dir` and its ancestors for a root-privileged caller:
+/// - `RootSafe`: every ancestor and entry is root-owned, non-symlink, and not group/other-writable
+///   (allowing root-owned sticky ancestor directories such as `/tmp` and `/var/tmp`).
+/// - `OwnerOnly { uid, gid }`: non-symlink, not group/other-writable (same root-owned sticky
+///   ancestor rule), and every non-root uid across ancestors and entries is the single uid `X != 0`.
+/// - `Unsafe { reason }`: symlink, group/other-writable entry or dir, inconsistent owner uid,
+///   unreadable directory, or missing metadata.
+pub fn classify_python_host_dir(root: str) -> PythonHostTrust needs { std.sys.Fs, storage.SafeFs } {
+    let (norm_root, prefixes) = match normalize_abs_no_parent(root) {
+        .Ok(v) => v,
+        .Err(reason) => return .Unsafe { reason },
+    }
+    let owner_uid: Option<u32> = .None
+    let owner_gid: u32 = 0u32
+    for prefix in prefixes {
+        let st = match (try std.sys.Fs.lstat(prefix.clone())) {
+            .Ok(v) => v,
+            .Err(err) => return .Unsafe { reason: "python_host_dir or ancestor is unreadable: ${prefix} (${storage.io_error_detail(err)})" },
+        }
+        if st.kind is .Symlink {
+            return .Unsafe { reason: "python_host_dir or ancestor is a symlink: ${prefix}" }
+        }
+        if !(st.kind is .Dir) {
+            return .Unsafe { reason: "python_host_dir or ancestor is not a directory: ${prefix}" }
+        }
+        let owner = match storage.lstat_owner(prefix.clone()) {
+            .Ok(.Some(o)) => o,
+            .Ok(.None) => return .Unsafe { reason: "python_host_dir or ancestor owner unavailable: ${prefix}" },
+            .Err(err) => return .Unsafe { reason: "python_host_dir or ancestor owner unreadable: ${prefix} (${storage.platform_error_message(err)})" },
+        }
+        let mode = st.mode.to_u32()
+        let root_sticky_ancestor = prefix != norm_root && owner.uid == 0u32 && (mode & 0o1000u32) != 0u32
+        if (mode & 0o022u32) != 0u32 && !root_sticky_ancestor {
+            return .Unsafe { reason: "python_host_dir or ancestor is writable by non-root: ${prefix}" }
+        }
+        if owner.uid != 0u32 {
+            match owner_uid {
+                .None => {
+                    owner_uid = .Some(owner.uid)
+                    owner_gid = owner.gid
+                }
+                .Some(existing) => {
+                    if existing != owner.uid {
+                        return .Unsafe { reason: "python_host_dir or ancestor has inconsistent owner uid: ${prefix}" }
+                    }
+                }
+            }
+        }
+    }
+    let pending = Vec.new<str>()
+    pending.push(norm_root.clone())
+    let idx = 0u64
+    while idx < pending.len() {
+        let p = pending[idx].clone()
+        idx = idx + 1u64
+        let st = match (try std.sys.Fs.lstat(p.clone())) {
+            .Ok(v) => v,
+            .Err(err) => return .Unsafe { reason: "python_host_dir entry is unreadable: ${p} (${storage.io_error_detail(err)})" },
+        }
+        if st.kind is .Symlink {
+            return .Unsafe { reason: "python_host_dir contains a symlink: ${p}" }
+        }
+        let owner = match storage.lstat_owner(p.clone()) {
+            .Ok(.Some(o)) => o,
+            .Ok(.None) => return .Unsafe { reason: "python_host_dir entry owner unavailable: ${p}" },
+            .Err(err) => return .Unsafe { reason: "python_host_dir entry owner unreadable: ${p} (${storage.platform_error_message(err)})" },
+        }
+        if (st.mode.to_u32() & 0o022u32) != 0u32 {
+            return .Unsafe { reason: "python_host_dir contains a group/other-writable entry: ${p}" }
+        }
+        if owner.uid != 0u32 {
+            match owner_uid {
+                .None => {
+                    owner_uid = .Some(owner.uid)
+                    owner_gid = owner.gid
+                }
+                .Some(existing) => {
+                    if existing != owner.uid {
+                        return .Unsafe { reason: "python_host_dir contains an entry owned by another uid: ${p}" }
+                    }
+                }
+            }
+        }
+        if st.kind is .Dir {
+            let entries = match (try std.sys.Fs.list(p.clone())) {
+                .Ok(list) => list,
+                .Err(err) => return .Unsafe { reason: "python_host_dir directory is unreadable: ${p} (${storage.io_error_detail(err)})" },
+            }
+            for entry in entries {
+                pending.push(plugin_join_child(p.clone(), entry.name.clone()))
+            }
+        }
+    }
+    match owner_uid {
+        .Some(uid) => .OwnerOnly { uid, gid: owner_gid },
+        .None => .RootSafe,
+    }
+}
+
+priv fn resolve_drop_identity_for_uid(uid: u32, fallback_gid: u32) -> (u32, Vec<u32>) needs { std.sys.Fs } {
+    let passwd: str = try {
+        std.sys.Fs.read_text("/etc/passwd")?.clone()
+    } catch {
+        _ => return (fallback_gid, Vec.new<u32>()),
+    }
+    let group: str = try {
+        std.sys.Fs.read_text("/etc/group")?.clone()
+    } catch {
+        _ => "",
+    }
+    for raw in std.text.lines(passwd) {
+        let line = std.text.trim(raw)
+        if line.len() == 0u64 || std.text.starts_with(line, "#") {
+            continue
+        }
+        let fields = std.text.split(line, ":")
+        if fields.len() < 7u64 {
+            continue
+        }
+        let row_uid = std.text.parse_u64(std.text.trim(fields[2u64])) ?? continue
+        let row_gid = std.text.parse_u64(std.text.trim(fields[3u64])) ?? continue
+        if row_uid == uid.to_u64() && row_gid <= 4294967295u64 {
+            let username = std.text.trim(fields[0u64])
+            let gid = row_gid.to_u32()
+            let supp = storage_pure.parse_supplemental_groups(group, username, gid)
+            return (gid, supp)
+        }
+    }
+    (fallback_gid, Vec.new<u32>())
+}
+
+priv fn probe_script() -> str {
+    // Re-validate python_host_dir and its ancestors (root-only when running as root, or
+    // {0, expected_owner} when dropped to an owner-only non-root uid, always allowing root-owned
+    // sticky ancestor dirs such as /tmp or /var/tmp), then import from an isolated interpreter
+    // (`-I -s`, trusted cwd `/`) with no PYTHONPATH/HOME/user-site influence.
+    "import os, sys, stat, traceback\n_root = sys.argv[1]\n_mode = sys.argv[2] if len(sys.argv) > 2 else '0'\n_owner_arg = sys.argv[3] if len(sys.argv) > 3 else ''\ndef _reject(msg):\n    sys.stderr.write(msg)\n    raise SystemExit(126)\ndef _check_trusted_tree(allowed_uid):\n    if not os.path.isabs(_root):\n        _reject('python_host_dir is not an absolute real directory')\n    parts = [p for p in _root.split('/') if p and p != '.']\n    if '..' in parts:\n        _reject('python_host_dir contains parent traversal')\n    norm_root = '/' + '/'.join(parts)\n    cur = norm_root\n    while True:\n        st = os.lstat(cur)\n        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n            _reject('python_host_dir or ancestor is not a real directory: ' + cur)\n        if st.st_uid != 0 and (allowed_uid is None or st.st_uid != allowed_uid):\n            _reject('python_host_dir or ancestor has untrusted owner: ' + cur)\n        if (st.st_mode & 0o022) != 0 and not (cur != norm_root and st.st_uid == 0 and (st.st_mode & 0o1000) != 0):\n            _reject('python_host_dir or ancestor is writable by non-root: ' + cur)\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            break\n        cur = parent\n    pending = [norm_root]\n    while pending:\n        p = pending.pop()\n        st = os.lstat(p)\n        if stat.S_ISLNK(st.st_mode):\n            _reject('python_host_dir contains a symlink: ' + p)\n        if st.st_uid != 0 and (allowed_uid is None or st.st_uid != allowed_uid):\n            _reject('python_host_dir contains an untrusted entry: ' + p)\n        if (st.st_mode & 0o022) != 0:\n            _reject('python_host_dir contains a writable entry: ' + p)\n        if stat.S_ISDIR(st.st_mode):\n            for name in os.listdir(p):\n                pending.append(os.path.join(p, name))\nif os.geteuid() == 0 or _mode == '1':\n    _check_trusted_tree(None)\nelif _owner_arg != '':\n    _owner = int(_owner_arg)\n    _check_trusted_tree(_owner if _owner != 0 else None)\n_dn = os.open(os.devnull, os.O_WRONLY)\nos.dup2(_dn, 1)\nos.close(_dn)\n_oe = sys.stderr\n_buf = []\nclass _Cap:\n    def write(self, s):\n        if len(''.join(_buf)) < 1024:\n            _buf.append(s[:1024])\n    def flush(self):\n        pass\nsys.stderr = _Cap()\nsys.path.insert(0, _root)\ntry:\n    import zerodeck_py_host\nexcept BaseException:\n    _oe.write(traceback.format_exc()[-512:])\n    _oe.flush()\n    raise SystemExit(1)\n"
+}
+
+priv fn probe_python_host_core(
+    python_bin: str,
+    python_host_dir: str,
+    timeout_ms: u64,
+    drop_uid: Option<u32>,
+    drop_gid: Option<u32>,
+    drop_groups: Vec<u32>,
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Fs.exists(python_bin)) is .Ok(true) {
+    } else {
+        return .MissingBinary
+    }
+    let init_path = "${python_host_dir}/zerodeck_py_host/__init__.py"
+    if (try std.sys.Fs.exists(init_path)) is .Ok(true) {
+    } else {
+        return .MissingPackage
+    }
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    let eff_drop_uid: Option<u32> = drop_uid
+    let eff_drop_gid: Option<u32> = drop_gid
+    let eff_drop_groups: Vec<u32> = drop_groups.clone()
+    let probe_from_root: str = "0".clone()
+    let expected_owner_arg: str = "".clone()
+    if is_root {
+        match classify_python_host_dir(python_host_dir.clone()) {
+            .Unsafe { reason } => return .ImportFailed { exit_code: 126i32, stderr: reason },
+            .OwnerOnly { uid, gid } => {
+                let (resolved_gid, resolved_groups) = resolve_drop_identity_for_uid(uid, gid)
+                eff_drop_uid = .Some(uid)
+                eff_drop_gid = .Some(resolved_gid)
+                eff_drop_groups = resolved_groups
+                probe_from_root = "0".clone()
+                expected_owner_arg = "${uid}"
+            }
+            .RootSafe => {
+                expected_owner_arg = "0".clone()
+                let will_drop = match (eff_drop_uid, eff_drop_gid) {
+                    (.Some(u), .Some(_)) => u != 0u32,
+                    _ => false,
+                }
+                probe_from_root = if will_drop { "0".clone() } else { "1".clone() }
+            }
+        }
+    }
+    let req = processes.SpawnRequest.new(python_bin)
+    req.arg("-I")
+    req.arg("-s")
+    req.arg("-c")
+    req.arg(probe_script())
+    req.arg(python_host_dir.clone())
+    req.arg(probe_from_root)
+    req.arg(expected_owner_arg)
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.env("PYTHONNOUSERSITE", "1")
+    req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", "/")
+    req.cwd("/")
+    req.new_pgroup()
+    req.pdeathsig(SIGTERM)
+    match (eff_drop_uid, eff_drop_gid) {
+        (.Some(uid), .Some(gid)) => {
+            if uid != 0u32 {
+                req.drop_privs(uid, gid, eff_drop_groups.view_of())
+            }
+        }
+        _ => {}
+    }
+
+    let spawned = match (try req.spawn()) {
+        .Ok(s) => s,
+        .Err(err) => return .SpawnFailed { detail: storage.io_error_detail(err) },
+    }
+    let out_fd = std.os.from_raw(spawned.out_fd)
+    let err_fd = std.os.from_raw(spawned.err_fd)
+    let _ = try std.sys.Net.set_nonblocking(out_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(err_fd, true)
+
+    let eff_timeout = if timeout_ms == 0u64 { PYTHON_PROBE_TIMEOUT_MS } else { timeout_ms }
+    let start = std.sys.Clock.now()
+    let wait_res = try processes.wait_kill_timeout(spawned.pid, 0i32, eff_timeout)
+    let end = std.sys.Clock.now()
+    let elapsed_ns = if end >= start { end - start } else { 0u64 }
+
+    let err_buf = std.bytes.Bytes.with_capacity(PYTHON_PROBE_STDERR_MAX)
+    let _ = try std.sys.Fs.read_some_max(err_fd, mut err_buf, PYTHON_PROBE_STDERR_MAX)
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+
+    let err_text = std.text.from_utf8_lossy(err_buf.view_of()).trim().clone()
+    match wait_res {
+        .Ok(0i32) => .Ready,
+        .Ok(code) => {
+            let threshold_ns = (eff_timeout * 9u64 / 10u64) * 1_000_000u64
+            if code == 137i32 && elapsed_ns >= threshold_ns {
+                .TimedOut
+            } else {
+                .ImportFailed { exit_code: code, stderr: err_text }
+            }
+        }
+        .Err(err) => .SpawnFailed { detail: storage.io_error_detail(err) },
+    }
+}
+
+/// Runs the Python host import probe after the path checks and a bounded timeout.
+pub fn probe_python_host_with_timeout(
+    python_bin: str,
+    python_host_dir: str,
+    timeout_ms: u64,
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    probe_python_host_core(python_bin, python_host_dir, timeout_ms, .None, .None, Vec.new<u32>())
+}
+
+/// Runs the Python host import probe with the default timeout, dropping to the resolved host
+/// identity when running as root so the import never executes privileged.
+pub fn probe_python_host_detail_for_user(
+    python_bin: str,
+    python_host_dir: str,
+    drop_uid: Option<u32>,
+    drop_gid: Option<u32>,
+    drop_groups: Vec<u32>,
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    probe_python_host_core(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS, drop_uid, drop_gid, drop_groups)
+}
+
+/// Runs the Python host import probe with the default timeout and returns the detailed outcome.
+pub fn probe_python_host_detail(
+    python_bin: str,
+    python_host_dir: str,
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    probe_python_host_with_timeout(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS)
+}
+
+/// Checks if `python3 -c "import zerodeck_py_host"` succeeds with `python_host_dir` on `PYTHONPATH`.
+pub fn probe_python_host(
+    python_bin: str,
+    python_host_dir: str,
+) -> bool needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    probe_python_host_detail(python_bin, python_host_dir).is_ready()
+}
+
+priv fn make_generation_id(plugin_name: str, seq: u64) -> str {
+    "gen-${plugin_name}-${seq}"
+}
+
+priv fn send_all_nonblock(fd: std.os.Fd, mut tx_buf: std.bytes.Bytes, mut tx_off: u64) -> (u64, bool) needs { std.sys.Net } {
+    let dead = false
+    while tx_off < tx_buf.len() {
+        match (try std.sys.Net.send_from(fd, tx_buf, tx_off)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                tx_off = tx_off + n
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    break
+                }
+                dead = true
+                break
+            }
+        }
+    }
+    if tx_off >= tx_buf.len() {
+        tx_buf.clear()
+        tx_off = 0u64
+    } else if tx_off > 0u64 && tx_off * 2u64 >= tx_buf.len() {
+        tx_buf.consume(tx_off)
+        tx_off = 0u64
+    }
+    (tx_off, dead)
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    let at = std.bytes.find_byte(bytes, 0u64, bytes.len(), 10u8)
+    if at < bytes.len() {
+        .Some(at)
+    } else {
+        .None
+    }
+}
+
+/// Result of inspecting the first buffered worker IPC line.
+pub enum LinePeek {
+    Line(str)
+    NeedMore
+    TooLarge
+}
+
+/// Typed inbound worker IPC message after line framing.
+pub enum IpcInbound {
+    Reply(IpcReply)
+    Event(PluginEvent)
+}
+
+priv fn pop_line_bounded(mut rx_buf: std.bytes.Bytes, max_bytes: u64) -> LinePeek {
+    let view = rx_buf.view_of()
+    let nl_opt = find_newline(view)
+    match nl_opt {
+        .Some(nl) => {
+            if nl > max_bytes {
+                return .TooLarge
+            }
+            let text = std.text.from_utf8_lossy(view[0u64..nl]).clone()
+            rx_buf.consume(nl + 1u64)
+            .Line(text)
+        }
+        .None => {
+            if view.len() > max_bytes {
+                .TooLarge
+            } else {
+                .NeedMore
+            }
+        }
+    }
+}
+
+priv fn parse_ipc_message(plugin_name: str, line: str) -> Option<IpcInbound> {
+    let parsed = match (try std.json.Value.parse(line)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let msg_type: i64 = -999i64
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "type" {
+                if values[i].as_i64() is .Some(t) {
+                    msg_type = t
+                }
+            }
+        }
+    }
+    if msg_type == 1i64 {
+        let ipc_id = ""
+        let success = false
+        let have_success = false
+        let res_json = "null"
+        let error_name = "PluginFailedError"
+        let error_message = ""
+        if parsed is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "id" {
+                    if v is .Str(s) {
+                        ipc_id = s.clone()
+                    } else {
+                        return .None
+                    }
+                } else if k == "success" {
+                    if v is .Bool(b) {
+                        success = b
+                        have_success = true
+                    } else {
+                        return .None
+                    }
+                } else if k == "res" {
+                    res_json = std.json.encode(v)
+                    if v is .Str(s) {
+                        error_message = s.clone()
+                    }
+                } else if k == "error" {
+                    if v is .Object { keys, values } {
+                        for j in 0u64..keys.len() {
+                            if keys[j] == "name" {
+                                if values[j] is .Str(en) {
+                                    error_name = en.clone()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ipc_id.len() == 0u64 || !have_success {
+            return .None
+        }
+        return .Some(.Reply(IpcReply {
+            ipc_id,
+            success,
+            res_json,
+            error_name,
+            error_message,
+        }))
+    }
+    if msg_type == 2i64 {
+        let event: Option<str> = .None
+        let args_json = "[]"
+        if parsed is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "event" {
+                    match v.as_str() {
+                        .Some(s) => event = .Some(s.clone()),
+                        .None => return .None,
+                    }
+                } else if k == "args" {
+                    if !(v is .List(_)) {
+                        return .None
+                    }
+                    args_json = std.json.encode(v)
+                }
+            }
+        }
+        let .Some(event_name) = event else {
+            return .None
+        }
+        return .Some(.Event(PluginEvent {
+            plugin: plugin_name.clone(),
+            event: event_name,
+            args_json,
+        }))
+    }
+    .None
+}
+
+priv fn is_startup_ready(line: str, generation: str) -> Result<bool, str> {
+    let parsed = match (try std.json.Value.parse(line)) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(false),
+    }
+    let msg_type: i64 = -999i64
+    let gen = ""
+    let status = ""
+    let err_text = ""
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "type" {
+                if v.as_i64() is .Some(t) { msg_type = t }
+            } else if k == "generation" {
+                if v is .Str(s) { gen = s.clone() }
+            } else if k == "status" {
+                if v is .Str(s) { status = s.clone() }
+            } else if k == "error" {
+                if v is .Str(s) { err_text = s.clone() }
+            }
+        }
+    }
+    if msg_type == 3i64 && gen == generation {
+        if status == "ready" {
+            return .Ok(true)
+        }
+        if status == "startup_failed" {
+            return .Err(if err_text.len() > 0u64 { err_text } else { "worker startup failed" })
+        }
+    }
+    .Ok(false)
+}
+
+priv fn plugin_join_child(base: str, name: str) -> str {
+    if base.len() > 0u64 && base.byte(base.len() - 1u64) == 47u8 {
+        "${base}${name}"
+    } else {
+        "${base}/${name}"
+    }
+}
+
+priv fn collect_path_facts(path: str) -> Vec<storage.PathFact> needs { std.sys.Fs, storage.SafeFs } {
+    let facts = Vec.new<storage.PathFact>()
+    let absolute = if path.len() > 0u64 && path.byte(0u64) == 47u8 {
+        path.clone()
+    } else {
+        "/${path}"
+    }
+    let prefixes = Vec.new<str>()
+    prefixes.push("/".clone())
+    let cur = "/".clone()
+    if absolute != "/" {
+        for raw in std.text.split(absolute, "/") {
+            if raw.len() == 0u64 || raw == "." {
+                continue
+            }
+            cur = std.path.join_in(.Posix, cur, raw)
+            prefixes.push(cur.clone())
+        }
+    }
+    for prefix in prefixes {
+        let owned_prefix = prefix.clone()
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(owned_prefix.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        let st = match st_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                facts.push(.Unreadable { path: owned_prefix.clone(), detail: storage.io_error_detail(err) })
+                continue
+            }
+        }
+        match storage.lstat_owner(owned_prefix.clone()) {
+            .Ok(.Some(owner)) => {
+                facts.push(.Present {
+                    path: owned_prefix.clone(),
+                    meta: storage.entry_meta_from_stat(owner.uid, st),
+                })
+            }
+            .Ok(.None) => facts.push(.Unreadable {
+                path: owned_prefix.clone(),
+                detail: "file owner uid unavailable".clone(),
+            }),
+            .Err(err) => facts.push(.Unreadable {
+                path: owned_prefix.clone(),
+                detail: storage.platform_error_message(err),
+            }),
+        }
+    }
+    facts
+}
+
+priv fn collect_tree_facts(root: str) -> Vec<storage.TreeFact> needs { std.sys.Fs, storage.SafeFs } {
+    let facts = Vec.new<storage.TreeFact>()
+    let pending = Vec.new<str>()
+    pending.push(root.clone())
+    let idx = 0u64
+    while idx < pending.len() {
+        let path = pending[idx].clone()
+        idx = idx + 1u64
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(path.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        let st = match st_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                facts.push(.Unreadable { path: path.clone(), detail: storage.io_error_detail(err) })
+                continue
+            }
+        }
+        let owner = match storage.lstat_owner(path.clone()) {
+            .Ok(.Some(o)) => o,
+            .Ok(.None) => {
+                facts.push(.Unreadable { path: path.clone(), detail: "file owner uid unavailable".clone() })
+                continue
+            }
+            .Err(err) => {
+                facts.push(.Unreadable { path: path.clone(), detail: storage.platform_error_message(err) })
+                continue
+            }
+        }
+        let meta = storage.entry_meta_from_stat(owner.uid, st)
+        if st.kind is .Dir {
+            let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.list(path.clone())?)
+            } catch {
+                err => .Err(err)
+            }
+            match list_res {
+                .Ok(entries) => {
+                    let children = Vec.new<str>()
+                    for entry in entries {
+                        let child = plugin_join_child(path.clone(), entry.name.clone())
+                        children.push(child.clone())
+                        pending.push(child.clone())
+                    }
+                    facts.push(.Present {
+                        path: path.clone(),
+                        meta,
+                        is_dir: true,
+                        readable: true,
+                        children,
+                    })
+                }
+                .Err(_) => facts.push(.Present {
+                    path: path.clone(),
+                    meta,
+                    is_dir: true,
+                    readable: false,
+                    children: Vec.new<str>(),
+                }),
+            }
+        } else {
+            facts.push(.Present {
+                path: path.clone(),
+                meta,
+                is_dir: false,
+                readable: true,
+                children: Vec.new<str>(),
+            })
+        }
+    }
+    facts
+}
+
+priv fn split_python_path(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in std.text.split(raw, ":") {
+        if part.len() > 0u64 {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn check_root_plugin_tree(root: str, plugin_name: str) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let tree = collect_tree_facts(root.clone())
+    match storage.check_root_only_tree(root, tree) {
+        .Ok(()) => .Ok(()),
+        .Err(violation) => .Err("refusing to spawn root plugin ${plugin_name}: ${storage.ownership_violation_message(violation.path, violation.kind)}"),
+    }
+}
+
+priv fn check_root_plugin_ancestors(path: str, plugin_name: str) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let facts = collect_path_facts(path.clone())
+    match storage.check_secure_ancestors(path, facts) {
+        .Ok(()) => .Ok(()),
+        .Err(violation) => .Err("refusing to spawn root plugin ${plugin_name}: ${storage.ownership_violation_message(violation.path, violation.kind)}"),
+    }
+}
+
+priv fn validate_root_plugin_trust(cfg: DaemonConfig, plugin: DiscoveredPlugin) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    match check_root_plugin_ancestors(plugin.entrypoint.clone(), plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    match check_root_plugin_tree(plugin.dir.clone(), plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let entry_parent = try {
+        std.path.parent_in(.Posix, plugin.entrypoint.clone())?
+    } catch {
+        _ => "",
+    }
+    if entry_parent.len() > 0u64 && entry_parent != plugin.dir && entry_parent != "/" {
+        match check_root_plugin_tree(entry_parent, plugin.name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    for entry in split_python_path(cfg.python_host_dir.clone()) {
+        match check_root_plugin_ancestors(entry.clone(), plugin.name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+        match check_root_plugin_tree(entry, plugin.name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Ok(())
+}
+
+priv fn preflight_refusal(name: str, error: plugins.LifecycleError) -> str {
+    match error {
+        .SafeMode => "refusing to spawn plugin ${name}: ZeroDeck is in safe mode".clone(),
+        .NativeRootPlugin { .. } => "refusing to spawn root plugin ${name}: root plugins cannot declare a native backend".clone(),
+        .RootPluginRequiresPrivileges { .. } => "refusing to spawn root plugin ${name}: daemon is not running as root".clone(),
+        .PluginBlocked { reason, .. } => "refusing to spawn plugin ${name}: ${reason}",
+        _ => "refusing to spawn plugin ${name}: preflight refused".clone(),
+    }
+}
+
+priv fn root_launch_refusal(name: str, violation: plugins.PolicyViolation) -> str {
+    match violation {
+        .NativeRootPlugin => "refusing to spawn root plugin ${name}: root plugins cannot declare a native backend".clone(),
+        .RootPluginRequiresPrivileges => "refusing to spawn root plugin ${name}: daemon is not running as root".clone(),
+        _ => "refusing to spawn root plugin ${name}: root launch is not permitted".clone(),
+    }
+}
+
+priv fn native_backend_facts(plugin: DiscoveredPlugin, raw_backend: str) -> Result<Vec<plugins.FileFact>, str> needs { std.sys.Fs, storage.SafeFs } {
+    let components = match plugins.validate_manifest_backend_syntax(raw_backend) {
+        .Ok(c) => c,
+        .Err(_) => return .Err("invalid native backend path"),
+    }
+    let facts = Vec.with_capacity<plugins.FileFact>(components.len())
+    let cur = plugin.dir.clone()
+    for comp in components {
+        cur = native_backend_join(cur, comp.clone())
+        let st = match (try std.sys.Fs.lstat(cur.clone())) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("native backend path `${cur}` is unreadable: ${storage.io_error_detail(e)}"),
+        }
+        let uid = match storage.lstat_owner(cur.clone()) {
+            .Ok(.Some(owner)) => owner.uid,
+            .Ok(.None) => return .Err("native backend path `${cur}` has no owner metadata"),
+            .Err(e) => return .Err("cannot inspect native backend owner: ${storage.platform_error_message(e)}"),
+        }
+        let kind: plugins.FileKind = match st.kind {
+            .File => .Regular,
+            .Dir => .Directory,
+            .Symlink => .Symlink,
+            _ => .Other,
+        }
+        facts.push(plugins.FileFact {
+            mode: st.mode.to_u32(),
+            uid,
+            kind,
+            is_symlink: st.kind is .Symlink,
+        })
+    }
+    .Ok(facts)
+}
+
+priv fn native_backend_join(base: str, name: str) -> str {
+    if base.len() > 0u64 && base.byte(base.len() - 1u64) == 47u8 {
+        "${base}${name}"
+    } else {
+        "${base}/${name}"
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_path_hash(text: str) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0u64..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn u64_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i = 0u64
+    while i < 16u64 {
+        let shift = 60u64 - i * 4u64
+        let nib = (v >> shift) & 15u64
+        if nib < 10u64 {
+            out.push_byte(48u8 + nib.to_u8())
+        } else {
+            out.push_byte(97u8 + (nib - 10u64).to_u8())
+        }
+        i = i + 1u64
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "0".clone(),
+    }
+}
+
+priv fn verify_dir_owner_mode(path: str, uid: u32, mode: u32) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let st = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("cannot inspect directory `${path}`: ${storage.io_error_detail(e)}"),
+    }
+    if !(st.kind is .Dir) {
+        return .Err("native socket path `${path}` is not a directory".clone())
+    }
+    let owner_uid = match storage.lstat_owner(path.clone()) {
+        .Ok(.Some(owner)) => owner.uid,
+        .Ok(.None) => return .Err("directory `${path}` has no owner metadata".clone()),
+        .Err(e) => return .Err("cannot inspect directory `${path}` owner: ${storage.platform_error_message(e)}"),
+    }
+    if owner_uid != uid {
+        return .Err("native socket directory `${path}` is owned by uid ${owner_uid}, expected ${uid}".clone())
+    }
+    let actual = st.mode.to_u32() & 0o777u32
+    let expected = mode & 0o777u32
+    if actual != expected {
+        return .Err("native socket directory `${path}` has mode ${actual}, expected ${expected}".clone())
+    }
+    .Ok(())
+}
+
+priv fn native_socket_dir(cfg: DaemonConfig, plugin: DiscoveredPlugin, is_root: bool, euid: u32) -> Result<str, str> needs { std.sys.Fs, storage.SafeFs } {
+    if is_root && !plugin.root_flag {
+        let uid = match cfg.host_uid {
+            .Some(v) => v,
+            .None => return .Err("refusing to spawn native backend ${plugin.name}: host uid is unresolved".clone()),
+        }
+        let base = "/run/zerodeck/ipc"
+        match storage.create_dir_mode(base.clone(), 0o711u32) {
+            .Ok(()) => {}
+            .Err(e) => return .Err("cannot create native IPC root: ${storage.platform_error_message(e)}"),
+        }
+        match verify_dir_owner_mode(base.clone(), 0u32, 0o711u32) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(msg),
+        }
+        let uid_dir = "${base}/${uid}"
+        match storage.create_dir_mode(uid_dir.clone(), 0o711u32) {
+            .Ok(()) => {}
+            .Err(e) => return .Err("cannot create native IPC user directory: ${storage.platform_error_message(e)}"),
+        }
+        match verify_dir_owner_mode(uid_dir.clone(), 0u32, 0o711u32) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(msg),
+        }
+        let hash = fnv1a_path_hash(plugin.directory.clone())
+        let dir = "${uid_dir}/p-${u64_hex16(hash)}"
+        match storage.create_dir_mode(dir.clone(), 0o711u32) {
+            .Ok(()) => {}
+            .Err(e) => return .Err("cannot create native IPC plugin directory: ${storage.platform_error_message(e)}"),
+        }
+        match verify_dir_owner_mode(dir.clone(), 0u32, 0o711u32) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(msg),
+        }
+        return .Ok(dir)
+    }
+    let dir = "${cfg.runtime_dir}/${plugin.directory}"
+    match storage.create_dir_mode(dir.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(e) => return .Err("cannot create native plugin data directory: ${storage.platform_error_message(e)}"),
+    }
+    match verify_dir_owner_mode(dir.clone(), euid, 0o700u32) {
+        .Ok(()) => {}
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(dir)
+}
+
+priv fn chown_path(uid: u32, gid: u32, path: str) -> Result<(), str> needs { std.sys.Process } {
+    let spec = "${uid}:${gid}"
+    let cmd = std.sys.argv_command(["/bin/chown", spec, path.clone()])
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => if code == 0u8 {
+                .Ok(())
+            } else {
+                .Err("chown `${path}` failed with exit code ${code}")
+            },
+            _ => .Err("chown `${path}` was terminated by a signal".clone()),
+        },
+        .Err(e) => .Err("cannot execute chown for `${path}`: ${storage.io_error_detail(e)}"),
+    }
+}
+
+priv fn is_socket_stat(st: std.sys.Stat) -> bool {
+    (st.mode.to_u32() & 0o170000u32) == 0o140000u32
+}
+
+priv fn verify_socket_file(path: str, uid: u32) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let st = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("cannot inspect native socket `${path}`: ${storage.io_error_detail(e)}"),
+    }
+    if !is_socket_stat(st.clone()) {
+        return .Err("native socket `${path}` is not a socket".clone())
+    }
+    let owner_uid = match storage.lstat_owner(path.clone()) {
+        .Ok(.Some(owner)) => owner.uid,
+        .Ok(.None) => return .Err("native socket `${path}` has no owner metadata".clone()),
+        .Err(e) => return .Err("cannot inspect native socket `${path}` owner: ${storage.platform_error_message(e)}"),
+    }
+    if owner_uid != uid {
+        return .Err("native socket `${path}` is owned by uid ${owner_uid}, expected ${uid}".clone())
+    }
+    if (st.mode.to_u32() & 0o777u32) != 0o600u32 {
+        return .Err("native socket `${path}` does not have mode 0600".clone())
+    }
+    .Ok(())
+}
+
+priv fn native_remove_path_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() > 0u64 {
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))?; true } catch { _ => false }
+    }
+}
+
+priv fn cleanup_listener_socket(move listener: std.os.Fd, socket_path: str) needs { std.sys.Net, std.sys.Fs } {
+    std.sys.Net.close_quiet(move listener)
+    native_remove_path_quiet(socket_path)
+}
+
+priv fn cleanup_native_child(
+    move out_fd: std.os.Fd,
+    move err_fd: std.os.Fd,
+    pid: i32,
+    socket_path: str,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Process } {
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    if pid > 0i32 {
+        let _ = try { processes.wait_kill_timeout(pid, SIGKILL, 1000u64)?; true } catch { _ => false }
+    }
+    native_remove_path_quiet(socket_path)
+}
+
+priv fn cleanup_native_spawn(
+    move listener: std.os.Fd,
+    move out_fd: std.os.Fd,
+    move err_fd: std.os.Fd,
+    pid: i32,
+    socket_path: str,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Process } {
+    std.sys.Net.close_quiet(move listener)
+    cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
+}
+
+/// Outcome of one non-blocking worker startup probe turn.
+pub enum WorkerStartupPoll {
+    Pending,
+    Ready,
+    Failed { reason: str },
+}
+
+priv fn startup_sat_add(a: u64, b: u64) -> u64 {
+    if b >= u64.MAX || a > u64.MAX - b { u64.MAX } else { a + b }
+}
+
+priv fn start_native_worker(
+    cfg: DaemonConfig,
+    plugin: DiscoveredPlugin,
+    generation: str,
+    euid: u32,
+    is_root: bool,
+    now_ns: u64,
+) -> Result<PluginWorker, str> needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    storage.SafeFs,
+} {
+    let .Some(raw_backend) = plugin.backend.clone() else {
+        return .Err("native worker requested for ${plugin.name} without a backend path")
+    }
+    let facts = match native_backend_facts(plugin.clone(), raw_backend.clone()) {
+        .Ok(f) => f,
+        .Err(msg) => return .Err("refusing to spawn native backend for ${plugin.name}: ${msg}"),
+    }
+    match plugins.validate_manifest_backend(plugin.root_flag, raw_backend.clone(), facts) {
+        .Ok(()) => {}
+        .Err(_) => return .Err("refusing to spawn native backend for ${plugin.name}: unsafe backend path `${raw_backend}`"),
+    }
+    let components = match plugins.validate_manifest_backend_syntax(raw_backend.clone()) {
+        .Ok(c) => c,
+        .Err(_) => return .Err("invalid native backend path `${raw_backend}`"),
+    }
+    let backend_path = plugin.dir.clone()
+    for comp in components {
+        backend_path = native_backend_join(backend_path, comp)
+    }
+    let host_uid: Option<u32> = if is_root && !plugin.root_flag {
+        match cfg.host_uid {
+            .Some(u) => if u == 0u32 {
+                return .Err("refusing to run non-root plugin ${plugin.name} as uid 0")
+            } else {
+                .Some(u)
+            },
+            .None => return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid"),
+        }
+    } else {
+        .Some(euid)
+    }
+    let expected_uid = match host_uid {
+        .Some(u) => u,
+        .None => return .Err("native backend uid is unresolved".clone()),
+    }
+    let socket_dir = match native_socket_dir(cfg.clone(), plugin.clone(), is_root, euid) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg),
+    }
+    let socket_path = "${socket_dir}/plugin.sock"
+    match plugins.validate_socket_path(socket_path.clone()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err("native backend socket path is invalid or too long"),
+    }
+    match (try std.sys.Fs.lstat(socket_path.clone())) {
+        .Ok(st) => {
+            if is_socket_stat(st.clone()) {
+                match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(socket_path.clone()))) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err("cannot remove stale native socket: ${storage.io_error_detail(e)}"),
+                }
+            } else {
+                return .Err("native socket path `${socket_path}` exists and is not a socket".clone())
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err("cannot inspect native socket path: ${storage.io_error_detail(e)}")
+            }
+        }
+    }
+    let listener = match (try std.sys.Unix.listen_with_mode(socket_path.clone(), NATIVE_SOCKET_BACKLOG, 0o600u32)) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("cannot listen for native backend ${plugin.name}: ${storage.io_error_detail(e)}"),
+    }
+    if is_root && !plugin.root_flag {
+        let gid = match cfg.host_gid {
+            .Some(g) => g,
+            .None => {
+                cleanup_listener_socket(move listener, socket_path)
+                return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid")
+            }
+        }
+        match chown_path(expected_uid, gid, socket_path.clone()) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                cleanup_listener_socket(move listener, socket_path)
+                return .Err(msg)
+            }
+        }
+    }
+    match verify_socket_file(socket_path.clone(), expected_uid) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            cleanup_listener_socket(move listener, socket_path)
+            return .Err(msg)
+        }
+    }
+
+    let req = processes.SpawnRequest.new(backend_path)
+    req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", cfg.user_home)
+    req.env("LANG", "C.UTF-8")
+    req.env("DECKY_PLUGIN_NAME", plugin.name)
+    req.env("DECKY_PLUGIN_DIR", plugin.dir)
+    req.env("DECKY_PLUGIN_RUNTIME_DIR", "${cfg.runtime_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_SETTINGS_DIR", "${cfg.settings_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_LOG_DIR", "${cfg.log_dir}/${plugin.name}")
+    req.env("DECKY_USER_HOME", cfg.user_home)
+    req.env("DECKY_PLUGIN_SOCKET", socket_path.clone())
+    req.cwd(plugin.dir.clone())
+    req.new_pgroup()
+    req.pdeathsig(SIGTERM)
+    if is_root && !plugin.root_flag {
+        let gid = match cfg.host_gid {
+            .Some(g) => g,
+            .None => {
+                cleanup_listener_socket(move listener, socket_path)
+                return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid")
+            }
+        }
+        req.drop_privs(expected_uid, gid, cfg.host_groups.view_of())
+    }
+    let spawned = match (try req.spawn()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            cleanup_listener_socket(move listener, socket_path)
+            return .Err("native backend spawn failed for ${plugin.name}: ${storage.io_error_detail(e)}")
+        }
+    }
+    let out_fd = std.os.from_raw(spawned.out_fd)
+    let err_fd = std.os.from_raw(spawned.err_fd)
+    let _ = try std.sys.Net.set_nonblocking(out_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(err_fd, true)
+    let pid = spawned.pid
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    .Ok(PluginWorker {
+        info: plugin.clone(),
+        pid,
+        generation: generation.clone(),
+        state: "starting",
+        sock: listener,
+        out_fd,
+        err_fd,
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.with_capacity(4096u64),
+        tx_off: 0u64,
+        dead: false,
+        socket_path,
+        startup_phase: 2u8,
+        startup_deadline_ns: startup_sat_add(now_ns, STARTUP_PROBE_TIMEOUT_NS),
+        startup_expected_uid: expected_uid,
+    })
+}
+
+/// Starts a Python or native plugin worker without waiting for its readiness probe. The returned
+/// worker is in state `starting` and advances through `poll_worker_startup` on later reactor ticks.
+pub fn start_plugin_worker(
+    cfg: DaemonConfig,
+    plugin: DiscoveredPlugin,
+    gen_seq: u64,
+    now_ns: u64,
+) -> Result<PluginWorker, str> needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    storage.SafeFs,
+} {
+    let euid = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => return .Err("refusing to spawn plugin ${plugin.name}: unable to determine effective uid"),
+    }
+    let is_root = euid == 0u32
+    let preflight = plugins.check_preflight(plugins.PreflightInput {
+        name: plugin.name.clone(),
+        safe_mode: cfg.safe_mode,
+        disabled: false,
+        passive: plugin.passive,
+        has_native_backend: plugin.has_native_backend,
+        requires_root: plugin.root_flag,
+        daemon_is_root: is_root,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    })
+    let require_ownership = match preflight {
+        .Allow { require_root_ownership_check } => require_root_ownership_check,
+        .SkipPassive => return .Err("refusing to spawn passive plugin ${plugin.name}".clone()),
+        .SkipDisabled => return .Err("refusing to spawn disabled plugin ${plugin.name}".clone()),
+        .Refuse { error } => return .Err(preflight_refusal(plugin.name.clone(), error)),
+    }
+    match plugins.validate_root_launch(plugin.root_flag, plugin.has_native_backend, euid) {
+        .Ok(()) => {}
+        .Err(violation) => return .Err(root_launch_refusal(plugin.name.clone(), violation)),
+    }
+    if require_ownership {
+        match validate_root_plugin_trust(cfg.clone(), plugin.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    let generation = make_generation_id(plugin.name.clone(), gen_seq)
+    if plugin.backend is .Some(_) {
+        return start_native_worker(cfg, plugin, generation, euid, is_root, now_ns)
+    }
+    let pair = match (try std.sys.Unix.pair_nonblocking()) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err("socketpair failed: ${e.path}"),
+    }
+    let (parent_fd, child_fd) = move pair
+    let child_raw = child_fd.borrow().raw_fd()
+    let pass_fd = if child_raw <= 2i32 { 3i32 } else { child_raw }
+
+    let worker_home: str = if is_root && plugin.root_flag { "/root".clone() } else { cfg.user_home.clone() }
+    let req = processes.SpawnRequest.new(cfg.python_bin)
+    req.arg("-I")
+    req.arg("-s")
+    req.arg("-c")
+    req.arg("import runpy, sys\n_h = sys.argv[1]\n_p = sys.argv[2]\ndel sys.argv[1:3]\nsys.path.insert(0, _h)\nsys.path.insert(1, _p)\nrunpy.run_module('zerodeck_py_host', run_name='__main__', alter_sys=True)\n")
+    req.arg(cfg.python_host_dir.clone())
+    req.arg(plugin.dir.clone())
+    req.arg("--entrypoint")
+    req.arg(plugin.entrypoint)
+    req.arg("--plugin-name")
+    req.arg(plugin.name)
+    req.arg("--generation")
+    req.arg(generation)
+    req.arg("--api-version")
+    req.arg("${plugin.api_version}")
+    req.arg("--fd")
+    req.arg("${pass_fd}")
+
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.env("PYTHONNOUSERSITE", "1")
+    req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", worker_home)
+    req.env("LANG", "C.UTF-8")
+    req.env("DECKY_PLUGIN_NAME", plugin.name)
+    req.env("DECKY_PLUGIN_DIR", plugin.dir)
+    req.env("DECKY_PLUGIN_RUNTIME_DIR", "${cfg.runtime_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_SETTINGS_DIR", "${cfg.settings_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_LOG_DIR", "${cfg.log_dir}/${plugin.name}")
+    req.env("DECKY_USER_HOME", cfg.user_home)
+    req.cwd(plugin.dir.clone())
+
+    req.new_pgroup()
+    req.pdeathsig(SIGTERM)
+    req.inherit_fd(child_raw)
+
+    if is_root && !plugin.root_flag {
+        match (cfg.host_uid, cfg.host_gid) {
+            (.Some(uid), .Some(gid)) => {
+                if uid == 0u32 {
+                    std.sys.Net.close_quiet(move child_fd)
+                    std.sys.Net.close_quiet(move parent_fd)
+                    return .Err("refusing to run non-root plugin ${plugin.name} as uid 0")
+                }
+                req.drop_privs(uid, gid, cfg.host_groups.view_of())
+            }
+            _ => {
+                std.sys.Net.close_quiet(move child_fd)
+                std.sys.Net.close_quiet(move parent_fd)
+                return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid")
+            }
+        }
+    }
+
+    let spawned = match (try req.spawn()) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move child_fd)
+            std.sys.Net.close_quiet(move parent_fd)
+            return .Err("spawn failed for ${plugin.name}: ${storage.io_error_detail(err)}")
+        }
+    }
+    // Close the child's socket end in the parent so EOF detects worker exit.
+    std.sys.Net.close_quiet(move child_fd)
+    let out_fd = std.os.from_raw(spawned.out_fd)
+    let err_fd = std.os.from_raw(spawned.err_fd)
+    let _ = try std.sys.Net.set_nonblocking(out_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(err_fd, true)
+    let probe_line = "{\"type\":3,\"generation\":${std.json.encode(generation)},\"probe\":0}\n"
+    let tx_buf = std.bytes.Bytes.new()
+    tx_buf.push_str(probe_line)
+    .Ok(PluginWorker {
+        info: plugin.clone(),
+        pid: spawned.pid,
+        generation,
+        state: "starting",
+        sock: parent_fd,
+        out_fd,
+        err_fd,
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf,
+        scratch: std.bytes.Bytes.with_capacity(4096u64),
+        tx_off: 0u64,
+        dead: false,
+        startup_phase: 1u8,
+        startup_deadline_ns: startup_sat_add(now_ns, STARTUP_PROBE_TIMEOUT_NS),
+    })
+}
+
+/// Advances one starting worker's readiness probe without ever sleeping or blocking the reactor.
+pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    if w.state == "running" {
+        return .Ready
+    }
+    if w.dead {
+        return .Failed { reason: "worker exited during startup".clone() }
+    }
+    if w.startup_phase == 1u8 {
+        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+        w.tx_off = next_off
+        if send_dead {
+            return .Failed { reason: "startup probe write failed".clone() }
+        }
+        let budget = 0u64
+        while budget < IPC_QUERY_STARTUP_BUDGET {
+            let want = if IPC_QUERY_STARTUP_BUDGET - budget < IPC_READ_CHUNK { IPC_QUERY_STARTUP_BUDGET - budget } else { IPC_READ_CHUNK }
+            match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
+                .Ok(0u64) => return .Failed { reason: "worker exited during startup probe".clone() },
+                .Ok(n) => {
+                    budget = budget + n
+                    loop {
+                        match pop_line_bounded(mut w.rx_buf, contracts.limits.WORKER_MAX_IPC_LINE_BYTES) {
+                            .Line(line) => {
+                                if line.len() == 0u64 {
+                                    continue
+                                }
+                                match is_startup_ready(line, w.generation.clone()) {
+                                    .Ok(true) => {
+                                        w.state = "running".clone()
+                                        w.startup_phase = 0u8
+                                        return .Ready
+                                    }
+                                    .Ok(false) => {}
+                                    .Err(reason) => return .Failed { reason: reason.clone() },
+                                }
+                            }
+                            .NeedMore => break,
+                            .TooLarge => return .Failed { reason: "startup response exceeded maximum IPC line size".clone() },
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        break
+                    }
+                    return .Failed { reason: "startup probe read failed".clone() }
+                }
+            }
+        }
+        if now_ns >= w.startup_deadline_ns {
+            return .Failed { reason: "startup probe timed out".clone() }
+        }
+        return .Pending
+    }
+    if w.startup_phase == 2u8 {
+        match (try std.sys.Unix.accept(w.sock)) {
+            .Ok(conn_fd) => {
+                let _ = try std.sys.Net.set_nonblocking(conn_fd, true)
+                match (try std.sys.Unix.peer(conn_fd)) {
+                    .Ok(peer) => {
+                        if peer.uid() != w.startup_expected_uid {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            return .Failed { reason: "native backend ${w.info.name} socket peer uid ${peer.uid()} does not match expected ${w.startup_expected_uid}".clone() }
+                        }
+                    }
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move conn_fd)
+                        return .Failed { reason: "cannot verify native backend peer credentials: ${storage.io_error_detail(e)}".clone() }
+                    }
+                }
+                let old_listener = std.mem.replace<std.os.Fd>(mut w.sock, move conn_fd)
+                std.sys.Net.close_quiet(move old_listener)
+                w.startup_phase = 3u8
+                w.startup_observe_deadline_ns = startup_sat_add(now_ns, NATIVE_READINESS_NS)
+                return .Pending
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if now_ns >= w.startup_deadline_ns {
+                        return .Failed { reason: "native backend ${w.info.name} did not connect before startup timeout".clone() }
+                    }
+                    return .Pending
+                }
+                return .Failed { reason: "native backend accept failed for ${w.info.name}: ${storage.io_error_detail(e)}".clone() }
+            }
+        }
+    }
+    if w.startup_phase == 3u8 {
+        match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, 4096u64)) {
+            .Ok(0u64) => return .Failed { reason: "native backend ${w.info.name} exited during readiness observation".clone() },
+            .Ok(_) => {}
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .Failed { reason: "native backend ${w.info.name} readiness probe failed: ${storage.io_error_detail(e)}".clone() }
+                }
+            }
+        }
+        if now_ns >= w.startup_observe_deadline_ns {
+            w.state = "running".clone()
+            w.startup_phase = 0u8
+            return .Ready
+        }
+        return .Pending
+    }
+    .Pending
+}
+
+/// Blocking compatibility wrapper used by direct API callers and legacy tests; the live reactor
+/// uses `start_plugin_worker` + `poll_worker_startup` so readiness never pauses HTTP/WS.
+pub fn spawn_plugin_worker(
+    cfg: DaemonConfig,
+    plugin: DiscoveredPlugin,
+    gen_seq: u64,
+) -> Result<PluginWorker, str> needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    storage.SafeFs,
+} {
+    let worker = start_plugin_worker(cfg, plugin, gen_seq, std.sys.Clock.now())?
+    loop {
+        match poll_worker_startup(mut worker, std.sys.Clock.now()) {
+            .Ready => return .Ok(move worker),
+            .Failed { reason } => {
+                let _ = worker.stop()
+                return .Err(reason.clone())
+            }
+            .Pending => std.sys.Clock.sleep(std.time.millis(5i64)),
+        }
+    }
+}
+
+priv const IPC_QUERY_STARTUP_BUDGET: u64 = 65_536u64
+
+priv fn emit_log_line(plugin: str, stream: str, bytes: [u8], truncated: bool) needs { std.sys.Stdio } {
+    let text = std.text.from_utf8_lossy(bytes).trim().clone()
+    if text.len() == 0u64 && !truncated {
+        return
+    }
+    let suffix = if truncated { " ... [truncated]" } else { "" }
+    std.sys.Stdio.eprintln("zerodeckd plugin=${plugin} stream=${stream} ${text}${suffix}")
+}
+
+priv fn flush_log_buffer(plugin: str, stream: str, mut buf: std.bytes.Bytes) needs { std.sys.Stdio } {
+    loop {
+        let view = buf.view_of()
+        match find_newline(view) {
+            .Some(nl) => {
+                let truncated = nl > MAX_LOG_LINE_BYTES
+                let take = if truncated { MAX_LOG_LINE_BYTES } else { nl }
+                emit_log_line(plugin.clone(), stream.clone(), view[0u64..take], truncated)
+                buf.consume(nl + 1u64)
+            }
+            .None => {
+                if buf.len() > MAX_LOG_LINE_BYTES {
+                    let view2 = buf.view_of()
+                    emit_log_line(plugin.clone(), stream.clone(), view2[0u64..MAX_LOG_LINE_BYTES], true)
+                    buf.consume(MAX_LOG_LINE_BYTES)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn drain_log_fd(mut w: PluginWorker, is_err: bool) needs { std.sys.Net, std.sys.Stdio } {
+    let plugin = w.info.name.clone()
+    let stream = if is_err { "stderr" } else { "stdout" }
+    let chunks = 0u64
+    while chunks < LOG_DRAIN_MAX_CHUNKS {
+        w.scratch.clear()
+        let recv_res: Result<u64, std.sys.IoError> = if is_err {
+            try std.sys.Net.recv_upto(w.err_fd, mut w.scratch, LOG_DRAIN_CHUNK)
+        } else {
+            try std.sys.Net.recv_upto(w.out_fd, mut w.scratch, LOG_DRAIN_CHUNK)
+        }
+        match move recv_res {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if is_err {
+                    w.err_log_buf.push_bytes(w.scratch.view_of())
+                } else {
+                    w.out_log_buf.push_bytes(w.scratch.view_of())
+                }
+                chunks = chunks + 1u64
+            }
+            .Err(_) => break,
+        }
+    }
+    if is_err {
+        flush_log_buffer(plugin, stream, mut w.err_log_buf)
+    } else {
+        flush_log_buffer(plugin, stream, mut w.out_log_buf)
+    }
+}
+
+priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
+    if w.pid > 0i32 {
+        let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { _ => false }
+    }
+    w.dead = true
+    w.state = "stopped"
+    w.rx_buf.clear()
+    w.tx_buf.clear()
+    w.tx_off = 0u64
+}
+
+priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Net, std.sys.Process } {
+    loop {
+        match pop_line_bounded(mut w.rx_buf, contracts.limits.WORKER_MAX_IPC_LINE_BYTES) {
+            .Line(line) => {
+                if line.len() > 0u64 {
+                    match parse_ipc_message(w.info.name.clone(), line) {
+                        .Some(msg) => match msg {
+                            .Reply(rep) => {
+                                if w.in_flight_calls > 0u64 {
+                                    w.in_flight_calls = w.in_flight_calls - 1u64
+                                }
+                                replies.push(rep)
+                            }
+                            .Event(ev) => w.pending_events.push(ev),
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            .NeedMore => {
+                if w.rx_buf.len() > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+                    kill_bounded_worker(mut w)
+                    return false
+                }
+                return true
+            }
+            .TooLarge => {
+                kill_bounded_worker(mut w)
+                return false
+            }
+        }
+    }
+}
+
+/// Queues a plugin method IPC call onto `worker` (non-blocking).
+///
+/// `CallCoordinator` is the single source of truth for `WORKER_MAX_CONCURRENT_CALLS` (mirroring
+/// Rust `supervisor.rs` where dropping a timed-out call's permit allows new calls while the old
+/// worker method finishes). `w.in_flight_calls` only tracks unanswered wire IPC frames, and
+/// `WORKER_MAX_QUEUED_CALL_BYTES` bounds outbound socket buffering.
+pub fn PluginWorker.enqueue_call(
+    mut w: PluginWorker,
+    ipc_id: str,
+    method: str,
+    args_json: str,
+    legacy: bool = false,
+) -> bool needs { std.sys.Net, std.sys.Process } {
+    if w.dead {
+        return false
+    }
+    let legacy_tail = if legacy { ",\"legacy\":true" } else { "" }
+    let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}${legacy_tail}}\n"
+    if line.len() > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+        return false
+    }
+    if w.tx_buf.len() + line.len() > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES {
+        return false
+    }
+    w.tx_buf.push_str(line)
+    let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+    w.tx_off = next_off
+    if send_dead {
+        kill_bounded_worker(mut w)
+        return false
+    }
+    w.in_flight_calls = w.in_flight_calls + 1u64
+    true
+}
+
+/// Returns and clears pending `decky.emit` events parsed from this worker.
+pub fn PluginWorker.take_events(mut w: PluginWorker) -> Vec<PluginEvent> {
+    std.mem.replace<Vec<PluginEvent>>(mut w.pending_events, Vec.new<PluginEvent>())
+}
+
+/// Flushes queued IPC writes, logs bounded stdout/stderr lines, and drains completed worker IPC
+/// lines with the 4 MiB IPC line cap and per-turn read budget.
+pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.Net, std.sys.Stdio, std.sys.Process } {
+    let replies = Vec.new<IpcReply>()
+    drain_log_fd(mut w, false)
+    drain_log_fd(mut w, true)
+    if w.dead {
+        return replies
+    }
+    if w.tx_off < w.tx_buf.len() {
+        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+        w.tx_off = next_off
+        if send_dead {
+            kill_bounded_worker(mut w)
+            return replies
+        }
+    }
+    let read_total = 0u64
+    while read_total < IPC_READ_BUDGET_PER_POLL && !w.dead {
+        let remaining = IPC_READ_BUDGET_PER_POLL - read_total
+        let want = if remaining < IPC_READ_CHUNK { remaining } else { IPC_READ_CHUNK }
+        match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
+            .Ok(0u64) => {
+                w.dead = true
+                w.state = "stopped"
+                w.rx_buf.clear()
+                break
+            }
+            .Ok(n) => {
+                read_total = read_total + n
+                if !process_buffered_lines(mut w, mut replies) {
+                    break
+                }
+            }
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    w.dead = true
+                    w.state = "stopped"
+                    w.rx_buf.clear()
+                }
+                break
+            }
+        }
+    }
+    if !w.dead && w.rx_buf.len() > 0u64 {
+        let _ = process_buffered_lines(mut w, mut replies)
+    }
+    replies
+}
+
+/// Gracefully shuts down the worker: closes IPC socket, removes a native socket path, sends
+/// `SIGTERM`, and reaps PID.
+pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+    let PluginWorker {
+        info: _,
+        pid,
+        generation: _,
+        state: _,
+        sock,
+        out_fd,
+        err_fd,
+        rx_buf: _,
+        tx_buf: _,
+        scratch: _,
+        tx_off: _,
+        dead: _,
+        crash_recorded: _,
+        pending_events: _,
+        in_flight_calls: _,
+        out_log_buf: _,
+        err_log_buf: _,
+        socket_path,
+        startup_phase: _,
+        startup_deadline_ns: _,
+        startup_observe_deadline_ns: _,
+        startup_expected_uid: _,
+    } = move w
+    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    native_remove_path_quiet(socket_path)
+    if pid <= 0i32 {
+        return 0i32
+    }
+    match (try processes.wait_kill_timeout(pid, SIGTERM, WORKER_STOP_TIMEOUT_MS)) {
+        .Ok(code) => code,
+        .Err(_) => match (try processes.wait_kill(pid, SIGKILL)) {
+            .Ok(code) => code,
+            .Err(_) => -1i32,
+        },
+    }
+}
+
+/// Reads resident memory bytes from `/proc/<pid>/statm` (best-effort).
+pub fn sample_rss_bytes(pid: i32) -> Option<u64> needs { std.sys.Fs } {
+    if pid <= 0i32 {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text("/proc/${pid}/statm")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    // Format: "<size> <resident> ..." (in 4096-byte pages on Linux x86_64/arm64).
+    let idx = 0u64
+    let field = 0u64
+    let start = 0u64
+    while idx <= text.len() {
+        if idx == text.len() || text.byte(idx) == 32u8 || text.byte(idx) == 10u8 {
+            if field == 1u64 && idx > start {
+                let raw = text[start..idx]
+                let pages: u64 = 0u64
+                for j in 0u64..raw.len() {
+                    let b = raw.byte(j)
+                    if b < 48u8 || b > 57u8 {
+                        return .None
+                    }
+                    pages = pages * 10u64 + (b - 48u8).to_u64()
+                }
+                return .Some(pages * 4096u64)
+            }
+            if idx > start {
+                field = field + 1u64
+            }
+            start = idx + 1u64
+        }
+        idx = idx + 1u64
+    }
+    .None
+}
+
+/// Builds a `PluginSummaryDto` for `loader/get_plugins`.
+pub fn PluginWorker.summary(w: PluginWorker) -> PluginSummaryDto {
+    let load_type: u8 = if w.info.api_version > 0i64 { 1u8 } else { 0u8 }
+    PluginSummaryDto {
+        name: w.info.name.clone(),
+        version: w.info.version.clone(),
+        load_type,
+        disabled: false,
+        loadable: true,
+        passive: w.info.passive,
+        state: w.state.clone(),
+        failure_reason: .None,
+        revision: .None,
+    }
+}
+
+/// Builds a `PluginHealthDto` for `zerodeck/health`.
+pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.Fs } {
+    let pid_opt: Option<u32> = if w.pid > 0i32 && !w.dead {
+        .Some(w.pid.to_u32())
+    } else {
+        .None
+    }
+    let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
+    let state = if w.state == "running" {
+        "Running".clone()
+    } else if w.state == "starting" {
+        "Starting".clone()
+    } else if w.state == "backing_off" {
+        "BackingOff".clone()
+    } else if w.state == "failed" {
+        "Failed".clone()
+    } else if w.state == "stopping" {
+        "Stopping".clone()
+    } else {
+        "Stopped".clone()
+    }
+    PluginHealthDto {
+        name: w.info.name.clone(),
+        state,
+        pid: pid_opt,
+        rss_bytes: rss_opt,
+        cpu_seconds: .None,
+    }
+}

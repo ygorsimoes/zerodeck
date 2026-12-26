@@ -1,0 +1,141 @@
+/// Property tests for replay admission, deduplication, cache capacity and queue limits.
+namespace replay
+
+priv fn prop_reply(id: u64) -> ReplyFrame {
+    .Reply { id, result_json: "\"ok\"" }
+}
+
+test "an admitted id is never admitted twice while its completion is retained" {
+    verify.property(name: "replay_single_admission", seed: 0x5EED_A111, trials: 80u64) { mut t =>
+        let capacity = t.uint_span(1u64, 16u64)
+        let cache = ReplayCache.with_limits(capacity, 1_000u64, 64u64, 1024u64, 256u64)
+        let scope = SyncScope.Session("prop-admit")
+        let now: u64 = 0u64
+        let steps = t.uint_span(1u64, 48u64)
+        for _ in 0u64..steps {
+            let id = t.uint_span(0u64, 8u64)
+            let route = if t.bool() { "utilities/ping" } else { "loader/call_plugin_method" }
+            let args = if t.bool() { "[]" } else { "[1]" }
+            let out = admit(mut cache, now, scope.clone(), WS_CODE_CALL, id, route, args)
+            match out {
+                .Leader { key, .. } => {
+                    let expected = prop_reply(id)
+                    let completed = cache.complete(now, key, expected.clone())
+                    if !completed.had_in_flight {
+                        return false
+                    }
+                    if cache.completed_count() > capacity || cache.completed_count() > DEFAULT_CACHE_CAPACITY {
+                        return false
+                    }
+                    let again = admit(mut cache, now, scope.clone(), WS_CODE_CALL, id, route, args)
+                    match again {
+                        .Replay { reply } => {
+                            if reply != expected {
+                                return false
+                            }
+                        },
+                        _ => return false,
+                    }
+                },
+                .Replay { .. } => {},
+                .Join { .. } => return false,
+                .Acked { .. } => return false,
+                .Indeterminate { .. } => return false,
+            }
+            now = now + 1u64
+        }
+        cache.completed_count() <= capacity && cache.completed_count() <= DEFAULT_CACHE_CAPACITY
+    }
+}
+
+test "default cache stays within 256 completions and pending limits under random load" {
+    verify.property(name: "replay_cache_bounds", seed: 0x5EED_CAFE, trials: 24u64) { mut t =>
+        let cache = ReplayCache.default()
+        let scope = SyncScope.Session("prop-bounds")
+        let now: u64 = 0u64
+        let steps = t.uint_span(1u64, 420u64)
+        for _ in 0u64..steps {
+            let id = t.uint_span(0u64, 900u64)
+            let arg_index = t.uint_span(0u64, 4u64)
+            let args = if arg_index == 0u64 {
+                "[]"
+            } else if arg_index == 1u64 {
+                "[1]"
+            } else if arg_index == 2u64 {
+                "[2]"
+            } else if arg_index == 3u64 {
+                "[\"a\"]"
+            } else {
+                "[\"b\"]"
+            }
+            let route = if t.bool() { "utilities/ping" } else { "loader/call_plugin_method" }
+            let code = if t.uint_span(0u64, 7u64) == 0u64 { WS_CODE_FULL_SYNC } else { WS_CODE_CALL }
+            let out = admit(mut cache, now, scope.clone(), code, id, route, args)
+            match out {
+                .Leader { key, .. } => {
+                    let _ = cache.complete(now, key, prop_reply(id))
+                },
+                .Join { key } => {
+                    if t.bool() {
+                        let _ = cache.complete(now, key, prop_reply(id))
+                    }
+                },
+                .Replay { .. } => {},
+                .Acked { .. } => {},
+                .Indeterminate { .. } => {},
+            }
+            if cache.completed_count() > DEFAULT_CACHE_CAPACITY || cache.completed_count() > cache.capacity {
+                return false
+            }
+            if cache.pending_count() > cache.pending_limit() {
+                return false
+            }
+            if cache.global_executing > cache.max_global_executing {
+                return false
+            }
+            if t.bool() {
+                now = now + t.uint_span(0u64, 400_000_000_000u64)
+            }
+        }
+        cache.completed_count() <= DEFAULT_CACHE_CAPACITY
+            && cache.pending_count() <= cache.pending_limit()
+    }
+}
+
+test "replaying a completed call preserves the exact reply payload and ACK evicts only it" {
+    verify.property(name: "replay_reply_ack", seed: 0x5EED_AC4, trials: 64u64) { mut t =>
+        let cache = ReplayCache.default()
+        let scope = SyncScope.Session("prop-ack")
+        let id = t.uint_span(1u64, 64u64)
+        let route = if t.bool() { "utilities/ping" } else { "loader/call_plugin_method" }
+        let args = if t.bool() { "[]" } else { "[7]" }
+        let out = admit(mut cache, 0u64, scope.clone(), WS_CODE_CALL, id, route, args)
+        let .Leader { key, .. } = out else {
+            return false
+        }
+        let reply = prop_reply(id)
+        let completed = cache.complete(10u64, key, reply.clone())
+        if !completed.had_in_flight || !completed.retained {
+            return false
+        }
+        let replay = admit(mut cache, 11u64, scope.clone(), WS_CODE_FULL_SYNC, id, route, args)
+        match replay {
+            .Replay { reply: got } => {
+                if got != reply {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+        let ack = admit(mut cache, 12u64, scope, WS_CODE_RECEIVED_RESPONSE, id, "", "[]")
+        match ack {
+            .Acked { evicted } => {
+                if evicted != 1u64 {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+        cache.completed_count() == 0u64
+    }
+}

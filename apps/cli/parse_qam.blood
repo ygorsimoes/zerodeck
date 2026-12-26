@@ -1,0 +1,42 @@
+/// CLI parser for `zerodeck qam`.
+namespace zerodeck_cli
+
+fn parse_qam(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let action: Option<QamAction> = .None
+    let saw_dd = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_dd && tok == "--" {
+            saw_dd = true
+            continue
+        }
+        if !saw_dd && tok.starts_with("-") && tok.len() > 1u64 {
+            return .Err(CliError.new(.UnknownFlag, "unexpected argument '${tok}' found", .Usage))
+        }
+        match action {
+            .Some(_) => {
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${tok}' found", .Usage))
+            }
+            .None => match QamAction.parse(tok) {
+                .Some(a) => action = .Some(a),
+                .None => {
+                    return .Err(CliError.new(
+                        .InvalidValue,
+                        "invalid value '${tok}' for '<ACTION>' [possible values: status, off, auto, on]",
+                        .Usage,
+                    ))
+                }
+            },
+        }
+    }
+    match action {
+        .Some(a) => .Ok(.Qam { flags: flags.clone(), action: a }),
+        .None => .Err(CliError.new(
+            .MissingArgument,
+            "the following required arguments were not provided: <ACTION>",
+            .Usage,
+        )),
+    }
+}

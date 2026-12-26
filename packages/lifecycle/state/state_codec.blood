@@ -1,0 +1,354 @@
+/// UpdateState codec entry points and deterministic JSON serialization.
+namespace state
+
+/// Parses a schema v2 state document.
+pub fn parse_v2(bytes: [u8]) -> Result<UpdateState, StateError> {
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+    reject_duplicate_keys(value.clone())?
+    let .Some(schema_view) = value.get_view("schema") else {
+        return .Err(.MissingField { field: "schema" })
+    }
+    let .Some(schema_value) = schema_view.as_u64() else {
+        return .Err(.InvalidField { field: "schema" })
+    }
+    if schema_value != UPDATE_STATE_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_value })
+    }
+    parse_update_v2_value(value)
+}
+
+/// Reads schema v1 or v2 bytes with the `SchemaFile` migration dispatch.
+///
+/// `current` is the externally read `<root>/current` generation, used only by v1 migration.
+pub fn parse_document(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateState, StateError> {
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+    reject_duplicate_keys(value.clone())?
+    let from: u64 = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => if n <= U32_MAX { n } else { 0u64 },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    if from == LEGACY_UPDATE_STATE_SCHEMA.to_u64() {
+        return migrate_v1(bytes, current)
+    }
+    if from == UPDATE_STATE_SCHEMA.to_u64() {
+        return parse_update_v2_value(value)
+    }
+    .Err(.UnsupportedSchema { schema: from })
+}
+
+// --- JSON serialization ---
+
+fn write_generation(mut w: std.json.Writer, value: GenerationId) {
+    w.str(value.value.clone())
+}
+
+fn write_selection(mut w: std.json.Writer, selection: Selection) {
+    match selection.clone() {
+        .Unknown => w.str("unknown"),
+        .Follow { channel } => {
+            w.begin_object()
+            w.key("follow")
+            w.str(channel.as_str())
+            w.end_object()
+        }
+        .Pinned { identity } => {
+            w.begin_object()
+            w.key("pinned")
+            w.begin_object()
+            w.key("version")
+            w.str(identity.version.clone())
+            w.key("build_id")
+            w.str(identity.build_id.clone())
+            w.end_object()
+            w.end_object()
+        }
+    }
+}
+
+fn write_opt_selection(mut w: std.json.Writer, value: Option<Selection>) {
+    match value.clone() {
+        .Some(selection) => write_selection(mut w, selection),
+        .None => w.null(),
+    }
+}
+
+fn write_confirmed(mut w: std.json.Writer, value: ConfirmedGeneration) {
+    w.begin_object()
+    w.key("generation")
+    write_generation(mut w, value.generation.clone())
+    w.key("selection")
+    write_selection(mut w, value.selection.clone())
+    w.key("data_schema")
+    w.u64(value.data_schema.to_u64())
+    w.end_object()
+}
+
+fn write_opt_confirmed(mut w: std.json.Writer, value: Option<ConfirmedGeneration>) {
+    match value.clone() {
+        .Some(confirmed) => write_confirmed(mut w, confirmed),
+        .None => w.null(),
+    }
+}
+
+fn write_host_identity(mut w: std.json.Writer, value: HostIdentity) {
+    w.begin_object()
+    w.key("version")
+    w.str(value.version.clone())
+    w.key("digest")
+    write_generation(mut w, value.digest.clone())
+    w.key("units_digest")
+    w.str(value.units_digest.clone())
+    w.key("min_controller")
+    w.str(value.min_controller.clone())
+    w.end_object()
+}
+
+fn write_opt_host(mut w: std.json.Writer, value: Option<HostIdentity>) {
+    match value.clone() {
+        .Some(host) => write_host_identity(mut w, host),
+        .None => w.null(),
+    }
+}
+
+fn write_preview_asset(mut w: std.json.Writer, value: PreviewAsset) {
+    w.begin_object()
+    w.key("name")
+    w.str(value.name.clone())
+    w.key("digest")
+    w.str(value.digest.clone())
+    w.key("size")
+    w.u64(value.size)
+    w.end_object()
+}
+
+fn write_preview_assets(mut w: std.json.Writer, value: PreviewAssets) {
+    w.begin_object()
+    w.key("managed")
+    write_preview_asset(mut w, value.managed.clone())
+    w.key("manual")
+    write_preview_asset(mut w, value.manual.clone())
+    w.key("installer")
+    write_preview_asset(mut w, value.installer.clone())
+    w.key("recover")
+    write_preview_asset(mut w, value.recover.clone())
+    w.key("units")
+    w.str(value.units.clone())
+    w.end_object()
+}
+
+fn write_opt_preview_assets(mut w: std.json.Writer, value: Option<PreviewAssets>) {
+    match value.clone() {
+        .Some(assets) => write_preview_assets(mut w, assets),
+        .None => w.null(),
+    }
+}
+
+fn write_preview_scope(mut w: std.json.Writer, scope: PreviewScope) {
+    match scope {
+        .Managed => w.str("managed"),
+        .Full => w.str("full"),
+    }
+}
+
+fn write_preview_session(mut w: std.json.Writer, value: PreviewSession) {
+    w.begin_object()
+    w.key("schema")
+    w.u64(value.schema.to_u64())
+    w.key("pr")
+    w.u64(value.pr)
+    w.key("tested_sha")
+    w.str(value.tested_sha.clone())
+    w.key("scope")
+    write_preview_scope(mut w, value.scope)
+    w.key("version")
+    w.str(value.version.clone())
+    w.key("build_id")
+    w.str(value.build_id.clone())
+    w.key("digest")
+    write_generation(mut w, value.digest.clone())
+    w.key("assets")
+    write_opt_preview_assets(mut w, value.assets.clone())
+    w.key("anchor")
+    write_opt_confirmed(mut w, value.anchor.clone())
+    w.key("anchor_host")
+    write_opt_host(mut w, value.anchor_host.clone())
+    w.key("anchor_host_backup")
+    match value.anchor_host_backup.clone() {
+        .Some(path) => w.str(path),
+        .None => w.null(),
+    }
+    w.key("previous_preview")
+    match value.previous_preview.clone() {
+        .Some(previous) => write_generation(mut w, previous),
+        .None => w.null(),
+    }
+    w.key("entered_at")
+    w.u64(value.entered_at)
+    w.key("expires")
+    w.u64(value.expires)
+    w.end_object()
+}
+
+fn write_opt_preview(mut w: std.json.Writer, value: Option<PreviewSession>) {
+    match value.clone() {
+        .Some(preview) => write_preview_session(mut w, preview),
+        .None => w.null(),
+    }
+}
+
+fn write_pending_operation(mut w: std.json.Writer, value: PendingOperation) {
+    w.begin_object()
+    match value.clone() {
+        .Runtime { previous, candidate } => {
+            w.key("runtime")
+            w.begin_object()
+            w.key("previous")
+            match previous {
+                .Some(id) => write_generation(mut w, id),
+                .None => w.null(),
+            }
+            w.key("candidate")
+            write_generation(mut w, candidate)
+            w.end_object()
+        }
+        .Host { previous, candidate } => {
+            w.key("host")
+            w.begin_object()
+            w.key("previous")
+            write_opt_host(mut w, previous)
+            w.key("candidate")
+            write_host_identity(mut w, candidate)
+            w.end_object()
+        }
+        .HostAndRuntime {
+            previous,
+            candidate,
+            previous_host,
+            candidate_host,
+        } => {
+            w.key("host_and_runtime")
+            w.begin_object()
+            w.key("previous")
+            match previous {
+                .Some(id) => write_generation(mut w, id),
+                .None => w.null(),
+            }
+            w.key("candidate")
+            write_generation(mut w, candidate)
+            w.key("previous_host")
+            write_opt_host(mut w, previous_host)
+            w.key("candidate_host")
+            write_host_identity(mut w, candidate_host)
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+fn write_pending(mut w: std.json.Writer, value: PendingTransaction) {
+    w.begin_object()
+    w.key("id")
+    w.str(value.id.text())
+    w.key("operation")
+    write_pending_operation(mut w, value.operation.clone())
+    w.key("phase")
+    w.str(value.phase.as_str())
+    w.key("was_running")
+    w.bool(value.was_running)
+    w.key("start_attempted")
+    w.bool(value.start_attempted)
+    w.key("rollback_target")
+    match value.rollback_target.clone() {
+        .Some(id) => write_generation(mut w, id),
+        .None => w.null(),
+    }
+    w.key("selection")
+    write_selection(mut w, value.selection.clone())
+    w.key("data_schema")
+    w.u64(value.data_schema.to_u64())
+    w.key("preview")
+    write_opt_preview(mut w, value.preview.clone())
+    w.key("preview_exit")
+    w.bool(value.preview_exit)
+    w.end_object()
+}
+
+fn write_opt_pending(mut w: std.json.Writer, value: Option<PendingTransaction>) {
+    match value.clone() {
+        .Some(pending) => write_pending(mut w, pending),
+        .None => w.null(),
+    }
+}
+
+fn pretty_with_newline(compact: str) -> Vec<u8> {
+    let formatted: Result<str, std.json.Bad> = try {
+        .Ok(std.json.format_pretty(compact)?)
+    } catch {
+        err => .Err(err),
+    }
+    let text: str = match formatted {
+        .Ok(value) => value,
+        .Err(_) => compact.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    out.into_vec()
+}
+
+/// Deterministic schema v2 JSON matching `serde_json::to_vec_pretty` plus a trailing newline.
+pub fn to_bytes(state: UpdateState) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(state.schema.to_u64())
+    w.key("confirmed")
+    write_opt_confirmed(mut w, state.confirmed.clone())
+    w.key("rollback_target")
+    match state.rollback_target.clone() {
+        .Some(id) => write_generation(mut w, id),
+        .None => w.null(),
+    }
+    w.key("rollback_selection")
+    write_opt_selection(mut w, state.rollback_selection.clone())
+    w.key("rollback_data_schema")
+    w.u64(state.rollback_data_schema.to_u64())
+    w.key("quarantined")
+    w.begin_array()
+    for id in state.quarantined.clone() {
+        write_generation(mut w, id)
+    }
+    w.end_array()
+    w.key("pending")
+    write_opt_pending(mut w, state.pending.clone())
+    w.key("host")
+    write_opt_host(mut w, state.host.clone())
+    w.key("preview")
+    write_opt_preview(mut w, state.preview.clone())
+    w.key("last_committed_transaction")
+    match state.last_committed_transaction.clone() {
+        .Some(id) => w.str(id.text()),
+        .None => w.null(),
+    }
+    w.key("last_result")
+    match state.last_result.clone() {
+        .Some(text) => w.str(text),
+        .None => w.null(),
+    }
+    w.key("last_error")
+    match state.last_error.clone() {
+        .Some(text) => w.str(text),
+        .None => w.null(),
+    }
+    w.end_object()
+    pretty_with_newline(w.finish())
+}

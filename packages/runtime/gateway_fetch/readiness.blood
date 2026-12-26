@@ -1,0 +1,254 @@
+/// Authenticated loopback readiness probe for the managed daemon.
+///
+/// Shared by the controller activation path and the host installer. It never accepts a non-loopback
+/// endpoint and always fetches `/auth/token` to authenticate `/readyz`; the caller compares the
+/// reported identity against the systemd invocation and expected release identity.
+namespace gateway_fetch
+
+pub const READY_MAX_BODY_BYTES: u64 = 64u64 * 1024u64
+pub const READY_TIMEOUT_MS: u64 = 2000u64
+
+/// Identity reported by authenticated `GET /readyz`.
+@derive(Eq)
+pub struct ReadyIdentity {
+    pub version: str,
+    pub build_id: str,
+    pub python_host_ready: bool,
+    pub safe_mode: bool,
+    pub invocation_id: str,
+}
+
+/// Typed readiness transport/response error.
+@derive(Eq)
+pub enum ReadyFetchError {
+    InvalidEndpoint { detail: str },
+    Network { detail: str },
+    Http { path: str, status: u16 },
+    Malformed { detail: str },
+}
+
+pub fn ReadyFetchError.message(err: ReadyFetchError) -> str {
+    match err {
+        .InvalidEndpoint { detail } => "invalid readiness endpoint: ${detail}",
+        .Network { detail } => "readiness request failed: ${detail}",
+        .Http { path, status } => "readiness request `${path}` returned HTTP ${status}",
+        .Malformed { detail } => "malformed readiness response: ${detail}",
+    }
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    raw[0u64..end].clone()
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "::1" {
+        return true
+    }
+    match network_policy.parse_ip(host.clone()) {
+        .Some(ip) => network_policy.is_loopback(ip),
+        .None => false,
+    }
+}
+
+priv fn loopback_policy(base: str) -> Result<network_policy.Url, ReadyFetchError> {
+    let parsed = match network_policy.parse_url(base.clone()) {
+        .Ok(u) => u,
+        .Err(err) => return .Err(.InvalidEndpoint { detail: network_policy.policy_error_message(err) }),
+    }
+    if parsed.scheme != .Http {
+        return .Err(.InvalidEndpoint { detail: "readiness endpoint must use loopback http://" })
+    }
+    if !is_loopback_host(parsed.host.clone()) {
+        return .Err(.InvalidEndpoint { detail: "readiness endpoint host must be loopback" })
+    }
+    .Ok(parsed)
+}
+
+priv fn read_body(move upstream: UpstreamStream, max_bytes: u64) -> Result<Vec<u8>, ReadyFetchError>
+    needs { FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    if upstream.has_body() {
+        loop {
+            match (try upstream.read_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    if out.len() + chunk.len() > max_bytes {
+                        upstream.close()
+                        return .Err(.Malformed { detail: "readiness response exceeds size limit" })
+                    }
+                    out.push_bytes(chunk.view_of())
+                }
+                .Ok(.None) => break,
+                .Err(err) => {
+                    upstream.close()
+                    return .Err(.Network { detail: fetch_error_message(err) })
+                }
+            }
+        }
+    }
+    upstream.close()
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn fetch_loopback_get(
+    base: str,
+    path: str,
+    auth_header: Option<str>,
+    max_bytes: u64,
+) -> Result<(u16, Vec<u8>), ReadyFetchError> needs {
+    HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let parsed = loopback_policy(base.clone())?
+    let url = "${trim_trailing_slashes(base.clone())}${path}"
+    let policy = network_policy.OutboundPolicy.for_loopback_ports_for_testing([parsed.port])
+    let cfg = FetchConfig {
+        policy,
+        max_request_body_bytes: 0u64,
+        max_redirects: 0u64,
+        connect_timeout_ms: READY_TIMEOUT_MS,
+        header_timeout_ms: READY_TIMEOUT_MS,
+        idle_timeout_ms: READY_TIMEOUT_MS,
+        stream_chunk_bytes: 16_384u64,
+        auth_token: "",
+        enforce_auth: false,
+        local_direct: true,
+    }
+    let headers = Vec.new<network_policy.HeaderPair>()
+    match auth_header {
+        .Some(token) => headers.push(network_policy.HeaderPair {
+            name: "X-Decky-Auth".clone(),
+            value: token.clone(),
+        }),
+        .None => {}
+    }
+    let upstream = match (try open_upstream_pinned(
+        cfg,
+        .Get,
+        url,
+        headers,
+        Vec.new<u8>(),
+    )) {
+        .Ok(u) => u,
+        .Err(err) => return .Err(.Network { detail: fetch_error_message(err) }),
+    }
+    let status = upstream.status
+    let body = read_body(move upstream, max_bytes)?
+    .Ok((status, body))
+}
+
+/// Fetches the ephemeral token and authenticated `/readyz` identity in two bounded loopback GETs.
+pub fn fetch_ready_identity(ready_url: str) -> Result<ReadyIdentity, ReadyFetchError> needs {
+    HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let (token_status, token_body) = fetch_loopback_get(ready_url.clone(), "/auth/token".clone(), .None, 4096u64)?
+    if token_status != 200u16 {
+        return .Err(.Http { path: "/auth/token".clone(), status: token_status })
+    }
+    let token = match (try std.bytes.to_str(token_body.view_of())) {
+        .Ok(t) => t.trim().clone(),
+        .Err(_) => return .Err(.Malformed { detail: "/auth/token is not UTF-8" }),
+    }
+    if token.len() == 0u64 {
+        return .Err(.Malformed { detail: "/auth/token returned an empty token" })
+    }
+    let (ready_status, ready_body) = fetch_loopback_get(
+        ready_url,
+        "/readyz".clone(),
+        .Some(token),
+        READY_MAX_BODY_BYTES,
+    )?
+    if ready_status != 200u16 {
+        return .Err(.Http { path: "/readyz".clone(), status: ready_status })
+    }
+    let value = match (try std.json.Value.parse_bytes(ready_body.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Malformed { detail: "/readyz is not valid JSON" }),
+    }
+    if !value.is_object() {
+        return .Err(.Malformed { detail: "/readyz is not a JSON object" })
+    }
+    let version = match value.get_view("version") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.Malformed { detail: "/readyz.version is not a string" }),
+        },
+        .None => return .Err(.Malformed { detail: "/readyz.version is missing" }),
+    }
+    let build_id = match value.get_view("build_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .Err(.Malformed { detail: "/readyz.build_id is not a string" }),
+        },
+        .None => return .Err(.Malformed { detail: "/readyz.build_id is missing" }),
+    }
+    let python_host_ready = match value.get_view("python_host_ready") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .Err(.Malformed { detail: "/readyz.python_host_ready is not a bool" }),
+        },
+        .None => false,
+    }
+    let safe_mode = match value.get_view("safe_mode") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    let invocation_id = match value.get_view("invocation_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    .Ok(ReadyIdentity {
+        version,
+        build_id,
+        python_host_ready,
+        safe_mode,
+        invocation_id,
+    })
+}
+
+/// Verifies the reported identity against the expected release and systemd invocation.
+pub fn verify_ready_identity(
+    expected_version: str,
+    expected_build_id: str,
+    systemd_invocation: str,
+    baseline_invocation: Option<str>,
+    observed: ReadyIdentity,
+) -> Result<(), ReadyFetchError> {
+    if systemd_invocation.len() == 0u64 {
+        return .Err(.Malformed { detail: "systemd invocation id is empty" })
+    }
+    match baseline_invocation {
+        .Some(base) => if base.len() > 0u64 && base == systemd_invocation {
+            return .Err(.Malformed { detail: "service was not restarted (stale invocation)" })
+        },
+        .None => {}
+    }
+    if observed.invocation_id != systemd_invocation {
+        return .Err(.Malformed {
+            detail: "readyz invocation_id (${observed.invocation_id}) does not match systemd (${systemd_invocation})",
+        })
+    }
+    if observed.version != expected_version {
+        return .Err(.Malformed {
+            detail: "readyz version (${observed.version}) does not match expected ${expected_version}",
+        })
+    }
+    if observed.build_id != expected_build_id {
+        return .Err(.Malformed {
+            detail: "readyz build_id (${observed.build_id}) does not match expected ${expected_build_id}",
+        })
+    }
+    if !observed.python_host_ready {
+        return .Err(.Malformed { detail: "python host is not ready" })
+    }
+    .Ok(())
+}

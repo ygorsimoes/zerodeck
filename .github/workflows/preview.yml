@@ -61,7 +61,19 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/dev-image
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: just@1.59.0
+      - name: Restore Blood package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-packages-${{ runner.arch }}-
+      - name: Prepare Blood package cache
+        run: mkdir -p "$HOME/.cache/blood"
+      - name: Build the pinned Blood dev image
+        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
       - name: Validate the approved same-repository pull request
         env:
           PR: ${{ inputs.pr }}

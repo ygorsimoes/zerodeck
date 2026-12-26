@@ -1,0 +1,6 @@
+Package {
+    name: "storage_pure"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+}

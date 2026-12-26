@@ -1,0 +1,771 @@
+/// Loopback HTTP/1.1 router and `http.App` adapter for the ZeroDeck daemon.
+///
+/// Serves the contract route surface:
+/// - `/healthz`, `/readyz`, `/auth/token`
+/// - `/cef/status`, `/cef/bootstrap`, `/cef/reset` (503 when no live CEF supervisor)
+/// - `/methods/{method_name}` legacy RPC (ping / get_plugins / call_plugin_method)
+/// - `/frontend/*`, `/static/*`, `/locales/*`, `/plugins/load_main/*`,
+///   `/plugins/{name}/frontend_bundle`, `/plugins/{name}/dist/*`, `/plugins/{name}/assets/*`,
+///   `/plugins/{name}/*`, `/plugins/{name}/data/*` behind `PluginAssetLoader`
+/// - `/fetch` is dispatched by the daemon server (`server.blood`) through `gateway_fetch`.
+///
+/// Loopback HTTP only: outbound/inbound TLS will be provided by the native `tls_native` provider
+/// in a later block, never by `pkg/http`'s unaudited TLS layer.
+namespace gateway_http
+
+pub const ROUTE_HEALTHZ: u32 = 0u32
+pub const ROUTE_READYZ: u32 = 1u32
+pub const ROUTE_CEF_STATUS: u32 = 2u32
+pub const ROUTE_CEF_BOOTSTRAP: u32 = 3u32
+pub const ROUTE_CEF_RESET: u32 = 4u32
+pub const ROUTE_AUTH_TOKEN: u32 = 5u32
+pub const ROUTE_WS: u32 = 6u32
+pub const ROUTE_FETCH: u32 = 7u32
+pub const ROUTE_LEGACY_METHOD: u32 = 8u32
+pub const ROUTE_FRONTEND: u32 = 9u32
+pub const ROUTE_STATIC: u32 = 10u32
+pub const ROUTE_LOCALES: u32 = 11u32
+pub const ROUTE_PLUGIN_LOAD_MAIN: u32 = 12u32
+pub const ROUTE_PLUGIN_FRONTEND_BUNDLE: u32 = 13u32
+pub const ROUTE_PLUGIN_DIST: u32 = 14u32
+pub const ROUTE_PLUGIN_ASSETS: u32 = 15u32
+pub const ROUTE_PLUGIN_ASSET: u32 = 16u32
+pub const ROUTE_PLUGIN_DATA: u32 = 17u32
+
+/// Additional registered method ids for the contract `ANY /fetch` route.
+pub const ROUTE_FETCH_POST: u32 = 107u32
+pub const ROUTE_FETCH_PUT: u32 = 108u32
+pub const ROUTE_FETCH_DELETE: u32 = 109u32
+pub const ROUTE_FETCH_PATCH: u32 = 110u32
+pub const ROUTE_FETCH_OPTIONS: u32 = 111u32
+pub const MAX_FETCH_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// True when `route_id` belongs to the contract `ANY /fetch` handler.
+pub fn is_fetch_route_id(id: u32) -> bool {
+    id == ROUTE_FETCH
+        || id == ROUTE_FETCH_POST
+        || id == ROUTE_FETCH_PUT
+        || id == ROUTE_FETCH_DELETE
+        || id == ROUTE_FETCH_PATCH
+        || id == ROUTE_FETCH_OPTIONS
+}
+
+/// Static file roots served by `PluginAssetLoader.load_static`.
+@derive(Copy, Eq)
+pub enum StaticRoot {
+    Frontend,
+    Static,
+    Locales,
+}
+
+/// Plugin-scoped file areas served by `PluginAssetLoader.load_plugin_scope`.
+@derive(Copy, Eq)
+pub enum PluginScope {
+    FrontendBundle,
+    Dist,
+    Assets,
+    Data,
+    Relative,
+}
+
+/// Static asset payload returned by `PluginAssetLoader`.
+pub struct AssetBody {
+    pub content_type: str,
+    pub body: Vec<u8>,
+    /// File modification time in nanoseconds since the Unix epoch, when available.
+    pub modified_ns: Option<i64> = Option<i64>.None,
+}
+
+/// Port implemented by the daemon (using `storage.SafePath`) to serve static and plugin files
+/// without granting `Fs` authority inside `gateway_http`.
+pub service PluginAssetLoader {
+    fn load(name: str, rel_path: str) -> Option<AssetBody>;
+    fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody>;
+    fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody>;
+    fn plugin_names() -> Vec<str>;
+}
+
+/// Default no-op asset loader for tests and servers that do not serve files.
+pub layer NoPluginAssets: PluginAssetLoader {
+    fn load(_name: str, _rel_path: str) -> Option<AssetBody> { .None }
+    fn load_static(_root: StaticRoot, _rel_path: str) -> Option<AssetBody> { .None }
+    fn load_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetBody> { .None }
+    fn plugin_names() -> Vec<str> { Vec.new<str>() }
+}
+
+/// HTTP-visible result of a legacy `call_plugin_method` dispatch.
+@derive(Eq)
+pub struct PluginCallHttpReply {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Result of admitting a legacy HTTP `call_plugin_method` without blocking the reactor.
+@derive(Eq)
+pub enum PluginCallStart {
+    Ready { reply: PluginCallHttpReply },
+    Pending { call_id: u64 },
+}
+
+/// Completed asynchronous legacy HTTP `call_plugin_method` reply keyed by its `call_id`.
+@derive(Eq)
+pub struct CompletedHttpRpc {
+    pub call_id: u64,
+    pub reply: PluginCallHttpReply,
+}
+
+/// Runtime services injected into the HTTP gateway by the daemon (CEF supervisor and legacy
+/// plugin RPC dispatch). Keeping this boundary as a service preserves the gateway package's
+/// dependency direction: `daemon` implements the layer over its `CallCoordinator`/workers.
+pub service GatewayBackend {
+    fn cef_status() -> Option<str>;
+    fn cef_bootstrap(body: str) -> Result<str, (u16, str)>;
+    fn cef_reset() -> Result<str, (u16, str)>;
+    fn call_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> PluginCallHttpReply;
+    fn start_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> PluginCallStart;
+    fn drain_http_plugin_replies() -> Vec<CompletedHttpRpc>;
+    fn has_http_plugin_replies() -> bool;
+}
+
+/// Fail-closed backend used by route tests and servers without a live daemon supervisor.
+pub layer NoGatewayBackend: GatewayBackend {
+    fn cef_status() -> Option<str> { .None }
+    fn cef_bootstrap(_body: str) -> Result<str, (u16, str)> {
+        .Err((503u16, "CEF supervisor is not running".clone()))
+    }
+    fn cef_reset() -> Result<str, (u16, str)> {
+        .Err((503u16, "CEF supervisor is not running".clone()))
+    }
+    fn call_plugin_method(
+        _plugin_name: str,
+        _method_name: str,
+        _args_json: Option<str>,
+        _legacy: Option<bool>,
+    ) -> PluginCallHttpReply {
+        PluginCallHttpReply {
+            status: 503u16,
+            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+        }
+    }
+    fn start_plugin_method(
+        _plugin_name: str,
+        _method_name: str,
+        _args_json: Option<str>,
+        _legacy: Option<bool>,
+    ) -> PluginCallStart {
+        .Ready {
+            reply: PluginCallHttpReply {
+                status: 503u16,
+                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+            },
+        }
+    }
+    fn drain_http_plugin_replies() -> Vec<CompletedHttpRpc> {
+        Vec.new<CompletedHttpRpc>()
+    }
+    fn has_http_plugin_replies() -> bool { false }
+}
+
+/// Runtime configuration injected into the HTTP gateway.
+///
+/// `auth_token` is supplied by the caller; this adapter never generates or logs it.
+pub struct GatewayConfig {
+    pub version: str,
+    pub build_id: str,
+    pub python_host_ready: bool,
+    pub safe_mode: bool,
+    pub invocation_id: str,
+    pub auth_token: str,
+    /// Optional override of the `/fetch` proxy configuration (tests use a loopback policy).
+    pub fetch_config: Option<gateway_fetch.FetchConfig> = Option<gateway_fetch.FetchConfig>.None,
+    /// Deterministic extra hostname mappings for `/fetch` resolution (inherits ambient `HostResolver` when empty).
+    pub fetch_resolver_entries: Vec<gateway_fetch.DnsEntry> = []
+    /// Optional wall-clock seconds used to ignore future `If-Modified-Since` dates.
+    pub now_secs: Option<u64> = Option<u64>.None,
+}
+
+/// JSON payload returned by `GET /healthz`.
+@derive(std.Json, Eq)
+pub struct HealthPayload {
+    pub status: str,
+}
+
+/// JSON payload returned by `GET /readyz` (matches `handle_readyz` and `tests/readiness.rs`).
+@derive(std.Json, Eq)
+pub struct ReadinessPayload {
+    pub version: str,
+    pub build_id: str,
+    pub python_host_ready: bool,
+    pub safe_mode: bool,
+    pub invocation_id: str,
+}
+
+/// Strict CORS policy restricted to `https://steamloopback.host`.
+pub fn steam_cors_config() -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: [STEAM_ORIGIN],
+        allow_methods: "GET, POST, PUT, DELETE, PATCH, OPTIONS",
+        allow_headers: "content-type, authorization, x-decky-auth",
+        allow_credentials: true,
+        max_age_secs: .None,
+    }
+}
+
+/// Registers the minimal plain HTTP routes used by `GatewayApp` (`/healthz`, `/readyz`, `/auth/token`).
+pub fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+    b.add(.Get, "/readyz", ROUTE_READYZ)?
+    b.add(.Get, "/auth/token", ROUTE_AUTH_TOKEN)?
+}
+
+/// Registers the full daemon HTTP route surface (all 18 contract routes, including `/ws`).
+pub fn register_daemon_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    register_declared_routes(mut b)?
+}
+
+/// Builds the `200 OK` response for `GET /healthz`.
+pub fn healthz_response() -> http.Response {
+    http.Response.json<HealthPayload>(200u16, HealthPayload { status: "ok" })
+}
+
+/// Builds the `200 OK` response for `GET /readyz`.
+pub fn readyz_response(cfg: GatewayConfig) -> http.Response {
+    let payload = ReadinessPayload {
+        version: cfg.version.clone(),
+        build_id: cfg.build_id.clone(),
+        python_host_ready: cfg.python_host_ready,
+        safe_mode: cfg.safe_mode,
+        invocation_id: cfg.invocation_id.clone(),
+    }
+    http.Response.json<ReadinessPayload>(200u16, payload)
+}
+
+/// Builds the `200 OK` response for `GET /auth/token` with capability advertisement headers.
+pub fn auth_token_response(cfg: GatewayConfig) -> http.Response {
+    http.Response.text(200u16, cfg.auth_token.clone())
+        .with_added_header(CAPABILITIES_HEADER, CAPABILITIES_VALUE)
+        .with_added_header("Access-Control-Expose-Headers", CAPABILITIES_HEADER)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= raw.len() {
+                return .None
+            }
+            let .Some(hi) = hex_val(raw.byte(i + 1u64)) else { return .None }
+            let .Some(lo) = hex_val(raw.byte(i + 2u64)) else { return .None }
+            out.push_byte((hi << 4u8) | lo)
+            i = i + 3u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    match (try std.bytes.to_str(out.view_of())) {
+        .Ok(s) => .Some(s.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn decode_safe_segment(raw: str) -> Result<str, (u16, str)> {
+    let .Some(decoded) = percent_decode(raw) else {
+        return .Err((400u16, "invalid UTF-8 path"))
+    }
+    for i in 0u64..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0u8 || b == 92u8 || b == 47u8 {
+            return .Err((403u16, "Forbidden"))
+        }
+    }
+    if decoded == ".." {
+        return .Err((403u16, "Forbidden"))
+    }
+    if decoded.len() == 0u64 || decoded == "." {
+        return .Err((404u16, "Not Found"))
+    }
+    .Ok(decoded)
+}
+
+priv fn decode_safe_rel_path(raw: str) -> Result<str, (u16, str)> {
+    let .Some(decoded) = percent_decode(raw) else {
+        return .Err((400u16, "invalid UTF-8 path"))
+    }
+    for i in 0u64..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0u8 || b == 92u8 {
+            return .Err((403u16, "Forbidden"))
+        }
+    }
+    if decoded.len() == 0u64 {
+        return .Err((404u16, "Not Found"))
+    }
+    let n = decoded.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || decoded.byte(i) == 47u8 {
+            let seg = decoded[start..i]
+            if seg == ".." {
+                return .Err((403u16, "Forbidden"))
+            }
+            if seg.len() == 0u64 {
+                return .Err((404u16, "Not Found"))
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    .Ok(decoded)
+}
+
+priv fn err_response(code: u16, move msg: str) -> http.Response {
+    http.Response.text(code, move msg)
+}
+
+priv fn etag_matches(header: str, etag: str) -> bool {
+    let expected = if etag.starts_with("W/") { etag[2u64..etag.len()] } else { etag }
+    let n = header.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || header.byte(i) == 44u8 {
+            let raw = header[start..i].trim()
+            if raw == "*" {
+                return true
+            }
+            let candidate = if raw.starts_with("W/") { raw[2u64..raw.len()].clone() } else { raw.clone() }
+            if candidate == expected {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: Option<i64>, body_len: u64, no_store: bool) -> bool {
+    if no_store {
+        return false
+    }
+    let .Some(modified_ns) = modified_ns else {
+        return false
+    }
+    let ts = std.time.Timestamp { ns: modified_ns }
+    let etag = http.file_etag(body_len, ts)
+    if req.header("If-None-Match") is .Some(inm) {
+        return etag_matches(inm, etag)
+    }
+    if req.header("If-Modified-Since") is .Some(ims) {
+        if http.parse_date(ims) is .Some(since) {
+            if cfg.now_secs is .Some(now_s) && since.ns > now_s.to_i64() * 1_000_000_000i64 {
+                return false
+            }
+            let mtime_s = modified_ns / 1_000_000_000i64
+            let since_s = since.ns / 1_000_000_000i64
+            return mtime_s <= since_s
+        }
+    }
+    false
+}
+
+priv fn serve_asset(cfg: GatewayConfig, mut req: http.Request, move asset: AssetBody, no_store: bool) -> http.Response {
+    let modified_ns = asset.modified_ns
+    let body_len = asset.body.len()
+    let modified_opt: Option<std.time.Timestamp> = match modified_ns {
+        .Some(ns) => .Some(std.time.Timestamp { ns }),
+        .None => .None,
+    }
+    if is_not_modified(cfg, mut req, modified_ns, body_len, no_store) {
+        let .Some(ts) = modified_opt else {
+            return http.Response.empty(304u16)
+        }
+        let etag = http.file_etag(body_len, ts)
+        let out = http.Response.empty(304u16)
+            .with_added_header("X-Content-Type-Options", "nosniff")
+            .with_added_header("Last-Modified", http.format_date(ts))
+            .with_added_header("ETag", etag)
+        return out
+    }
+    let AssetBody { content_type, body, modified_ns: _ } = move asset
+    let out = http.Response.bytes(200u16, move body)
+        .with_content_type(content_type)
+        .with_added_header("X-Content-Type-Options", "nosniff")
+    let with_cache = if no_store {
+        out.with_added_header("Cache-Control", "no-store")
+    } else {
+        out
+    }
+    match modified_opt {
+        .Some(ts) => {
+            let etag = http.file_etag(body_len, ts)
+            with_cache
+                .with_added_header("Last-Modified", http.format_date(ts))
+                .with_added_header("ETag", etag)
+        }
+        .None => with_cache,
+    }
+}
+
+priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: u32) -> http.Response needs { PluginAssetLoader } {
+    let no_store = route_id == ROUTE_PLUGIN_LOAD_MAIN || route_id == ROUTE_PLUGIN_FRONTEND_BUNDLE
+    let asset_opt: Option<AssetBody> = if route_id == ROUTE_FRONTEND
+        || route_id == ROUTE_STATIC
+        || route_id == ROUTE_LOCALES
+    {
+        let raw_rel = req.param(0u64) ?? ""
+        let rel = match decode_safe_rel_path(raw_rel) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return err_response(code, msg),
+        }
+        let root: StaticRoot = if route_id == ROUTE_FRONTEND {
+            .Frontend
+        } else if route_id == ROUTE_STATIC {
+            .Static
+        } else {
+            .Locales
+        }
+        PluginAssetLoader.load_static(root, rel)
+    } else if route_id == ROUTE_PLUGIN_LOAD_MAIN || route_id == ROUTE_PLUGIN_FRONTEND_BUNDLE {
+        let raw_name = req.param(0u64) ?? ""
+        let name = match decode_safe_segment(raw_name) {
+            .Ok(n) => n,
+            .Err((code, msg)) => return err_response(code, msg),
+        }
+        if cfg.safe_mode {
+            return err_response(403u16, "Forbidden")
+        }
+        PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js")
+    } else {
+        let raw_name = req.param(0u64) ?? ""
+        let raw_rel = req.param(1u64) ?? ""
+        let name = match decode_safe_segment(raw_name) {
+            .Ok(n) => n,
+            .Err((code, msg)) => return err_response(code, msg),
+        }
+        let rel = match decode_safe_rel_path(raw_rel) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return err_response(code, msg),
+        }
+        let scope: PluginScope = if route_id == ROUTE_PLUGIN_DIST {
+            .Dist
+        } else if route_id == ROUTE_PLUGIN_ASSETS {
+            .Assets
+        } else if route_id == ROUTE_PLUGIN_DATA {
+            .Data
+        } else {
+            .Relative
+        }
+        if cfg.safe_mode && scope != .Data {
+            return err_response(403u16, "Forbidden")
+        }
+        PluginAssetLoader.load_plugin_scope(name, scope, rel)
+    }
+    match asset_opt {
+        .Some(asset) => serve_asset(cfg, mut req, move asset, no_store),
+        .None => err_response(404u16, "Not Found"),
+    }
+}
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+priv fn legacy_ping_response() -> http.Response {
+    json_response(200u16, "{\"success\":true,\"result\":\"pong\"}")
+}
+
+priv fn legacy_get_plugins_response() -> http.Response needs { PluginAssetLoader } {
+    let names = PluginAssetLoader.plugin_names()
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{\"success\":true,\"result\":[")
+    let n = names.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(std.json.encode(names[i].clone()))
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    let text = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "{\"success\":true,\"result\":[]}",
+    }
+    json_response(200u16, text)
+}
+
+/// Returns `true` when `req` targets the legacy HTTP `call_plugin_method` route.
+pub fn is_legacy_call_method_route(req: http.Request) -> bool {
+    if req.route_id != ROUTE_LEGACY_METHOD {
+        return false
+    }
+    let raw_name = req.param(0u64) ?? ""
+    match decode_safe_segment(raw_name) {
+        .Ok(n) => n == "call_plugin_method",
+        .Err(_) => false,
+    }
+}
+
+/// Validates and parses a legacy `POST /methods/call_plugin_method` request against the loaded
+/// plugin inventory.
+pub fn parse_legacy_call_request(
+    req: http.Request,
+) -> Result<(str, str, Option<str>, Option<bool>), http.Response> needs { PluginAssetLoader } {
+    let raw_body = req.body_bytes()
+    let text_opt: Option<str> = try {
+        .Some(std.bytes.to_str(raw_body)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(body_text) = text_opt else {
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+    }
+    let parsed = match (try std.json.Value.parse(body_text)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+    }
+    if !(parsed is .Object { .. }) {
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+    }
+    let plugin_name = ""
+    let method_name = ""
+    let args_json: Option<str> = .None
+    let legacy: Option<bool> = .None
+    let got_plugin = false
+    let got_method = false
+    let bad_types = false
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "plugin_name" {
+                if v is .Str(s) {
+                    plugin_name = s.clone()
+                    got_plugin = true
+                } else {
+                    bad_types = true
+                }
+            } else if k == "method_name" {
+                if v is .Str(s) {
+                    method_name = s.clone()
+                    got_method = true
+                } else {
+                    bad_types = true
+                }
+            } else if k == "args" {
+                if v is .Null {
+                    args_json = .None
+                } else {
+                    args_json = .Some(std.json.encode(v))
+                }
+            } else if k == "legacy" {
+                if v is .Null {
+                    legacy = .None
+                } else if v is .Bool(b) {
+                    legacy = .Some(b)
+                } else {
+                    bad_types = true
+                }
+            }
+        }
+    }
+    if bad_types || !got_plugin || !got_method {
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+    }
+    if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid or private plugin method name\"}"))
+    }
+    let names = PluginAssetLoader.plugin_names()
+    let found = false
+    for n in names {
+        if n == plugin_name {
+            found = true
+            break
+        }
+    }
+    if !found {
+        let msg = "{\"success\":false,\"result\":${std.json.encode("plugin `${plugin_name}` not found")}}"
+        return .Err(json_response(404u16, msg))
+    }
+    .Ok((plugin_name, method_name, args_json, legacy))
+}
+
+priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
+    let (plugin_name, method_name, args_json, legacy) = match parse_legacy_call_request(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let result = GatewayBackend.call_plugin_method(plugin_name.clone(), method_name, args_json, legacy)
+    json_response(result.status, result.body)
+}
+
+priv fn handle_legacy_method(mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
+    let raw_name = req.param(0u64) ?? ""
+    let method_name = match decode_safe_segment(raw_name) {
+        .Ok(n) => n,
+        .Err((code, msg)) => return err_response(code, msg),
+    }
+    if method_name == "ping" {
+        return legacy_ping_response()
+    }
+    if method_name == "get_plugins" {
+        return legacy_get_plugins_response()
+    }
+    if method_name == "call_plugin_method" {
+        return legacy_call_method_response(req)
+    }
+    let body = "{\"success\":false,\"result\":${std.json.encode("unknown method: ${method_name}")}}"
+    json_response(404u16, body)
+}
+
+/// Handles one routed HTTP request against the ZeroDeck route table, serving
+/// static/plugin files via the ambient `PluginAssetLoader`.
+pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
+    let cors = steam_cors_config()
+    let allow_q = is_query_auth_path(req.path())
+    if authorize_request(req, cfg.auth_token, allow_q) != .Allow {
+        let resp = http.Response.text(403u16, "Forbidden")
+        req.apply_cors(mut resp, cors)
+        return resp
+    }
+    if req.cors_preflight(cors) is .Some(preflight) {
+        return preflight
+    }
+    if http.unmatched_response(req) is .Some(unmatched) {
+        let resp = unmatched
+        req.apply_cors(mut resp, cors)
+        return resp
+    }
+    let resp = match req.route_id {
+        ROUTE_HEALTHZ => healthz_response(),
+        ROUTE_AUTH_TOKEN => auth_token_response(cfg),
+        ROUTE_READYZ => readyz_response(cfg),
+        ROUTE_CEF_STATUS => match GatewayBackend.cef_status() {
+            .Some(json) => json_response(200u16, json),
+            .None => http.Response.text(503u16, "CEF supervisor is not running"),
+        },
+        ROUTE_CEF_BOOTSTRAP => {
+            let body_opt: Option<str> = try {
+                .Some(std.bytes.to_str(req.body_bytes())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match body_opt {
+                .None => err_response(400u16, "invalid CEF bootstrap report"),
+                .Some(body) => match GatewayBackend.cef_bootstrap(body) {
+                    .Ok(json) => json_response(200u16, json),
+                    .Err((code, msg)) => err_response(code, msg),
+                },
+            }
+        }
+        ROUTE_CEF_RESET => match GatewayBackend.cef_reset() {
+            .Ok(json) => json_response(200u16, json),
+            .Err((code, msg)) => err_response(code, msg),
+        },
+        ROUTE_LEGACY_METHOD => handle_legacy_method(mut req),
+        ROUTE_FRONTEND
+        | ROUTE_STATIC
+        | ROUTE_LOCALES
+        | ROUTE_PLUGIN_LOAD_MAIN
+        | ROUTE_PLUGIN_FRONTEND_BUNDLE
+        | ROUTE_PLUGIN_DIST
+        | ROUTE_PLUGIN_ASSETS
+        | ROUTE_PLUGIN_ASSET
+        | ROUTE_PLUGIN_DATA => {
+            let rid = req.route_id
+            handle_asset_route(cfg, mut req, rid)
+        }
+        _ => http.Response.status(404u16),
+    }
+    req.apply_cors(mut resp, cors)
+    resp
+}
+
+/// Handles one routed request against the full daemon route table, including `/fetch`.
+pub fn handle_http_request_full(
+    cfg: GatewayConfig,
+    mut req: http.Request,
+) -> http.Response needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_fetch_route_id(req.route_id) {
+        return handle_fetch_request(cfg, mut req)
+    }
+    handle_http_request_with_assets(cfg, mut req)
+}
+
+/// `http.App` test adapter over the full 18-route daemon surface (used by route tests).
+/// Live daemon serving uses `GatewayServer` which streams `/fetch` responses incrementally.
+pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_daemon_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_http_request_full(cfg, mut req)
+    }
+}
+
+/// Handles one routed HTTP request against the minimal ZeroDeck route table.
+pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
+    provide { NoPluginAssets, NoGatewayBackend } {
+        handle_http_request_with_assets(cfg, mut req)
+    }
+}
+
+/// `http.App` layer backed by `GatewayConfig`.
+pub layer GatewayApp(cfg: GatewayConfig): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_http_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_http_request(cfg, mut req)
+    }
+}
+
+/// Listens on `127.0.0.1:port` and serves the minimal loopback HTTP gateway.
+pub fn serve_gateway(port: u16, cfg: GatewayConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { GatewayApp(cfg) } {
+        http.serve(port)?
+    }
+}
+
+/// Listens on `options.addr:port` with a caller-supplied shutdown callback.
+pub fn serve_gateway_with(
+    port: u16,
+    cfg: GatewayConfig,
+    options: http.ServeOptions,
+    on_tick: |u64| -> http.TickAction,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { GatewayApp(cfg) } {
+        http.serve_with(port, options, on_tick)?
+    }
+}

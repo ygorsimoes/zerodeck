@@ -1,0 +1,16 @@
+[
+  {
+    "name": "RunningPlugin",
+    "state": "Running",
+    "pid": 4321,
+    "rss_bytes": 1048576,
+    "cpu_seconds": 1.5
+  },
+  {
+    "name": "StoppedPlugin",
+    "state": "Stopped",
+    "pid": null,
+    "rss_bytes": null,
+    "cpu_seconds": null
+  }
+]

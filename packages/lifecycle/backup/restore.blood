@@ -1,0 +1,220 @@
+/// Pure restore plan construction from validated backup manifests.
+namespace backup
+
+priv fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Filters archive entries belonging to `root`, returning them sorted by path.
+priv fn entries_for_root(entries: Vec<FileEntry>, root: str) -> Vec<FileEntry> {
+    let out = Vec.new<FileEntry>()
+    for e in entries {
+        if path_root(e.path) == root {
+            out.push(e.clone())
+        }
+    }
+    sort_files(move out)
+}
+
+/// Builds a fully validated `RestorePlan` before touching any destination.
+///
+/// Mirrors `restore_backup` + `plan_restore` (`crates/zerodeck-updater/src/backup.rs:274-452`):
+/// 1. Validates expected/actual SHA-256 and archive size <= 256 MiB.
+/// 2. Validates manifest schema, roots, and schema 2 `root_states`.
+/// 3. Validates every archive entry path (no traversal, no `state/trust.json`, no duplicates,
+///    cumulative size <= 256 MiB).
+/// 4. Keeps roots outside `manifest.roots` strictly untouched (`found04_06`).
+/// 5. Emits ordered steps: validate -> recover stale -> stage -> park/swap -> confirm -> cleanup.
+/// `staged_roots` lists the root directories observed to exist in the extracted staging tree
+/// (`path_exists(staging/<root>)`), including directory-only roots with no regular file entries.
+pub fn plan_restore(
+    manifest: Manifest,
+    archive_entries: Vec<FileEntry>,
+    staged_roots: Vec<str>,
+    expected_sha256: str,
+    actual_sha256: str,
+    archive_bytes: u64,
+    transaction_id: str,
+) -> Result<RestorePlan, BackupError> {
+    let expected = normalize_expected_sha256(expected_sha256)?
+    let actual = normalize_expected_sha256(actual_sha256)?
+    if actual != expected {
+        return .Err(.DigestMismatch { expected, actual })
+    }
+    if archive_bytes > MAX_BACKUP_BYTES {
+        return .Err(.ArchiveTooLarge { size: archive_bytes, max: MAX_BACKUP_BYTES })
+    }
+    let trimmed_tx = transaction_id.trim().clone()
+    let parsed_tx = try {
+        std.Uuid.parse(trimmed_tx)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidTxId { value: transaction_id.clone() }),
+    }
+    if parsed_tx.text() != trimmed_tx {
+        return .Err(.InvalidTxId { value: transaction_id.clone() })
+    }
+    let tx_id = parsed_tx.text()
+
+    validate_manifest(manifest.clone())?
+
+    // Validate every entry in the archive before planning any swap (`backup.rs:1375-1448`).
+    let seen_paths = std.Set.new<str>()
+    let total_entry_bytes = 0u64
+    for entry in archive_entries {
+        validate_file_entry(entry, .None)?
+        if seen_paths.contains_str(entry.path) {
+            return .Err(.DuplicatePath { path: entry.path.clone() })
+        }
+        let _ = seen_paths.insert_str_view(entry.path)
+        total_entry_bytes = sat_add(total_entry_bytes, entry.size)
+        if total_entry_bytes > MAX_BACKUP_BYTES {
+            return .Err(.ArchiveTooLarge { size: total_entry_bytes, max: MAX_BACKUP_BYTES })
+        }
+        let top = path_root(entry.path)
+        if !is_known_root(top) {
+            return .Err(.UnknownRoot { root: top })
+        }
+    }
+
+    let covered = manifest.roots.clone()
+    let covered_set = std.Set.new<str>()
+    for root in covered {
+        let _ = covered_set.insert_str_view(root)
+    }
+    let untouched_roots = Vec.new<str>()
+    for known in all_known_roots() {
+        if !covered_set.contains_str(known) {
+            untouched_roots.push(known.clone())
+        }
+    }
+
+    let root_plans = Vec.new<RootPlan>()
+    let warnings = Vec.new<str>()
+    if manifest.schema == BACKUP_SCHEMA {
+        for root in covered {
+            let .Some(root_idx) = find_root_entry_index(manifest.root_states, root) else {
+                return .Err(.MissingRootState { root: root.clone() })
+            }
+            let root_entry = manifest.root_states[root_idx]
+            let files = entries_for_root(archive_entries.clone(), root)
+            // Rust `plan_schema_two_root` checks `path_exists(&staged)`; a directory-only staged
+            // root counts as contents for absent/empty and as present for a present root.
+            let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
+            match root_entry.state {
+                .Absent => {
+                    if staged_exists {
+                        return .Err(.UnexpectedContents { root: root.clone(), state: .Absent })
+                    }
+                    root_plans.push(RootPlan { root: root.clone(), action: .Remove })
+                }
+                .Empty => {
+                    if staged_exists {
+                        return .Err(.UnexpectedContents { root: root.clone(), state: .Empty })
+                    }
+                    root_plans.push(RootPlan { root: root.clone(), action: .RecreateEmpty })
+                }
+                .Present => {
+                    if !staged_exists {
+                        return .Err(.MissingContents { root: root.clone() })
+                    }
+                    root_plans.push(RootPlan { root: root.clone(), action: .Replace { files } })
+                }
+            }
+        }
+    } else {
+        // Schema 1 compatibility (`crates/zerodeck-updater/src/backup.rs:365-392`):
+        // Missing entries are ambiguous (absent vs empty), so preserve the installed tree with a
+        // warning instead of inferring deletion or emptying.
+        for root in covered {
+            let files = entries_for_root(archive_entries.clone(), root)
+            let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
+            if !staged_exists {
+                let warning = "legacy backup does not record whether `$root` was absent or empty; preserving the existing `$root` tree"
+                warnings.push(warning.clone())
+                root_plans.push(RootPlan {
+                    root: root.clone(),
+                    action: .PreserveWithWarning { warning },
+                })
+            } else {
+                root_plans.push(RootPlan { root: root.clone(), action: .Replace { files } })
+            }
+        }
+    }
+
+    let confirm_marker = confirm_marker_name(tx_id)
+    let abort_marker = abort_marker_name(tx_id)
+
+    let steps = Vec.new<RestoreStep>()
+    steps.push(.ValidateArchive {
+        expected_sha256: expected.clone(),
+        actual_sha256: actual,
+        archive_bytes,
+    })
+    steps.push(.RecoverStaleArtifacts)
+    steps.push(.ValidateManifest)
+
+    let mutated_roots = Vec.new<str>()
+    for rp in root_plans {
+        match rp.action {
+            .Replace { .. } => {
+                steps.push(.StageRoot { root: rp.root.clone() })
+            }
+            .RecreateEmpty => {
+                steps.push(.StageRoot { root: rp.root.clone() })
+            }
+            _ => {}
+        }
+    }
+    for rp in root_plans {
+        let parked = previous_artifact_name(rp.root, tx_id)
+        match rp.action {
+            .Replace { .. } => {
+                steps.push(.ParkPrevious { root: rp.root.clone(), parked_as: parked })
+                steps.push(.InstallStaged { root: rp.root.clone() })
+                mutated_roots.push(rp.root.clone())
+            }
+            .RecreateEmpty => {
+                steps.push(.ParkPrevious { root: rp.root.clone(), parked_as: parked })
+                steps.push(.InstallStaged { root: rp.root.clone() })
+                mutated_roots.push(rp.root.clone())
+            }
+            .Remove => {
+                steps.push(.ParkPrevious { root: rp.root.clone(), parked_as: parked })
+                steps.push(.RemoveTarget { root: rp.root.clone() })
+                mutated_roots.push(rp.root.clone())
+            }
+            .PreserveWithWarning { warning } => {
+                steps.push(.PreserveExisting { root: rp.root.clone(), warning: warning.clone() })
+            }
+        }
+    }
+    if !mutated_roots.is_empty() {
+        steps.push(.WriteConfirmMarker { marker: confirm_marker.clone() })
+        for root in mutated_roots {
+            steps.push(.CleanupPrevious {
+                root: root.clone(),
+                parked_as: previous_artifact_name(root, tx_id),
+            })
+        }
+        steps.push(.RemoveConfirmMarker { marker: confirm_marker.clone() })
+        steps.push(.SyncDir)
+    }
+
+    .Ok(RestorePlan {
+        transaction_id: tx_id,
+        confirm_marker,
+        abort_marker,
+        expected_sha256: expected,
+        archive_bytes,
+        covered_roots: covered,
+        untouched_roots,
+        root_plans,
+        warnings,
+        steps,
+    })
+}

@@ -1,0 +1,1070 @@
+/// Loopback integration tests for `cef_cdp` using an in-process non-blocking fake CDP server
+/// over `std.sys.Net` (`test_caps: [.Net, .Clock]`, no threads, no `Fs`, no `Process`, no TLS).
+///
+/// Proves:
+/// 1. `GET /json/version` and `GET /json/list` over real loopback TCP.
+/// 2. Injection issued over real RFC 6455 WS (masked client frames verified by server) and
+///    confirmed only with exact instance + context + attempt (legacy and structured).
+/// 3. Context switch invalidates the previous attempt strictly before opening the replacement.
+/// 4. Incompatible client runtime is re-probed after 60 s without consuming the failure budget.
+/// 5. CDP `exceptionDetails` and JSON-RPC `error` preserve typed diagnostics.
+/// 6. Ping/Pong (masked client Pong), unsolicited event skipping, and Close handshake.
+/// 7. Security refusals: masked server frame, bad `Sec-WebSocket-Accept`, mismatched host/port,
+///    `wss://` URL, non-allowlisted method (`Page.navigate`), and stalled handshake timeout.
+namespace cef_cdp
+
+const NS_MS: u64 = 1_000_000u64
+const NS_S: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq)
+enum FakeWsMode {
+    CleanOk,
+    ProtocolError,
+    ExceptionDetails,
+    PingThenOk,
+    EventThenOk,
+    FragmentedOk,
+    MaskedServerFrame,
+    BadAcceptKey,
+    CloseWithoutReply,
+    StallHandshake,
+}
+
+struct FakeCdpServer {
+    listener: Option<std.os.Fd>,
+    port: u16,
+    version_json: str,
+    tabs_json: str,
+    ws_mode: FakeWsMode,
+    active_fd: Option<std.os.Fd>,
+    rx: std.bytes.Bytes,
+    rx_off: u64,
+    tx: Vec<u8>,
+    tx_off: u64,
+    ws_upgraded: bool,
+    ws_decoder: ws_session.FrameDecoder,
+    saw_masked_text: bool,
+    saw_masked_pong: bool,
+    last_command_text: str,
+    http_requests: u64,
+    ws_upgrades: u64,
+    eval_replies_sent: u64,
+    sent_extra_frame: bool,
+}
+
+fn FakeCdpServer.listen(tabs_json: str, ws_mode: FakeWsMode) -> FakeCdpServer
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { backlog: 8 },
+    )?
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match nb_res {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    FakeCdpServer {
+        listener: .Some(listener),
+        port,
+        version_json: r#"{"Browser":"Chrome/126.0","Protocol-Version":"1.3","User-Agent":"Steam"}"#,
+        tabs_json: tabs_json.clone(),
+        ws_mode,
+        active_fd: .None,
+        rx: std.bytes.Bytes.new(),
+        rx_off: 0u64,
+        tx: Vec.new<u8>(),
+        tx_off: 0u64,
+        ws_upgraded: false,
+        ws_decoder: ws_session.FrameDecoder.new(1_048_576u64, true),
+        saw_masked_text: false,
+        saw_masked_pong: false,
+        last_command_text: "",
+        http_requests: 0u64,
+        ws_upgrades: 0u64,
+        eval_replies_sent: 0u64,
+        sent_extra_frame: false,
+    }
+}
+
+fn FakeCdpServer.close(move s: FakeCdpServer) needs { std.sys.Net } {
+    let FakeCdpServer {
+        listener,
+        active_fd,
+        port: _,
+        version_json: _,
+        tabs_json: _,
+        ws_mode: _,
+        rx: _,
+        rx_off: _,
+        tx: _,
+        tx_off: _,
+        ws_upgraded: _,
+        ws_decoder: _,
+        saw_masked_text: _,
+        saw_masked_pong: _,
+        last_command_text: _,
+        http_requests: _,
+        ws_upgrades: _,
+        eval_replies_sent: _,
+        sent_extra_frame: _,
+    } = move s
+    match active_fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {}
+    }
+    match listener {
+        .Some(l) => std.sys.Net.close_quiet(move l),
+        .None => {}
+    }
+}
+
+fn FakeCdpServer.set_tabs(mut s: FakeCdpServer, tabs_json: str) {
+    s.tabs_json = tabs_json.clone()
+}
+
+fn FakeCdpServer.reset_conn(mut s: FakeCdpServer) needs { std.sys.Net } {
+    take_close_fd(mut s.active_fd)
+    s.rx.clear()
+    s.rx_off = 0u64
+    s.tx = Vec.new<u8>()
+    s.tx_off = 0u64
+    s.ws_upgraded = false
+    s.ws_decoder.reset()
+    s.sent_extra_frame = false
+}
+
+fn FakeCdpServer.queue_bytes(mut s: FakeCdpServer, data: [u8]) {
+    let rem = if s.tx_off < s.tx.len() { s.tx.len() - s.tx_off } else { 0u64 }
+    let b = std.bytes.Bytes.with_capacity(rem + data.len())
+    if rem > 0u64 {
+        b.push_bytes(s.tx.view_of()[s.tx_off..s.tx.len()])
+    }
+    b.push_bytes(data)
+    s.tx = b.into_vec()
+    s.tx_off = 0u64
+}
+
+fn FakeCdpServer.queue_http_json(mut s: FakeCdpServer, status: str, body: str) {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    b.push_str("HTTP/1.1 ")
+    b.push_str(status)
+    b.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    b.push_str("${body.len()}")
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    s.queue_bytes(b.view_of())
+}
+
+fn extract_request_header(head_text: str, target_name: str) -> Option<str> {
+    let first = true
+    for line in head_text.split("\r\n") {
+        if first {
+            first = false
+            continue
+        }
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.len()
+        let i: u64 = 0u64
+        while i < line.len() {
+            if line.byte(i) == 58u8 {
+                colon = i
+                break
+            }
+            i = i + 1u64
+        }
+        if colon < line.len() {
+            let name = trim_ows(line[0u64..colon])
+            let val = trim_ows(line[(colon + 1u64)..line.len()])
+            if eq_ascii_ci(name, target_name) {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+fn extract_request_path(head_text: str) -> str {
+    for line in head_text.split("\r\n") {
+        let sp1: u64 = 0u64
+        while sp1 < line.len() && line.byte(sp1) != 32u8 {
+            sp1 = sp1 + 1u64
+        }
+        if sp1 + 1u64 >= line.len() {
+            return ""
+        }
+        let sp2 = sp1 + 1u64
+        while sp2 < line.len() && line.byte(sp2) != 32u8 {
+            sp2 = sp2 + 1u64
+        }
+        return line[(sp1 + 1u64)..sp2].clone()
+    }
+    ""
+}
+
+fn FakeCdpServer.queue_ws_reply_for_cmd(mut s: FakeCdpServer, cmd_id: u64) {
+    match s.ws_mode {
+        .CleanOk | .PingThenOk | .EventThenOk => {
+            let reply = "{\"id\":${cmd_id},\"result\":{\"result\":{\"type\":\"undefined\"}}}"
+            if ws_session.encode_frame(.Text, true, reply) is .Ok(frame) {
+                s.queue_bytes(frame.view_of())
+            }
+        }
+        .FragmentedOk => {
+            let p1 = "{\"id\":${cmd_id},"
+            let p2 = "\"result\":{\"result\":{\"type\":\"undefined\"}}}"
+            if ws_session.encode_frame(.Text, false, p1) is .Ok(f1) {
+                s.queue_bytes(f1.view_of())
+            }
+            if ws_session.encode_frame(.Continuation, true, p2) is .Ok(f2) {
+                s.queue_bytes(f2.view_of())
+            }
+        }
+        .ProtocolError => {
+            let reply = "{\"id\":${cmd_id},\"error\":{\"code\":-32000,\"message\":\"Execution context destroyed\"}}"
+            if ws_session.encode_frame(.Text, true, reply) is .Ok(frame) {
+                s.queue_bytes(frame.view_of())
+            }
+        }
+        .ExceptionDetails => {
+            let reply = "{\"id\":${cmd_id},\"result\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"lineNumber\":7,\"columnNumber\":2,\"exception\":{\"description\":\"SyntaxError: unexpected token\"}}}}"
+            if ws_session.encode_frame(.Text, true, reply) is .Ok(frame) {
+                s.queue_bytes(frame.view_of())
+            }
+        }
+        .MaskedServerFrame => {
+            let reply = "{\"id\":${cmd_id},\"result\":{}}"
+            let mask = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+            if ws_session.encode_masked_frame(.Text, true, mask, reply) is .Ok(frame) {
+                s.queue_bytes(frame.view_of())
+            }
+        }
+        .CloseWithoutReply => {
+            if ws_session.encode_close(ws_session.CLOSE_GOING_AWAY, "bye") is .Ok(frame) {
+                s.queue_bytes(frame.view_of())
+            }
+        }
+        .BadAcceptKey | .StallHandshake => {}
+    }
+    s.eval_replies_sent = s.eval_replies_sent + 1u64
+}
+
+fn FakeCdpServer.step(mut s: FakeCdpServer) needs { std.sys.Net } {
+    if s.active_fd is .None {
+        let .Some(listener) = std.mem.replace(mut s.listener, .None) else {
+            return
+        }
+        let acc: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        put_fd(mut s.listener, move listener)
+        match acc {
+            .Some(fd) => {
+                let nb_ok: Result<(), std.sys.IoError> = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                match nb_ok {
+                    .Ok(()) => put_fd(mut s.active_fd, move fd),
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move fd)
+                        return
+                    }
+                }
+            }
+            .None => return,
+        }
+    }
+
+    let .Some(fd) = std.mem.replace(mut s.active_fd, .None) else {
+        return
+    }
+
+    // Flush queued outbound bytes first.
+    while s.tx_off < s.tx.len() {
+        match try_send(fd, s.tx.view_of()[s.tx_off..s.tx.len()]) {
+            .Wrote { n } => s.tx_off = s.tx_off + n,
+            .WouldBlock => break,
+            .Error { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                s.rx.clear()
+                s.rx_off = 0u64
+                s.ws_upgraded = false
+                s.ws_decoder.reset()
+                return
+            }
+        }
+    }
+
+    let eof = false
+    match try_recv(fd, mut s.rx, DEFAULT_IO_READ_CHUNK) {
+        .Data { .. } => {}
+        .WouldBlock => {}
+        .Eof => eof = true,
+        .Error { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            s.rx.clear()
+            s.rx_off = 0u64
+            s.ws_upgraded = false
+            s.ws_decoder.reset()
+            return
+        }
+    }
+
+    if !s.ws_upgraded {
+        if find_header_end(s.rx.view_range(s.rx_off, s.rx.len())) is .Some(rel_end) {
+            let head_text = std.bytes.to_str(s.rx.view_range(s.rx_off, s.rx_off + rel_end)) ?? ""
+            s.rx_off = s.rx_off + rel_end
+            let path = extract_request_path(head_text)
+            if path == "/json/version" {
+                s.http_requests = s.http_requests + 1u64
+                s.queue_http_json("200 OK", s.version_json)
+            } else if path == "/json/list" || path == "/json" {
+                s.http_requests = s.http_requests + 1u64
+                s.queue_http_json("200 OK", s.tabs_json)
+            } else if path.starts_with("/devtools/page/") {
+                if s.ws_mode == .StallHandshake {
+                    // Accept TCP but never respond to the HTTP upgrade.
+                } else {
+                    s.ws_upgrades = s.ws_upgrades + 1u64
+                    let key = extract_request_header(head_text, "sec-websocket-key") ?? ""
+                    let accept = if s.ws_mode == .BadAcceptKey {
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                    } else {
+                        ws_accept_key(key)
+                    }
+                    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                    s.queue_bytes(resp)
+                    s.ws_upgraded = true
+                    s.sent_extra_frame = false
+                }
+            } else {
+                s.queue_http_json("404 Not Found", "{}")
+            }
+        }
+    } else {
+        let spin: u64 = 0u64
+        while spin < 32u64 {
+            spin = spin + 1u64
+            let avail = s.rx.view_range(s.rx_off, s.rx.len())
+            match s.ws_decoder.step(avail) {
+                .NeedMore { consumed } => {
+                    s.rx_off = s.rx_off + consumed
+                    if consumed == 0u64 {
+                        break
+                    }
+                }
+                .HeaderReady { consumed, header } => {
+                    s.rx_off = s.rx_off + consumed
+                    if header.masked && header.opcode == .Text {
+                        s.saw_masked_text = true
+                    }
+                    if header.masked && header.opcode == .Pong {
+                        s.saw_masked_pong = true
+                    }
+                    s.ws_decoder.reserve_payload(header.payload_len)
+                }
+                .FrameReady { consumed, frame } => {
+                    s.rx_off = s.rx_off + consumed
+                    match frame.opcode {
+                        .Text => {
+                            let text = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                            s.last_command_text = text.clone()
+                            let cmd_id: u64 = 1u64
+                            let parsed_cmd: Result<std.json.Value, ()> = try {
+                                Result.Ok(std.json.Value.parse_bytes(frame.payload.view_of())?)
+                            } catch {
+                                std.json.Bad { .. } => Result.Err(()),
+                            }
+                            if parsed_cmd is .Ok(val) {
+                                if val.get_view("id") is .Some(iv) {
+                                    if iv.as_u64() is .Some(n) {
+                                        cmd_id = n
+                                    }
+                                }
+                            }
+                            if s.ws_mode == .PingThenOk && !s.sent_extra_frame {
+                                s.sent_extra_frame = true
+                                if ws_session.encode_ping("keep") is .Ok(ping) {
+                                    s.queue_bytes(ping.view_of())
+                                }
+                            } else if s.ws_mode == .EventThenOk && !s.sent_extra_frame {
+                                s.sent_extra_frame = true
+                                let evt = r#"{"method":"Runtime.consoleAPICalled","params":{}}"#
+                                if ws_session.encode_frame(.Text, true, evt) is .Ok(ef) {
+                                    s.queue_bytes(ef.view_of())
+                                }
+                                s.queue_ws_reply_for_cmd(cmd_id)
+                            } else {
+                                s.queue_ws_reply_for_cmd(cmd_id)
+                            }
+                        }
+                        .Pong => {
+                            if s.ws_mode == .PingThenOk {
+                                let cmd_id: u64 = 1u64
+                                let parsed_last: Result<std.json.Value, ()> = try {
+                                    Result.Ok(std.json.Value.parse(s.last_command_text)?)
+                                } catch {
+                                    std.json.Bad { .. } => Result.Err(()),
+                                }
+                                if parsed_last is .Ok(val) {
+                                    if val.get_view("id") is .Some(iv) {
+                                        if iv.as_u64() is .Some(n) {
+                                            cmd_id = n
+                                        }
+                                    }
+                                }
+                                s.queue_ws_reply_for_cmd(cmd_id)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Error { .. } => {
+                    std.sys.Net.close_quiet(move fd)
+                    s.rx.clear()
+                    s.rx_off = 0u64
+                    s.ws_upgraded = false
+                    s.ws_decoder.reset()
+                    return
+                }
+            }
+        }
+    }
+
+    // Flush any newly queued reply bytes immediately.
+    while s.tx_off < s.tx.len() {
+        match try_send(fd, s.tx.view_of()[s.tx_off..s.tx.len()]) {
+            .Wrote { n } => s.tx_off = s.tx_off + n,
+            .WouldBlock => break,
+            .Error { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                s.rx.clear()
+                s.rx_off = 0u64
+                s.ws_upgraded = false
+                s.ws_decoder.reset()
+                return
+            }
+        }
+    }
+
+    if eof && s.tx_off >= s.tx.len() {
+        std.sys.Net.close_quiet(move fd)
+        s.rx.clear()
+        s.rx_off = 0u64
+        s.ws_upgraded = false
+        s.ws_decoder.reset()
+        return
+    }
+    put_fd(mut s.active_fd, move fd)
+}
+
+fn tab_json(id: str, port: u16) -> str {
+    "[{\"id\":\"${id}\",\"title\":\"SharedJSContext\",\"url\":\"https://steamloopback.host/index.html\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${port}/devtools/page/${id}\"}]"
+}
+
+fn make_cfg(port: u16) -> CdpConfig {
+    CdpConfig {
+        debugger_base_url: "http://127.0.0.1:${port}",
+        frontend_base_url: "http://127.0.0.1:1337",
+        discovery_timeout_ns: 2u64 * NS_S,
+        command_timeout_ns: 2u64 * NS_S,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
+    }
+}
+
+fn drive_http_get(mut srv: FakeCdpServer, cfg: CdpConfig, path: str) -> Result<(u16, Vec<u8>), steam.CefError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let client = HttpGetClient.open(cfg.debugger_base_url, path, cfg.discovery_timeout_ns, cfg.max_response_bytes, std.sys.Clock.now())?
+    let turns: u64 = 0u64
+    while turns < 5000u64 {
+        turns = turns + 1u64
+        srv.step()
+        match client.step(std.sys.Clock.now()) {
+            .Pending => {}
+            .Done { status, body } => {
+                client.close()
+                srv.reset_conn()
+                return .Ok((status, body))
+            }
+            .Failed { err } => {
+                client.close()
+                srv.reset_conn()
+                return .Err(err)
+            }
+        }
+    }
+    client.close()
+    srv.reset_conn()
+    .Err(.CdpTimeout)
+}
+
+fn drive_ws_eval(
+    mut srv: FakeCdpServer,
+    cfg: CdpConfig,
+    ws_url: str,
+    cmd_id: u64,
+    expr: str,
+) -> (Result<(), steam.CefError>, u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let client = match WsCdpClient.open(cfg, ws_url, cmd_id, steam_bundle.CDP_ALLOWED_METHOD, expr, std.sys.Clock.now()) {
+        .Ok(c) => c,
+        .Err(err) => return (.Err(err), 0u64, 0u64),
+    }
+    let turns: u64 = 0u64
+    while turns < 5000u64 {
+        turns = turns + 1u64
+        srv.step()
+        match client.step(std.sys.Clock.now()) {
+            .Pending => {}
+            .Done => {
+                let pongs = client.pongs_sent
+                let skipped = client.events_skipped
+                client.close()
+                srv.reset_conn()
+                return (.Ok(()), pongs, skipped)
+            }
+            .Failed { err } => {
+                let pongs = client.pongs_sent
+                let skipped = client.events_skipped
+                client.close()
+                srv.reset_conn()
+                return (.Err(err), pongs, skipped)
+            }
+        }
+    }
+    let pongs = client.pongs_sent
+    let skipped = client.events_skipped
+    client.close()
+    srv.reset_conn()
+    (.Err(.CdpTimeout), pongs, skipped)
+}
+
+// =====================================================================
+// Loopback integration tests
+// =====================================================================
+
+test "fake CDP serves /json/version and /json/list over loopback" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let srv = FakeCdpServer.listen("[]", .CleanOk)?
+        defer srv.close()
+        srv.set_tabs(tab_json("ctx-1", srv.port))
+        let cfg = make_cfg(srv.port)
+
+        let .Ok((vs, vbody)) = drive_http_get(mut srv, cfg, "/json/version") else {
+            assert false
+            return
+        }
+        assert vs == 200u16
+        let .Ok(vinfo) = steam_bundle.parse_cdp_version_json(vbody.view_of()) else {
+            assert false
+            return
+        }
+        assert vinfo.browser == "Chrome/126.0"
+        assert vinfo.protocol_version == "1.3"
+
+        let .Ok((ts, tbody)) = drive_http_get(mut srv, cfg, "/json/list") else {
+            assert false
+            return
+        }
+        assert ts == 200u16
+        let .Ok(tabs) = steam_bundle.parse_cdp_tabs_json(tbody.view_of()) else {
+            assert false
+            return
+        }
+        assert tabs.len() == 1u64
+        assert tabs[0u64].id == "ctx-1"
+        assert steam.is_gamepadui_tab(tabs[0u64])
+        assert srv.http_requests == 2u64
+    }
+}
+
+test "injection issued over masked WS, confirmed strictly, and context change invalidates attempt" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let srv = FakeCdpServer.listen("[]", .CleanOk)?
+        defer srv.close()
+        srv.set_tabs(tab_json("ctx-1", srv.port))
+        let cfg = make_cfg(srv.port)
+        let now: u64 = 10_000u64 * NS_S
+        let m = steam.CefMachine.new("daemon-1", steam.CefTiming.default(), true, .Auto, now)
+
+        // 1. Discover ctx-1 via /json/list.
+        let .Ok((_, tbody1)) = drive_http_get(mut srv, cfg, "/json/list") else {
+            assert false
+            return
+        }
+        let .Ok(tabs1) = steam_bundle.parse_cdp_tabs_json(tbody1.view_of()) else {
+            assert false
+            return
+        }
+        let d1 = m.apply(discovery_result_to_event(.Ok(tabs1)), now)
+        assert d1.len() == 1u64
+        let att1 = match d1[0u64] {
+            .OpenAttempt { attempt } => attempt,
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        // 2. Build QAM injection bundle and send Runtime.evaluate over masked WS.
+        let spec1 = steam_bundle.InjectionSpec {
+            frontend_base_url: cfg.frontend_base_url.clone(),
+            qam_mode: .Auto,
+            attempt: att1.clone(),
+        }
+        let .Ok(script1) = steam_bundle.build_injection_script(spec1) else {
+            assert false
+            return
+        }
+        let (eval1, _, _) = drive_ws_eval(mut srv, cfg, att1.websocket_url, 1u64, script1)
+        assert eval1 is .Ok(())
+        assert srv.saw_masked_text
+        assert srv.last_command_text.contains("\"method\":\"Runtime.evaluate\"")
+        assert srv.last_command_text.contains(att1.attempt)
+
+        let ev_dec1 = m.apply(evaluate_result_to_event(eval1), now)
+        assert ev_dec1.len() == 1u64
+        assert ev_dec1[0u64] is .AwaitConfirmation { .. }
+        assert m.status(now).state == "bootstrapping"
+
+        // 3. Wrong attempt confirmation is rejected; exact structured confirmation activates.
+        let bad_confirm = "{\"instance\":\"daemon-1\",\"context\":\"ctx-1\",\"attempt\":\"wrong\",\"qam_ready\":true}"
+        let .Ok(bad_parsed) = steam_bundle.parse_confirmation_json(bad_confirm) else {
+            assert false
+            return
+        }
+        assert steam_bundle.apply_page_confirmation(mut m, bad_parsed, now) is .Err(.StaleConfirmation)
+        assert m.status(now).state == "bootstrapping"
+
+        let ok_confirm = "{\"instance\":\"daemon-1\",\"context\":\"ctx-1\",\"attempt\":\"${att1.attempt}\",\"qam_ready\":true,\"qam\":{\"surface\":\"native\",\"phase\":\"ready\",\"registered\":true,\"mounted\":true,\"visible\":false}}"
+        let .Ok(ok_parsed) = steam_bundle.parse_confirmation_json(ok_confirm) else {
+            assert false
+            return
+        }
+        assert steam_bundle.apply_page_confirmation(mut m, ok_parsed, now) is .Ok(.Structured)
+        assert m.status(now).state == "active"
+        assert m.status(now).qam_ready
+
+        // 4. Context changes to ctx-2 -> InvalidateAttempt strictly before OpenAttempt.
+        srv.set_tabs(tab_json("ctx-2", srv.port))
+        let .Ok((_, tbody2)) = drive_http_get(mut srv, cfg, "/json/list") else {
+            assert false
+            return
+        }
+        let .Ok(tabs2) = steam_bundle.parse_cdp_tabs_json(tbody2.view_of()) else {
+            assert false
+            return
+        }
+        let d2 = m.apply(discovery_result_to_event(.Ok(tabs2)), now + NS_S)
+        assert d2.len() == 2u64
+        match d2[0u64] {
+            .InvalidateAttempt { attempt } => assert attempt == att1.attempt,
+            _ => assert false,
+        }
+        let att2 = match d2[1u64] {
+            .OpenAttempt { attempt } => attempt,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert att2.context == "ctx-2"
+        assert att2.attempt != att1.attempt
+
+        // Confirmation for old attempt (ctx-1) is rejected after context switch.
+        let .Ok(old_again) = steam_bundle.parse_confirmation_json(ok_confirm) else {
+            assert false
+            return
+        }
+        assert steam_bundle.apply_page_confirmation(mut m, old_again, now + NS_S) is .Err(.StaleConfirmation)
+    }
+}
+
+test "incompatible client re-probes after 60 s without consuming failure budget" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let srv = FakeCdpServer.listen("[]", .CleanOk)?
+        defer srv.close()
+        srv.set_tabs(tab_json("ctx-1", srv.port))
+        let cfg = make_cfg(srv.port)
+        let now: u64 = 20_000u64 * NS_S
+        let m = steam.CefMachine.new("daemon-2", steam.CefTiming.default(), true, .Auto, now)
+
+        // Discover and inject.
+        let .Ok((_, tbody)) = drive_http_get(mut srv, cfg, "/json/list") else {
+            assert false
+            return
+        }
+        let .Ok(tabs) = steam_bundle.parse_cdp_tabs_json(tbody.view_of()) else {
+            assert false
+            return
+        }
+        let d = m.apply(discovery_result_to_event(.Ok(tabs.clone())), now)
+        let .OpenAttempt { attempt } = d[0u64] else {
+            assert false
+            return
+        }
+        let (eval_res, _, _) = drive_ws_eval(mut srv, cfg, attempt.websocket_url, 1u64, "void 0")
+        assert eval_res is .Ok(())
+        let _ = m.apply(evaluate_result_to_event(eval_res), now)
+
+        // Page reports incompatible runtime (native ESM).
+        let report_json = "{\"instance\":\"daemon-2\",\"context\":\"ctx-1\",\"attempt\":\"${attempt.attempt}\",\"outcome\":\"incompatible\",\"strategy\":\"esm\",\"reason\":\"unsupported native ESM\"}"
+        let .Ok(report) = steam_bundle.parse_bootstrap_report_json(report_json) else {
+            assert false
+            return
+        }
+        assert !steam_bundle.should_consume_failure_budget(report)
+        let rdec = m.apply(.BootstrapReported { report }, now)
+        assert rdec.len() == 1u64
+        assert rdec[0u64] is .ProbeLater { wait_ns: 60_000_000_000u64 }
+        assert m.status(now).state == "incompatible"
+        assert m.status(now).consecutive_failures == 0u64
+        assert m.status(now).reason_code == .Some("runtime_incompatible")
+
+        // At 59 s: still waiting to probe, does not re-inject.
+        let early = m.apply(.Tick, now + 59u64 * NS_S)
+        assert early.len() == 1u64
+        assert early[0u64] is .ProbeLater { wait_ns: 1_000_000_000u64 }
+        assert m.status(now + 59u64 * NS_S).consecutive_failures == 0u64
+
+        // At 60 s: triggers Discover, re-opens fresh attempt with zero failures spent.
+        let due = m.apply(.Tick, now + 60u64 * NS_S)
+        assert due.len() == 1u64
+        assert due[0u64] is .Discover
+        let reprobe = m.apply(discovery_result_to_event(.Ok(tabs)), now + 60u64 * NS_S)
+        assert reprobe.len() == 2u64
+        assert reprobe[0u64] is .InvalidateAttempt { .. }
+        assert reprobe[1u64] is .OpenAttempt { .. }
+        assert m.status(now + 60u64 * NS_S).consecutive_failures == 0u64
+    }
+}
+
+test "CDP exceptionDetails and JSON-RPC error preserve typed diagnostics" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let now: u64 = 30_000u64 * NS_S
+
+        // Case A: exceptionDetails.
+        let srv_exc = FakeCdpServer.listen("[]", .ExceptionDetails)?
+        defer srv_exc.close()
+        srv_exc.set_tabs(tab_json("ctx-exc", srv_exc.port))
+        let cfg_exc = make_cfg(srv_exc.port)
+        let ws_exc = "ws://127.0.0.1:${srv_exc.port}/devtools/page/ctx-exc"
+        let (res_exc, _, _) = drive_ws_eval(mut srv_exc, cfg_exc, ws_exc, 1u64, "bad()")
+        match res_exc {
+            .Err(.CdpEvaluationFailed { detail }) => {
+                assert detail.contains("Uncaught")
+                assert detail.contains("line 7")
+                assert detail.contains("SyntaxError")
+            }
+            _ => assert false,
+        }
+        let m = steam.CefMachine.new("daemon-3", steam.CefTiming.default(), true, .Auto, now)
+        let tabs_exc = Vec.new<steam.CdpTabDescriptor>()
+        tabs_exc.push(steam.CdpTabDescriptor {
+            id: "ctx-exc",
+            title: "SharedJSContext",
+            url: "https://steamloopback.host/index.html",
+            websocket_debugger_url: .Some(ws_exc),
+        })
+        let _ = m.apply(.TabsObserved { tabs: tabs_exc }, now)
+        let dec = m.apply(evaluate_result_to_event(res_exc), now)
+        assert m.status(now).state == "backoff"
+        assert m.status(now).consecutive_failures == 1u64
+        assert dec.len() == 2u64
+        assert dec[0u64] is .InvalidateAttempt { .. }
+        assert dec[1u64] is .Retry { .. }
+        match m.status(now).last_failure {
+            .Some(f) => {
+                assert f.code == "bootstrap_failed"
+                match f.reason {
+                    .Some(r) => assert r.contains("SyntaxError"),
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+
+        // Case B: JSON-RPC error object.
+        let srv_rpc = FakeCdpServer.listen("[]", .ProtocolError)?
+        defer srv_rpc.close()
+        let cfg_rpc = make_cfg(srv_rpc.port)
+        let ws_rpc = "ws://127.0.0.1:${srv_rpc.port}/devtools/page/ctx-rpc"
+        let (res_rpc, _, _) = drive_ws_eval(mut srv_rpc, cfg_rpc, ws_rpc, 2u64, "1+1")
+        match res_rpc {
+            .Err(.CdpEvaluationFailed { detail }) => {
+                assert detail.contains("-32000")
+                assert detail.contains("Execution context destroyed")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "WS client handles ping/pong, unsolicited events, fragments, and close" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Ping -> client replies with masked Pong, then receives clean eval reply.
+        let srv_p = FakeCdpServer.listen("[]", .PingThenOk)?
+        defer srv_p.close()
+        let (rp, pongs, _) = drive_ws_eval(
+            mut srv_p,
+            make_cfg(srv_p.port),
+            "ws://127.0.0.1:${srv_p.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert rp is .Ok(())
+        assert pongs == 1u64
+        assert srv_p.saw_masked_pong
+
+        // Unsolicited CDP event before matching id is skipped.
+        let srv_e = FakeCdpServer.listen("[]", .EventThenOk)?
+        defer srv_e.close()
+        let (re, _, skipped) = drive_ws_eval(
+            mut srv_e,
+            make_cfg(srv_e.port),
+            "ws://127.0.0.1:${srv_e.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert re is .Ok(())
+        assert skipped == 1u64
+
+        // Fragmented Text + Continuation reply reassembles cleanly.
+        let srv_f = FakeCdpServer.listen("[]", .FragmentedOk)?
+        defer srv_f.close()
+        let (rf, _, _) = drive_ws_eval(
+            mut srv_f,
+            make_cfg(srv_f.port),
+            "ws://127.0.0.1:${srv_f.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert rf is .Ok(())
+
+        // Server Close without reply returns typed CdpResponse error.
+        let srv_c = FakeCdpServer.listen("[]", .CloseWithoutReply)?
+        defer srv_c.close()
+        let (rc, _, _) = drive_ws_eval(
+            mut srv_c,
+            make_cfg(srv_c.port),
+            "ws://127.0.0.1:${srv_c.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert rc is .Err(.CdpResponse { .. })
+    }
+}
+
+test "WS client enforces RFC 6455 security checks, allowlist, and handshake timeout" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Masked server frame is rejected per RFC 6455 §5.1.
+        let srv_m = FakeCdpServer.listen("[]", .MaskedServerFrame)?
+        defer srv_m.close()
+        let (rm, _, _) = drive_ws_eval(
+            mut srv_m,
+            make_cfg(srv_m.port),
+            "ws://127.0.0.1:${srv_m.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert rm is .Err(.CdpResponse { .. })
+
+        // Invalid Sec-WebSocket-Accept is rejected.
+        let srv_a = FakeCdpServer.listen("[]", .BadAcceptKey)?
+        defer srv_a.close()
+        let (ra, _, _) = drive_ws_eval(
+            mut srv_a,
+            make_cfg(srv_a.port),
+            "ws://127.0.0.1:${srv_a.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert ra is .Err(.CdpResponse { .. })
+
+        // Non-allowlisted method, mismatched port, and wss:// are rejected before dialing.
+        let cfg = make_cfg(srv_a.port)
+        let bad_method = WsCdpClient.open(
+            cfg,
+            "ws://127.0.0.1:${srv_a.port}/devtools/page/1",
+            1u64,
+            "Page.navigate",
+            "x",
+            0u64,
+        )
+        match bad_method {
+            .Err(.CdpMethodNotAllowed { method }) => assert method == "Page.navigate",
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(_) => assert false,
+        }
+        let bad_port = WsCdpClient.open(
+            cfg,
+            "ws://127.0.0.1:${srv_a.port + 1u16}/devtools/page/1",
+            1u64,
+            steam_bundle.CDP_ALLOWED_METHOD,
+            "x",
+            0u64,
+        )
+        match bad_port {
+            .Err(.InvalidConfig { .. }) => {}
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(_) => assert false,
+        }
+        let bad_tls = WsCdpClient.open(
+            cfg,
+            "wss://127.0.0.1:${srv_a.port}/devtools/page/1",
+            1u64,
+            steam_bundle.CDP_ALLOWED_METHOD,
+            "x",
+            0u64,
+        )
+        match bad_tls {
+            .Err(.InvalidConfig { .. }) => {}
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(_) => assert false,
+        }
+
+        // Stalled WS upgrade handshake hits CdpTimeout within deadline.
+        let srv_s = FakeCdpServer.listen("[]", .StallHandshake)?
+        defer srv_s.close()
+        let short_cfg = CdpConfig {
+            debugger_base_url: "http://127.0.0.1:${srv_s.port}",
+            frontend_base_url: "http://127.0.0.1:1337",
+            discovery_timeout_ns: 50u64 * NS_MS,
+            command_timeout_ns: 50u64 * NS_MS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
+        }
+        let (rs, _, _) = drive_ws_eval(
+            mut srv_s,
+            short_cfg,
+            "ws://127.0.0.1:${srv_s.port}/devtools/page/1",
+            1u64,
+            "1",
+        )
+        assert rs is .Err(.CdpTimeout)
+        assert discovery_result_to_event(.Err(.CdpTimeout)) is .DiscoveryTimeout { .. }
+    }
+}
+
+test "HTTP parser rejects decimal, hex, Content-Length, and chunk-size overflows without trapping" {
+    assert parse_u64_dec("18446744073709551615") == .Some(18446744073709551615u64)
+    assert parse_u64_dec("18446744073709551616") is .None
+    assert parse_u64_dec("99999999999999999999999999999999999999999") is .None
+
+    assert parse_hex_u64("ffffffffffffffff") == .Some(18446744073709551615u64)
+    assert parse_hex_u64("10000000000000000") is .None
+    assert parse_hex_u64("ffffffffffffffffffffffffffffffff") is .None
+    assert parse_hex_u64("0000000000000000000a") == .Some(10u64)
+
+    let bad_cl = "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n\r\n"
+    assert parse_http_head(bad_cl) is .Err(.CdpResponse { .. })
+
+    let bad_chunk1 = "ffffffffffffffff\r\n"
+    assert try_decode_chunked(bad_chunk1, 1024u64) is .Err(.CdpResponse { .. })
+    let bad_chunk2 = "10000000000000000\r\n"
+    assert try_decode_chunked(bad_chunk2, 1024u64) is .Err(.CdpResponse { .. })
+    let bad_chunk3 = "7fffffffffffffff\r\n"
+    assert try_decode_chunked(bad_chunk3, 1024u64) is .Err(.CdpResponse { .. })
+    let max_chunk_ok = "3\r\nabc\r\n0\r\n\r\n"
+    match try_decode_chunked(max_chunk_ok, 3u64) {
+        .Ok(.Some(bytes)) => assert std.bytes.eq(bytes.view_of(), b"abc"),
+        _ => assert false,
+    }
+}
+
+test "HTTP loopback GET times out cleanly with backoff and connect uses deadline" {
+    assert timeout_ns_to_timespec(0u64) is .None
+    match timeout_ns_to_timespec(1_250_000_000u64) {
+        .Some(ts) => {
+            assert ts.sec == 1i64
+            assert ts.nsec == 250_000_000i64
+        }
+        .None => assert false,
+    }
+
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Stalled HTTP response: peer accepts TCP and sends nothing.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let start = std.sys.Clock.now()
+        let res = http_get_loopback(
+            "http://127.0.0.1:${port}",
+            "/json/version",
+            60u64 * NS_MS,
+            DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        let elapsed = std.sys.Clock.now() - start
+        assert res is .Err(.CdpTimeout)
+        assert elapsed >= 50u64 * NS_MS
+        assert elapsed < 2u64 * NS_S
+
+        // Closed/unreachable loopback port fails fast instead of hanging.
+        let closed_l = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 1 },
+        )?
+        let closed_port = match (try std.sys.Net.local_port(closed_l)) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move closed_l)
+                fail err
+            }
+        }
+        std.sys.Net.close_quiet(move closed_l)
+        let c_res = HttpGetClient.open(
+            "http://127.0.0.1:${closed_port}",
+            "/json/version",
+            100u64 * NS_MS,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            std.sys.Clock.now(),
+        )
+        match c_res {
+            .Err(_) => {}
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+        }
+    }
+}

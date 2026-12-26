@@ -1,0 +1,783 @@
+/// Deterministic tests for `packages/runtime/replay/` using injected `now_ns` timestamps.
+///
+/// Covers:
+/// - Session scope validation (`scope.blood`)
+/// - Policy 2 deduplication key canonicalization & dirty-case collision fixtures (`dedup_key.blood`)
+/// - Full admission state table (one row per transition)
+/// - TTL boundaries with injected clock (299 s, exact 300 s, 301 s, started at completion)
+/// - Capacity eviction (256 / 257 completed, in-flight preserved, capacity == 0)
+/// - Reused id with different args & selective ACK eviction
+/// - Per-connection (64 executing + 1024 waiting) and global (256 executing) quota rollback
+/// - ID 41 end-to-end event march without I/O
+///
+/// No sockets, no threads, no real clock, no `caps`, no `test_caps`, no `std.crypto`.
+namespace replay
+
+const NS_PER_SEC: u64 = 1_000_000_000u64
+
+fn sec(s: u64) -> u64 {
+    s * NS_PER_SEC
+}
+
+fn reply_ok(id: u64, result_json: str) -> ReplyFrame {
+    .Reply { id, result_json: result_json.clone() }
+}
+
+fn must_key(scope: SyncScope, id: u64, route: str, args_json: str) -> DedupKey {
+    match make_dedup_key(scope, id, route, args_json) {
+        .Ok(k) => k,
+        .Err(_) => {
+            assert false
+            DedupKey { scope: .Legacy, id: 0u64, route: "", args_key: "[]" }
+        }
+    }
+}
+
+// --- Session scope validation (`scope.blood`) ---
+
+test "parse_session_param accepts legacy and valid ASCII/hyphen ids and rejects invalid values" {
+    assert parse_session_param(.None) == .Ok(.Legacy)
+
+    let uuid = "3f2b8c1e-9d4a-4e7b-a1c2-0123456789ab"
+    assert parse_session_param(.Some(uuid.clone())) == .Ok(.Session(uuid))
+    assert parse_session_param(.Some("A")) == .Ok(.Session("A"))
+    assert parse_session_param(.Some("a-Z-0-9")) == .Ok(.Session("a-Z-0-9"))
+
+    let len64 = std.bytes.Bytes.with_capacity(64u64)
+    len64.resize(64u64, 97u8) // 'a'
+    let s64 = len64.into_str()?
+    assert parse_session_param(.Some(s64.clone())) == .Ok(.Session(s64))
+
+    let len65 = std.bytes.Bytes.with_capacity(65u64)
+    len65.resize(65u64, 97u8)
+    let s65 = len65.into_str()?
+    assert parse_session_param(.Some(s65)) == .Err(.InvalidSession)
+
+    assert parse_session_param(.Some("")) == .Err(.InvalidSession)
+    assert parse_session_param(.Some("../x")) == .Err(.InvalidSession)
+    assert parse_session_param(.Some("a b")) == .Err(.InvalidSession)
+    assert parse_session_param(.Some("has_underscore")) == .Err(.InvalidSession)
+    assert parse_session_param(.Some("café")) == .Err(.InvalidSession)
+    assert SyncScope.label(.Legacy) == "<legacy>"
+    assert SyncScope.label(.Session("abc-1")) == "session:abc-1"
+}
+
+// --- Dedup key canonicalization & dirty-case fixtures (`dedup_key.blood`) ---
+
+test "dedup_key Policy 2 canonicalization and dirty-case collision table" {
+    // 1 (int) vs 1.0 (float): MUST NOT collide (matches serde_json::Value).
+    let k_int = canonicalize_args_json("1")
+    let k_flt = canonicalize_args_json("1.0")
+    assert k_int == .Ok("1")
+    assert k_flt == .Ok("1.0")
+    assert k_int != k_flt
+
+    // 1.0, 1e0, 1.00, 10e-1: ALL COLLIDE to "1.0".
+    assert canonicalize_args_json("1e0") == .Ok("1.0")
+    assert canonicalize_args_json("1.00") == .Ok("1.0")
+    assert canonicalize_args_json("10e-1") == .Ok("1.0")
+
+    // 0 vs -0: COLLIDE to "0" (matches serde_json where -0 parses as integer 0).
+    // 0 vs 0.0 vs -0.0: DISTINCT.
+    assert canonicalize_args_json("0") == .Ok("0")
+    assert canonicalize_args_json("-0") == .Ok("0")
+    assert canonicalize_args_json("0.0") == .Ok("0.0")
+    assert canonicalize_args_json("-0.0") == .Ok("-0.0")
+
+    // Other float normalizations.
+    assert canonicalize_args_json("1.2300") == .Ok("1.23")
+    assert canonicalize_args_json("1e2") == .Ok("100.0")
+    assert canonicalize_args_json("1e-5") == .Ok("0.00001")
+    assert canonicalize_args_json("1e20") == .Ok("1e+20")
+
+    // Exact integers beyond 53-bit float precision: NO collision.
+    let p53 = canonicalize_args_json("9007199254740992")
+    let p53_1 = canonicalize_args_json("9007199254740993")
+    assert p53 == .Ok("9007199254740992")
+    assert p53_1 == .Ok("9007199254740993")
+    assert p53 != p53_1
+    assert canonicalize_args_json("18446744073709551615") == .Ok("18446744073709551615")
+    assert canonicalize_args_json("-9223372036854775808") == .Ok("-9223372036854775808")
+
+    // Field ordering: COLLIDE (UTF-8 byte sorted).
+    assert canonicalize_args_json("{\"b\":1,\"a\":2}") == .Ok("{\"a\":2,\"b\":1}")
+    assert canonicalize_args_json("{\"a\":2,\"b\":1}") == .Ok("{\"a\":2,\"b\":1}")
+
+    // Insignificant whitespace: COLLIDE (compact).
+    assert canonicalize_args_json("  [ 1 , { \"b\" : 2 , \"a\" : 1 } ]  ")
+        == canonicalize_args_json("[1,{\"a\":1,\"b\":2}]")
+
+    // Escapes and Unicode surrogate pairs: COLLIDE.
+    assert canonicalize_args_json("\"\\u0041\\/a\"") == .Ok("\"A/a\"")
+    assert canonicalize_args_json("\"A/a\"") == .Ok("\"A/a\"")
+    assert canonicalize_args_json("\"\\u00e9\"") == .Ok("\"é\"")
+    assert canonicalize_args_json("\"\\uD83D\\uDE00\"") == .Ok("\"😀\"")
+
+    // Duplicate object keys: LAST WINS (including when keys differ only by escape).
+    assert canonicalize_args_json("{\"a\":1,\"a\":2}") == .Ok("{\"a\":2}")
+    assert canonicalize_args_json("{\"b\":1,\"a\":2,\"b\":3}") == .Ok("{\"a\":2,\"b\":3}")
+    assert canonicalize_args_json("{\"\\u0061\":1,\"a\":2}") == .Ok("{\"a\":2}")
+
+    // Fail-closed error cases.
+    assert canonicalize_args_json("{bad") == .Err(.InvalidJson)
+    assert canonicalize_args_json("1e309") == .Err(.InvalidNumber)
+
+    // Nesting depth > MAX_JSON_DEPTH fails closed.
+    let deep = std.bytes.Bytes.new()
+    for _ in 0u64..130u64 {
+        deep.push_byte(91u8) // '['
+    }
+    for _ in 0u64..130u64 {
+        deep.push_byte(93u8) // ']'
+    }
+    assert canonicalize_args_json(deep.into_str()?) == .Err(.MaxDepthExceeded)
+}
+
+test "dedup_key canonicalizes a large object in n log n time with last-wins keys" {
+    // 2048 keys in reverse insertion order force any quadratic sort/upsert to do ~4M comparisons.
+    let count = 2048u64
+    let raw = std.bytes.Bytes.with_capacity(count * 14u64 + 4u64)
+    raw.push_byte(123u8) // '{'
+    let i = count
+    while i > 0u64 {
+        i = i - 1u64
+        if i != count - 1u64 {
+            raw.push_byte(44u8) // ','
+        }
+        push_fixed_key(mut raw, i)
+        raw.push_byte(58u8) // ':'
+        raw.push_u64(i)
+    }
+    raw.push_byte(125u8) // '}'
+    let raw_text = raw.into_str()?
+    let expected = std.bytes.Bytes.with_capacity(count * 14u64 + 4u64)
+    expected.push_byte(123u8)
+    let j = 0u64
+    while j < count {
+        if j > 0u64 {
+            expected.push_byte(44u8)
+        }
+        push_fixed_key(mut expected, j)
+        expected.push_byte(58u8)
+        expected.push_u64(j)
+        j = j + 1u64
+    }
+    expected.push_byte(125u8)
+    let want = expected.into_str()?
+    let got = canonicalize_args_json(raw_text)
+    assert got == .Ok(want)
+}
+
+priv fn push_fixed_key(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(34u8) // '"'
+    out.push_byte(107u8) // 'k'
+    out.push_byte(48u8 + ((n / 1000u64) % 10u64).to_u8())
+    out.push_byte(48u8 + ((n / 100u64) % 10u64).to_u8())
+    out.push_byte(48u8 + ((n / 10u64) % 10u64).to_u8())
+    out.push_byte(48u8 + (n % 10u64).to_u8())
+    out.push_byte(34u8) // '"'
+}
+
+test "dedup_key collisions drive replay hit and int-vs-float miss" {
+    let cache = ReplayCache.default()
+    let scope = SyncScope.Session("sess-dedup")
+    let route = "loader/call_plugin_method"
+
+    let out1 = admit(
+        mut cache,
+        sec(0u64),
+        scope.clone(),
+        WS_CODE_CALL,
+        10u64,
+        route,
+        "[{\"b\": 1e0, \"a\": \"\\u0041\\/x\", \"b\": 1.00}]",
+    )
+    let .Leader { key, replay_safe } = out1 else { assert false; return }
+    assert !replay_safe
+    let _ = cache.complete(sec(1u64), key, reply_ok(10u64, "true"))
+
+    // Equivalent dirty representation -> Replay hit without re-executing.
+    let out2 = admit(
+        mut cache,
+        sec(2u64),
+        scope.clone(),
+        WS_CODE_FULL_SYNC,
+        10u64,
+        route,
+        "[{\"a\":\"A/x\",\"b\":1.0}]",
+    )
+    assert out2 == .Replay { reply: reply_ok(10u64, "true") }
+
+    // Integer 1 instead of float 1.0 -> DISTINCT key -> IndeterminateCallOutcome on FULL_SYNC.
+    let out3 = admit(
+        mut cache,
+        sec(3u64),
+        scope,
+        WS_CODE_FULL_SYNC,
+        10u64,
+        route,
+        "[{\"a\":\"A/x\",\"b\":1}]",
+    )
+    assert out3 == .Indeterminate { reason: .IndeterminateCallOutcome }
+}
+
+// --- Admission state table (one assertion block per table row) ---
+
+test "admission state table covers CALL, FULL_SYNC, ACK, and invalid inputs" {
+    let cache = ReplayCache.default()
+    let scope = SyncScope.Session("table-1")
+    let safe = "utilities/ping"
+    let unsafe = "loader/call_plugin_method"
+
+    // Row 1: CALL + absent + safe -> Leader(replay_safe=true)
+    let r1 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 1u64, safe, "[]")
+    let .Leader { key: k1, replay_safe: rs1 } = r1 else { assert false; return }
+    assert rs1
+
+    // Row 2: CALL + InFlight -> Join
+    let r2 = admit(mut cache, sec(1u64), scope.clone(), WS_CODE_CALL, 1u64, safe, "[]")
+    assert r2 == .Join { key: k1.clone() }
+
+    // Row 3: FULL_SYNC + InFlight -> Join
+    let r3 = admit(mut cache, sec(2u64), scope.clone(), WS_CODE_FULL_SYNC, 1u64, safe, "[]")
+    assert r3 == .Join { key: k1.clone() }
+
+    // Complete k1 (leader + 2 joined waiters = 3).
+    let comp1 = cache.complete(sec(3u64), k1.clone(), reply_ok(1u64, "\"pong\""))
+    assert comp1.had_in_flight
+    assert comp1.retained
+    assert comp1.waiters_to_notify == 3u64
+
+    // Row 4: CALL + Completed -> Replay
+    let r4 = admit(mut cache, sec(4u64), scope.clone(), WS_CODE_CALL, 1u64, safe, "[]")
+    assert r4 == .Replay { reply: reply_ok(1u64, "\"pong\"") }
+
+    // Row 5: FULL_SYNC + Completed -> Replay
+    let r5 = admit(mut cache, sec(5u64), scope.clone(), WS_CODE_FULL_SYNC, 1u64, safe, "[]")
+    assert r5 == .Replay { reply: reply_ok(1u64, "\"pong\"") }
+
+    // Row 6: CALL + absent + unsafe -> Leader(replay_safe=false)
+    let r6 = admit(mut cache, sec(6u64), scope.clone(), WS_CODE_CALL, 2u64, unsafe, "[\"p\",\"m\"]")
+    let .Leader { key: k2, replay_safe: rs2 } = r6 else { assert false; return }
+    assert !rs2
+
+    // Row 7: ACK on InFlight -> Acked(0), InFlight untouched
+    let r7 = admit(mut cache, sec(7u64), scope.clone(), WS_CODE_RECEIVED_RESPONSE, 2u64, "", "[]")
+    assert r7 == .Acked { evicted: 0u64 }
+    assert cache.get(k2) is .Some(.InFlight { .. })
+
+    // Row 8: ACK on Completed -> Acked(1), Completed removed
+    let r8 = admit(mut cache, sec(8u64), scope.clone(), WS_CODE_RECEIVED_RESPONSE, 1u64, "", "[]")
+    assert r8 == .Acked { evicted: 1u64 }
+    assert cache.get(k1) == .None
+
+    // Row 9: FULL_SYNC + absent + safe -> Leader(replay_safe=true) (reconstruct read)
+    let r9 = admit(mut cache, sec(9u64), scope.clone(), WS_CODE_FULL_SYNC, 1u64, safe, "[]")
+    let .Leader { replay_safe: rs9, .. } = r9 else { assert false; return }
+    assert rs9
+
+    // Row 10: FULL_SYNC + absent + unsafe -> IndeterminateCallOutcome (not cached)
+    let r10 = admit(mut cache, sec(10u64), scope.clone(), WS_CODE_FULL_SYNC, 99u64, unsafe, "[\"p\",\"m\"]")
+    assert r10 == .Indeterminate { reason: .IndeterminateCallOutcome }
+    assert cache.get(must_key(scope.clone(), 99u64, unsafe, "[\"p\",\"m\"]")) == .None
+
+    // Row 11: Unexpected wire directions (-1, 1, 2, 5, 99) -> UnexpectedMessageDirection
+    let bad_codes: [i16; 5] = [WS_CODE_ERROR, WS_CODE_REPLY, WS_CODE_DISCARD, WS_CODE_EVENT, 99i16]
+    for bc in bad_codes {
+        let rb = admit(mut cache, sec(11u64), scope.clone(), bc, 50u64, safe, "[]")
+        assert rb == .Indeterminate { reason: .UnexpectedMessageDirection { code: bc } }
+    }
+
+    // Row 12: Invalid args JSON -> InvalidArgsJson
+    let r12 = admit(mut cache, sec(12u64), scope.clone(), WS_CODE_CALL, 51u64, safe, "[unclosed")
+    assert r12 == .Indeterminate { reason: .InvalidArgsJson }
+
+    // Row 13: Invalid session -> InvalidSession
+    let r13 = admit_with_raw_session(
+        mut cache,
+        sec(13u64),
+        .Some("bad session!"),
+        WS_CODE_CALL,
+        52u64,
+        safe,
+        "[]",
+    )
+    assert r13 == .Indeterminate { reason: .InvalidSession }
+}
+
+test "FULL_SYNC allowlist accepts all 8 safe routes and rejects unknown and mutating routes" {
+    let scope = SyncScope.Legacy
+
+    assert REPLAY_SAFE_ROUTES.len() == 8u64
+    let i = 0u64
+    for route in REPLAY_SAFE_ROUTES {
+        assert is_replay_safe(route)
+        let cache = ReplayCache.default()
+        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_FULL_SYNC, 100u64 + i, route, "[]")
+        let .Leader { replay_safe, .. } = out else { assert false; return }
+        assert replay_safe
+        assert cache.in_flight_count() == 1u64
+        i = i + 1u64
+    }
+
+    let blocked: [str; 8] = [
+        "loader/call_plugin_method",
+        "loader/call_legacy_plugin_method",
+        "loader/install_plugin",
+        "loader/uninstall_plugin",
+        "loader/set_setting",
+        "zerodeck/system/plan",
+        "zerodeck/system/apply",
+        "nope/unknown",
+    ]
+    for route in blocked {
+        assert !is_replay_safe(route)
+        let cache = ReplayCache.default()
+        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_FULL_SYNC, 200u64, route, "[]")
+        assert out == .Indeterminate { reason: .IndeterminateCallOutcome }
+        assert cache.in_flight_count() == 0u64
+    }
+}
+
+// --- TTL boundaries with injected clock (299 / 300 exact / 301) ---
+
+test "TTL starts at completion: 299s cached, exact 300s and 301s expired, InFlight never expires" {
+    let cache = ReplayCache.default()
+    let scope = SyncScope.Session("ttl-test")
+    let route = "loader/call_plugin_method"
+
+    // Admitted at t = 0, NOT completed until t = 1000 s.
+    let out0 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 7u64, route, "[]")
+    let .Leader { key, .. } = out0 else { assert false; return }
+
+    // At t = 400 s (> 300 s since admission!), InFlight MUST still be alive.
+    let join_late = admit(mut cache, sec(400u64), scope.clone(), WS_CODE_FULL_SYNC, 7u64, route, "[]")
+    assert join_late == .Join { key: key.clone() }
+
+    // Complete at t = 1000 s -> TTL expires at t = 1300 s (NOT 300 s from admission).
+    let _ = cache.complete(sec(1000u64), key, reply_ok(7u64, "\"done\""))
+
+    // 299 s after completion (t = 1299 s): still cached.
+    let hit299 = admit(mut cache, sec(1299u64), scope.clone(), WS_CODE_FULL_SYNC, 7u64, route, "[]")
+    assert hit299 == .Replay { reply: reply_ok(7u64, "\"done\"") }
+
+    // Exact 300 s after completion (t = 1300 s): expired!
+    let exp300 = admit(mut cache, sec(1300u64), scope.clone(), WS_CODE_FULL_SYNC, 7u64, route, "[]")
+    assert exp300 == .Indeterminate { reason: .IndeterminateCallOutcome }
+    assert cache.completed_count() == 0u64
+
+    // Re-run and verify 301 s after completion also expires.
+    let out2 = admit(mut cache, sec(1300u64), scope.clone(), WS_CODE_CALL, 8u64, route, "[]")
+    let .Leader { key: key8, .. } = out2 else { assert false; return }
+    let _ = cache.complete(sec(1300u64), key8, reply_ok(8u64, "\"ok\""))
+    let exp301 = admit(mut cache, sec(1601u64), scope, WS_CODE_FULL_SYNC, 8u64, route, "[]")
+    assert exp301 == .Indeterminate { reason: .IndeterminateCallOutcome }
+    assert cache.completed_count() == 0u64
+}
+
+// --- Capacity eviction (256 / 257 completed, InFlight preserved, capacity == 0) ---
+
+test "256 completed retained, 257th evicts oldest completed, InFlight is never evicted" {
+    let cache = ReplayCache.default()
+    let scope = SyncScope.Legacy
+    let route = "loader/call_plugin_method"
+
+    // Keep one InFlight entry active throughout.
+    let inflight_out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 9999u64, route, "[\"keep\"]")
+    let .Leader { key: inflight_key, .. } = inflight_out else { assert false; return }
+
+    // Fill exactly 256 completed entries (ids 1..=256).
+    let id = 1u64
+    while id <= 256u64 {
+        let out = admit(mut cache, sec(1u64), scope.clone(), WS_CODE_CALL, id, route, "[$id]")
+        let .Leader { key, .. } = out else { assert false; return }
+        let _ = cache.complete(sec(1u64), key, reply_ok(id, "$id"))
+        id = id + 1u64
+    }
+    assert cache.completed_count() == 256u64
+    assert cache.in_flight_count() == 1u64
+
+    // 257th completion evicts id 1 (oldest seq) and keeps ids 2..=257.
+    let out257 = admit(mut cache, sec(1u64), scope.clone(), WS_CODE_CALL, 257u64, route, "[257]")
+    let .Leader { key: k257, .. } = out257 else { assert false; return }
+    let _ = cache.complete(sec(1u64), k257, reply_ok(257u64, "257"))
+    assert cache.completed_count() == 256u64
+    assert cache.in_flight_count() == 1u64
+
+    let check1 = admit(mut cache, sec(2u64), scope.clone(), WS_CODE_FULL_SYNC, 1u64, route, "[1]")
+    assert check1 == .Indeterminate { reason: .IndeterminateCallOutcome }
+
+    let check2 = admit(mut cache, sec(2u64), scope.clone(), WS_CODE_FULL_SYNC, 2u64, route, "[2]")
+    assert check2 == .Replay { reply: reply_ok(2u64, "2") }
+
+    let check257 = admit(mut cache, sec(2u64), scope.clone(), WS_CODE_FULL_SYNC, 257u64, route, "[257]")
+    assert check257 == .Replay { reply: reply_ok(257u64, "257") }
+
+    // InFlight entry 9999 was never evicted.
+    let check_inf = admit(mut cache, sec(2u64), scope, WS_CODE_FULL_SYNC, 9999u64, route, "[\"keep\"]")
+    assert check_inf == .Join { key: inflight_key }
+}
+
+test "cache byte ceiling evicts oldest completed replies and rejects oversized single replies" {
+    // Two 1 MiB replies fit; the third evicts the oldest completed entry.
+    let one_mib = 1024u64 * 1024u64
+    let big_payload = std.bytes.Bytes.with_capacity(one_mib)
+    big_payload.resize(one_mib, 97u8) // 'a'
+    let big = big_payload.into_str()?
+    let cache = ReplayCache.with_budgets(8u64, sec(300u64), 64u64, 1024u64, 256u64, 2u64 * one_mib, one_mib)
+    let scope = SyncScope.Session("cache-bytes")
+
+    let o1 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 1u64, "loader/call_plugin_method", "[]")
+    let .Leader { key: k1, .. } = o1 else { assert false; return }
+    let c1 = cache.complete(sec(1u64), k1.clone(), ReplyFrame.Reply { id: 1u64, result_json: big.clone() })
+    assert c1.retained
+    assert cache.completed_count() == 1u64
+    assert cache.retained_bytes() == one_mib
+
+    let o2 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 2u64, "loader/call_plugin_method", "[]")
+    let .Leader { key: k2, .. } = o2 else { assert false; return }
+    let c2 = cache.complete(sec(2u64), k2.clone(), ReplyFrame.Reply { id: 2u64, result_json: big.clone() })
+    assert c2.retained
+    assert cache.completed_count() == 2u64
+    assert cache.retained_bytes() == 2u64 * one_mib
+
+    let o3 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 3u64, "loader/call_plugin_method", "[]")
+    let .Leader { key: k3, .. } = o3 else { assert false; return }
+    let c3 = cache.complete(sec(3u64), k3, ReplyFrame.Reply { id: 3u64, result_json: big.clone() })
+    assert c3.retained
+    assert cache.completed_count() == 2u64
+    assert cache.retained_bytes() == 2u64 * one_mib
+    let .None = cache.get(k1) else { assert false }
+    assert cache.get(k2) is .Some(.Completed { .. })
+    assert cache.get(k3) is .Some(.Completed { .. })
+
+    // ACK and expiry release byte accounting too.
+    assert cache.evict_id(scope.clone(), 2u64) == 1u64
+    assert cache.retained_bytes() == one_mib
+    cache.prune_expired(sec(400u64))
+    assert cache.completed_count() == 0u64
+    assert cache.retained_bytes() == 0u64
+
+    // A reply above max_reply_bytes is delivered/notified but never retained and never evicts
+    // healthy cached entries.
+    let small_cache = ReplayCache.with_budgets(8u64, sec(300u64), 64u64, 1024u64, 256u64, 3u64 * one_mib, one_mib / 2u64)
+    let small_reply = ReplyFrame.Reply { id: 10u64, result_json: "ok" }
+    let os = admit(mut small_cache, sec(0u64), scope.clone(), WS_CODE_CALL, 10u64, "utilities/ping", "[]")
+    let .Leader { key: ks, .. } = os else { assert false; return }
+    assert small_cache.complete(sec(1u64), ks, small_reply).retained
+    assert small_cache.retained_bytes() == 2u64
+    let ob = admit(mut small_cache, sec(0u64), scope.clone(), WS_CODE_CALL, 11u64, "loader/call_plugin_method", "[]")
+    let .Leader { key: kb, .. } = ob else { assert false; return }
+    let oversized = small_cache.complete(sec(2u64), kb, ReplyFrame.Error {
+        id: 11u64,
+        name: "BackendError",
+        message: big.clone(),
+    })
+    assert !oversized.retained
+    assert oversized.had_in_flight
+    assert small_cache.completed_count() == 1u64
+    assert small_cache.retained_bytes() == 2u64
+    assert small_cache.in_flight_count() == 0u64
+}
+
+test "zero capacity drops completed entries while notifying waiters" {
+    let cache = ReplayCache.with_limits(0u64, sec(60u64), 64u64, 1024u64, 256u64)
+    let scope = SyncScope.Legacy
+    let route = "utilities/ping"
+
+    let o1 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 7u64, route, "[]")
+    let .Leader { key, .. } = o1 else { assert false; return }
+    let o2 = admit(mut cache, sec(0u64), scope, WS_CODE_FULL_SYNC, 7u64, route, "[]")
+    assert o2 == .Join { key: key.clone() }
+
+    let comp = cache.complete(sec(1u64), key, reply_ok(7u64, "\"pong\""))
+    assert comp.had_in_flight
+    assert !comp.retained
+    assert comp.waiters_to_notify == 2u64
+    assert cache.completed_count() == 0u64
+    assert cache.in_flight_count() == 0u64
+}
+
+// --- Id reused with different args & selective ACK eviction ---
+
+test "reused id with different args is tracked separately and ACK evicts only completed matches in same scope" {
+    let cache = ReplayCache.default()
+    let scope_a = SyncScope.Session("session-a")
+    let scope_b = SyncScope.Session("session-b")
+    let route = "loader/call_plugin_method"
+
+    // Scope A, id 10, args [1] -> Completed
+    let o1 = admit(mut cache, sec(0u64), scope_a.clone(), WS_CODE_CALL, 10u64, route, "[1]")
+    let .Leader { key: k_a1, .. } = o1 else { assert false; return }
+    let _ = cache.complete(sec(1u64), k_a1.clone(), reply_ok(10u64, "\"r1\""))
+
+    // Scope A, id 10, args [2] -> Completed
+    let o2 = admit(mut cache, sec(0u64), scope_a.clone(), WS_CODE_CALL, 10u64, route, "[2]")
+    let .Leader { key: k_a2, .. } = o2 else { assert false; return }
+    let _ = cache.complete(sec(1u64), k_a2.clone(), reply_ok(10u64, "\"r2\""))
+
+    // Scope A, id 10, args [3] -> InFlight (must survive ACK!)
+    let o3 = admit(mut cache, sec(0u64), scope_a.clone(), WS_CODE_CALL, 10u64, route, "[3]")
+    let .Leader { key: k_a3, .. } = o3 else { assert false; return }
+
+    // Scope B, id 10, args [1] -> Completed (must survive Scope A's ACK!)
+    let o4 = admit(mut cache, sec(0u64), scope_b.clone(), WS_CODE_CALL, 10u64, route, "[1]")
+    let .Leader { key: k_b1, .. } = o4 else { assert false; return }
+    let _ = cache.complete(sec(1u64), k_b1.clone(), reply_ok(10u64, "\"rb1\""))
+
+    // ACK(scope_a, 10) removes k_a1 and k_a2 ONLY.
+    let ack = admit(mut cache, sec(2u64), scope_a, WS_CODE_RECEIVED_RESPONSE, 10u64, "", "[]")
+    assert ack == .Acked { evicted: 2u64 }
+    assert cache.get(k_a1) == .None
+    assert cache.get(k_a2) == .None
+    assert cache.get(k_a3) is .Some(.InFlight { .. })
+    assert cache.get(k_b1) is .Some(.Completed { .. })
+
+    let check_b = admit(mut cache, sec(3u64), scope_b, WS_CODE_FULL_SYNC, 10u64, route, "[1]")
+    assert check_b == .Replay { reply: reply_ok(10u64, "\"rb1\"") }
+}
+
+// --- Queue limits & permit-exhaustion rollback ---
+
+test "queue full (64 executing + 1024 waiting) returns TooManyPendingCalls without caching, and timeout rollback frees slot" {
+    let cache = ReplayCache.default()
+    let scope = SyncScope.Session("quota-conn")
+    let route = "utilities/ping"
+
+    // Admit and grant execution permits to 64 calls.
+    let i = 1u64
+    while i <= 64u64 {
+        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, i, route, "[]")
+        let .Leader { key, .. } = out else { assert false; return }
+        let res = acquire_or_rollback(mut cache, sec(0u64), key, sec(60u64))
+        assert res == .Acquired
+        i = i + 1u64
+    }
+    assert cache.conn_executing == 64u64
+    assert cache.conn_waiting == 0u64
+    assert cache.global_executing == 64u64
+
+    // Admit 1024 waiting calls (total pending = 1088).
+    let last_waiting_key = must_key(scope.clone(), 0u64, route, "[]")
+    let j = 65u64
+    while j <= 1088u64 {
+        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, j, route, "[]")
+        let .Leader { key, .. } = out else { assert false; return }
+        last_waiting_key = key
+        j = j + 1u64
+    }
+    assert cache.conn_executing == 64u64
+    assert cache.conn_waiting == 1024u64
+    assert cache.pending_count() == 1088u64
+
+    // 1089th call -> TooManyPendingCalls WITHOUT creating any cache entry or success reply.
+    let overflow = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 1089u64, route, "[]")
+    assert overflow == .Indeterminate { reason: .TooManyPendingCalls }
+    assert cache.in_flight_count() == 1088u64
+    assert cache.completed_count() == 0u64
+    assert cache.get(must_key(scope.clone(), 1089u64, route, "[]")) == .None
+
+    // ACK still works even when queue is full.
+    let ack_full = admit(mut cache, sec(0u64), scope, WS_CODE_RECEIVED_RESPONSE, 999u64, "", "[]")
+    assert ack_full == .Acked { evicted: 0u64 }
+
+    // Saturation waits without evicting; only the expired deadline rolls back the reservation.
+    let waiting = acquire_or_rollback(mut cache, sec(10u64), last_waiting_key.clone(), sec(60u64))
+    assert waiting == .Waiting
+    assert cache.get(last_waiting_key.clone()) is .Some(.InFlight { .. })
+    assert cache.in_flight_count() == 1088u64
+    let rb = acquire_or_rollback(mut cache, sec(60u64), last_waiting_key.clone(), sec(60u64))
+    assert rb == .TimedOut { reason: .CallTimeoutError }
+    assert rb.error_name() == "CallTimeoutError"
+    assert cache.get(last_waiting_key) == .None
+    assert cache.conn_waiting == 1023u64
+    assert cache.pending_count() == 1087u64
+    assert cache.in_flight_count() == 1087u64
+}
+
+test "global executing cap waits until deadline, distinguishes CallTimeoutError from queue full, and rolls back only at timeout" {
+    let cache = ReplayCache.with_limits(8u64, sec(300u64), 64u64, 1024u64, 2u64)
+    let scope = SyncScope.Session("global-cap")
+    let route = "loader/call_plugin_method"
+
+    // Fill both global permits.
+    let o1 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 1u64, route, "[]")
+    let .Leader { key: k1, .. } = o1 else { assert false; return }
+    assert acquire_or_rollback(mut cache, sec(0u64), k1.clone(), sec(60u64)) == .Acquired
+
+    let o2 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 2u64, route, "[]")
+    let .Leader { key: k2, .. } = o2 else { assert false; return }
+    assert acquire_or_rollback(mut cache, sec(0u64), k2.clone(), sec(60u64)) == .Acquired
+
+    // 3rd call hits global cap (2) despite per-connection cap (64) having room.
+    let o3 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 3u64, route, "[]")
+    let .Leader { key: k3, .. } = o3 else { assert false; return }
+    // Before deadline: wait, keep cache entry and counters untouched.
+    let r3 = acquire_or_rollback(mut cache, sec(59u64), k3.clone(), sec(60u64))
+    assert r3 == .Waiting
+    assert cache.get(k3.clone()) is .Some(.InFlight { has_permit: false, .. })
+    assert cache.conn_executing == 2u64
+    assert cache.conn_waiting == 1u64
+    assert cache.global_executing == 2u64
+    // At deadline: actual cancellation rolls back the entry and reports CallTimeoutError.
+    let timed_out = acquire_or_rollback(mut cache, sec(60u64), k3.clone(), sec(60u64))
+    assert timed_out == .TimedOut { reason: .CallTimeoutError }
+    assert cache.get(k3.clone()) == .None
+    assert cache.conn_executing == 2u64
+    assert cache.conn_waiting == 0u64
+    assert cache.global_executing == 2u64
+    // Re-admit proves the rollback freed the pending slot cleanly.
+    let readmit = admit(mut cache, sec(1u64), scope, WS_CODE_CALL, 3u64, route, "[]")
+    assert readmit is .Leader { .. }
+}
+
+test "permit released before deadline lets a waiting leader acquire" {
+    let cache = ReplayCache.with_limits(8u64, sec(300u64), 64u64, 1024u64, 1u64)
+    let scope = SyncScope.Session("global-wait-release")
+    let route = "loader/call_plugin_method"
+
+    let o1 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 1u64, route, "[]")
+    let .Leader { key: k1, .. } = o1 else { assert false; return }
+    assert acquire_or_rollback(mut cache, sec(0u64), k1.clone(), sec(60u64)) == .Acquired
+    let o2 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 2u64, route, "[]")
+    let .Leader { key: k2, .. } = o2 else { assert false; return }
+    assert acquire_or_rollback(mut cache, sec(1u64), k2.clone(), sec(60u64)) == .Waiting
+    assert cache.get(k2.clone()) is .Some(.InFlight { has_permit: false, .. })
+    // Finishing call 1 frees the global permit.
+    let _ = cache.complete(sec(2u64), k1, reply_ok(1u64, "1"))
+    assert acquire_or_rollback(mut cache, sec(3u64), k2.clone(), sec(60u64)) == .Acquired
+    assert cache.get(k2) is .Some(.InFlight { has_permit: true, .. })
+    assert cache.global_executing == 1u64
+}
+
+// --- ID 41 scenario: full event march without I/O ---
+
+test "ID 41 scenario: CALL -> admit -> waiter timeout -> disconnect -> FULL_SYNC Join -> execute once -> deliver -> ACK -> FULL_SYNC indeterminate" {
+    let cache = ReplayCache.default()
+    let scope = SyncScope.Session("3f2b8c1e-9d4a-4e7b-a1c2-0123456789ab")
+    let route = "loader/call_plugin_method"
+    let args = "[\"Demo\",\"apply_change\",{\"target\":41}]"
+    let executions = 0u64
+
+    // 1. CALL 41 at t = 0 -> admitted as Leader.
+    let step1 = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, 41u64, route, args)
+    let .Leader { key, replay_safe } = step1 else { assert false; return }
+    assert !replay_safe
+    assert acquire_or_rollback(mut cache, sec(0u64), key.clone(), sec(60u64)) == .Acquired
+    executions = executions + 1u64
+    assert executions == 1u64
+    assert cache.conn_executing == 1u64
+    assert cache.global_executing == 1u64
+
+    // 2. Caller's wait deadline expires at t = 60 s: detach waiter ONLY (do NOT abort mutation,
+    //    do NOT cache CallTimeoutError).
+    let detached = cache.detach_waiter(key.clone(), true)
+    assert detached
+    assert cache.get(key.clone()) is .Some(.InFlight { has_permit: true, .. })
+    assert cache.conn_executing == 1u64
+    assert cache.global_executing == 1u64
+
+    // 3. Client disconnects at t = 61 s: daemon keeps owning the in-flight mutation.
+    cache.disconnect_connection()
+    assert cache.conn_waiting == 0u64
+    assert cache.in_flight_count() == 1u64
+    assert cache.global_executing == 1u64
+
+    // 4. Client reconnects and sends FULL_SYNC 41 (same args, reordered/spaced) at t = 65 s -> Join.
+    let step4 = admit(
+        mut cache,
+        sec(65u64),
+        scope.clone(),
+        WS_CODE_FULL_SYNC,
+        41u64,
+        route,
+        "[ \"Demo\" , \"apply_change\" , { \"target\" : 41 } ]",
+    )
+    assert step4 == .Join { key: key.clone() }
+    assert executions == 1u64
+
+    // 5. Mutation finishes once at t = 70 s -> cached reply starts 300 s TTL at t = 70 s.
+    let reply41 = reply_ok(41u64, "{\"applied\":true}")
+    let done = cache.complete(sec(70u64), key.clone(), reply41.clone())
+    assert done.had_in_flight
+    assert done.retained
+    assert done.released_permit
+    assert done.waiters_to_notify == 1u64
+    assert cache.conn_executing == 0u64
+    assert cache.global_executing == 0u64
+
+    // 6. Delivery before ACK (even at t = 369 s, 299 s after completion) -> Replay without re-run.
+    let step6 = admit(mut cache, sec(369u64), scope.clone(), WS_CODE_FULL_SYNC, 41u64, route, args)
+    assert step6 == .Replay { reply: reply41 }
+    assert executions == 1u64
+
+    // 7. ACK (`RECEIVED_RESPONSE 41`) at t = 369 s -> evicts the completed reply.
+    let step7 = admit(mut cache, sec(369u64), scope.clone(), WS_CODE_RECEIVED_RESPONSE, 41u64, "", "[]")
+    assert step7 == .Acked { evicted: 1u64 }
+    assert cache.get(key) == .None
+
+    // 8. FULL_SYNC 41 again at t = 370 s -> IndeterminateCallOutcome (never re-executes).
+    let step8 = admit(mut cache, sec(370u64), scope, WS_CODE_FULL_SYNC, 41u64, route, args)
+    assert step8 == .Indeterminate { reason: .IndeterminateCallOutcome }
+    assert executions == 1u64
+    assert cache.completed_count() == 0u64
+    assert cache.in_flight_count() == 0u64
+}
+
+test "large multi-MiB replies evict in O(1) order, expire lazily, and ACK via index" {
+    let one_mib: u64 = 1024u64 * 1024u64
+    // Build a single 1 MiB JSON string once.
+    let buf = std.bytes.Bytes.with_capacity(one_mib)
+    buf.push_byte(34u8) // '"'
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 64 bytes
+    let n_chunks = (one_mib - 2u64) / 64u64
+    for _ in 0u64..n_chunks {
+        buf.push_str(chunk)
+    }
+    let rem = (one_mib - 2u64) - n_chunks * 64u64
+    for _ in 0u64..rem {
+        buf.push_byte(97u8)
+    }
+    buf.push_byte(34u8) // '"'
+    let big_json = try { buf.into_str()? } catch { _ => "" }
+    assert big_json.len() == one_mib
+
+    // 256 completed × 1 MiB replies under a 64 MiB budget: at most 64 stay live at once.
+    let cache = ReplayCache.with_budgets(256u64, sec(300u64), 64u64, 1024u64, 256u64, 64u64 * one_mib, 16u64 * one_mib)
+    let scope = SyncScope.Session("big-cache")
+    let i: u64 = 1u64
+    while i <= 256u64 {
+        let adm = admit(mut cache, sec(i), scope.clone(), WS_CODE_CALL, i, "utilities/ping", "[]")
+        match adm {
+            .Leader { key, .. } => {
+                let done = cache.complete(sec(i), key, ReplyFrame.Reply { id: i, result_json: big_json.clone() })
+                assert done.retained
+            }
+            _ => assert false,
+        }
+        i = i + 1u64
+    }
+    assert cache.completed_count() == 64u64
+    assert cache.retained_bytes() == 64u64 * one_mib
+
+    // Oldest entries (1..=192) were evicted; newest (193..=256) remain live.
+    let .Ok(k1) = make_dedup_key(scope.clone(), 1u64, "utilities/ping", "[]") else { assert false; return }
+    let .Ok(k193) = make_dedup_key(scope.clone(), 193u64, "utilities/ping", "[]") else { assert false; return }
+    let .Ok(k256) = make_dedup_key(scope.clone(), 256u64, "utilities/ping", "[]") else { assert false; return }
+    assert cache.get(k1) is .None
+    assert cache.get(k193) is .Some(.Completed { .. })
+    assert cache.get(k256) is .Some(.Completed { .. })
+
+    // ACK on a live entry evicts via completed_by_id in O(1).
+    let ack = admit(mut cache, sec(260u64), scope.clone(), WS_CODE_RECEIVED_RESPONSE, 256u64, "", "[]")
+    assert ack == .Acked { evicted: 1u64 }
+    assert cache.completed_count() == 63u64
+    assert cache.retained_bytes() == 63u64 * one_mib
+    assert cache.get(k256) is .None
+
+    // Lazy expiry: admitting at t = 193 + 300 removes k193 on lookup without scanning live k255.
+    let re = admit(mut cache, sec(493u64), scope.clone(), WS_CODE_FULL_SYNC, 193u64, "utilities/ping", "[]")
+    assert re is .Leader { .. }
+    assert cache.in_flight_count() == 1u64
+    assert cache.retained_bytes() == 62u64 * one_mib
+}

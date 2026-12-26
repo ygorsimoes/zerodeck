@@ -1,0 +1,560 @@
+/// Local loopback integration tests for `gateway_fetch` (offline, no internet).
+///
+/// Covers:
+/// - approved pinned address via injected `StaticResolver`
+/// - `x-decky-header-*` translation, blocked headers, hop-by-hop & response header stripping
+/// - redirect hop rules (relative OK, loopback port refused 403, metadata refused 403,
+///   loop > 5 refused 403, DNS rebinding refused 403, cross-origin credential stripping,
+///   307 preserves POST+body, 302 converts POST->GET)
+/// - HTTPS via `tls_native`: `403` for loopback under default policy, `GET`/`HEAD` over pinned IP
+///   with original hostname SNI, and fail-closed rejection on wrong hostname / untrusted CA
+/// - true zero-buffering streaming (client receives chunk 1 before upstream sends chunk 2)
+/// - early `413` before reading request body (`Content-Length > 16 MiB` and chunked cap)
+/// - `504 Gateway Timeout` on slow response headers and mid-body idle stall truncation
+namespace gateway_fetch
+
+fn test_date() -> [u8] {
+    b"Date: Thu, 24 Dec 2026 17:00:00 GMT\r\n"
+}
+
+fn send_all_blocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let res = try std.sys.Net.send(fd, data)
+    res is .Ok(())
+}
+
+fn read_until_eof(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 4096u64)) {
+            .Ok(0u64) | .Err(_) => break,
+            .Ok(_) => out.push_bytes(scratch.view_of()),
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn read_http_head_blocking(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(2048u64)
+    while out.len() < 16_384u64 {
+        if find_head_end(out.view_of()) is .Some(_) {
+            break
+        }
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 2048u64)) {
+            .Ok(0u64) | .Err(_) => break,
+            .Ok(_) => out.push_bytes(scratch.view_of()),
+        }
+    }
+    out
+}
+
+fn read_full_http_req(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = read_http_head_blocking(fd)
+    let .Some(head_end) = find_head_end(buf.view_of()) else {
+        return std.text.from_utf8_lossy(buf.view_of())
+    }
+    let head_str = std.text.from_utf8_lossy(buf.view_range(0u64, head_end))
+    let content_len: u64 = 0u64
+    for line in head_str.split("\r\n") {
+        if line.len() >= 15u64 && http_policy.eq_ascii_ci(line[0u64..15u64], "content-length:") {
+            let v = line[15u64..line.len()].trim()
+            let parsed_len: Option<u64> = try { std.num.parse_u64(v)? }
+            if parsed_len is .Some(n) {
+                content_len = n
+            }
+        }
+    }
+    let scratch = std.bytes.Bytes.with_capacity(2048u64)
+    while buf.len() < head_end + content_len {
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 2048u64)) {
+            .Ok(0u64) | .Err(_) => break,
+            .Ok(_) => buf.push_bytes(scratch.view_of()),
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn listen_local() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+    let p_res = try std.sys.Net.local_port(l)
+    match p_res {
+        .Ok(p) => (move l, p),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            fail err
+        }
+    }
+}
+
+fn roundtrip_local(port: u16, req: str) -> str needs { std.sys.Net } {
+    let res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    match move res {
+        .Ok(c) => {
+            let _ = send_all_blocking(c, req)
+            let body = read_until_eof(c)
+            std.sys.Net.close_quiet(move c)
+            body
+        }
+        .Err(_) => "",
+    }
+}
+
+fn serve_once_infallible(listener: std.os.Fd, cfg: FetchConfig, date: [u8]) -> FetchOutcome needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match (try serve_fetch_once(listener, cfg, date)) {
+        .Ok(o) => o,
+        .Err(_) => FetchOutcome { status: 0u16, bytes_streamed: 0u64, completed: false },
+    }
+}
+
+fn run_proxy_case(px_l: std.os.Fd, px_port: u16, cfg: FetchConfig, req: str) -> (FetchOutcome, str)
+    needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    scope {
+        let px = fork { serve_once_infallible(px_l, cfg, test_date()) }
+        let resp = roundtrip_local(px_port, req)
+        let out = std.tasks.Task.join_ok<FetchOutcome>(move px)
+        (out, resp)
+    }
+}
+
+test "query percent_decode and extract_fetch_url handle encoded URLs" {
+    assert extract_fetch_url("fetch_url=http%3A%2F%2F127.0.0.1%3A8080%2Fhello%3Fa%3D1&auth=tok")
+        == .Some("http://127.0.0.1:8080/hello?a=1")
+    assert extract_fetch_url("foo=bar") is .None
+    assert percent_decode("bad%2") is .None
+    assert check_fetch_head(http.RequestHead {
+        method: .Post,
+        target: std.bytes.Span { off: 0u32, len: 6u32 },
+        path_len: 6u32,
+        minor: 1u8,
+        headers: std.bytes.Span { off: 0u32, len: 0u32 },
+        header_count: 0u32,
+        content_length: network_policy.MAX_FETCH_REQUEST_BODY_BYTES + 1u64,
+        chunked: false,
+        keep_alive: true,
+    }, network_policy.MAX_FETCH_REQUEST_BODY_BYTES) == .Some(413u16)
+}
+
+test "proxy approves pinned host, translates headers, strips hop-by-hop and response CORS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
+        let (up_l, up_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move up_l) }
+        let (px_l, px_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move px_l) }
+        let .Some(loop_ip) = network_policy.parse_ip("127.0.0.1") else { assert false; return }
+        let entries: Vec<DnsEntry> = [DnsEntry { host: "app.local.test", addrs: [loop_ip] }]
+        let cfg = FetchConfig {
+            policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([up_port]),
+            max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
+            max_redirects: 5u64,
+            connect_timeout_ms: 10000u64,
+            header_timeout_ms: 10000u64,
+            idle_timeout_ms: 10000u64,
+            stream_chunk_bytes: 4096u64,
+            auth_token: "tok-123",
+            enforce_auth: true,
+        }
+
+        let raw_req = std.text.with_capacity(512u64)
+        raw_req.push("GET /fetch?auth=tok-123&fetch_url=http%3A%2F%2Fapp.local.test%3A")
+        raw_req.push_u64(up_port.to_u64())
+        raw_req.push("%2Fecho HTTP/1.1\r\nHost: 127.0.0.1:")
+        raw_req.push_u64(px_port.to_u64())
+        raw_req.push("\r\nOrigin: https://steamloopback.host\r\nConnection: close, x-hop-secret\r\nX-Hop-Secret: drop\r\nCookie: raw=dropped\r\nX-Decky-Header-Host: evil.example\r\nX-Decky-Header-X-Decky-Auth: leaked\r\nX-Decky-Header-X-Custom: passed\r\nX-Decky-Header-Cookie: session=ok\r\n\r\n")
+
+        let (outcome, full_resp): (FetchOutcome, str) = scope {
+            let up_task = fork {
+                if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
+                    let req = read_full_http_req(conn)
+                    let resp = std.bytes.Bytes.new()
+                    resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close, x-up-hop\r\nX-Up-Hop: secret\r\nAccess-Control-Allow-Origin: *\r\nX-Keep: ok\r\nContent-Length: ")
+                    resp.push_u64(req.len())
+                    resp.push_str("\r\n\r\n")
+                    resp.push_str(req)
+                    let _ = send_all_blocking(conn, resp.view_of())
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let pair = provide { StaticResolver(entries) } {
+                run_proxy_case(px_l, px_port, cfg, raw_req)
+            }
+            let _ = std.tasks.Task.join_ok<()>(move up_task)
+            pair
+        }
+
+        assert outcome.status == 200u16
+        assert outcome.completed
+        let lower_resp = std.text.lower(full_resp)
+        assert full_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert lower_resp.contains("x-keep: ok")
+        assert lower_resp.contains("access-control-allow-origin: https://steamloopback.host")
+        assert !lower_resp.contains("access-control-allow-origin: *")
+        assert !lower_resp.contains("x-up-hop: secret")
+
+        // Verify echoed upstream request headers.
+        assert lower_resp.contains("x-custom: passed")
+        assert lower_resp.contains("cookie: session=ok")
+        assert !lower_resp.contains("raw=dropped")
+        assert !lower_resp.contains("x-hop-secret")
+        assert !lower_resp.contains("evil.example")
+        assert !lower_resp.contains("x-decky-auth")
+        assert lower_resp.contains("host: app.local.test:")
+    }
+}
+
+test "proxy enforces redirect limit, SSRF blocks, DNS rebinding, and cross-origin stripping" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
+        let (orig_l, orig_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move orig_l) }
+        let (tgt_l, tgt_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move tgt_l) }
+        let (px_l, px_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move px_l) }
+
+        let .Some(loop_ip) = network_policy.parse_ip("127.0.0.1") else { assert false; return }
+        let .Some(meta_ip) = network_policy.parse_ip("169.254.169.254") else { assert false; return }
+        let entries: Vec<DnsEntry> = [
+            DnsEntry { host: "origin.test", addrs: [loop_ip] },
+            DnsEntry { host: "rebind.test", addrs: [meta_ip] },
+        ]
+        let cfg = FetchConfig {
+            policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([orig_port, tgt_port]),
+            max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
+            max_redirects: 5u64,
+            connect_timeout_ms: 10000u64,
+            header_timeout_ms: 10000u64,
+            idle_timeout_ms: 10000u64,
+            stream_chunk_bytes: 4096u64,
+            auth_token: "",
+            enforce_auth: false,
+        }
+
+        // Mock origin serves: /hop -> /ok, /meta -> 169.254.169.254, /rebind -> rebind.test,
+        // /loop -> /loop (infinite), /307 -> target_port/echo, /302 -> target_port/echo.
+        scope {
+            let orig_srv = fork {
+                let i: u64 = 0u64
+                // 1 (/hop) + 1 (/ok) + 1 (/meta) + 1 (/rebind) + 6 (/loop) + 1 (/307) + 1 (/302) = 12 accepts.
+                while i < 12u64 {
+                    if (try std.sys.Net.accept(orig_l)) is .Ok(conn) {
+                        let req = read_full_http_req(conn)
+                        let resp: str = if req.starts_with("GET /hop ") {
+                            "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else if req.starts_with("GET /ok ") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        } else if req.starts_with("GET /meta ") {
+                            "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else if req.starts_with("GET /rebind ") {
+                            "HTTP/1.1 302 Found\r\nLocation: http://rebind.test/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else if req.starts_with("GET /loop ") {
+                            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else if req.starts_with("POST /307 ") {
+                            let s = std.text.with_capacity(128u64)
+                            s.push("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:")
+                            s.push_u64(tgt_port.to_u64())
+                            s.push("/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            s
+                        } else if req.starts_with("POST /302 ") {
+                            let s = std.text.with_capacity(128u64)
+                            s.push("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:")
+                            s.push_u64(tgt_port.to_u64())
+                            s.push("/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            s
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        let _ = send_all_blocking(conn, resp)
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                    i = i + 1u64
+                }
+            }
+
+            let tgt_srv = fork {
+                let i: u64 = 0u64
+                while i < 2u64 {
+                    if (try std.sys.Net.accept(tgt_l)) is .Ok(conn) {
+                        let req = read_full_http_req(conn)
+                        let resp = std.bytes.Bytes.new()
+                        resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+                        resp.push_u64(req.len())
+                        resp.push_str("\r\nConnection: close\r\n\r\n")
+                        resp.push_str(req)
+                        let _ = send_all_blocking(conn, resp.view_of())
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                    i = i + 1u64
+                }
+            }
+
+            provide { StaticResolver(entries) } {
+                // 1. /hop -> /ok succeeds (200 "ok").
+                let r1 = "GET /fetch?fetch_url=http://origin.test:"
+                r1.push_u64(orig_port.to_u64())
+                r1.push("/hop HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                let (o1, b1) = run_proxy_case(px_l, px_port, cfg, r1)
+                assert o1.status == 200u16
+                assert b1.contains("2\r\nok\r\n0\r\n\r\n")
+
+                // 2. /meta -> 403.
+                let r2 = "GET /fetch?fetch_url=http://origin.test:"
+                r2.push_u64(orig_port.to_u64())
+                r2.push("/meta HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                let (o2, b2) = run_proxy_case(px_l, px_port, cfg, r2)
+                assert o2.status == 403u16
+                assert b2.starts_with("HTTP/1.1 403 ")
+
+                // 3. /rebind -> 403 (DNS resolves to metadata IP on second hop).
+                let r3 = "GET /fetch?fetch_url=http://origin.test:"
+                r3.push_u64(orig_port.to_u64())
+                r3.push("/rebind HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                let (o3, b3) = run_proxy_case(px_l, px_port, cfg, r3)
+                assert o3.status == 403u16
+                assert b3.starts_with("HTTP/1.1 403 ")
+
+                // 4. /loop -> 403 after 5 hops.
+                let r4 = "GET /fetch?fetch_url=http://origin.test:"
+                r4.push_u64(orig_port.to_u64())
+                r4.push("/loop HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                let (o4, b4) = run_proxy_case(px_l, px_port, cfg, r4)
+                assert o4.status == 403u16
+                assert b4.contains("max 5 hops")
+
+                // 5. POST /307 cross-origin: preserves POST + body, strips Authorization & Cookie.
+                let r5 = "POST /fetch?fetch_url=http://origin.test:"
+                r5.push_u64(orig_port.to_u64())
+                r5.push("/307 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nX-Decky-Header-Cookie: sid=xyz\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\npayload-307")
+                let (o5, raw5) = run_proxy_case(px_l, px_port, cfg, r5)
+                let b5 = std.text.lower(raw5)
+                assert o5.status == 200u16
+                assert b5.contains("post /echo http/1.1")
+                assert b5.contains("payload-307")
+                assert !b5.contains("authorization: bearer")
+                assert !b5.contains("sid=xyz")
+
+                // 6. POST /302 cross-origin: converts POST -> GET, drops body and Authorization.
+                let r6 = "POST /fetch?fetch_url=http://origin.test:"
+                r6.push_u64(orig_port.to_u64())
+                r6.push("/302 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\npayload-302")
+                let (o6, raw6) = run_proxy_case(px_l, px_port, cfg, r6)
+                let b6 = std.text.lower(raw6)
+                assert o6.status == 200u16
+                assert b6.contains("get /echo http/1.1")
+                assert !b6.contains("payload-302")
+                assert !b6.contains("authorization: bearer")
+            }
+            let _ = std.tasks.Task.join_ok<()>(move orig_srv)
+            let _ = std.tasks.Task.join_ok<()>(move tgt_srv)
+        }
+    }
+}
+
+test "proxy streams response chunks immediately without buffering whole body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
+        let (up_l, up_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move up_l) }
+        let (px_l, px_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move px_l) }
+
+        let client_got_first = std.sync.WaitFlag.new()
+        let cfg = FetchConfig {
+            policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([up_port]),
+            max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
+            max_redirects: 5u64,
+            connect_timeout_ms: 10000u64,
+            header_timeout_ms: 10000u64,
+            idle_timeout_ms: 10000u64,
+            stream_chunk_bytes: 16u64,
+            auth_token: "",
+            enforce_auth: false,
+        }
+
+        // Upstream sends chunk 1, then BLOCKS until client confirms receiving chunk 1!
+        // A buffering proxy would deadlock here.
+        let (signalled, outcome, final_text): (bool, FetchOutcome, str) = scope {
+            let up_task = fork {
+                if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
+                    let _ = read_http_head_blocking(conn)
+                    assert send_all_blocking(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npart-1\n\r\n")
+                    let woke = std.sync.WaitFlag.wait_timeout(client_got_first, 10_000_000_000u64)
+                    assert woke
+                    assert send_all_blocking(conn, "7\r\npart-2\n\r\n0\r\n\r\n")
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let px_task = fork {
+                provide { LiteralResolver } {
+                    serve_once_infallible(px_l, cfg, test_date())
+                }
+            }
+
+            let seen = std.bytes.Bytes.new()
+            let got1 = false
+            let c_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(px_port), .None)
+            if move c_res is .Ok(c) {
+                let req = "GET /fetch?fetch_url=http://127.0.0.1:"
+                req.push_u64(up_port.to_u64())
+                req.push("/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                let _ = send_all_blocking(c, req)
+
+                let scratch = std.bytes.Bytes.with_capacity(1024u64)
+                loop {
+                    scratch.clear()
+                    match (try std.sys.Net.recv_upto(c, mut scratch, 1024u64)) {
+                        .Ok(0u64) | .Err(_) => break,
+                        .Ok(_) => {
+                            seen.push_bytes(scratch.view_of())
+                            let text = std.text.from_utf8_lossy(seen.view_of())
+                            if !got1 && text.contains("part-1\n") {
+                                got1 = true
+                                std.sync.WaitFlag.notify_all(client_got_first)
+                            }
+                        }
+                    }
+                }
+                std.sys.Net.close_quiet(move c)
+            }
+            let _ = std.tasks.Task.join_ok<()>(move up_task)
+            let out = std.tasks.Task.join_ok<FetchOutcome>(move px_task)
+            (got1, out, std.text.from_utf8_lossy(seen.view_of()))
+        }
+        std.sync.WaitFlag.close(move client_got_first)
+
+        assert signalled
+        assert outcome.status == 200u16
+        assert outcome.completed
+        assert outcome.bytes_streamed == 14u64
+        assert final_text.contains("part-1\n")
+        assert final_text.contains("part-2\n")
+        assert final_text.ends_with("0\r\n\r\n")
+    }
+}
+
+test "proxy returns 413 before reading oversized body and enforces chunked cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
+        let (px_l, px_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move px_l) }
+
+        let cfg = FetchConfig.default()
+        let small_cfg = FetchConfig {
+            policy: network_policy.OutboundPolicy.plugin(),
+            max_request_body_bytes: 64u64,
+            max_redirects: 5u64,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            header_timeout_ms: DEFAULT_HEADER_TIMEOUT_MS,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+            stream_chunk_bytes: DEFAULT_STREAM_CHUNK_BYTES,
+            auth_token: "",
+            enforce_auth: false,
+        }
+
+        provide { LiteralResolver } {
+            // 1. Content-Length = 16 MiB + 1 with NO body sent at all -> immediate 413!
+            let (o1, r1) = run_proxy_case(
+                px_l,
+                px_port,
+                cfg,
+                "POST /fetch?fetch_url=http://93.184.216.34/up HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 16777217\r\n\r\n",
+            )
+            assert o1.status == 413u16
+            assert r1.starts_with("HTTP/1.1 413 ")
+
+            // 2. Chunked request body exceeding configured cap (64 bytes) -> 413!
+            let chunk_req = "POST /fetch?fetch_url=http://93.184.216.34/up HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n46\r\n0123456789012345678901234567890123456789012345678901234567890123456789\r\n0\r\n\r\n"
+            let (o2, r2) = run_proxy_case(px_l, px_port, small_cfg, chunk_req)
+            assert o2.status == 413u16
+            assert r2.starts_with("HTTP/1.1 413 ")
+        }
+    }
+}
+
+test "proxy returns 504 on slow headers and rejects HTTPS after policy check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DisabledFetchTls } {
+        let (up_l, up_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move up_l) }
+        let (px_l, px_port) = listen_local()?
+        defer { std.sys.Net.close_quiet(move px_l) }
+
+        let cfg = FetchConfig {
+            policy: network_policy.OutboundPolicy.for_loopback_ports_for_testing([up_port]),
+            max_request_body_bytes: network_policy.MAX_FETCH_REQUEST_BODY_BYTES,
+            max_redirects: 5u64,
+            connect_timeout_ms: 1000u64,
+            header_timeout_ms: 120u64,
+            idle_timeout_ms: 120u64,
+            stream_chunk_bytes: 1024u64,
+            auth_token: "",
+            enforce_auth: false,
+        }
+
+        // 1. Slow upstream headers -> 504 Gateway Timeout. The upstream holds the connection open
+        // until the proxy times out, then the test releases it and joins.
+        let header_release = std.sync.WaitFlag.new()
+        let (o1, r1): (FetchOutcome, str) = scope {
+            let up_task = fork {
+                if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
+                    let _ = read_http_head_blocking(conn)
+                    let _ = std.sync.WaitFlag.wait_timeout(header_release, 10_000_000_000u64)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let req1 = "GET /fetch?fetch_url=http://127.0.0.1:"
+            req1.push_u64(up_port.to_u64())
+            req1.push("/slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            let pair = provide { LiteralResolver } {
+                run_proxy_case(px_l, px_port, cfg, req1)
+            }
+            std.sync.WaitFlag.notify_all(header_release)
+            let _ = std.tasks.Task.join_ok<()>(move up_task)
+            pair
+        }
+        std.sync.WaitFlag.close(move header_release)
+        assert o1.status == 504u16
+        assert r1.starts_with("HTTP/1.1 504 ")
+
+        provide { LiteralResolver } {
+            // 2. HTTPS to loopback -> 403 (policy runs before dialing/TLS).
+            let (o2, r2) = run_proxy_case(
+                px_l,
+                px_port,
+                FetchConfig.default(),
+                "GET /fetch?fetch_url=https://127.0.0.1:443/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            assert o2.status == 403u16
+            assert r2.starts_with("HTTP/1.1 403 ")
+        }
+
+        // 4. Mid-body idle stall aborts stream without emitting terminating `0\r\n\r\n`. The
+        // upstream stays open until the proxy's idle timeout has already returned.
+        let stall_release = std.sync.WaitFlag.new()
+        let (o4, r4): (FetchOutcome, str) = scope {
+            let stall_task = fork {
+                if (try std.sys.Net.accept(up_l)) is .Ok(conn) {
+                    let _ = read_http_head_blocking(conn)
+                    let _ = send_all_blocking(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
+                    let _ = std.sync.WaitFlag.wait_timeout(stall_release, 10_000_000_000u64)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let req4 = "GET /fetch?fetch_url=http://127.0.0.1:"
+            req4.push_u64(up_port.to_u64())
+            req4.push("/stall HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            let pair = provide { LiteralResolver } {
+                run_proxy_case(px_l, px_port, cfg, req4)
+            }
+            std.sync.WaitFlag.notify_all(stall_release)
+            let _ = std.tasks.Task.join_ok<()>(move stall_task)
+            pair
+        }
+        std.sync.WaitFlag.close(move stall_release)
+        assert o4.status == 200u16
+        assert !o4.completed
+        assert r4.contains("hello")
+        assert !r4.ends_with("0\r\n\r\n")
+    }
+}

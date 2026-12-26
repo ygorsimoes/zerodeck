@@ -18,7 +18,7 @@ Related pages: [documentation map](../README.md) · [Steam Deck user guide](stea
 
 ### 1. Public installation and authorization
 
-- [x] Hand confirmation to the Rust process holding the verified plan. Keep the shell EXIT
+- [x] Hand confirmation to the Blood process holding the verified plan. Keep the shell EXIT
   cleanup active, pass an exact tag from the versioned launcher and validate both endpoints.
 - [x] Copy and hash the running helper and keyring in a private directory before elevated
   verification. Read private state there. Reject conflicting or pending state.
@@ -123,7 +123,7 @@ Related pages: [documentation map](../README.md) · [Steam Deck user guide](stea
   the structured report.
 - [x] Validate `reset-cef` against the configured endpoint and require a semantic `reset: true`
   response.
-- [ ] Cover bootstrap failures before Rust launches, secret redaction/export, and verify verbose
+- [ ] Cover bootstrap failures before the daemon launches, secret redaction/export, and verify verbose
   doctor, controller ownership, trust permissions, timers, CLI resolution, plugin storage,
   rollback availability and public/private diagnostics.
 
@@ -156,7 +156,7 @@ Related pages: [documentation map](../README.md) · [Steam Deck user guide](stea
 ## Gate 2 — Candidate qualification
 
 - [ ] Run `just check`, then `just test-lifecycle` sequentially. They build different daemon
-  identities into the same target directory.
+  identities into the same `.blood/` build cache.
 - [ ] Run the Docker recovery, privileged and Chromium suites against the packaged candidate.
 - [ ] Validate the packaged public installer with a real sudo prompt and Desktop Mode launcher.
 - [ ] Qualify the packaged candidate on the Steam Deck: native QAM, physical controller, Gaming

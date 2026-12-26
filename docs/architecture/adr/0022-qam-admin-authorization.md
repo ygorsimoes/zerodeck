@@ -1,5 +1,7 @@
 # 0022 — QAM administration requires authorization outside the Steam page
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The daemon runs as root under systemd. The QAM and plugin frontends share Steam's JavaScript page.

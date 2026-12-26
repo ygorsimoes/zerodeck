@@ -1,0 +1,38 @@
+/// Neutral semantic version and build identity shapes needed by wire DTOs.
+/// Authority: `crates/zerodeck-protocol/src/admin.rs:331-336` (`semver::Version::parse`),
+/// `crates/zerodeck-release/src/versions.rs:220-242` (numeric / `alpha` / `beta`),
+/// `crates/zerodeck-protocol/src/release.rs` (`InstalledInfo.version`, `build_id`).
+/// The version generator lives in a later migration commit (05b); only the shapes and
+/// intentionally empty declared constants are defined here. No parsing, no `caps`.
+namespace contracts.version
+
+/// SemVer prerelease forms used by the release pipeline: numeric stable, `alpha.N`, `beta.N`.
+@derive(Copy, Eq, Show)
+pub enum Prerelease {
+    Stable
+    Alpha(u64)
+    Beta(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: Prerelease
+}
+
+/// Installed controller identity carried by `InstalledInfo` (`version` + `build_id`).
+@derive(Eq, Show)
+pub struct Build {
+    pub version: Version
+    pub build_id: str
+}
+
+/// Generated from the root `VERSION` file by `tools/gen-version.sh`. Do not edit by hand.
+// x-zerodeck-version-start
+pub const DECLARED_VERSION: str = "0.1.7"
+pub const DECLARED_PYTHON_VERSION: str = "0.1.7"
+// x-zerodeck-version-end
+/// Build identity is supplied by CI; an empty value is the declared default.
+pub const DECLARED_BUILD_ID: str = ""

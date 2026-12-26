@@ -1,0 +1,380 @@
+/// Pure install manifest verification/planning and installed-file manifest invariants.
+///
+/// Rewritten in Blood from:
+/// - `crates/zerodeck-updater/src/install_manifest.rs`
+/// - `docs/architecture/adr/0010-installer-trust-boundary.md`
+/// - `crates/zerodeck-updater/src/journal.rs:6` / ADR 0017 (forbidden monotonic trust path)
+///
+/// Zero I/O (`caps: []`). Signatures are passed as pre-verified booleans (`signature_valid`)
+/// because detached Ed25519 verification lives outside pure domain logic; every structural,
+/// schema, channel, expiry, sequence, version, build-id, asset, disk-space, owner, hash, and
+/// mode check runs here as total functions.
+namespace host
+
+// `crates/zerodeck-updater/src/install_manifest.rs:14-24`.
+pub const INSTALL_MANIFEST_SCHEMA: u32 = 1u32
+pub const EXACT_INSTALL_DESCRIPTOR_SCHEMA: u32 = 1u32
+pub const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024u64 * 1024u64       // 1 MiB
+pub const MAX_INSTALL_ASSET_BYTES: u64 = 512u64 * 1024u64 * 1024u64 // 512 MiB
+pub const INSTALL_OVERHEAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64   // 64 MiB
+
+const U64_MAX: u64 = 18446744073709551615u64
+const MAX_BUILD_ID_LEN: u64 = 200u64
+const MAX_ASSET_NAME_LEN: u64 = 255u64
+
+// --- Release install manifest & exact descriptor (`install_manifest.rs`) ---
+
+@derive(Copy, Eq)
+pub enum InstallChannel {
+    Stable,
+    Beta,
+}
+
+pub fn InstallChannel.as_str(ch: InstallChannel) -> str {
+    match ch {
+        .Stable => "stable",
+        .Beta => "beta",
+    }
+}
+
+pub fn parse_install_channel(raw: str) -> Option<InstallChannel> {
+    if raw == "stable" {
+        .Some(.Stable)
+    } else if raw == "beta" {
+        .Some(.Beta)
+    } else {
+        .None
+    }
+}
+
+/// One release archive bound to the signed manifest (`install_manifest.rs:28-36`).
+@derive(Eq)
+pub struct InstallAsset {
+    pub name: str,
+    pub digest: str,
+    pub size: u64,
+}
+
+/// Signed description of the archives an installer may execute (`install_manifest.rs:40-50`).
+@derive(Eq)
+pub struct InstallManifest {
+    pub schema: u32,
+    pub channel: str,
+    pub sequence: u64,
+    pub expires: u64,
+    pub version: str,
+    pub build_id: str,
+    pub tag: str,
+    pub manual: InstallAsset,
+    pub managed: InstallAsset,
+}
+
+/// Release-specific descriptor (`install_manifest.rs:177-191`).
+@derive(Eq)
+pub struct ExactInstallDescriptor {
+    pub schema: u32,
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+    pub source_sha: str,
+    pub expires: u64,
+    pub sequence: u64,
+    pub manual: InstallAsset,
+    pub managed: InstallAsset,
+    pub installer: InstallAsset,
+    pub launcher: InstallAsset,
+    pub helper: InstallAsset,
+}
+
+/// Validated, bounded plan for one installation (`install_manifest.rs:54-63`).
+@derive(Eq)
+pub struct InstallPlan {
+    pub channel: InstallChannel,
+    pub version: SemVer,
+    pub version_text: str,
+    pub build_id: str,
+    pub tag: str,
+    pub manual: InstallAsset,
+    pub managed: InstallAsset,
+    pub download_bytes: u64,
+    pub required_disk_bytes: u64,
+}
+
+/// Typed rejections for install manifests and descriptors (`install_manifest.rs:66-143,290-370`).
+@derive(Eq)
+pub enum ManifestError {
+    OversizedDocument { size: u64, max: u64 },
+    UntrustedSignature,
+    UnsupportedSchema { schema: u32 },
+    ChannelMismatch { expected: str, found: str },
+    UnknownChannel { channel: str },
+    Expired { expires: u64, now: u64 },
+    SequenceBelowFloor { sequence: u64, floor: u64 },
+    InvalidVersion { version: str },
+    TagMismatch { tag: str, version: str },
+    RequestedTagMismatch { expected: str, found: str },
+    InvalidBuildId,
+    InvalidAssetName { label: str, name: str },
+    InvalidAssetDigest { label: str },
+    InvalidAssetSize { label: str, size: u64 },
+    DowngradeRejected { installed: str, candidate: str },
+    SizeOverflow,
+    InsufficientDiskSpace { required: u64, available: u64 },
+}
+
+pub fn ManifestError.code(err: ManifestError) -> str {
+    match err {
+        .OversizedDocument { .. } => "oversized_document",
+        .UntrustedSignature => "untrusted_signature",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .ChannelMismatch { .. } => "channel_mismatch",
+        .UnknownChannel { .. } => "unknown_channel",
+        .Expired { .. } => "expired",
+        .SequenceBelowFloor { .. } => "sequence_below_floor",
+        .InvalidVersion { .. } => "invalid_version",
+        .TagMismatch { .. } => "tag_mismatch",
+        .RequestedTagMismatch { .. } => "requested_tag_mismatch",
+        .InvalidBuildId => "invalid_build_id",
+        .InvalidAssetName { .. } => "invalid_asset_name",
+        .InvalidAssetDigest { .. } => "invalid_asset_digest",
+        .InvalidAssetSize { .. } => "invalid_asset_size",
+        .DowngradeRejected { .. } => "downgrade_rejected",
+        .SizeOverflow => "size_overflow",
+        .InsufficientDiskSpace { .. } => "insufficient_disk_space",
+    }
+}
+
+/// Validates `build_id` (`install_manifest.rs:103-110`).
+pub fn validate_build_id(build_id: str) -> Result<(), ManifestError> {
+    if build_id.is_empty() || build_id.len() > MAX_BUILD_ID_LEN || has_control_char(build_id) {
+        return .Err(.InvalidBuildId)
+    }
+    .Ok(())
+}
+
+/// Validates one archive entry name, lowercase SHA-256 digest, and size bounds
+/// (`install_manifest.rs:112-141`).
+pub fn validate_asset(label: str, asset: InstallAsset) -> Result<(), ManifestError> {
+    let name = asset.name
+    if name.is_empty() || name.len() > MAX_ASSET_NAME_LEN || name.contains("..") || name.contains("/") {
+        return .Err(.InvalidAssetName { label: label.clone(), name: name.clone() })
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != 46u8 && b != 95u8 && b != 45u8 {
+            return .Err(.InvalidAssetName { label: label.clone(), name: name.clone() })
+        }
+    }
+    if !is_valid_sha256(asset.digest) {
+        return .Err(.InvalidAssetDigest { label: label.clone() })
+    }
+    if asset.size == 0u64 || asset.size > MAX_INSTALL_ASSET_BYTES {
+        return .Err(.InvalidAssetSize { label: label.clone(), size: asset.size })
+    }
+    .Ok(())
+}
+
+/// Validates a manifest after its detached signature was checked (`install_manifest.rs:66-100`).
+pub fn validate_install_manifest(
+    manifest: InstallManifest,
+    document_len: u64,
+    signature_valid: bool,
+    expected_channel: InstallChannel,
+    now_secs: u64,
+    sequence_floor: Option<u64>,
+) -> Result<SemVer, ManifestError> {
+    // Size and signature checks run before inspecting any field (`install_manifest.rs:155-167`).
+    if document_len > MAX_INSTALL_MANIFEST_BYTES {
+        return .Err(.OversizedDocument { size: document_len, max: MAX_INSTALL_MANIFEST_BYTES })
+    }
+    if !signature_valid {
+        return .Err(.UntrustedSignature)
+    }
+    if manifest.schema != INSTALL_MANIFEST_SCHEMA {
+        return .Err(.UnsupportedSchema { schema: manifest.schema })
+    }
+    if manifest.channel != expected_channel.as_str() {
+        return .Err(.ChannelMismatch {
+            expected: expected_channel.as_str(),
+            found: manifest.channel.clone(),
+        })
+    }
+    if manifest.expires <= now_secs {
+        return .Err(.Expired { expires: manifest.expires, now: now_secs })
+    }
+    if sequence_floor is .Some(floor) {
+        if manifest.sequence < floor {
+            return .Err(.SequenceBelowFloor { sequence: manifest.sequence, floor })
+        }
+    }
+    let .Some(version) = parse_semver(manifest.version) else {
+        return .Err(.InvalidVersion { version: manifest.version.clone() })
+    }
+    let expected_tag = "v${manifest.version}"
+    if manifest.tag != expected_tag {
+        return .Err(.TagMismatch { tag: manifest.tag.clone(), version: manifest.version.clone() })
+    }
+    validate_build_id(manifest.build_id)?
+    validate_asset("manual", manifest.manual)?
+    validate_asset("managed", manifest.managed)?
+    .Ok(version)
+}
+
+/// Plans an installation from a verified manifest (`install_manifest.rs:329-372`).
+pub fn plan_install(
+    manifest: InstallManifest,
+    installed_version: Option<str>,
+    free_bytes: u64,
+    sequence_floor: Option<u64>,
+    now_secs: u64,
+) -> Result<InstallPlan, ManifestError> {
+    let .Some(channel) = parse_install_channel(manifest.channel) else {
+        return .Err(.UnknownChannel { channel: manifest.channel.clone() })
+    }
+    let version = validate_install_manifest(
+        manifest.clone(),
+        0u64,
+        true,
+        channel,
+        now_secs,
+        sequence_floor,
+    )?
+    if installed_version is .Some(inst_str) {
+        let .Some(inst_ver) = parse_semver(inst_str) else {
+            return .Err(.InvalidVersion { version: inst_str.clone() })
+        }
+        if compare_semver(inst_ver, version.clone()) > 0i32 {
+            return .Err(.DowngradeRejected {
+                installed: inst_str.clone(),
+                candidate: manifest.version.clone(),
+            })
+        }
+    }
+    let .Some(download_bytes) = checked_add(manifest.manual.size, manifest.managed.size) else {
+        return .Err(.SizeOverflow)
+    }
+    let .Some(required_disk_bytes) = checked_add(download_bytes, INSTALL_OVERHEAD_BYTES) else {
+        return .Err(.SizeOverflow)
+    }
+    if free_bytes < required_disk_bytes {
+        return .Err(.InsufficientDiskSpace { required: required_disk_bytes, available: free_bytes })
+    }
+    .Ok(InstallPlan {
+        channel,
+        version,
+        version_text: manifest.version.clone(),
+        build_id: manifest.build_id.clone(),
+        tag: manifest.tag.clone(),
+        manual: manifest.manual.clone(),
+        managed: manifest.managed.clone(),
+        download_bytes,
+        required_disk_bytes,
+    })
+}
+
+/// Validates an exact-release descriptor (`install_manifest.rs:219-256`).
+pub fn validate_exact_descriptor(
+    descriptor: ExactInstallDescriptor,
+    document_len: u64,
+    signature_valid: bool,
+    expected_tag: Option<str>,
+    now_secs: u64,
+    sequence_floor: Option<u64>,
+) -> Result<SemVer, ManifestError> {
+    if document_len > MAX_INSTALL_MANIFEST_BYTES {
+        return .Err(.OversizedDocument { size: document_len, max: MAX_INSTALL_MANIFEST_BYTES })
+    }
+    if !signature_valid {
+        return .Err(.UntrustedSignature)
+    }
+    if descriptor.schema != EXACT_INSTALL_DESCRIPTOR_SCHEMA {
+        return .Err(.UnsupportedSchema { schema: descriptor.schema })
+    }
+    if descriptor.expires <= now_secs {
+        return .Err(.Expired { expires: descriptor.expires, now: now_secs })
+    }
+    if sequence_floor is .Some(floor) {
+        if descriptor.sequence < floor {
+            return .Err(.SequenceBelowFloor { sequence: descriptor.sequence, floor })
+        }
+    }
+    let .Some(version) = parse_semver(descriptor.version) else {
+        return .Err(.InvalidVersion { version: descriptor.version.clone() })
+    }
+    let computed_tag = "v${descriptor.version}"
+    if descriptor.tag != computed_tag {
+        return .Err(.TagMismatch { tag: descriptor.tag.clone(), version: descriptor.version.clone() })
+    }
+    if expected_tag is .Some(req_tag) {
+        if descriptor.tag != req_tag {
+            return .Err(.RequestedTagMismatch {
+                expected: req_tag.clone(),
+                found: descriptor.tag.clone(),
+            })
+        }
+    }
+    validate_build_id(descriptor.build_id)?
+    validate_asset("manual", descriptor.manual)?
+    validate_asset("managed", descriptor.managed)?
+    validate_asset("installer", descriptor.installer)?
+    validate_asset("launcher", descriptor.launcher)?
+    validate_asset("helper", descriptor.helper)?
+    .Ok(version)
+}
+
+/// Plans an exact-tag installation (`install_manifest.rs:260-303`).
+pub fn plan_exact_install(
+    descriptor: ExactInstallDescriptor,
+    installed_version: Option<str>,
+    free_bytes: u64,
+    now_secs: u64,
+    sequence_floor: Option<u64>,
+    allow_downgrade: bool,
+) -> Result<InstallPlan, ManifestError> {
+    let version = validate_exact_descriptor(
+        descriptor.clone(),
+        0u64,
+        true,
+        .None,
+        now_secs,
+        sequence_floor,
+    )?
+    if !allow_downgrade {
+        if installed_version is .Some(inst_str) {
+            let .Some(inst_ver) = parse_semver(inst_str) else {
+                return .Err(.InvalidVersion { version: inst_str.clone() })
+            }
+            if compare_semver(inst_ver, version.clone()) > 0i32 {
+                return .Err(.DowngradeRejected {
+                    installed: inst_str.clone(),
+                    candidate: descriptor.version.clone(),
+                })
+            }
+        }
+    }
+    let .Some(download_bytes) = checked_add(descriptor.manual.size, descriptor.managed.size) else {
+        return .Err(.SizeOverflow)
+    }
+    let .Some(required_disk_bytes) = checked_add(download_bytes, INSTALL_OVERHEAD_BYTES) else {
+        return .Err(.SizeOverflow)
+    }
+    if free_bytes < required_disk_bytes {
+        return .Err(.InsufficientDiskSpace { required: required_disk_bytes, available: free_bytes })
+    }
+    let channel = if version.pre.is_empty() {
+        InstallChannel.Stable
+    } else {
+        InstallChannel.Beta
+    }
+    .Ok(InstallPlan {
+        channel,
+        version,
+        version_text: descriptor.version.clone(),
+        build_id: descriptor.build_id.clone(),
+        tag: descriptor.tag.clone(),
+        manual: descriptor.manual.clone(),
+        managed: descriptor.managed.clone(),
+        download_bytes,
+        required_disk_bytes,
+    })
+}

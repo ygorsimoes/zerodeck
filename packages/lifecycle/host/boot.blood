@@ -1,0 +1,199 @@
+/// Pure per-boot recovery marker gate for `exec-current`.
+///
+/// Rewritten in Blood from `crates/zerodeck-updater/src/boot.rs`.
+/// Zero I/O (`caps: []`). The launcher refuses to exec a generation unless disk reconciliation
+/// completed for the current kernel boot ID AND the target generation is valid with no
+/// uncommitted transaction.
+namespace host
+
+// `crates/zerodeck-updater/src/boot.rs:16-18`.
+pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+
+/// Parsed boot recovery marker (`boot.rs:20-25`).
+@derive(Eq)
+pub struct BootMarker {
+    pub schema: u32,
+    pub boot_id: str,
+}
+
+/// Typed refusal reasons returned when `exec-current` cannot safely start.
+@derive(Eq)
+pub enum BootRefusalReason {
+    BootIdUnavailable,
+    MarkerMissing,
+    MarkerMalformed,
+    MarkerSchemaUnsupported { schema: u32 },
+    BootIdMismatch { marker_boot_id: str, kernel_boot_id: str },
+    GenerationMissing,
+    GenerationInvalid { reason: str },
+    UncommittedTransaction,
+}
+
+pub fn BootRefusalReason.code(r: BootRefusalReason) -> str {
+    match r {
+        .BootIdUnavailable => "boot_id_unavailable",
+        .MarkerMissing => "marker_missing",
+        .MarkerMalformed => "marker_malformed",
+        .MarkerSchemaUnsupported { .. } => "marker_schema_unsupported",
+        .BootIdMismatch { .. } => "boot_id_mismatch",
+        .GenerationMissing => "generation_missing",
+        .GenerationInvalid { .. } => "generation_invalid",
+        .UncommittedTransaction => "uncommitted_transaction",
+    }
+}
+
+/// Decision for `exec-current`.
+@derive(Eq)
+pub enum BootDecision {
+    Start { boot_id: str, generation: str },
+    Refuse { reason: BootRefusalReason },
+}
+
+/// Inputs passed to `decide_exec_current` (`boot.rs:73-112`).
+@derive(Eq)
+pub struct BootCheckInput {
+    pub is_linux: bool,
+    pub kernel_boot_id: Option<str>,
+    pub marker_raw: Option<str>,
+    pub generation: Option<str>,
+    pub generation_valid: bool,
+    pub generation_error: str,
+    pub has_uncommitted_tx: bool,
+}
+
+/// Parses `state/boot-recovery.json` (`boot.rs:20-34`).
+pub fn parse_boot_marker(raw: str) -> Result<BootMarker, BootRefusalReason> {
+    let value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MarkerMalformed),
+    }
+    if !value.is_object() {
+        return .Err(.MarkerMalformed)
+    }
+    // `SchemaFile` reads the root `schema` as u32 or defaults to 0 for missing/wrong/overflowing
+    // values, then reports `UnsupportedSchema(0)` (schema.rs:113-125, boot.rs:20-34).
+    let schema = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => if n > 4294967295u64 { 0u32 } else { n.to_u32() },
+            .None => 0u32,
+        },
+        .None => 0u32,
+    }
+    if schema != BOOT_MARKER_SCHEMA {
+        return .Err(.MarkerSchemaUnsupported { schema })
+    }
+    let .Some(id_v) = value.get_view("boot_id") else {
+        return .Err(.MarkerMalformed)
+    }
+    let .Some(id_s) = id_v.as_str() else {
+        return .Err(.MarkerMalformed)
+    }
+    let trimmed = id_s.trim().clone()
+    if trimmed.is_empty() {
+        return .Err(.MarkerMalformed)
+    }
+    .Ok(BootMarker { schema, boot_id: trimmed })
+}
+
+/// Encodes a boot recovery marker deterministically.
+pub fn encode_boot_marker(boot_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(BOOT_MARKER_SCHEMA.to_u64())
+    w.key("boot_id")
+    w.str(boot_id.trim())
+    w.end_object()
+    w.finish().clone()
+}
+
+/// Decides whether `exec-current` may start the daemon (`boot.rs:73-112`).
+///
+/// - On Linux, missing/empty kernel `boot_id` fails closed (`BootIdUnavailable`).
+/// - Marker must exist, have schema 1, and match the current kernel `boot_id`.
+/// - No uncommitted transaction may remain pending.
+/// - Target generation must exist, be a valid 64-char lowercase SHA-256 id, and pass integrity.
+pub fn decide_exec_current(inp: BootCheckInput) -> BootDecision {
+    let resolved_boot_id = ""
+    match inp.kernel_boot_id {
+        .Some(raw_id) => {
+            let trimmed = raw_id.trim().clone()
+            if trimmed.is_empty() {
+                if inp.is_linux {
+                    return .Refuse { reason: .BootIdUnavailable }
+                }
+            } else {
+                resolved_boot_id = trimmed
+            }
+        }
+        .None => {
+            if inp.is_linux {
+                return .Refuse { reason: .BootIdUnavailable }
+            }
+        }
+    }
+
+    if !resolved_boot_id.is_empty() {
+        let .Some(marker_text) = inp.marker_raw else {
+            return .Refuse { reason: .MarkerMissing }
+        }
+        let marker = match parse_boot_marker(marker_text) {
+            .Ok(m) => m,
+            .Err(reason) => return .Refuse { reason },
+        }
+        if marker.boot_id != resolved_boot_id {
+            return .Refuse {
+                reason: .BootIdMismatch {
+                    marker_boot_id: marker.boot_id,
+                    kernel_boot_id: resolved_boot_id,
+                },
+            }
+        }
+    }
+
+    if inp.has_uncommitted_tx {
+        return .Refuse { reason: .UncommittedTransaction }
+    }
+
+    let gen = match inp.generation {
+        .Some(g) => g.clone(),
+        .None => return .Refuse { reason: .GenerationMissing },
+    }
+    if !is_valid_sha256(gen) {
+        return .Refuse { reason: .GenerationInvalid { reason: "invalid generation id" } }
+    }
+    if !inp.generation_valid {
+        return .Refuse { reason: .GenerationInvalid { reason: inp.generation_error.clone() } }
+    }
+
+    .Start { boot_id: resolved_boot_id, generation: gen }
+}
+
+/// Returns the boot ID to record after reconciliation, or `None` off Linux without a boot ID
+/// (`boot.rs:42-48`).
+pub fn boot_id_to_record(is_linux: bool, kernel_boot_id: Option<str>) -> Result<Option<str>, BootRefusalReason> {
+    match kernel_boot_id {
+        .Some(raw) => {
+            let trimmed = raw.trim().clone()
+            if trimmed.is_empty() {
+                if is_linux {
+                    .Err(.BootIdUnavailable)
+                } else {
+                    .Ok(.None)
+                }
+            } else {
+                .Ok(.Some(trimmed))
+            }
+        }
+        .None => {
+            if is_linux {
+                .Err(.BootIdUnavailable)
+            } else {
+                .Ok(.None)
+            }
+        }
+    }
+}

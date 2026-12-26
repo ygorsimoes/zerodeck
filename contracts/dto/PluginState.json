@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "name": "PluginState",
+  "source": "crates/zerodeck-protocol/src/plugin.rs",
+  "kind": "string_enum",
+  "doc": [
+    "Worker lifecycle state exposed on the wire exactly as the debug representation used before it",
+    "became a typed protocol enum (`Stopped`, `Starting`, `Running`, `BackingOff`, `Failed`,",
+    "`Stopping`)."
+  ],
+  "rename_all": "PascalCase",
+  "tag": null,
+  "untagged": false,
+  "deny_unknown_fields": false,
+  "optional_fields_nullable": false,
+  "flatten": [],
+  "variants": [
+    {
+      "rust_name": "Stopped",
+      "name": "Stopped",
+      "doc": [
+        "No worker is running, including static inventory listings without a live manager."
+      ],
+      "default": true
+    },
+    {
+      "rust_name": "Starting",
+      "name": "Starting",
+      "doc": [
+        "The worker is starting and has not confirmed readiness yet."
+      ]
+    },
+    {
+      "rust_name": "Running",
+      "name": "Running",
+      "doc": [
+        "The worker confirmed readiness and accepts calls."
+      ]
+    },
+    {
+      "rust_name": "BackingOff",
+      "name": "BackingOff",
+      "doc": [
+        "The supervisor waits before retrying a failed worker."
+      ]
+    },
+    {
+      "rust_name": "Failed",
+      "name": "Failed",
+      "doc": [
+        "The worker failed or was refused by launch policy and will not be restarted."
+      ]
+    },
+    {
+      "rust_name": "Stopping",
+      "name": "Stopping",
+      "doc": [
+        "The supervisor is stopping the worker."
+      ]
+    }
+  ]
+}

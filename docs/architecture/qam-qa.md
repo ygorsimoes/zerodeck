@@ -131,7 +131,7 @@ The automated coverage has three separate layers; none replaces the physical row
 | Physical Steam Deck / Steam | Real Gaming Mode QAM tab, Steam renderer, input isolation and sleep/resume behavior in the matrix above. | Manual only; a headless browser, simulated Webpack harness or VM does not satisfy a physical row. |
 
 Run `pnpm --dir frontend test` for the panel, focus, native adapter, readiness and admin contract.
-`cargo test -p zerodeck-updater --test admin_security` covers expiry, single-use consumption,
+`blood test --engine native packages/lifecycle/admin` covers expiry, single-use consumption,
 external authorization and target changes. The browser layer uses the `?native=1` fake Webpack QAM
 renderer, so it proves the packaged bundle and host lifecycle, not real Steam internals. These
 automated gates do not replace any physical row above.
@@ -140,5 +140,5 @@ automated gates do not replace any physical row above.
 
 - All 60 rows recorded with pass/fail.
 - Any failure has an issue, a workaround or a documented accepted limitation.
-- `just check` and `just ci` pass on the tested commit.
+- `blood check`, `blood test --engine native` and `just ci` pass on the tested commit.
 - The Full Preview is tested on the device and returned with `zerodeck switch back`.

@@ -1,0 +1,182 @@
+/// JSON parsing and deterministic encoding for backup manifests.
+namespace backup
+
+priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, BackupError> {
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}
+
+/// Parses a schema v1 or v2 backup manifest from raw bytes.
+///
+/// Rejects oversized input before JSON parsing and refuses unknown/future schemas without mutating
+/// anything (`crates/zerodeck-updater/src/backup.rs:1400-1416`).
+pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Manifest, BackupError> {
+    if bytes.len() > max_bytes {
+        return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
+    }
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+
+    let schema_v = match value.get_view("schema") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "schema" }),
+    }
+    let schema_u64 = match schema_v.as_u64() {
+        .Some(n) => n,
+        .None => return .Err(.InvalidField { field: "schema" }),
+    }
+    if schema_u64 != LEGACY_BACKUP_SCHEMA.to_u64() && schema_u64 != BACKUP_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_u64 })
+    }
+    let schema = schema_u64.to_u32()
+
+    let created_unix = match value.get_view("created_unix") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "created_unix" }),
+        },
+        .None => return .Err(.MissingField { field: "created_unix" }),
+    }
+
+    let source_v = match value.get_view("source") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "source" }),
+    }
+    let source = match source_v.as_str() {
+        .Some(s) => s,
+        .None => return .Err(.InvalidField { field: "source" }),
+    }
+
+    let roots_v = match value.get_view("roots") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { field: "roots" }),
+    }
+    if !roots_v.is_array() {
+        return .Err(.InvalidField { field: "roots" })
+    }
+    let roots = Vec.with_capacity<str>(roots_v.len())
+    for i in 0u64..roots_v.len() {
+        let .Some(item) = roots_v.at_view(i) else {
+            return .Err(.MalformedJson)
+        }
+        let .Some(name) = item.as_str() else {
+            return .Err(.InvalidField { field: "roots" })
+        }
+        roots.push(name)
+    }
+
+    let root_states = Vec.new<RootEntry>()
+    match value.get_view("root_states") {
+        .None => {}
+        .Some(rs_v) => {
+            if !rs_v.is_array() {
+                return .Err(.InvalidField { field: "root_states" })
+            }
+            for i in 0u64..rs_v.len() {
+                let .Some(item) = rs_v.at_view(i) else {
+                    return .Err(.MalformedJson)
+                }
+                if !item.is_object() {
+                    return .Err(.InvalidField { field: "root_states" })
+                }
+                let root_v = match item.get_view("root") {
+                    .Some(v) => v,
+                    .None => return .Err(.MissingField { field: "root" }),
+                }
+                let root = match root_v.as_str() {
+                    .Some(s) => s,
+                    .None => return .Err(.InvalidField { field: "root" }),
+                }
+                let state_v = match item.get_view("state") {
+                    .Some(v) => v,
+                    .None => return .Err(.MissingField { field: "state" }),
+                }
+                let state_str = match state_v.as_str() {
+                    .Some(s) => s,
+                    .None => return .Err(.InvalidField { field: "state" }),
+                }
+                let state = match parse_root_state(state_str) {
+                    .Some(s) => s,
+                    .None => return .Err(.InvalidRootState { value: state_str }),
+                }
+                root_states.push(RootEntry { root, state })
+            }
+        }
+    }
+
+    let manifest = Manifest {
+        schema,
+        created_unix,
+        source,
+        roots,
+        root_states,
+    }
+    validate_manifest(manifest)?
+    .Ok(manifest)
+}
+
+/// Returns `files` sorted deterministically by `path`.
+priv fn sort_files(move files: Vec<FileEntry>) -> Vec<FileEntry> {
+    let out = Vec.with_capacity<FileEntry>(files.len())
+    for item in move files {
+        out.push(item)
+    }
+    out.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
+        std.text.cmp(a.path, b.path)
+    })
+    out
+}
+
+/// Deterministic compact JSON encoding matching Rust field names and trailing newline
+/// (`crates/zerodeck-updater/src/backup.rs:47-62`).
+///
+/// `root_states` is omitted for schema 1 when empty (matching `skip_serializing_if =
+/// "Vec::is_empty"`). Each schema 2 entry is exactly `{ root, state }`; there is no file
+/// inventory extension.
+pub fn to_bytes(manifest: Manifest) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(manifest.schema.to_u64())
+    w.key("created_unix")
+    w.u64(manifest.created_unix)
+    w.key("source")
+    w.str(manifest.source)
+    w.key("roots")
+    w.begin_array()
+    for root in manifest.roots {
+        w.str(root)
+    }
+    w.end_array()
+    if !manifest.root_states.is_empty() {
+        w.key("root_states")
+        w.begin_array()
+        // Emit root states following `manifest.roots` order for determinism.
+        for root in manifest.roots {
+            match find_root_entry_index(manifest.root_states, root) {
+                .Some(idx) => {
+                    let entry = manifest.root_states[idx]
+                    w.begin_object()
+                    w.key("root")
+                    w.str(entry.root)
+                    w.key("state")
+                    w.str(entry.state.as_str())
+                    w.end_object()
+                }
+                .None => {}
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    let out = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+    out.push_str(w.finish())
+    out.push_byte(10u8)
+    out.into_vec()
+}

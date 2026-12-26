@@ -1,0 +1,377 @@
+/// Build and qualification provenance policy (`provenance.rs`).
+///
+/// Verification delegates to the configured `gh` CLI (`gh attestation verify`) exactly like the
+/// Rust contract; the CLI binary defaults to `gh` (`GH_BIN`/`--gh` can override it for tests and
+/// offline fixtures).
+namespace release
+
+pub const QUALIFICATION_PREDICATE_TYPE: str =
+    "https://github.com/{repo}/attestations/release-qualification/v2"
+
+@derive(Eq)
+pub struct AllowlistEntry {
+    pub tag: str,
+    pub source_sha: str,
+    pub manual_sha256: str,
+    pub managed_sha256: str,
+    pub profile: str,
+}
+
+pub struct Allowlist {
+    pub schema: u32,
+    pub releases: Vec<AllowlistEntry>,
+}
+
+pub struct QualificationExpectation {
+    pub source_sha: str,
+    pub source_ref: str,
+    pub release_id: Option<str>,
+    pub release: Option<GithubRelease>,
+}
+
+@derive(Eq)
+pub enum ProvenanceError {
+    Invalid { message: str },
+    QualificationMissing { message: str },
+}
+
+pub fn ProvenanceError.message(e: ProvenanceError) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+        .QualificationMissing { message } => message.clone(),
+    }
+}
+
+pub fn ProvenanceError.is_missing(e: ProvenanceError) -> bool {
+    match e {
+        .QualificationMissing { .. } => true,
+        .Invalid { .. } => false,
+    }
+}
+
+priv fn pv_invalid(message: str) -> ProvenanceError {
+    ProvenanceError.Invalid { message: message.clone() }
+}
+
+priv fn pv_missing(message: str) -> ProvenanceError {
+    ProvenanceError.QualificationMissing { message: message.clone() }
+}
+
+priv fn pv_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key.clone()) {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Loads the historical qualification allowlist; an absent file is an empty schema 1 list.
+pub fn allowlist_load(path: str) -> Result<Allowlist, str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Ok(Allowlist { schema: 1u32, releases: Vec.new<AllowlistEntry>() })
+            }
+            return .Err("cannot read allowlist ${path}: ${kind}")
+        }
+        std.Malformed { .. } => return .Err("allowlist ${path} is not UTF-8"),
+    }
+    let value: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("allowlist ${path} is not valid JSON"),
+    }
+    let schema: u32 = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n.to_u32(),
+            .None => return .Err("allowlist ${path} has no numeric schema"),
+        },
+        .None => return .Err("allowlist ${path} has no schema"),
+    }
+    let releases: Vec<AllowlistEntry> = []
+    match value.get_view("releases") {
+        .None => {}
+        .Some(array_val) => {
+            if !array_val.is_array() {
+                return .Err("allowlist ${path} releases is not an array")
+            }
+            for i in 0u64..array_val.len() {
+                let .Some(item) = array_val.at_view(i) else {
+                    return .Err("allowlist ${path} has a malformed entry")
+                }
+                let tag: str = match pv_str_field(item.clone(), "tag".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("allowlist ${path} entry has no tag"),
+                }
+                let source_sha: str = match pv_str_field(item.clone(), "sourceSha".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("allowlist ${path} entry has no sourceSha"),
+                }
+                let manual_sha256: str = match pv_str_field(item.clone(), "manualSha256".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("allowlist ${path} entry has no manualSha256"),
+                }
+                let managed_sha256: str = match pv_str_field(item.clone(), "managedSha256".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("allowlist ${path} entry has no managedSha256"),
+                }
+                let profile: str = match pv_str_field(item.clone(), "profile".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("allowlist ${path} entry has no profile"),
+                }
+                releases.push(AllowlistEntry {
+                    tag,
+                    source_sha,
+                    manual_sha256,
+                    managed_sha256,
+                    profile,
+                })
+            }
+        }
+    }
+    .Ok(Allowlist { schema, releases })
+}
+
+/// Whether this exact historical release is explicitly allowlisted.
+pub fn allowlist_contains(
+    list: Allowlist,
+    tag: str,
+    source_sha: str,
+    manual_sha256: str,
+    managed_sha256: str,
+    profile: str,
+) -> bool {
+    if list.schema != 1u32 {
+        return false
+    }
+    for entry in list.releases {
+        if entry.tag == tag && entry.source_sha == source_sha
+            && entry.manual_sha256 == manual_sha256
+            && entry.managed_sha256 == managed_sha256
+            && entry.profile == profile
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pv_is_regular_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match (try { std.sys.Fs.lstat(path.clone())? } catch { _ => return .Ok(false) }) {
+        st => .Ok(st.kind is .File),
+    }
+}
+
+/// Verifies an artifact's build provenance at the exact release tag.
+pub fn verify_build_provenance(
+    gh_bin: str,
+    repo: str,
+    file: str,
+    tag: str,
+    source_sha: str,
+    source_ref: str,
+) -> Result<(), ProvenanceError> needs { std.sys.Fs, std.sys.Process } {
+    match pv_is_regular_file(file.clone()) {
+        .Ok(true) => {}
+        .Ok(false) => return .Err(pv_invalid("archive not found: ${file}")),
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    match q_validate_tag(tag.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    if !is_valid_source_sha(source_sha.clone()) {
+        return .Err(pv_invalid("invalid source SHA"))
+    }
+    if source_ref != "refs/tags/${tag}" {
+        return .Err(pv_invalid("releases must be verified from refs/tags/${tag}"))
+    }
+    let signer: str = "${repo}/.github/workflows/release-pipeline.yml"
+    let args: Vec<str> = [
+        "attestation".clone(),
+        "verify".clone(),
+        file.clone(),
+        "--repo".clone(),
+        repo.clone(),
+        "--signer-workflow".clone(),
+        signer,
+        "--source-digest".clone(),
+        source_sha.clone(),
+        "--source-ref".clone(),
+        source_ref.clone(),
+        "--deny-self-hosted-runners".clone(),
+    ]
+    let out: ProcOutput = match run_program(gh_bin, args.view_of()) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    if !out.success() {
+        return .Err(pv_invalid("no accepted build provenance for ${tag}"))
+    }
+    .Ok(())
+}
+
+priv fn pv_asset_digest_matches(predicate: Predicate, label: str, digest: str, release: GithubRelease, name: str) -> Result<(), ProvenanceError> {
+    let asset: GithubAsset = match release.asset(name.clone()) {
+        .Some(a) => a,
+        .None => return .Err(pv_invalid("qualification release has no ${label} asset ${name}")),
+    }
+    match asset.digest.clone() {
+        .Some(raw) => {
+            let trimmed: str = if raw.starts_with("sha256:") { raw[7u64..raw.len].clone() } else { raw.clone() }
+            if trimmed != digest {
+                return .Err(pv_invalid("qualification ${label} digest does not match the release asset"))
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Verifies `release-qualification/v2` evidence for one exact archive.
+pub fn verify_qualification_provenance(
+    gh_bin: str,
+    repo: str,
+    file: str,
+    tag: str,
+    profile: str,
+    expected: QualificationExpectation,
+) -> Result<Predicate, ProvenanceError> needs { std.sys.Fs, std.sys.Process } {
+    match pv_is_regular_file(file.clone()) {
+        .Ok(true) => {}
+        .Ok(false) => return .Err(pv_invalid("archive not found: ${file}")),
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    if !qualification_profile_valid(profile.clone()) {
+        return .Err(pv_invalid("profile must be pr or full"))
+    }
+    match q_validate_tag(tag.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    if expected.source_ref != "refs/tags/${tag}" {
+        return .Err(pv_invalid("qualification evidence must be from refs/tags/${tag}"))
+    }
+    let digest: str = match sha256_file(file.clone()) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    let signer: str = "${repo}/.github/workflows/qualify-release.yml"
+    let predicate_type: str = "https://github.com/${repo}/attestations/release-qualification/v2"
+    let args: Vec<str> = [
+        "attestation".clone(),
+        "verify".clone(),
+        file.clone(),
+        "--repo".clone(),
+        repo.clone(),
+        "--signer-workflow".clone(),
+        signer,
+        "--source-ref".clone(),
+        expected.source_ref.clone(),
+        "--source-digest".clone(),
+        expected.source_sha.clone(),
+        "--predicate-type".clone(),
+        predicate_type,
+        "--format".clone(),
+        "json".clone(),
+        "--deny-self-hosted-runners".clone(),
+    ]
+    let out: ProcOutput = match run_program(gh_bin, args.view_of()) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    if !out.success() {
+        let stderr: str = out.stderr.trim().clone()
+        let attestations: str = "/repos/${repo}/attestations/"
+        // Match the Rust policy: a missing attestation endpoint is a policy skip, not an error.
+        if (stderr.contains("HTTP 404") && stderr.contains(attestations))
+            || stderr.contains("no attestations found")
+        {
+            return .Err(pv_missing("no release-qualification/v2 attestation for ${tag} (${digest})"))
+        }
+        return .Err(pv_invalid("gh attestation verify failed for ${tag}: ${stderr}"))
+    }
+    let payload: std.json.Value = try {
+        std.json.Value.parse_bytes(out.stdout)?
+    } catch {
+        std.json.Bad { .. } => return .Err(pv_invalid("gh attestation verify returned invalid JSON")),
+    }
+    let predicate_value: std.json.Value = match find_json_key(payload.clone(), "predicate".clone()) {
+        .Some(v) => v,
+        .None => payload,
+    }
+    let predicate_text: str = std.json.encode(predicate_value)
+    let predicate: Predicate = match parse_predicate_text(predicate_text) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    match verify_predicate(predicate.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(pv_invalid(err)),
+    }
+    if predicate.tag != tag {
+        return .Err(pv_invalid("qualification attestation names ${predicate.tag}, expected ${tag}"))
+    }
+    if predicate.managed_sha256 != digest {
+        return .Err(pv_invalid("qualification attestation is for a different managed digest"))
+    }
+    if predicate.source_sha != expected.source_sha {
+        return .Err(pv_invalid("qualification attestation names source ${predicate.source_sha}, expected ${expected.source_sha}"))
+    }
+    if predicate.source_ref != expected.source_ref {
+        return .Err(pv_invalid("qualification attestation names ref ${predicate.source_ref}, expected ${expected.source_ref}"))
+    }
+    match expected.release_id.clone() {
+        .Some(release_id) => {
+            if predicate.release_id != release_id {
+                return .Err(pv_invalid("qualification attestation names release ${predicate.release_id}, expected ${release_id}"))
+            }
+        }
+        .None => {}
+    }
+    match expected.release.clone() {
+        .Some(release) => {
+            let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+            let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
+            let installer_name: str = installer_asset_name("x86_64".clone())
+            let launcher_name: str = LAUNCHER.clone()
+            let install_name: str = INSTALL.clone()
+            let entries: Vec<(str, str, str)> = [
+                ("manual".clone(), predicate.manual_sha256.clone(), manual_name),
+                ("managed".clone(), predicate.managed_sha256.clone(), managed_name),
+                ("installer".clone(), predicate.installer_sha256.clone(), installer_name.clone()),
+                ("launcher".clone(), predicate.launcher_sha256.clone(), launcher_name),
+                ("install".clone(), predicate.install_sha256.clone(), install_name),
+                ("host".clone(), predicate.host_sha256.clone(), installer_name),
+            ]
+            for entry in entries {
+                let _ = pv_asset_digest_matches(
+                    predicate.clone(),
+                    entry.0,
+                    entry.1,
+                    release.clone(),
+                    entry.2,
+                )?
+            }
+            match predicate.recover_sha256.clone() {
+                .Some(recover_digest) => {
+                    let recover_name: str = recover_asset_name("x86_64".clone())
+                    let _ = pv_asset_digest_matches(
+                        predicate.clone(),
+                        "recovery".clone(),
+                        recover_digest,
+                        release,
+                        recover_name,
+                    )?
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if predicate.profile != profile {
+        return .Err(pv_invalid("qualification profile is ${predicate.profile}, expected ${profile}"))
+    }
+    .Ok(predicate)
+}

@@ -1,5 +1,7 @@
 # 0008 — The page reports its runtime to the CEF supervisor
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The supervisor could only tell whether an injected page connected, timed out or crashed. A Steam

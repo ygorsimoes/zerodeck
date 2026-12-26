@@ -1,0 +1,193 @@
+/// Pure administrative window projection (300 s plan TTL, 900 s operation lease).
+///
+/// Contract sources:
+/// - Plan lifetime `300` seconds: `crates/zerodeck-updater/src/admin/check.rs:18`, applied per
+///   plan validation in `zerodeck-protocol/src/admin.rs:360-380`.
+/// - Operation lease `900` seconds: `crates/zerodeck-updater/src/admin/operation.rs:12-14` and
+///   the daemon's matching constant `crates/zerodeckd/src/admin.rs:15`.
+/// - Durable commit wins over expiry: controller `operation.rs:102-124`; daemon
+///   `crates/zerodeckd/src/admin.rs:118-132,261-296`.
+/// - Pending transaction keeps an operation live past its lease and may project a public phase:
+///   `operation.rs:118-124`, `admin.rs:273-286`.
+///
+/// The daemon only projects this view; the root controller owns persisting a transition
+/// (`operation.rs:104-111`). No real clock is read: `now_ns` is an explicit parameter.
+namespace admin
+
+/// Seconds converted to the single unit used by this package.
+pub const NS_PER_SECOND: u64 = 1_000_000_000u64
+
+/// Plan TTL: 300 s (`check.rs:18`).
+pub const PLAN_WINDOW_NS: u64 = 300u64 * NS_PER_SECOND
+
+/// Operation lease without a commit or pending marker: 900 s (`operation.rs:14`).
+pub const OPERATION_LEASE_NS: u64 = 900u64 * NS_PER_SECOND
+
+/// Sanitized error stored by `operation.rs:105-110` when the lease expires.
+pub const LEASE_EXPIRED_ERROR: str =
+    "the administrative operation lease expired before a terminal result"
+
+/// Fail-closed reason when the injected clock moves behind `started_at_ns`.
+pub const CLOCK_ROLLBACK_ERROR: str =
+    "the administrative operation clock moved backwards"
+
+/// Durable markers observed by the projection.
+///
+/// `committed_transaction` is `state.update.json.last_committed_transaction`; `journal_marker` is
+/// the root recovery journal's `last-committed` file; `pending_transaction` is
+/// `state.update.json.pending.id`; `public_pending_phase` is the daemon's pure mapping from
+/// `public-status.json.pending.phase` (`crates/zerodeckd/src/admin.rs:247-296`).
+@derive(Eq)
+pub struct Markers {
+    pub committed_transaction: Option<str>,
+    pub journal_marker: Option<str>,
+    pub pending_transaction: Option<str>,
+    pub public_pending_phase: Option<Phase>,
+}
+
+/// Empty marker set.
+pub fn Markers.none() -> Markers {
+    Markers {
+        committed_transaction: .None,
+        journal_marker: .None,
+        pending_transaction: .None,
+        public_pending_phase: .None,
+    }
+}
+
+/// The persistence work the caller still owns after projecting the view.
+@derive(Copy, Eq)
+pub enum WindowAction {
+    None,
+    PersistSucceeded,
+    PersistFailed,
+    PersistPhase { phase: Phase },
+}
+
+/// Effective operation view plus the transition the controller may persist.
+@derive(Eq)
+pub struct EffectiveWindow {
+    pub operation: Option<OperationState>,
+    pub action: WindowAction,
+    pub live: bool,
+}
+
+/// True when a marker names `id`.
+priv fn marker_is(marker: Option<str>, id: str) -> bool {
+    match marker {
+        .Some(value) => value == id,
+        .None => false,
+    }
+}
+
+/// True when either durable commit marker names this operation.
+///
+/// Controller `operation.rs:102-117` checks `last_committed_transaction` and the recovery-journal
+/// marker; the daemon checks the same two proofs in `admin.rs:118-132,273-279`.
+pub fn has_durable_commit(markers: Markers, id: str) -> bool {
+    marker_is(markers.committed_transaction, id)
+        || marker_is(markers.journal_marker, id)
+}
+
+/// Projects the effective state of one operation at `now_ns`.
+///
+/// Precedence matches the controller and daemon:
+/// 1. matching durable commit -> `Succeeded` even after the lease and even on clock rollback;
+/// 2. matching pending transaction -> stay live past the lease (and project a public phase when
+///    the current phase is `Applying`);
+/// 3. backwards clock -> fail closed (`Failed`), stronger than the Rust saturating subtraction;
+/// 4. lease exhausted (`now - started >= 900 s`) -> `Failed`;
+/// 5. otherwise -> unchanged and live.
+///
+/// A terminal phase is returned unchanged with `live: false` and no action.
+pub fn window(
+    operation: Option<OperationState>,
+    markers: Markers,
+    now_ns: u64,
+) -> EffectiveWindow {
+    let .Some(original) = operation.clone() else {
+        return EffectiveWindow {
+            operation: .None,
+            action: .None,
+            live: false,
+        }
+    };
+    if !is_active(original.phase) {
+        return EffectiveWindow {
+            operation: .Some(original.clone()),
+            action: .None,
+            live: false,
+        }
+    }
+
+    if has_durable_commit(markers, original.id) {
+        return EffectiveWindow {
+            operation: .Some(OperationState {
+                phase: .Succeeded,
+                finished_at_ns: .Some(now_ns),
+                error: .None,
+                ..original.clone()
+            }),
+            action: .PersistSucceeded,
+            live: false,
+        }
+    }
+
+    if marker_is(markers.pending_transaction, original.id) {
+        if original.phase == .Applying {
+            match markers.public_pending_phase {
+                .Some(public_phase) => {
+                    if public_phase != original.phase && public_phase != .Idle {
+                        let projected = OperationState {
+                            phase: public_phase,
+                            ..original.clone()
+                        }
+                        return EffectiveWindow {
+                            operation: .Some(projected),
+                            action: .PersistPhase { phase: public_phase },
+                            live: is_active(public_phase),
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        return EffectiveWindow {
+            operation: .Some(original.clone()),
+            action: .None,
+            live: true,
+        }
+    }
+
+    if now_ns < original.started_at_ns {
+        return EffectiveWindow {
+            operation: .Some(OperationState {
+                phase: .Failed,
+                finished_at_ns: .Some(now_ns),
+                error: .Some(CLOCK_ROLLBACK_ERROR),
+                ..original.clone()
+            }),
+            action: .PersistFailed,
+            live: false,
+        }
+    }
+
+    if now_ns - original.started_at_ns >= OPERATION_LEASE_NS {
+        return EffectiveWindow {
+            operation: .Some(OperationState {
+                phase: .Failed,
+                finished_at_ns: .Some(now_ns),
+                error: .Some(LEASE_EXPIRED_ERROR),
+                ..original.clone()
+            }),
+            action: .PersistFailed,
+            live: false,
+        }
+    }
+
+    EffectiveWindow {
+        operation: .Some(original.clone()),
+        action: .None,
+        live: true,
+    }
+}

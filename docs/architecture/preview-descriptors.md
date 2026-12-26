@@ -85,7 +85,8 @@ The detached signature is the hex-encoded ed25519 signature over the exact descr
 the descriptor as `<name>.sig`. `qualification` is optional for online previews and required for an
 importable bundle: `preview import` re-hashes `qualification.json` and rejects it unless it matches
 the signed size and digest. The evidence also carries `suite: "ci-v1"` and exactly the required
-`rust`, `deny`, `python`, `frontend` and `docker` jobs.
+`rust` (the retained required check id for the Blood verification), `deny`, `python`, `frontend` and
+`docker` jobs.
 
 ## Verifying a candidate
 
@@ -132,7 +133,8 @@ directly to the immutable preview release; the bundle import path remains for ai
 Import verifies all four before copying them under `<root>/previews/<pr>/<digest>/` (`0700`); it
 never stages or activates and is idempotent for the same digest. The qualification evidence must name
 the signed identity exactly: `suite: "ci-v1"`, `run_id`, `run_attempt`, `tested_sha`, `artifact_id`,
-`digest`, `size` and exactly the required jobs `rust`, `deny`, `python`, `frontend` and `docker` (no
+`digest`, `size` and exactly the required jobs `rust` (retained check id for the Blood verification),
+`deny`, `python`, `frontend` and `docker` (no
 VM or arbitrary job names). Evidence that does not match those bytes is rejected before anything is
 copied, and the copied bundle is verified again in its final layout.
 

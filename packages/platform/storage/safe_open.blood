@@ -1,0 +1,146 @@
+/// Narrow native descriptor-relative open boundary for `SafePath.open`.
+///
+/// Exposes only the pinned root open and `openat` for one validated path component (never a full
+/// path), plus a package-private test-only `umask` helper. Policy, validation, and error
+/// classification stay in Blood.
+namespace storage
+
+/// Observed POSIX owner (`st_uid`, `st_gid`) from `lstat`.
+@derive(Copy, Eq)
+pub struct FileOwner {
+    pub uid: u32
+    pub gid: u32
+}
+
+/// Blood-facing service used by `SafePath.open`; production callers only need this service,
+/// never the raw FFI symbol.
+pub service SafeFs {
+    /// Opens the canonical jail root with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    fn open_root(path: str) -> i32;
+    /// Returns the new descriptor (`>= 0`) or `-errno` on failure.
+    fn open_component(dirfd: i32, name: str, is_last: bool) -> i32;
+    /// Reads real `st_uid`/`st_gid` via `lstat`, returning `0` or `-errno`.
+    fn lstat_owner(path: str, mut uid_out: u32, mut gid_out: u32) -> i32;
+    /// Reads unprivileged available bytes (`f_bavail * f_frsize`) via `statvfs`, returning `0` or `-errno`.
+    fn statvfs_free_bytes(path: str, mut free_bytes_out: u64) -> i32;
+}
+
+/// Public bundle for root wiring; consumers write `provide { storage.SafeFsHost }` without
+/// naming the package-private extern service.
+pub bundle SafeFsHost = { SafeFs.Live, SafeFsSys }
+
+@target(os = "linux")
+priv extern service SafeFsSys {
+    /// Returns the new descriptor (`>= 0`) or `-errno` on failure.
+    fn open_root(path: [u8]) -> i32 = "zc_storage_open_root";
+    fn open_component(dirfd: i32, name: [u8], is_last: i32) -> i32 = "zc_storage_open_component";
+    fn lstat_owner(path: [u8], mut uid_out: u32, mut gid_out: u32) -> i32 = "zc_storage_lstat_owner";
+    fn statvfs_free_bytes(path: [u8], mut free_bytes_out: u64) -> i32 = "zc_storage_statvfs";
+    fn set_umask(mask: u32) -> u32 = "zc_storage_umask";
+}
+
+layer SafeFs.Live: SafeFs needs { SafeFsSys } {
+    fn open_root(path: str) -> i32 {
+        let bytes: [u8] = path;
+        SafeFsSys.open_root(bytes)
+    }
+
+    fn open_component(dirfd: i32, name: str, is_last: bool) -> i32 {
+        let bytes: [u8] = name;
+        SafeFsSys.open_component(dirfd, bytes, if is_last { 1i32 } else { 0i32 })
+    }
+
+    fn lstat_owner(path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
+        let bytes: [u8] = path;
+        SafeFsSys.lstat_owner(bytes, mut uid_out, mut gid_out)
+    }
+
+    fn statvfs_free_bytes(path: str, mut free_bytes_out: u64) -> i32 {
+        let bytes: [u8] = path;
+        SafeFsSys.statvfs_free_bytes(bytes, mut free_bytes_out)
+    }
+}
+
+/// Opens the canonical root path with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+priv fn open_root_raw(path: str) -> i32 needs { SafeFs } {
+    SafeFs.open_root(path)
+}
+
+/// Opens one path component relative to `dirfd`, returning a descriptor or a negative errno.
+priv fn open_component_raw(dirfd: i32, name: str, is_last: bool) -> i32 needs { SafeFs } {
+    SafeFs.open_component(dirfd, name, is_last)
+}
+
+/// Reads the real `(uid, gid)` of `path` using `lstat` on native filesystems.
+/// Returns `.Ok(.None)` when `path` does not exist or on virtual layers without POSIX owners.
+pub fn lstat_owner(path: str) -> Result<Option<FileOwner>, PlatformError> needs { std.sys.Fs, SafeFs } {
+    let parent = parent_dir(path)
+    match root_layer_is_native(parent) {
+        .Ok(true) => {}
+        .Ok(false) => return .Ok(.None),
+        .Err(err) => return .Err(err.clone()),
+    }
+    let uid: u32 = 0u32
+    let gid: u32 = 0u32
+    let rc: i32 = SafeFs.lstat_owner(path, mut uid, mut gid)
+    if rc == 0i32 {
+        return .Ok(.Some(FileOwner { uid, gid }))
+    }
+    if rc == -std.os.ENOENT {
+        return .Ok(.None)
+    }
+    .Err(.Io { path: path.clone(), detail: io_error_detail(std.sys.io_of(-rc, path)) })
+}
+
+/// Resolves the non-root host user identity using `/etc/passwd`, `/etc/group`, `env_user`,
+/// and the real `st_uid` of `user_home` (when running as root).
+pub fn resolve_host_user(
+    user_home: str,
+    env_user: Option<str>,
+) -> Result<storage_pure.HostUserIdentity, str> needs { std.sys.Fs, SafeFs } {
+    let euid = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => 0u32,
+    }
+    let identity = storage_pure.ProcessIdentity {
+        uid: euid,
+        euid,
+        gid: 0u32,
+        egid: 0u32,
+    }
+    if euid != 0u32 {
+        return storage_pure.resolve_host_user_from(user_home, identity, "", "", env_user, .None)
+    }
+    let passwd: str = try {
+        std.sys.Fs.read_text("/etc/passwd")?.clone()
+    } catch {
+        _ => "",
+    }
+    let group: str = try {
+        std.sys.Fs.read_text("/etc/group")?.clone()
+    } catch {
+        _ => "",
+    }
+    let home_owner_uid: Option<u32> = match lstat_owner(user_home) {
+        .Ok(.Some(owner)) => .Some(owner.uid),
+        _ => .None,
+    }
+    storage_pure.resolve_host_user_from(user_home, identity, passwd, group, env_user, home_owner_uid)
+}
+
+/// Reads real unprivileged available bytes (`f_bavail * f_frsize`) on the filesystem holding `path`.
+/// Fails closed on any `statvfs` error.
+pub fn statvfs_free_bytes(path: str) -> Result<u64, PlatformError> needs { SafeFs } {
+    let free: u64 = 0u64
+    let rc: i32 = SafeFs.statvfs_free_bytes(path, mut free)
+    if rc == 0i32 {
+        return .Ok(free)
+    }
+    .Err(.Io { path: path.clone(), detail: io_error_detail(std.sys.io_of(-rc, path)) })
+}
+
+/// Test helper to set the process umask while checking explicit mode application.
+/// Process-global and NOT thread-safe: strictly for sequential unit tests only.
+priv fn set_process_umask(mask: u32) -> u32 needs { SafeFsSys } {
+    SafeFsSys.set_umask(mask)
+}

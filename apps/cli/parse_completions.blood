@@ -1,0 +1,35 @@
+/// CLI parser for `zerodeck completions`.
+namespace zerodeck_cli
+
+fn parse_completions(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
+    let shell: Option<Shell> = .None
+    let saw_dd = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i = i + 1u64
+        if !saw_dd && tok == "--" {
+            saw_dd = true
+            continue
+        }
+        if !saw_dd && tok.starts_with("-") && tok.len() > 1u64 {
+            return .Err(CliError.new(.UnknownFlag, "unexpected argument '${tok}' found", .Usage))
+        }
+        match shell {
+            .Some(_) => {
+                return .Err(CliError.new(.UnexpectedArgument, "unexpected argument '${tok}' found", .Usage))
+            }
+            .None => match Shell.parse(tok) {
+                .Some(s) => shell = .Some(s),
+                .None => {
+                    return .Err(CliError.new(
+                        .InvalidValue,
+                        "invalid value '${tok}' for '[SHELL]' [possible values: bash, elvish, fish, powershell, zsh]",
+                        .Usage,
+                    ))
+                }
+            },
+        }
+    }
+    .Ok(.Completions { flags: flags.clone(), shell: shell.unwrap_or(.Bash) })
+}

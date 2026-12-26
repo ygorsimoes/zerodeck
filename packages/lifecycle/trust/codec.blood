@@ -1,0 +1,192 @@
+/// Deterministic JSON encoding and parsing for `state/trust.json` v1.
+namespace trust
+
+// --- Deterministic JSON encoding/decoding for `state/trust.json` (schema v1) ---
+
+/// Encodes `TrustState` deterministically matching Rust `trust.json` field names (`state.rs:692-717`).
+pub fn to_bytes(state: TrustState) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(state.schema.to_u64())
+    w.key("channel_sequences")
+    w.begin_object()
+    for cs in sort_channel_seqs(state.channel_sequences.clone()) {
+        w.key(cs.channel)
+        w.u64(cs.sequence)
+    }
+    w.end_object()
+    w.key("descriptor_sequences")
+    w.begin_object()
+    for ds in sort_descriptor_seqs(state.descriptor_sequences.clone()) {
+        w.key(ds.tag)
+        w.u64(ds.sequence)
+    }
+    w.end_object()
+    w.key("preview_sequence")
+    w.u64(state.preview_sequence)
+    w.key("preview_revocations")
+    w.begin_array()
+    for rev in state.preview_revocations {
+        w.str(rev)
+    }
+    w.end_array()
+    w.key("trusted_time")
+    match state.trusted_time {
+        .Some(t) => w.u64(t),
+        .None => w.null(),
+    }
+    w.key("trusted_root")
+    match state.trusted_root {
+        .Some(r) => w.str(r),
+        .None => w.null(),
+    }
+    w.key("preview_root")
+    match state.preview_root {
+        .Some(r) => w.str(r),
+        .None => w.null(),
+    }
+    w.end_object()
+    let out = std.bytes.Bytes.with_capacity(w.len() + 1u64)
+    out.push_str(w.finish())
+    out.push_byte(10u8)
+    out.into_vec()
+}
+
+/// Extracts a flat JSON `{ "key": u64, ... }` map field from a parsed `std.json.Value`.
+priv fn parse_u64_map_value(root: std.json.Value, field: str) -> Result<Vec<DescriptorSeq>, RejectReason> {
+    let .Some(obj) = root.get_view(field) else {
+        return .Ok(Vec.new<DescriptorSeq>())
+    }
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .Err(.InvalidField { field: field.clone() })
+            }
+            let out = Vec.with_capacity<DescriptorSeq>(keys.len())
+            for i in 0u64..keys.len() {
+                let .Some(n) = values[i].as_u64() else {
+                    return .Err(.InvalidField { field: field.clone() })
+                }
+                out.push(DescriptorSeq { tag: keys[i].clone(), sequence: n })
+            }
+            .Ok(out)
+        }
+        _ => .Err(.InvalidField { field: field.clone() }),
+    }
+}
+
+priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, RejectReason> {
+    let value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}
+
+/// Parses a `state/trust.json` schema v1 document from raw bytes with an explicit size bound.
+pub fn parse(bytes: [u8], max_bytes: u64) -> Result<TrustState, RejectReason> {
+    if bytes.len() > max_bytes {
+        return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
+    }
+    let value = parse_json(bytes)?
+    if !value.is_object() {
+        return .Err(.MalformedJson)
+    }
+
+    let schema_u64 = match value.get_view("schema") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "schema" }),
+        },
+        .None => return .Err(.MissingField { field: "schema" }),
+    }
+    if schema_u64 != TRUST_STATE_SCHEMA.to_u64() {
+        return .Err(.UnsupportedSchema { schema: schema_u64 })
+    }
+
+    let raw_channels = parse_u64_map_value(value, "channel_sequences")?
+    let channel_sequences = Vec.new<ChannelSeq>()
+    for entry in raw_channels {
+        channel_sequences = upsert_channel_seq(channel_sequences, entry.tag, entry.sequence)
+    }
+
+    let raw_descriptors = parse_u64_map_value(value, "descriptor_sequences")?
+    let descriptor_sequences = Vec.new<DescriptorSeq>()
+    for entry in raw_descriptors {
+        descriptor_sequences = upsert_descriptor_seq(descriptor_sequences, entry.tag, entry.sequence)
+    }
+
+    let preview_sequence = match value.get_view("preview_sequence") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return .Err(.InvalidField { field: "preview_sequence" }),
+        },
+        .None => 0u64,
+    }
+
+    let preview_revocations = Vec.new<str>()
+    match value.get_view("preview_revocations") {
+        .None => {}
+        .Some(arr) => {
+            if !arr.is_array() {
+                return .Err(.InvalidField { field: "preview_revocations" })
+            }
+            for i in 0u64..arr.len() {
+                let .Some(item) = arr.at_view(i) else { return .Err(.MalformedJson) }
+                let .Some(rev) = item.as_str() else {
+                    return .Err(.InvalidField { field: "preview_revocations" })
+                }
+                preview_revocations.push(rev)
+            }
+        }
+    }
+
+    let trusted_time: Option<u64> = match value.get_view("trusted_time") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_u64() {
+                .Some(n) => .Some(n),
+                .None => return .Err(.InvalidField { field: "trusted_time" }),
+            }
+        },
+    }
+
+    let trusted_root: Option<str> = match value.get_view("trusted_root") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_str() {
+                .Some(s) => .Some(s),
+                .None => return .Err(.InvalidField { field: "trusted_root" }),
+            }
+        },
+    }
+
+    let preview_root: Option<str> = match value.get_view("preview_root") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_str() {
+                .Some(s) => .Some(s),
+                .None => return .Err(.InvalidField { field: "preview_root" }),
+            }
+        },
+    }
+
+    .Ok(TrustState {
+        schema: TRUST_STATE_SCHEMA,
+        channel_sequences,
+        descriptor_sequences,
+        preview_sequence,
+        preview_revocations,
+        trusted_time,
+        trusted_root,
+        preview_root,
+    })
+}

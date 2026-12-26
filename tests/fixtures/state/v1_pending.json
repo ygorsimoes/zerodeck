@@ -1,0 +1,25 @@
+{
+  "last_confirmed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "rollback_target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "quarantined": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  ],
+  "pending": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "previous": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "phase": "verifying",
+    "was_running": true,
+    "start_attempted": false,
+    "rollback_target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "preview": null,
+    "preview_exit": false
+  },
+  "preview": null,
+  "last_result": null,
+  "last_error": null,
+  "schema": 1,
+  "unknown_future_field": {
+    "ignored": true
+  }
+}

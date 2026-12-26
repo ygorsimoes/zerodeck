@@ -1,0 +1,216 @@
+/// Pure monotonic trust floor (`state/trust.json`, schema v1).
+///
+/// Rewritten in Blood from the contracts documented in:
+/// - `crates/zerodeck-updater/src/state.rs:14,690-740` (`TrustState`, `TRUST_STATE_SCHEMA = 1`)
+/// - `crates/zerodeck-updater/src/catalog.rs:34-46,412-498,610-695` (channel floor, clock,
+///   trusted root, expiry, `min_updater`, downgrade policy)
+/// - `crates/zerodeck-updater/src/preview.rs:190-220` and
+///   `crates/zerodeck-protocol/src/preview.rs:6-10,185-230` (preview sequence, revocations, expiry)
+/// - `crates/zerodeck-updater/src/main.rs:1609-1658` (authoritative local revocations, pinned
+///   preview keyring, monotonic preview sequence and trusted time)
+/// - `crates/zerodeck-updater/src/bin/zerodeck-install.rs:993,1197,1309,1378,1403`
+///   (`descriptor_sequences` for exact-release descriptors)
+/// - `docs/architecture/adr/0018-channel-selection-and-pinning.md`
+///
+/// Sequence admission matches Rust `catalog.rs:465`, `install_manifest.rs:88,244`,
+/// `zerodeck-install.rs:997` and `zerodeck-protocol/src/preview.rs:187`: only a sequence below the
+/// stored floor is rejected, while re-reading the same signed sequence is accepted.
+/// `preview_revocations` preserves the exact order and duplicates of serde on read/write.
+///
+/// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
+namespace trust
+
+// `crates/zerodeck-updater/src/state.rs:14`.
+pub const TRUST_STATE_SCHEMA: u32 = 1u32
+// `crates/zerodeck-updater/src/catalog.rs:34`.
+pub const CHANNEL_SCHEMA: u32 = 1u32
+// `crates/zerodeck-protocol/src/preview.rs:6-10`.
+pub const PREVIEW_DESCRIPTOR_SCHEMA_V1: u32 = 1u32
+pub const PREVIEW_DESCRIPTOR_SCHEMA_V2: u32 = 2u32
+pub const PREVIEW_INDEX_SCHEMA: u32 = 1u32
+// `crates/zerodeck-updater/src/catalog.rs:32`.
+pub const MAX_TRUST_BYTES: u64 = 64u64 * 1024u64
+pub const NS_PER_SEC: u64 = 1000000000u64
+
+/// Signed release channel (`crates/zerodeck-updater/src/catalog.rs:38-68`).
+@derive(Copy, Eq)
+pub enum Channel {
+    Stable,
+    Beta,
+    Testing,
+}
+
+/// Lowercase wire name for `Channel` (`catalog.rs:58-65`).
+pub fn Channel.as_str(ch: Channel) -> str {
+    match ch {
+        .Stable => "stable",
+        .Beta => "beta",
+        .Testing => "testing",
+    }
+}
+
+/// Parses only the three signed channel names (`catalog.rs:48-55`).
+pub fn parse_channel(value: str) -> Option<Channel> {
+    if value == "stable" {
+        .Some(.Stable)
+    } else if value == "beta" {
+        .Some(.Beta)
+    } else if value == "testing" {
+        .Some(.Testing)
+    } else {
+        .None
+    }
+}
+
+/// Operator selection policy (`crates/zerodeck-updater/src/state.rs:50-59`, ADR 0018).
+@derive(Eq)
+pub enum Selection {
+    Unknown,
+    Follow { channel: Channel },
+    Pinned { tag: str, version: str, build_id: str },
+}
+
+/// One entry in `TrustState.channel_sequences` (kept sorted by channel name).
+@derive(Eq)
+pub struct ChannelSeq {
+    pub channel: str,
+    pub sequence: u64,
+}
+
+/// One entry in `TrustState.descriptor_sequences` (kept sorted by release tag).
+@derive(Eq)
+pub struct DescriptorSeq {
+    pub tag: str,
+    pub sequence: u64,
+}
+
+/// Monotonic trust state (`crates/zerodeck-updater/src/state.rs:692-717`).
+///
+/// Field names match `state/trust.json` schema v1 exactly. Recovery and rollback MUST NEVER
+/// restore this file.
+@derive(Eq)
+pub struct TrustState {
+    pub schema: u32,
+    pub channel_sequences: Vec<ChannelSeq>,
+    pub descriptor_sequences: Vec<DescriptorSeq>,
+    pub preview_sequence: u64,
+    pub preview_revocations: Vec<str>,
+    /// Last accepted trusted time observation in Unix seconds (`state.rs:710`).
+    pub trusted_time: Option<u64>,
+    /// SHA-256 hex digest of the pinned `trusted-root.json` (`state.rs:713`).
+    pub trusted_root: Option<str>,
+    /// SHA-256 hex digest of the pinned `preview-root.json` (`state.rs:716`).
+    pub preview_root: Option<str>,
+}
+
+/// Builds an empty schema v1 `TrustState` (`crates/zerodeck-updater/src/state.rs:720-735`).
+pub fn empty_state() -> TrustState {
+    TrustState {
+        schema: TRUST_STATE_SCHEMA,
+        channel_sequences: Vec.new<ChannelSeq>(),
+        descriptor_sequences: Vec.new<DescriptorSeq>(),
+        preview_sequence: 0u64,
+        preview_revocations: Vec.new<str>(),
+        trusted_time: .None,
+        trusted_root: .None,
+        preview_root: .None,
+    }
+}
+
+/// Candidate metadata presented for admission against the monotonic trust floor.
+@derive(Eq)
+pub enum TrustCandidate {
+    /// Signed channel document (`catalog.rs:189-201,412-498`).
+    ChannelUpdate {
+        channel: Channel,
+        sequence: u64,
+        expires_ns: u64,
+        version: str,
+        min_updater: str,
+        updater_version: str,
+        trusted_root: str,
+        installed_version: Option<str>,
+        allow_downgrade: bool,
+    },
+    /// Signed exact-release descriptor (`zerodeck-install.rs:993,1197,1309`).
+    ExactDescriptor {
+        tag: str,
+        sequence: u64,
+        expires_ns: u64,
+        version: str,
+        min_updater: str,
+        updater_version: str,
+        trusted_root: str,
+        pinned: bool,
+    },
+    /// Signed preview index (`preview.rs:190-220`, `main.rs:1609-1645`).
+    /// Previews have their own sequence counter, completely independent of channel sequences.
+    PreviewIndex {
+        sequence: u64,
+        expires_ns: u64,
+        revocations: Vec<str>,
+        preview_root: str,
+    },
+    /// Selecting a specific preview entry against the authoritative local revocation list
+    /// (`main.rs:1646-1657`).
+    PreviewEntry {
+        pr: u64,
+        digest: str,
+        expires_ns: u64,
+        preview_root: str,
+    },
+}
+
+/// Typed rejection reasons returned by `accept` and `parse`.
+@derive(Eq)
+pub enum RejectReason {
+    MalformedJson,
+    MissingField { field: str },
+    InvalidField { field: str },
+    OverLimit { size: u64, max: u64 },
+    UnsupportedSchema { schema: u64 },
+    ClockRollback { now_s: u64, floor_s: u64 },
+    MetadataExpired { expires_s: u64, now_s: u64 },
+    SequenceNotAdvancing { scope: str, candidate: u64, floor: u64 },
+    RootChanged { kind: str, expected: str, actual: str },
+    InvalidDigest { field: str, value: str },
+    InvalidRevocation { value: str },
+    RevocationDropped { revocation: str },
+    Revoked { revocation: str },
+    UpdaterTooOld { required: str, current: str },
+    InvalidVersion { field: str, value: str },
+    DowngradeBlocked { candidate: str, installed: str },
+    InvalidTag { tag: str },
+    NoCandidate,
+}
+
+/// Stable machine-readable rejection code for tests and diagnostics.
+pub fn RejectReason.code(reason: RejectReason) -> str {
+    match reason {
+        .MalformedJson => "malformed_json",
+        .MissingField { .. } => "missing_field",
+        .InvalidField { .. } => "invalid_field",
+        .OverLimit { .. } => "over_limit",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .ClockRollback { .. } => "clock_rollback",
+        .MetadataExpired { .. } => "metadata_expired",
+        .SequenceNotAdvancing { .. } => "sequence_not_advancing",
+        .RootChanged { .. } => "root_changed",
+        .InvalidDigest { .. } => "invalid_digest",
+        .InvalidRevocation { .. } => "invalid_revocation",
+        .RevocationDropped { .. } => "revocation_dropped",
+        .Revoked { .. } => "revoked",
+        .UpdaterTooOld { .. } => "updater_too_old",
+        .InvalidVersion { .. } => "invalid_version",
+        .DowngradeBlocked { .. } => "downgrade_blocked",
+        .InvalidTag { .. } => "invalid_tag",
+        .NoCandidate => "no_candidate",
+    }
+}
+
+/// Outcome of `accept(existing, candidate, now_ns)`.
+@derive(Eq)
+pub enum AcceptDecision {
+    Accept(TrustState),
+    Reject(RejectReason),
+}

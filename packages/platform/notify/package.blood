@@ -1,0 +1,17 @@
+/// `notify`: minimal `sd_notify(3)` support for the `Type=notify` daemon unit.
+///
+/// Why this package exists: Blood 0.0.22 has no `NOTIFY_SOCKET` provider, and `zerodeckd` must
+/// send `READY=1` to systemd on startup. `caps: []` is the smallest authority because the adapter
+/// reaches only the explicit POSIX symbols in `ffi` (`socket`, `sendto`, `close`, `getenv`, and
+/// the test bind/recv/setenv helpers); it does not need the broader `.Net` service capability.
+/// `ffi` is the package's raw host authority, as for every platform adapter.
+Package {
+    name: "notify"
+    src: "."
+    version: "0.1.7"
+    caps: []
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["getenv", "setenv", "unsetenv", "socket", "sendto", "bind", "recv", "close"]
+    }
+}

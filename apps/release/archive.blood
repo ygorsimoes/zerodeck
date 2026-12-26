@@ -1,0 +1,171 @@
+/// Deterministic release archive writer, validator, mutator, and local packager.
+///
+/// Clean-room Blood port of `crates/zerodeck-release/src/archive.rs`, the layout and packaging
+/// rules of `crates/zerodeck-release/src/package.rs:220-240,368-393`, `SHA256SUMS.txt`,
+/// `candidate.json` (`release.rs:1603-1616`), and `units_digest` (`zerodeck-protocol/src/preview.rs`).
+///
+/// Reading and untrusted archive validation reuse `archives.TarReader` from
+/// `packages/platform/archives`. Because `packages/platform/archives` is read-only and `pkg/tar` is
+/// not in `package.lock`, this module implements a minimal deterministic GNU/USTAR tar writer
+/// compressed with `std.compress.gzip.compress_level` (canonical header: `MTIME=0`, `OS=3`).
+///
+/// Docker image extraction (`docker create`/`docker cp`) and `node --check` frontend verification
+/// live in `docker_package.blood`; GitHub upload/publish, archive attestation and Ed25519 signing
+/// live in the dedicated release modules.
+namespace release
+
+pub const TAR_BLOCK_SIZE: u64 = 512u64
+pub const MANAGED_SUFFIX: str = ".managed.tar.gz"
+pub const ARCHIVE_SUFFIX: str = ".tar.gz"
+pub const DEFAULT_GZIP_LEVEL: u8 = 6u8
+
+/// Systemd units that every manual archive must ship (`archive.rs:34-41`).
+pub const REQUIRED_UNITS: [str; 6] = [
+    "zerodeck.service",
+    "zerodeck-apply.service",
+    "zerodeck-admin.service",
+    "zerodeck-recovery.service",
+    "zerodeck-check.service",
+    "zerodeck-check.timer",
+]
+
+/// Top-level entries that every managed archive must contain (`archive.rs:44`).
+pub const MANAGED_TOP_LEVEL: [str; 4] = ["bin", "frontend", "python", "release.json"]
+
+/// Binaries shipped in every manual archive (`package.rs:220-235`).
+pub const MANUAL_BINARIES: [str; 5] = [
+    "zerodeckd",
+    "zerodeckctl",
+    "zerodeck-install",
+    "zerodeck-recover",
+    "zerodeck",
+]
+
+/// Whether an archive is the manual bundle or a managed generation.
+@derive(Copy, Eq, Show)
+pub enum ArchiveMode {
+    Managed,
+    Manual,
+}
+
+pub fn ArchiveMode.as_str(m: ArchiveMode) -> str {
+    match m {
+        .Managed => "managed",
+        .Manual => "manual",
+    }
+}
+
+pub fn ArchiveMode.parse(s: str) -> Result<ArchiveMode, str> {
+    if s == "managed" {
+        .Ok(.Managed)
+    } else if s == "manual" {
+        .Ok(.Manual)
+    } else {
+        .Err("unknown archive mode: '${s}' (expected managed or manual)")
+    }
+}
+
+/// Packaging mode (`package.rs:14-35`).
+@derive(Copy, Eq, Show)
+pub enum PackageMode {
+    Manual,
+    Managed,
+    All,
+}
+
+pub fn PackageMode.parse(s: str) -> Option<PackageMode> {
+    if s == "manual" {
+        .Some(.Manual)
+    } else if s == "managed" {
+        .Some(.Managed)
+    } else if s == "all" {
+        .Some(.All)
+    } else {
+        .None
+    }
+}
+
+/// One entry passed to the deterministic tar writer.
+pub struct TarWriteEntry {
+    pub name: str,
+    pub is_dir: bool,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+/// An entry read back from a validated archive.
+pub struct ArchiveMember {
+    pub name: str,
+    pub is_dir: bool,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+/// Asset record for `candidate.json` (`github.rs:374-379`).
+@derive(Eq, Show)
+pub struct AssetRecord {
+    pub name: str,
+    pub sha256: str,
+    pub size: u64,
+}
+
+/// SHA-256 of an in-memory byte slice, encoded as 64 lowercase hex characters.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    hash.sha256_hex(bytes)
+}
+
+/// Returns `true` for OS junk paths (`__MACOSX` anywhere or `.DS_Store` leaf).
+pub fn is_ignored_entry_name(name: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= name.len {
+        if i == name.len || name.byte(i) == 47u8 {
+            let seg: str = name[start..i]
+            if seg == "__MACOSX" || seg == ".DS_Store" {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes POSIX permissions to `0755` (directories and executables) or `0644` (regular files).
+/// Never allows `0777` or group/other-writable bits.
+pub fn canonical_mode(is_dir: bool, raw_mode: u32) -> u32 {
+    if is_dir {
+        0o755u32
+    } else if (raw_mode & 0o111u32) != 0u32 {
+        0o755u32
+    } else {
+        0o644u32
+    }
+}
+
+/// Validates and normalizes an archive entry path (`archive.rs:235-250`).
+pub fn normalized_entry_name(name: str) -> Result<str, str> {
+    if name.starts_with("/") {
+        return .Err("absolute archive path: '${name}'")
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= name.len {
+        if i == name.len || name.byte(i) == 47u8 {
+            let part: str = name[start..i]
+            if part.len > 0u64 && part != "." {
+                if part == ".." {
+                    return .Err("parent-traversing archive path: '${name}'")
+                }
+                parts.push(part.clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() == 0u64 {
+        return .Err("empty archive path: '${name}'")
+    }
+    .Ok(std.text.join(parts, "/"))
+}

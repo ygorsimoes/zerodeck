@@ -1,0 +1,270 @@
+/// Loopback HTTP + RFC 6455 WebSocket CDP transport adapter for `packages/runtime/steam`.
+///
+/// Contracts mirrored:
+/// - `crates/zerodeck-cef/src/driver.rs:27-127` (allowlist, `Runtime.evaluate`, timeout, typed errors)
+/// - `crates/zerodeck-cef/src/tab.rs:52-81,114-126` (loopback HTTP/WS validation & discovery)
+/// - `crates/zerodeck-cef/src/supervisor.rs:425-470` (discovery/injection loop mapping)
+/// - `docs/architecture/adr/0008-cef-runtime-diagnostics.md` (typed diagnostics & incompatible probe)
+///
+/// Security & capability invariants:
+/// - `caps: [.Net, .Clock, .Random]`; no `Fs`, no `Process`, no `pkg/http`, no TLS.
+/// - Only loopback `http://` and loopback `ws://` on the configured debugger host and port.
+/// - Client WS frames are always masked via `ws_session.encode_masked_frame`; masked server
+///   frames are rejected per RFC 6455 §5.1.
+/// - The 16-byte `Sec-WebSocket-Key` nonce and each frame's 4-byte masking key come from
+///   `std.sys.Random`, matching RFC 6455 §4.2.1/§5.3 unpredictability requirements.
+/// - Local RFC 3174 SHA-1 (`sha1.blood`) + Base64 is used strictly for the RFC 6455 §4.2.2
+///   `Sec-WebSocket-Accept` framing check; no `std.crypto` dependency.
+namespace cef_cdp
+
+pub const DEFAULT_DISCOVERY_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const DEFAULT_COMMAND_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+pub const DEFAULT_MAX_WS_MESSAGE_BYTES: u64 = 1_048_576u64
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16_384u64
+pub const DEFAULT_IO_READ_CHUNK: u64 = 16_384u64
+
+// RFC 6455 §4.2.2 WebSocket GUID.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Configuration for the loopback CDP transport adapter.
+@derive(Eq)
+pub struct CdpConfig {
+    pub debugger_base_url: str,
+    pub frontend_base_url: str,
+    pub discovery_timeout_ns: u64,
+    pub command_timeout_ns: u64,
+    pub max_response_bytes: u64,
+    pub max_ws_message_bytes: u64,
+}
+
+pub fn CdpConfig.default() -> CdpConfig {
+    CdpConfig {
+        debugger_base_url: "http://127.0.0.1:8080",
+        frontend_base_url: "http://127.0.0.1:1337",
+        discovery_timeout_ns: DEFAULT_DISCOVERY_TIMEOUT_NS,
+        command_timeout_ns: DEFAULT_COMMAND_TIMEOUT_NS,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
+    }
+}
+
+pub fn CdpConfig.validate(cfg: CdpConfig) -> Result<(), steam.CefError> {
+    let _ = steam_bundle.parse_loopback_http_endpoint(cfg.debugger_base_url)?
+    let _ = steam_bundle.parse_loopback_http_endpoint(cfg.frontend_base_url)?
+    .Ok(())
+}
+
+/// Converts a validated loopback endpoint to a `std.sys.SocketAddr` without DNS lookup.
+pub fn socket_addr_for_loopback(ep: steam_bundle.LoopbackEndpoint) -> std.sys.SocketAddr {
+    match ep.host_kind {
+        .Ipv4 { a, b, c, d } => {
+            let bits: u32 = (a.to_u32() << 24u32)
+                | (b.to_u32() << 16u32)
+                | (c.to_u32() << 8u32)
+                | d.to_u32()
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), ep.port)
+        }
+        .Ipv6Loopback => std.sys.SocketAddr.localhost_v6(ep.port),
+        .Localhost => std.sys.SocketAddr.localhost(ep.port),
+    }
+}
+
+// --- RFC 6455 Sec-WebSocket-Key / Sec-WebSocket-Accept helpers ---
+
+/// Computes RFC 6455 `base64(SHA1(key24 || GUID))` for verifying `101 Switching Protocols`
+/// (non-secret framing check; not cryptographic authentication).
+pub fn ws_accept_key(client_key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(client_key.len() + WS_GUID.len())
+    buf.push_str(client_key)
+    buf.push_str(WS_GUID)
+    let digest: [u8; 20] = sha1(buf.view_of())
+    let out = [0u8; 28]
+    let _ = std.enc.base64_encode_into(digest, std.enc.Base64.Standard, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Draws a fresh unpredictable 4-byte client masking key from `std.sys.Random`.
+pub fn random_mask_key() -> Result<[u8; 4], steam.CefError> needs { std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(4u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.CdpResponse { detail: "CDP WS random mask key failed" }),
+    };
+    if raw.len() != 4u64 {
+        return .Err(.CdpResponse { detail: "CDP WS random mask key length mismatch" })
+    }
+    .Ok([raw[0u64], raw[1u64], raw[2u64], raw[3u64]])
+}
+
+/// Draws a fresh canonical 24-char Base64 `Sec-WebSocket-Key` (16 octets) from `std.sys.Random`.
+pub fn generate_ws_key() -> Result<str, steam.CefError> needs { std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.CdpResponse { detail: "CDP WS random key failed" }),
+    };
+    if raw.len() != 16u64 {
+        return .Err(.CdpResponse { detail: "CDP WS random key length mismatch" })
+    }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        nonce[i] = raw[i]
+    }
+    let out = [0u8; 24]
+    let _ = std.enc.base64_encode_into(nonce, std.enc.Base64.Standard, mut out)
+    .Ok(std.bytes.to_str(out) ?? "")
+}
+
+// --- Minimal non-blocking socket helpers ---
+
+priv fn io_is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv enum ReadTry {
+    Data { n: u64 },
+    WouldBlock,
+    Eof,
+    Error { detail: str },
+}
+
+priv const INITIAL_POLL_BACKOFF_NS: u64 = 250_000u64
+priv const MAX_POLL_BACKOFF_NS: u64 = 10_000_000u64
+
+/// Saturating `now_ns + timeout_ns` for reactor-free deadlines.
+pub fn sat_add_ns(now_ns: u64, timeout_ns: u64) -> u64 {
+    if timeout_ns >= u64.MAX || now_ns > u64.MAX - timeout_ns {
+        u64.MAX
+    } else {
+        now_ns + timeout_ns
+    }
+}
+
+/// Converts a nanosecond timeout into a `Timespec` for `std.sys.Net.connect`.
+/// Returns `None` only when `timeout_ns == 0`.
+pub fn timeout_ns_to_timespec(timeout_ns: u64) -> Option<std.os.Timespec> {
+    if timeout_ns == 0u64 {
+        return .None
+    }
+    let sec = (timeout_ns / 1_000_000_000u64).to_i64()
+    let nsec = (timeout_ns % 1_000_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+/// Sleeps for a bounded exponential backoff step without overshooting `deadline_ns`.
+priv fn sleep_pending_backoff(now_ns: u64, deadline_ns: u64, mut backoff_ns: u64) needs { std.sys.Clock } {
+    if now_ns >= deadline_ns {
+        return
+    }
+    let rem = deadline_ns - now_ns
+    let step = if backoff_ns < rem { backoff_ns } else { rem }
+    if step > 0u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+    }
+    let next = if backoff_ns > MAX_POLL_BACKOFF_NS / 2u64 {
+        MAX_POLL_BACKOFF_NS
+    } else {
+        backoff_ns * 2u64
+    }
+    backoff_ns = next
+}
+
+priv fn io_error_desc(err: std.sys.IoError) -> str {
+    match err.kind {
+        .WouldBlock => "would block",
+        .TimedOut => "timed out",
+        .NotFound => "not found",
+        .Invalid => "invalid argument",
+        .Other { code } => "os error ${code}",
+        _ => "io error",
+    }
+}
+
+priv fn put_fd(mut slot: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match std.mem.replace(mut slot, .Some(move fd)) {
+        .Some(old) => std.sys.Net.close_quiet(move old),
+        .None => {}
+    }
+}
+
+priv fn take_close_fd(mut slot: Option<std.os.Fd>) needs { std.sys.Net } {
+    match std.mem.replace(mut slot, .None) {
+        .Some(old) => std.sys.Net.close_quiet(move old),
+        .None => {}
+    }
+}
+
+priv fn try_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> ReadTry needs { std.sys.Net } {
+    let res: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(fd, mut buf, max_bytes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(n) => if n == 0u64 { .Eof } else { .Data { n } },
+        .Err(err) => {
+            if io_is_retryable(err) {
+                .WouldBlock
+            } else {
+                .Error { detail: io_error_desc(err) }
+            }
+        }
+    }
+}
+
+priv enum WriteTry {
+    Wrote { n: u64 },
+    WouldBlock,
+    Error { detail: str },
+}
+
+priv fn try_send(fd: std.os.Fd, data: [u8]) -> WriteTry needs { std.sys.Net } {
+    if data.is_empty() {
+        return .Wrote { n: 0u64 }
+    }
+    let res: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.send_vectored2(fd, data, b"")?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(n) => if n == 0u64 { .WouldBlock } else { .Wrote { n } },
+        .Err(err) => {
+            if io_is_retryable(err) {
+                .WouldBlock
+            } else {
+                .Error { detail: io_error_desc(err) }
+            }
+        }
+    }
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv fn put_raw(mut slot: Option<i32>, raw: i32) needs { std.sys.Net } {
+    match std.mem.replace<Option<i32>>(mut slot, .Some(raw)) {
+        .Some(old) => close_raw(old),
+        .None => {}
+    }
+}
+
+priv fn try_recv_raw(raw: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> ReadTry needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res = try_recv(f, mut buf, max_bytes)
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn try_send_raw(raw: i32, data: [u8]) -> WriteTry needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res = try_send(f, data)
+    let _ = std.os.into_raw(move f)
+    res
+}

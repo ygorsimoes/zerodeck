@@ -1,0 +1,112 @@
+/// Journal path computation and post-failure recovery decisions.
+namespace host
+
+/// Computes the exact deduplicated list of paths recorded in the host recovery journal
+/// (`host.rs:509-547`). Never includes `state/trust.json` or the user `data_dir`.
+pub fn journal_paths_for(
+    root: str,
+    controller_root: str,
+    systemd_dir: str,
+    config_dir: str,
+    keep_list_dir: str,
+    destination: str,
+    replace: bool,
+    destination_existed: bool,
+) -> Vec<str> {
+    let raw = Vec.new<str>()
+    raw.push(path_join(root, "state/update.json"))
+    raw.push(path_join(root, "current"))
+    let ctl = path_join(controller_root, "bin/zerodeckctl")
+    raw.push(ctl.clone())
+    raw.push(path_join(controller_root, "bin/zerodeck"))
+    raw.push(path_join(controller_root, "bin/zerodeck-install"))
+    raw.push(path_join(controller_root, "bin/zerodeck-recover"))
+    raw.push(path_join(config_dir, "trusted-root.json"))
+    raw.push(path_join(config_dir, "update.env"))
+    raw.push(path_join(config_dir, "preview-root.json"))
+    raw.push(path_join(keep_list_dir, "zerodeck.conf"))
+    // Rust `host.rs:233-238,566-604`: the caller passes `destination_existed && !replace` to the
+    // journal helper, which includes the destination unless it existed and is not being replaced.
+    if !(destination_existed && !replace) {
+        raw.push(destination.clone())
+    }
+    for unit in managed_units() {
+        raw.push(path_join(systemd_dir, unit))
+    }
+    raw.push(path_join(controller_root, "bin/zerodeck-authorize"))
+    raw.push(path_join(path_parent(config_dir), "polkit-1/actions/com.zerodeck.admin.policy"))
+    let bin_link = path_join(root, "bin/zerodeckctl")
+    if bin_link != ctl {
+        raw.push(bin_link)
+    }
+    // Deduplicate and guarantee `state/trust.json` under `root` can never enter the journal.
+    let out = Vec.new<str>()
+    for p in raw {
+        if !is_forbidden_host_path_in_root(p, root) && !str_vec_contains(out, p) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Decides what to do when a host installation fails or is interrupted at `stage`.
+///
+/// Mirrors Rust `host.rs:100-110` error handling: the only commit proof is
+/// `RecoveryJournal::is_committed` (the trimmed marker text equals the journal transaction id).
+/// A readable but different/non-canonical marker is not a commit proof, so failure restores the
+/// journal exactly like `journal.restore`; when the marker matches, the committed state is
+/// preserved even if cleanup failed.
+pub fn on_failure(
+    stage: InstallStage,
+    tx_journal: Option<journal.Journal>,
+    commit_marker: Option<str>,
+    service_before: ServiceState,
+    service_now: ServiceState,
+    cleanup_failed: bool,
+) -> FailureAction {
+    if stage == .Validating {
+        return .RefuseNoMutation
+    }
+    match tx_journal {
+        .Some(j) => {
+            let decision = journal.decide(journal.State {
+                journal: j.clone(),
+                marker: commit_marker.clone(),
+            })
+            match decision {
+                .CleanupOnly => .PreserveNewState {
+                    journal_action: .CleanupOnly,
+                    cleanup_warning: cleanup_failed,
+                },
+                .Nothing => .RestoreConsistentSet {
+                    journal_action: .RestoreBackups,
+                    stop_service: service_now.zerodeck_active,
+                    disable_zerodeck: !service_before.zerodeck_enabled && service_now.zerodeck_enabled,
+                    disable_recovery: !service_before.recovery_enabled && service_now.recovery_enabled,
+                    disable_check_timer: !service_before.check_timer_enabled && service_now.check_timer_enabled,
+                    reload_daemon: true,
+                    restart_previous: service_before.zerodeck_active,
+                },
+                .RestoreBackups => .RestoreConsistentSet {
+                    journal_action: .RestoreBackups,
+                    stop_service: service_now.zerodeck_active,
+                    disable_zerodeck: !service_before.zerodeck_enabled && service_now.zerodeck_enabled,
+                    disable_recovery: !service_before.recovery_enabled && service_now.recovery_enabled,
+                    disable_check_timer: !service_before.check_timer_enabled && service_now.check_timer_enabled,
+                    reload_daemon: true,
+                    restart_previous: service_before.zerodeck_active,
+                },
+            }
+        }
+        .None => {
+            if is_stage_committed(stage) {
+                .PreserveNewState {
+                    journal_action: .CleanupOnly,
+                    cleanup_warning: cleanup_failed,
+                }
+            } else {
+                .RefuseNoMutation
+            }
+        }
+    }
+}

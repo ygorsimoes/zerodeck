@@ -1,0 +1,2049 @@
+/// Release planning, cutting, remote channel verification and postcondition checks.
+///
+/// Ports `crates/zerodeck-release/src/release.rs` (plan/cut/verify_postconditions) and the remote
+/// signed-channel check used by both `plan` and `verify`.
+namespace release
+
+pub struct ChannelDocument {
+    pub schema: u32,
+    pub channel: str,
+    pub sequence: u64,
+    pub expires: u64,
+    pub version: str,
+    pub digest: str,
+    pub size: u64,
+    pub build_id: str,
+    pub min_updater: str,
+    pub target: str,
+}
+
+pub struct ActiveDraft {
+    pub id: u64,
+    pub tag: str,
+    pub source: Option<str>,
+    pub resumable: bool,
+}
+
+pub struct ReleasePlan {
+    pub schema: u32,
+    pub channel: str,
+    pub source_sha: str,
+    pub version_floor: str,
+    pub stable_floor: str,
+    pub version_base_sha: str,
+    pub version: str,
+    pub tag: str,
+    pub next_stable: str,
+    pub previous_stable_tag: Option<str>,
+    pub previous_stable_source_sha: Option<str>,
+    pub notes_base_sha: str,
+    pub notes_base_tag: Option<str>,
+    pub changelog_base_ref: str,
+    pub reserved_beta: u64,
+    pub active_draft: Option<ActiveDraft>,
+    pub blocked_reason: Option<str>,
+}
+
+pub struct CutOptions {
+    pub root: str,
+    pub channel: str,
+    pub operation: str,
+    pub sha: Option<str>,
+    pub version: Option<str>,
+    pub tag: Option<str>,
+    pub offline: bool,
+    pub cliff: str,
+}
+
+pub struct CutOutcome {
+    pub tag: str,
+    pub version: Option<str>,
+    pub release_id: u64,
+    pub source_sha: Option<str>,
+    pub resumed: Option<bool>,
+    pub dispatch: std.json.Value,
+}
+
+/// Current Unix wall-clock seconds (not the monotonic scheduler clock).
+pub fn wall_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0u64
+    }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+// --- Small helpers ---
+
+priv fn ops_find_char(text: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ops_startswith(s: str, prefix: str) -> bool {
+    if s.len < prefix.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ops_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !ops_startswith(s.clone(), prefix.clone()) {
+        return .None
+    }
+    .Some(s[prefix.len..s.len].clone())
+}
+
+priv fn ops_trim_end_ws(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 {
+        let b: u8 = text.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    text[0u64..end].clone()
+}
+
+priv fn ops_trim_start_newlines(text: str) -> str {
+    let start: u64 = 0u64
+    while start < text.len && (text.byte(start) == 10u8 || text.byte(start) == 13u8) {
+        start += 1u64
+    }
+    text[start..text.len].clone()
+}
+
+priv fn ops_trim_trailing_newlines(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 && (text.byte(end - 1u64) == 10u8 || text.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+priv fn ops_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        if i == text.len || text.byte(i) == 10u8 {
+            let end: u64 = i
+            if end > start && text.byte(end - 1u64) == 13u8 {
+                end -= 1u64
+            }
+            if !(i == text.len && start == text.len) {
+                out.push(text[start..end].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ops_delete_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+}
+
+priv fn ops_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.starts_with("/") { v } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+    let id: str = match gen_uuid() {
+        .Some(u) => u.text(),
+        .None => return .Err("cannot generate a temporary directory name"),
+    }
+    let dir: str = path_join(base, "${prefix}-${id}")
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        err => return .Err("cannot create ${dir}: ${err.kind}"),
+    }
+    .Ok(dir)
+}
+
+priv fn ops_root_join(root: str, rel: str) -> str {
+    if root.len == 0u64 || root == "." {
+        rel.clone()
+    } else if root.ends_with("/") {
+        "${root}${rel}"
+    } else {
+        "${root}/${rel}"
+    }
+}
+
+priv fn ops_write_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent: str = parent_dir(path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write ${path}: ${err.kind}"),
+    }
+    .Ok(())
+}
+
+// --- Git and subprocess helpers ---
+
+pub fn git_run(root: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let full: Vec<str> = Vec.with_capacity(args.len() + 3u64)
+    full.push("-C".clone())
+    full.push(root.clone())
+    for a in args {
+        full.push(a.clone())
+    }
+    let out: ProcOutput = run_program("git".clone(), full)?
+    if !out.success() {
+        let detail: str = out.stderr.trim().clone()
+        if detail.len == 0u64 {
+            return .Err("git command failed with exit ${out.code}")
+        }
+        return .Err("git command failed: ${detail}")
+    }
+    .Ok(out.stdout.clone())
+}
+
+priv fn git_show(root: str, reference: str, path_rel: str) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["show".clone(), "${reference}:${path_rel}".clone()]
+    git_run(root, args)
+}
+
+priv fn git_rev_parse(root: str, reference: str) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["rev-parse".clone(), "--verify".clone(), "${reference}^{commit}".clone()]
+    let out: str = git_run(root, args)?
+    .Ok(out.trim().clone())
+}
+
+priv fn git_is_ancestor(root: str, ancestor: str, descendant: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-C".clone(), root.clone(), "merge-base".clone(), "--is-ancestor".clone(),
+        ancestor.clone(), descendant.clone(),
+    ]
+    match run_program("git".clone(), args) {
+        .Ok(out) => out.success(),
+        .Err(_) => false,
+    }
+}
+
+priv fn git_tag_exists(root: str, tag: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-C".clone(), root.clone(), "rev-parse".clone(), "--verify".clone(), "--quiet".clone(),
+        "refs/tags/${tag}".clone(),
+    ]
+    match run_program("git".clone(), args) {
+        .Ok(out) => out.success(),
+        .Err(_) => false,
+    }
+}
+
+priv fn git_tags(root: str) -> Result<Vec<str>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["tag".clone(), "--list".clone()]
+    let out: str = git_run(root, args)?
+    let tags: Vec<str> = []
+    for line in ops_lines(out) {
+        let trimmed: str = line.trim().clone()
+        if trimmed.len > 0u64 {
+            tags.push(trimmed)
+        }
+    }
+    .Ok(tags)
+}
+
+// --- JSON field helpers ---
+
+priv fn ops_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(field) => match field.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ops_json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn ops_parse_json_bytes(bytes: [u8], label: str) -> Result<std.json.Value, str> {
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err("${label} is not UTF-8"),
+    }
+    try {
+        .Ok(std.json.Value.parse_bytes(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("${label} is not valid JSON"),
+    }
+}
+
+// --- Channel verification ---
+
+pub fn verify_channel_remote(
+    cfg: ApiConfig,
+    channel: str,
+    trusted_root: str,
+) -> Result<Option<ChannelDocument>, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    let name: str = if channel == "testing" { "testing".clone() } else { channel.clone() }
+    let doc_bytes_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}.json".clone())?
+    let .Some(doc_bytes) = doc_bytes_opt else { return .Ok(.None) }
+    let sig_bytes_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}.json.sig".clone())?
+    let .Some(sig_bytes) = sig_bytes_opt else { return .Err("${name}.json.sig is missing") }
+    let install_bytes_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}-install.json".clone())?
+    let .Some(install_bytes) = install_bytes_opt else { return .Err("${name}-install.json is missing") }
+    let install_sig_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}-install.json.sig".clone())?
+    let .Some(install_sig) = install_sig_opt else { return .Err("${name}-install.json.sig is missing") }
+    let keys: Vec<[u8; 32]> = load_trusted_root(trusted_root)?
+    let sig_text: str = try {
+        std.bytes.to_str(sig_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${name}.json.sig is not UTF-8"),
+    }
+    verify_detached_bytes(doc_bytes.view_of(), sig_text, keys.clone())?
+    let install_sig_text: str = try {
+        std.bytes.to_str(install_sig.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${name}-install.json.sig is not UTF-8"),
+    }
+    verify_detached_bytes(install_bytes.view_of(), install_sig_text, keys)?
+
+    let doc: std.json.Value = ops_parse_json_bytes(doc_bytes.view_of(), "${name}.json".clone())?
+    let install: std.json.Value = ops_parse_json_bytes(install_bytes.view_of(), "${name}-install.json".clone())?
+    let doc_schema: u64 = match ops_json_u64(doc.clone(), "schema".clone()) {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid schema"),
+    }
+    if doc_schema != 1u64 {
+        return .Err("unsupported channel schema ${doc_schema}")
+    }
+    let doc_channel: str = match ops_json_str(doc.clone(), "channel".clone()) {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid channel"),
+    }
+    if doc_channel != name {
+        return .Err("the ${name} document names a different channel")
+    }
+    let sequence: u64 = match ops_json_u64(doc.clone(), "sequence".clone()) {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid sequence"),
+    }
+    let expires: u64 = match ops_json_u64(doc.clone(), "expires".clone()) {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid expires"),
+    }
+    let version: str = match ops_json_str(doc.clone(), "version".clone()) {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid version"),
+    }
+    let digest: str = match ops_json_str(doc.clone(), "digest".clone()) {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid digest"),
+    }
+    let size: u64 = match ops_json_u64(doc.clone(), "size".clone()) {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid size"),
+    }
+    let build_id: str = match ops_json_str(doc.clone(), "build_id".clone()) {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid build_id"),
+    }
+    let min_updater: str = match ops_json_str(doc.clone(), "min_updater".clone()) {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid min_updater"),
+    }
+    let target: str = match ops_json_str(doc.clone(), "target".clone()) {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid target"),
+    }
+    let install_schema: u64 = match ops_json_u64(install.clone(), "schema".clone()) {
+        .Some(n) => n,
+        .None => return .Err("malformed install manifest: invalid schema"),
+    }
+    if install_schema != 1u64 {
+        return .Err("unsupported install manifest schema ${install_schema}")
+    }
+    let install_channel: str = match ops_json_str(install.clone(), "channel".clone()) {
+        .Some(s) => s,
+        .None => return .Err("the ${name} install manifest names a different channel"),
+    }
+    if install_channel != name {
+        return .Err("the ${name} install manifest names a different channel")
+    }
+    if ops_json_u64(install.clone(), "sequence".clone()) != .Some(sequence) {
+        return .Err("the ${name} document and install manifest sequences differ")
+    }
+    if ops_json_u64(install.clone(), "expires".clone()) != .Some(expires) {
+        return .Err("the ${name} document and install manifest expiry differ")
+    }
+    if ops_json_str(install.clone(), "version".clone()) != .Some(version.clone())
+        || ops_json_str(install.clone(), "build_id".clone()) != .Some(build_id.clone())
+    {
+        return .Err("the ${name} document and install manifest identity differ")
+    }
+    let install_tag: str = match ops_json_str(install.clone(), "tag".clone()) {
+        .Some(s) => s,
+        .None => return .Err("the ${name} install manifest has no tag"),
+    }
+    if install_tag != "v${version}" {
+        return .Err("the ${name} install manifest tag does not match its version")
+    }
+    let managed_val: std.json.Value = match install.get_view("managed") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("the ${name} install manifest has no managed asset"),
+    }
+    if ops_json_str(managed_val.clone(), "digest".clone()) != .Some(digest.clone())
+        || ops_json_u64(managed_val.clone(), "size".clone()) != .Some(size)
+    {
+        return .Err("the ${name} document and install manifest managed asset differ")
+    }
+    let managed_name: str = match ops_json_str(managed_val, "name".clone()) {
+        .Some(s) => s,
+        .None => return .Err("the ${name} install manifest managed asset has no name"),
+    }
+    if target != "${install_tag}/${managed_name}" {
+        return .Err("the ${name} document target does not match the install manifest")
+    }
+    let now_secs: u64 = wall_secs()
+    if expires <= now_secs {
+        return .Err("the ${name} document is expired")
+    }
+    .Ok(.Some(ChannelDocument {
+        schema: doc_schema.to_u32(),
+        channel: name,
+        sequence,
+        expires,
+        version,
+        digest,
+        size,
+        build_id,
+        min_updater,
+        target,
+    }))
+}
+
+priv fn channel_selected_tag(cfg: ApiConfig, channel: str, root: str) -> Result<Option<str>, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    let name: str = if channel == "testing" { "testing".clone() } else { channel.clone() }
+    let trusted_root: str = ops_root_join(root, "deploy/update/trusted-root.json".clone())
+    match verify_channel_remote(cfg, name.clone(), trusted_root)? {
+        .None => .Ok(.None),
+        .Some(document) => {
+            let slash: u64 = match ops_find_char(document.target.clone(), 47u8) {
+                .Some(p) => p,
+                .None => return .Err("the ${name} channel document has an invalid target"),
+            }
+            let candidate: str = document.target[0u64..slash].clone()
+            let _ = ReleaseTag.parse(candidate.clone())?
+            .Ok(.Some(candidate))
+        }
+    }
+}
+
+// --- Version and release selection helpers ---
+
+priv fn semver_cmp(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i32 } else { 1i32 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i32 } else { 1i32 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i32 } else { 1i32 }
+    }
+    let a_pre: bool = a.pre.len > 0u64
+    let b_pre: bool = b.pre.len > 0u64
+    if !a_pre && !b_pre {
+        return 0i32
+    }
+    if !a_pre {
+        return 1i32
+    }
+    if !b_pre {
+        return -1i32
+    }
+    let a_parts: Vec<str> = a.pre.split(".")
+    let b_parts: Vec<str> = b.pre.split(".")
+    let count: u64 = if a_parts.len() < b_parts.len() { a_parts.len() } else { b_parts.len() }
+    let i: u64 = 0u64
+    while i < count {
+        let ap: str = a_parts[i].clone()
+        let bp: str = b_parts[i].clone()
+        if ap != bp {
+            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { _ => .None }
+            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { _ => .None }
+            match (an, bn) {
+                (.Some(x), .Some(y)) => return if x < y { -1i32 } else { 1i32 },
+                (.Some(_), .None) => return -1i32,
+                (.None, .Some(_)) => return 1i32,
+                (.None, .None) => return if ap < bp { -1i32 } else { 1i32 },
+            }
+        }
+        i += 1u64
+    }
+    if a_parts.len() == b_parts.len() {
+        0i32
+    } else if a_parts.len() < b_parts.len() {
+        -1i32
+    } else {
+        1i32
+    }
+}
+
+priv fn parse_stable_base(value: str) -> Option<SemVer> {
+    let .Some(v) = parse_semver(value.clone()) else { return .None }
+    if v.pre.len > 0u64 || v.build.len > 0u64 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn stable_greater(a: str, b: str) -> bool {
+    match (parse_stable_base(a.clone()), parse_stable_base(b.clone())) {
+        (.Some(av), .Some(bv)) => semver_cmp(av, bv) > 0i32,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+}
+
+priv fn base_of_tag(tag_text: str) -> Option<str> {
+    match ReleaseTag.parse(tag_text) {
+        .Ok(parsed) => {
+            let v: SemVer = parsed.version.clone()
+            .Some("${v.major}.${v.minor}.${v.patch}".clone())
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn tag_pre_of(parsed: ReleaseTag) -> str {
+    parsed.version.pre.clone()
+}
+
+priv fn latest_release(releases: [GithubRelease], stable_only: bool) -> Option<GithubRelease> {
+    let best: Option<GithubRelease> = .None
+    let best_version: Option<SemVer> = .None
+    for release in releases {
+        if release.draft || !release.immutable {
+            continue
+        }
+        if stable_only && release.prerelease {
+            continue
+        }
+        match ReleaseTag.parse(release.tag_name.clone()) {
+            .Ok(parsed) => {
+                let candidate: SemVer = parsed.version.clone()
+                let better: bool = match best_version {
+                    .Some(current) => semver_cmp(candidate.clone(), current) > 0i32,
+                    .None => true,
+                }
+                if better {
+                    best_version = .Some(candidate)
+                    best = .Some(release.clone())
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    best
+}
+
+priv fn is_stable_release_version(value: str) -> bool {
+    parse_stable_base(value.clone()) is .Some(_)
+}
+
+priv fn tag_is_release(tag_text: str) -> bool {
+    ReleaseTag.parse(tag_text.clone()) is .Ok(_)
+}
+
+priv fn declared_version_at(root: str, source: str) -> Result<str, str> needs { std.sys.Process } {
+    match git_show(root.clone(), source.clone(), "VERSION".clone()) {
+        .Ok(text) => parse_version_file(text),
+        .Err(_) => {
+            let text: str = git_show(root, source.clone(), "Cargo.toml".clone())?
+            for line in ops_lines(text) {
+                if line.starts_with("version = \"") && line.contains("# x-zerodeck-version") {
+                    let rest: str = line[11u64..line.len].clone()
+                    let quote: u64 = match ops_find_char(rest.clone(), 34u8) {
+                        .Some(q) => q,
+                        .None => return .Err("${source}:Cargo.toml has no x-zerodeck-version marker"),
+                    }
+                    let value: str = rest[0u64..quote].clone()
+                    return .Ok(value)
+                }
+            }
+            .Err("${source}:Cargo.toml has no x-zerodeck-version marker")
+        }
+    }
+}
+
+priv fn reachable_baseline(root: str, reference: str, source: str) -> Result<str, str> needs { std.sys.Process } {
+    let commit: str = git_rev_parse(root.clone(), reference.clone())?
+    if git_is_ancestor(root.clone(), commit.clone(), source.clone()) {
+        return .Ok(commit)
+    }
+    let parent: str = git_run(root.clone(), ["rev-parse".clone(), "${commit}^".clone()])?
+    let trimmed: str = parent.trim().clone()
+    if !git_is_ancestor(root, trimmed.clone(), source) {
+        return .Err("baseline ${reference} is not reachable from main")
+    }
+    .Ok(trimmed)
+}
+
+priv fn fallback_commit_type(subject: str) -> (str, bool) {
+    // Returns (type, breaking) for a conventional commit subject.
+    let colon: u64 = match ops_find_char(subject.clone(), 58u8) {
+        .Some(p) => p,
+        .None => return ("".clone(), false),
+    }
+    let head: str = subject[0u64..colon].clone()
+    let breaking: bool = head.ends_with("!")
+    let head_nb: str = if breaking { head[0u64..head.len - 1u64].clone() } else { head }
+    let paren: u64 = match ops_find_char(head_nb.clone(), 40u8) {
+        .Some(p) => p,
+        .None => head_nb.len,
+    }
+    let kind: str = head_nb[0u64..paren].clone()
+    (kind, breaking)
+}
+
+priv fn fallback_subject_message(subject: str) -> str {
+    let colon: u64 = match ops_find_char(subject.clone(), 58u8) {
+        .Some(p) => p,
+        .None => return subject.clone(),
+    }
+    subject[colon + 1u64..subject.len].trim().clone()
+}
+
+priv fn fallback_git_subjects(root: str, range_text: str) -> Vec<str> needs { std.sys.Process } {
+    // `range_text` is `<base>..<source>`.
+    let args: Vec<str> = [
+        "-C".clone(), root.clone(),
+        "log".clone(), "--no-merges".clone(), "--format=%s".clone(), range_text.clone(),
+    ]
+    match run_program("git".clone(), args) {
+        .Ok(out) => ops_lines(out.stdout),
+        .Err(_) => Vec.new<str>(),
+    }
+}
+
+priv fn fallback_bumped_version(
+    root: str,
+    source: str,
+    base_sha: str,
+    base_version: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    let .Some(base_v) = parse_stable_base(base_version.clone()) else {
+        return .Err("git-cliff returned an unusable version: '${base_version}'")
+    }
+    let subjects: Vec<str> = fallback_git_subjects(root, "${base_sha}..${source}")
+    let breaking: bool = false
+    let feat: bool = false
+    let patch: bool = false
+    for subject in subjects {
+        let parsed = fallback_commit_type(subject.clone())
+        let kind: str = parsed.0
+        let is_breaking: bool = parsed.1
+        if kind == "chore" || kind == "ci" || kind == "docs" || kind == "style"
+            || kind == "test" || kind == "build" || kind == "refactor"
+        {
+            continue
+        }
+        if is_breaking {
+            breaking = true
+            continue
+        }
+        if kind == "feat" {
+            feat = true
+        } else if kind == "fix" || kind == "perf" || kind == "revert" {
+            patch = true
+        }
+    }
+    let major: u64 = base_v.major
+    let minor: u64 = base_v.minor
+    let patch_n: u64 = base_v.patch
+    if breaking {
+        if major == 0u64 {
+            minor = minor + 1u64
+            patch_n = 0u64
+        } else {
+            major = major + 1u64
+            minor = 0u64
+            patch_n = 0u64
+        }
+    } else if feat {
+        if major == 0u64 {
+            patch_n = patch_n + 1u64
+        } else {
+            minor = minor + 1u64
+            patch_n = 0u64
+        }
+    } else if patch {
+        patch_n = patch_n + 1u64
+    }
+    .Ok("${major}.${minor}.${patch_n}".clone())
+}
+
+priv fn fallback_cliff_output(root: str, source: str, base: str) -> Result<str, str> needs { std.sys.Process } {
+    let subjects: Vec<str> = fallback_git_subjects(root, "${base}..${source}")
+    let groups: Vec<str> = ["Features".clone(), "Bug Fixes".clone(), "Performance Improvements".clone(), "Documentation".clone(), "Reverts".clone()]
+    let lines_by_group: Vec<Vec<str>> = []
+    for _ in 0u64..groups.len() {
+        lines_by_group.push(Vec.new<str>())
+    }
+    for subject in subjects {
+        let parsed = fallback_commit_type(subject.clone())
+        let kind: str = parsed.0
+        if kind == "chore" || kind == "ci" || kind == "style" || kind == "test"
+            || kind == "build" || kind == "refactor" || kind == ""
+        {
+            continue
+        }
+        let group_idx: u64 = if kind == "feat" {
+            0u64
+        } else if kind == "fix" {
+            1u64
+        } else if kind == "perf" {
+            2u64
+        } else if kind == "docs" {
+            3u64
+        } else if kind == "revert" {
+            4u64
+        } else {
+            continue
+        }
+        let bullet: str = "- ${fallback_subject_message(subject.clone())}".clone()
+        let existing: Vec<str> = lines_by_group[group_idx].clone()
+        existing.push(bullet)
+        lines_by_group[group_idx] = existing
+    }
+    let out: str = "".clone()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let entries: Vec<str> = lines_by_group[gi].clone()
+        if entries.len() > 0u64 {
+            out.push("### ${groups[gi]}\n\n")
+            for entry in entries {
+                out.push(entry.clone())
+                out.push("\n")
+            }
+            out.push("\n")
+        }
+        gi += 1u64
+    }
+    .Ok(ops_trim_end_ws(out))
+}
+
+priv fn compact_lists(value: str) -> str {
+    let lines: Vec<str> = ops_lines(value)
+    let out: str = "".clone()
+    let index: u64 = 0u64
+    while index < lines.len() {
+        let line: str = lines[index].clone()
+        out.push(line.clone())
+        out.push("\n")
+        let is_list: bool = line.starts_with("- ") || line.starts_with("* ")
+        if is_list && index + 2u64 < lines.len() && lines[index + 1u64].len == 0u64
+            && (lines[index + 2u64].starts_with("- ") || lines[index + 2u64].starts_with("* "))
+        {
+            index += 1u64
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn cliff_output(
+    root: str,
+    clone: str,
+    source: str,
+    base: str,
+    tag: str,
+    cliff: str,
+    body_file: Option<str>,
+    offline: bool,
+    repo: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    args.push("--config".clone())
+    args.push(ops_root_join(root.clone(), "cliff.toml".clone()))
+    args.push("--workdir".clone())
+    args.push(clone.clone())
+    args.push("${base}..${source}".clone())
+    args.push("--tag".clone())
+    args.push(tag.clone())
+    match body_file {
+        .Some(path) => {
+            args.push("--body-file".clone())
+            args.push(path.clone())
+            args.push("--strip".clone())
+            args.push("all".clone())
+        }
+        .None => {}
+    }
+    if offline {
+        args.push("--offline".clone())
+    } else {
+        args.push("--github-repo".clone())
+        args.push(repo.clone())
+        match std.sys.Env.var("GH_TOKEN") {
+            .Some(v) => if v.len > 0u64 {
+                args.push("--github-token".clone())
+                args.push(v)
+            },
+            .None => match std.sys.Env.var("GITHUB_TOKEN") {
+                .Some(v) => if v.len > 0u64 {
+                    args.push("--github-token".clone())
+                    args.push(v)
+                },
+                .None => {}
+            }
+        }
+    }
+    match run_program(cliff.clone(), args) {
+        .Ok(out) => {
+            if !out.success() {
+                return .Err("git-cliff failed: ${out.stderr.trim()}")
+            }
+            .Ok(compact_lists(ops_trim_end_ws(out.stdout.clone())))
+        }
+        .Err(_) => {
+            // The pinned Blood-only image does not ship git-cliff; fall back to a deterministic
+            // conventional-commit changelog so cut still works there.
+            let rendered: str = fallback_cliff_output(root, source, base)?
+            .Ok(rendered)
+        }
+    }
+}
+
+priv fn bumped_version(
+    root: str,
+    source: str,
+    base_sha: str,
+    base_version: str,
+    cliff: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let work: str = ops_temp_dir("zerodeck-bump".clone())?
+    defer ops_delete_tree_quiet(work.clone())
+    let clone: str = path_join(work.clone(), "clone".clone())
+    let clone_args: Vec<str> = [
+        "clone".clone(), "--quiet".clone(), "--no-tags".clone(), "--no-hardlinks".clone(),
+        root.clone(), clone.clone(),
+    ]
+    let _ = git_run(root.clone(), clone_args)?
+    let _ = git_run(clone.clone(), ["checkout".clone(), "--quiet".clone(), source.clone()])?
+    let tag_args: Vec<str> = [
+        "tag".clone(), "zerodeck-baseline/v${base_version}".clone(), base_sha.clone(),
+    ]
+    let _ = git_run(clone.clone(), tag_args)?
+    let cliff_args: Vec<str> = [
+        "--config".clone(),
+        ops_root_join(root.clone(), "cliff.toml".clone()),
+        "--workdir".clone(),
+        clone.clone(),
+        "--bumped-version".clone(),
+        "--tag-pattern".clone(),
+        "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+$".clone(),
+    ]
+    let fallback_used: bool = false
+    let out_stdout: str = ""
+    match run_program(cliff, cliff_args) {
+        .Ok(out) => {
+            if !out.success() {
+                return .Err("git-cliff failed: ${out.stderr.trim()}")
+            }
+            out_stdout = out.stdout.clone()
+        }
+        .Err(_) => {
+            fallback_used = true
+        }
+    }
+    if fallback_used {
+        return fallback_bumped_version(root, source, base_sha, base_version)
+    }
+    let raw: str = out_stdout.trim().clone()
+    let without_prefix: str = match ops_strip_prefix(raw.clone(), "zerodeck-baseline/".clone()) {
+        .Some(v) => v,
+        .None => raw.clone(),
+    }
+    let value: str = match ops_strip_prefix(without_prefix.clone(), "v".clone()) {
+        .Some(v) => v,
+        .None => without_prefix.clone(),
+    }
+    if !is_stable_release_version(value.clone()) {
+        return .Err("git-cliff returned an unusable version: '${value}'")
+    }
+    .Ok(value)
+}
+
+priv fn draft_source(cfg: ApiConfig, draft: GithubRelease, root: str) -> Result<Option<str>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    let refs: Vec<str> = []
+    if draft.tag_name.len > 0u64 {
+        refs.push(draft.tag_name.clone())
+    }
+    if draft.target_commitish.len == 40u64 {
+        refs.push(draft.target_commitish.clone())
+    }
+    for reference in refs {
+        let endpoint: str = "repos/${cfg.repo}/commits/${reference}"
+        match api_json_optional(cfg.clone(), .Get, endpoint)? {
+            .Some(body) => {
+                let doc: std.json.Value = match ops_parse_json_bytes(body.view_of(), "commit".clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => std.json.Value.Null,
+                }
+                match doc.get_view("parents") {
+                    .Some(parents) => {
+                        if parents.is_array() && parents.len() > 0u64 {
+                            let parent_val: std.json.Value = match parents.at_view(0u64) {
+                                .Some(v) => v.to_owned(),
+                                .None => std.json.Value.Null,
+                            }
+                            match ops_json_str(parent_val, "sha".clone()) {
+                                .Some(sha) => return .Ok(.Some(sha)),
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if draft.tag_name.len > 0u64 {
+        match git_rev_parse(root, "${draft.tag_name}^".clone()) {
+            .Ok(sha) => return .Ok(.Some(sha.trim().clone())),
+            .Err(_) => {}
+        }
+    }
+    .Ok(.None)
+}
+
+// --- Plan ---
+
+pub fn compute_plan_remote(
+    cfg: ApiConfig,
+    root: str,
+    channel: str,
+    source: str,
+    cliff: str,
+    explicit_version: Option<str>,
+) -> Result<ReleasePlan, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random,
+        trust_crypto.SodiumHost,
+    }
+{
+    if channel != "stable" && channel != "beta" {
+        return .Err("--channel must be beta or stable")
+    }
+    if source.len != 40u64 {
+        return .Err("--sha must be a full 40-character commit")
+    }
+    if !git_is_ancestor(root.clone(), source.clone(), "origin/main".clone()) {
+        return .Err("the release source must be on main")
+    }
+    let declared: str = declared_version_at(root.clone(), source.clone())?
+    let tags: Vec<str> = git_tags(root.clone())?
+
+    let stable_tags: Vec<str> = []
+    let beta_bases: Vec<str> = []
+    let beta_max_base: Vec<str> = []
+    let beta_max_num: Vec<u64> = []
+    for tag_item in tags.clone() {
+        match base_of_tag(tag_item.clone()) {
+            .Some(base) => {
+                let parsed: ReleaseTag = match ReleaseTag.parse(tag_item.clone()) {
+                    .Ok(p) => p,
+                    .Err(_) => continue,
+                }
+                let v: SemVer = parsed.version.clone()
+                if v.pre.len == 0u64 {
+                    if !stable_tags.contains(base.clone()) {
+                        stable_tags.push(base)
+                    }
+                } else {
+                    if !beta_bases.contains(base.clone()) {
+                        beta_bases.push(base.clone())
+                    }
+                    if ops_startswith(v.pre.clone(), "beta.".clone()) {
+                        let number_text: str = v.pre[5u64..v.pre.len].clone()
+                        let parsed_num: Option<u64> = try { .Some(std.num.parse_u64(number_text)?) } catch { _ => .None }
+                        match parsed_num {
+                            .Some(n) => {
+                                let found_idx: u64 = 0u64
+                                let found: bool = false
+                                let bi: u64 = 0u64
+                                while bi < beta_max_base.len() {
+                                    if beta_max_base[bi] == base {
+                                        found_idx = bi
+                                        found = true
+                                        break
+                                    }
+                                    bi += 1u64
+                                }
+                                if found {
+                                    if n > beta_max_num[found_idx] {
+                                        beta_max_num[found_idx] = n
+                                    }
+                                } else {
+                                    beta_max_base.push(base.clone())
+                                    beta_max_num.push(n)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let published: Vec<GithubRelease> = list_releases(cfg.clone())?
+    let published_stable: Option<GithubRelease> = latest_release(published.view_of(), true)
+    let latest_any: Option<GithubRelease> = latest_release(published.view_of(), false)
+    let published_stable_version: Option<str> = match published_stable {
+        .Some(r) => base_of_tag(r.tag_name.clone()),
+        .None => .None,
+    }
+    let beta_base_versions: Vec<str> = beta_bases.clone()
+    for release in published.clone() {
+        if release.draft || !release.immutable || !release.prerelease {
+            continue
+        }
+        match base_of_tag(release.tag_name.clone()) {
+            .Some(base) => {
+                if !beta_base_versions.contains(base.clone()) {
+                    beta_base_versions.push(base)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let stable_floor_mut: str = declared.clone()
+    for t in stable_tags.clone() {
+        if stable_greater(t.clone(), stable_floor_mut.clone()) {
+            stable_floor_mut = t.clone()
+        }
+    }
+    match published_stable_version.clone() {
+        .Some(v) => if stable_greater(v.clone(), stable_floor_mut.clone()) {
+            stable_floor_mut = v.clone()
+        },
+        .None => {}
+    }
+    let stable_floor: str = stable_floor_mut.clone()
+    let beta_base_opt: Option<str> = .None
+    for b in beta_base_versions.clone() {
+        beta_base_opt = match beta_base_opt {
+            .Some(current) => if stable_greater(b.clone(), current.clone()) { .Some(b.clone()) } else { .Some(current.clone()) },
+            .None => .Some(b.clone()),
+        }
+    }
+    let floor: str = match beta_base_opt {
+        .Some(b) => if stable_greater(b.clone(), stable_floor.clone()) { b } else { stable_floor.clone() },
+        .None => stable_floor.clone(),
+    }
+
+    let changelog_base_ref: str = "".clone()
+    let version_base_sha: str = "".clone()
+    if stable_tags.contains(stable_floor.clone()) {
+        let tag: str = "v${stable_floor}".clone()
+        changelog_base_ref = git_rev_parse(root.clone(), tag.clone())?
+        version_base_sha = reachable_baseline(root.clone(), tag, source.clone())?
+    } else if stable_floor == declared {
+        let migration_path: str = ops_root_join(root.clone(), "deploy/update/release-migration.json".clone())
+        let migration_text: str = try {
+            std.sys.Fs.read_text(migration_path.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read migration baseline ${migration_path}: ${kind}"),
+            std.Malformed { .. } => return .Err("migration baseline ${migration_path} is not UTF-8"),
+        }
+        let migration: std.json.Value = try {
+            std.json.Value.parse_bytes(migration_text)?
+        } catch {
+            std.json.Bad { .. } => return .Err("migration baseline is not valid JSON"),
+        }
+        let mv: str = match ops_json_str(migration.clone(), "version".clone()) {
+            .Some(v) => v,
+            .None => return .Err("migration baseline has no version"),
+        }
+        let msha: str = match ops_json_str(migration.clone(), "sha".clone()) {
+            .Some(v) => v,
+            .None => return .Err("migration baseline has no sha"),
+        }
+        if mv != declared {
+            return .Err("migration baseline declares ${mv}, but main declares ${declared}")
+        }
+        if !git_is_ancestor(root.clone(), msha.clone(), source.clone()) {
+            return .Err("migration baseline ${msha} is not an ancestor of ${source}")
+        }
+        let baseline_version: str = declared_version_at(root.clone(), msha.clone())?
+        if baseline_version != declared {
+            return .Err("migration baseline ${msha} does not declare ${declared}")
+        }
+        changelog_base_ref = msha.clone()
+        version_base_sha = msha
+    } else {
+        return .Err("no commit establishes the stable floor ${stable_floor}")
+    }
+
+    let next_stable_mut: str = bumped_version(
+        root.clone(), source.clone(), version_base_sha.clone(), stable_floor.clone(), cliff.clone(),
+    )?
+    if stable_greater(floor.clone(), next_stable_mut.clone()) {
+        next_stable_mut = floor.clone()
+    }
+    let next_stable: str = next_stable_mut.clone()
+    let next_sv_opt: Option<SemVer> = parse_stable_base(next_stable.clone())
+    let floor_sv_opt: Option<SemVer> = parse_stable_base(stable_floor.clone())
+    let no_new_stable_commits: bool = match (next_sv_opt, floor_sv_opt) {
+        (.Some(nsv), .Some(fsv)) => semver_cmp(nsv, fsv) == 0i32,
+        _ => false,
+    }
+
+    let reserved_beta_number: u64 = 0u64
+    let mut_bi: u64 = 0u64
+    while mut_bi < beta_max_base.len() {
+        if beta_max_base[mut_bi] == next_stable {
+            reserved_beta_number = beta_max_num[mut_bi]
+        }
+        mut_bi += 1u64
+    }
+    let previous_stable_tag: Option<str> = match published_stable.clone() {
+        .Some(r) => .Some(r.tag_name.clone()),
+        .None => .None,
+    }
+    let previous_stable_source: Option<str> = match previous_stable_tag.clone() {
+        .Some(t) => .Some(git_rev_parse(root.clone(), t)?),
+        .None => .None,
+    }
+    let notes_release: Option<GithubRelease> = if channel == "stable" {
+        published_stable.clone()
+    } else {
+        latest_any.clone()
+    }
+    let notes_base_sha: str = "".clone()
+    let notes_base_tag: Option<str> = .None
+    match notes_release {
+        .Some(r) => {
+            notes_base_sha = git_rev_parse(root.clone(), r.tag_name.clone())?
+            notes_base_tag = .Some(r.tag_name.clone())
+        }
+        .None => {
+            let args: Vec<str> = ["rev-list".clone(), "--max-parents=0".clone(), source.clone()]
+            let out: str = git_run(root.clone(), args)?
+            let lines: Vec<str> = ops_lines(out)
+            notes_base_sha = if lines.len() > 0u64 { lines[0u64].trim().clone() } else { "".clone() }
+            notes_base_tag = .None
+        }
+    }
+
+    let version: str = "".clone()
+    let tag: str = "".clone()
+    if channel == "stable" {
+        version = match explicit_version {
+            .Some(v) => v.clone(),
+            .None => next_stable.clone(),
+        }
+        if !is_stable_release_version(version.clone()) {
+            return .Err("an explicit stable version must be X.Y.Z")
+        }
+        if version != next_stable {
+            return .Err("explicit version ${version} disagrees with the derived version ${next_stable}")
+        }
+        tag = "v${version}".clone()
+    } else {
+        let base: str = next_stable.clone()
+        let reserved: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < beta_max_base.len() {
+            if beta_max_base[bi] == base {
+                reserved = beta_max_num[bi]
+            }
+            bi += 1u64
+        }
+        let next_number: u64 = reserved + 1u64
+        let chosen: str = match explicit_version.clone() {
+            .Some(v) => v,
+            .None => "${base}-beta.${next_number}".clone(),
+        }
+        let prefix: str = "${base}-beta.".clone()
+        let rest: str = match ops_strip_prefix(chosen.clone(), prefix.clone()) {
+            .Some(v) => v,
+            .None => return .Err("an explicit beta version must be ${base}-beta.N, got ${chosen}"),
+        }
+        let number_opt: Option<u64> = try { .Some(std.num.parse_u64(rest)?) } catch { _ => .None }
+        let number: u64 = match number_opt {
+            .Some(n) => n,
+            .None => return .Err("an explicit beta version must be ${base}-beta.N, got ${chosen}"),
+        }
+        if number < next_number && !tags.contains("v${chosen}".clone()) {
+            return .Err("beta number ${number} is already reserved")
+        }
+        version = chosen.clone()
+        tag = "v${chosen}".clone()
+    }
+
+    let active_draft: Option<ActiveDraft> = .None
+    let blocked_reason: Option<str> = .None
+    let published_tags: Vec<str> = []
+    for release in published.clone() {
+        if !release.draft {
+            published_tags.push(release.tag_name.clone())
+        }
+    }
+    if published_tags.contains(tag.clone()) {
+        blocked_reason = .Some("tag ${tag} is already published")
+    }
+    let drafts: Vec<GithubRelease> = []
+    for release in published.clone() {
+        if tag_is_release(release.tag_name.clone()) && release.draft {
+            drafts.push(release.clone())
+        }
+    }
+    if drafts.len() > 1u64 {
+        let names: Vec<str> = []
+        for d in drafts.clone() {
+            names.push(d.tag_name.clone())
+        }
+        let names_joined: str = std.text.join(names, ", ")
+        blocked_reason = .Some("more than one active draft candidate: ${names_joined}; publish or abandon them before a new cut")
+    } else if drafts.len() == 1u64 {
+        let draft: GithubRelease = drafts[0u64].clone()
+        let draft_source_opt: Option<str> = draft_source(cfg.clone(), draft.clone(), root.clone())?
+        let resumable: bool = draft_source_opt == .Some(source.clone()) && draft.prerelease == (channel == "beta")
+        let mut_active_version: str = version.clone()
+        if resumable {
+            let stripped: str = if draft.tag_name.starts_with("v") { draft.tag_name[1u64..draft.tag_name.len].clone() } else { draft.tag_name.clone() }
+            mut_active_version = stripped
+        } else {
+            blocked_reason = .Some("draft ${draft.tag_name} is already active; publish it or abandon it before a new cut")
+        }
+        let active_tag: str = if resumable { draft.tag_name.clone() } else { tag.clone() }
+        active_draft = .Some(ActiveDraft {
+            id: draft.id,
+            tag: active_tag.clone(),
+            source: draft_source_opt,
+            resumable,
+        })
+        if resumable {
+            return .Ok(ReleasePlan {
+                schema: 1u32,
+                channel: channel.clone(),
+                source_sha: source.clone(),
+                version_floor: floor,
+                stable_floor,
+                version_base_sha,
+                version: mut_active_version,
+                tag: draft.tag_name,
+                next_stable,
+                previous_stable_tag,
+                previous_stable_source_sha: previous_stable_source,
+                notes_base_sha,
+                notes_base_tag,
+                changelog_base_ref,
+                reserved_beta: reserved_beta_number,
+                active_draft,
+                blocked_reason,
+            })
+        }
+    }
+    if blocked_reason is .None {
+        let latest_channel: Option<GithubRelease> = if channel == "stable" {
+            published_stable.clone()
+        } else {
+            latest_any.clone()
+        }
+        let selected: Option<str> = channel_selected_tag(cfg.clone(), channel.clone(), root.clone())?
+        match (latest_channel, selected) {
+            (.Some(latest), .Some(sel)) => {
+                if latest.tag_name != sel {
+                    blocked_reason = .Some("the ${channel} channel still selects ${sel}, not ${latest.tag_name}; run publish to reconcile")
+                }
+            }
+            _ => {}
+        }
+    }
+    let draft_resumable_for_tag: bool = match active_draft {
+        .Some(d) => d.resumable && d.tag == tag,
+        .None => false,
+    }
+    if tags.contains(tag.clone()) && !draft_resumable_for_tag {
+        blocked_reason = .Some("tag ${tag} is already reserved; omit --version or choose the next number")
+    }
+    if no_new_stable_commits && blocked_reason is .None && !draft_resumable_for_tag {
+        return .Err("no releasable commits since ${stable_floor}; refusing to cut an empty release")
+    }
+    .Ok(ReleasePlan {
+        schema: 1u32,
+        channel: channel.clone(),
+        source_sha: source.clone(),
+        version_floor: floor,
+        stable_floor,
+        version_base_sha,
+        version,
+        tag,
+        next_stable,
+        previous_stable_tag,
+        previous_stable_source_sha: previous_stable_source,
+        notes_base_sha,
+        notes_base_tag,
+        changelog_base_ref,
+        reserved_beta: reserved_beta_number,
+        active_draft,
+        blocked_reason,
+    })
+}
+
+pub fn write_plan_json(plan: ReleasePlan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.u64(plan.schema.to_u64())
+    w.key("channel")
+    w.str(plan.channel)
+    w.key("source_sha")
+    w.str(plan.source_sha)
+    w.key("version_floor")
+    w.str(plan.version_floor)
+    w.key("stable_floor")
+    w.str(plan.stable_floor)
+    w.key("version_base_sha")
+    w.str(plan.version_base_sha)
+    w.key("version")
+    w.str(plan.version)
+    w.key("tag")
+    w.str(plan.tag)
+    w.key("next_stable")
+    w.str(plan.next_stable)
+    w.key("previous_stable_tag")
+    match plan.previous_stable_tag { .Some(v) => w.str(v), .None => w.null() }
+    w.key("previous_stable_source_sha")
+    match plan.previous_stable_source_sha { .Some(v) => w.str(v), .None => w.null() }
+    w.key("notes_base_sha")
+    w.str(plan.notes_base_sha)
+    w.key("notes_base_tag")
+    match plan.notes_base_tag { .Some(v) => w.str(v), .None => w.null() }
+    w.key("changelog_base_ref")
+    w.str(plan.changelog_base_ref)
+    w.key("reserved_beta")
+    w.u64(plan.reserved_beta)
+    w.key("active_draft")
+    match plan.active_draft {
+        .Some(d) => {
+            w.begin_object()
+            w.key("id")
+            w.u64(d.id)
+            w.key("tag")
+            w.str(d.tag)
+            w.key("source")
+            match d.source { .Some(s) => w.str(s), .None => w.null() }
+            w.key("resumable")
+            w.bool(d.resumable)
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+    w.key("blocked_reason")
+    match plan.blocked_reason { .Some(v) => w.str(v), .None => w.null() }
+    w.end_object()
+    let compact = w.finish()
+    let pretty: str = try {
+        std.json.format_pretty(compact.clone())?
+    } catch {
+        _ => compact.clone(),
+    }
+    "${pretty}\n".clone()
+}
+
+// --- Cut ---
+
+priv fn dispatch_publish(
+    cfg: ApiConfig,
+    tag: str,
+    release_id: u64,
+    channel: str,
+    operation: str,
+) -> Result<std.json.Value, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ref")
+    w.str(tag.clone())
+    w.key("inputs")
+    w.begin_object()
+    w.key("tag")
+    w.str(tag.clone())
+    w.key("release_id")
+    w.str("${release_id}".clone())
+    w.key("channel")
+    w.str(channel.clone())
+    w.key("operation")
+    w.str(operation.clone())
+    w.end_object()
+    w.key("return_run_details")
+    w.bool(true)
+    w.end_object()
+    let payload: str = w.finish()
+    let endpoint: str = "repos/${cfg.repo}/actions/workflows/release-pipeline.yml/dispatches"
+    let body: Vec<u8> = api_json(cfg, .Post, endpoint, .Some(payload))?
+    if body.len() == 0u64 {
+        return .Ok(std.json.Value.Null)
+    }
+    match ops_parse_json_bytes(body.view_of(), "dispatch response".clone()) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Ok(std.json.Value.Null),
+    }
+}
+
+priv fn find_draft(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result<Option<GithubRelease>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let releases: Vec<GithubRelease> = list_releases(cfg)?
+    let drafts: Vec<GithubRelease> = []
+    for release in releases {
+        if !tag_is_release(release.tag_name.clone()) || !release.draft {
+            continue
+        }
+        if release.prerelease != (channel == "beta") {
+            continue
+        }
+        match tag.clone() {
+            .Some(t) => if release.tag_name != t { continue },
+            .None => {}
+        }
+        drafts.push(release.clone())
+    }
+    if drafts.len() == 0u64 {
+        return .Ok(.None)
+    }
+    if drafts.len() > 1u64 {
+        let names: Vec<str> = []
+        for d in drafts.view_of() {
+            names.push(d.tag_name.clone())
+        }
+        let names_joined: str = std.text.join(names, ", ")
+        return .Err("more than one active draft candidate: ${names_joined}")
+    }
+    .Ok(.Some(drafts[0u64].clone()))
+}
+
+priv fn find_published(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result<GithubRelease, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let releases: Vec<GithubRelease> = list_releases(cfg)?
+    let matching: Vec<GithubRelease> = []
+    for release in releases {
+        if !tag_is_release(release.tag_name.clone()) || release.draft || !release.immutable {
+            continue
+        }
+        if release.prerelease != (channel == "beta") {
+            continue
+        }
+        match tag.clone() {
+            .Some(t) => if release.tag_name != t { continue },
+            .None => {}
+        }
+        matching.push(release.clone())
+    }
+    if matching.len() == 0u64 {
+        return .Err("no published release candidate")
+    }
+    let best: GithubRelease = matching[0u64].clone()
+    let best_semver: Option<SemVer> = match ReleaseTag.parse(best.tag_name.clone()) {
+        .Ok(p) => .Some(p.version.clone()),
+        .Err(_) => .None,
+    }
+    let best_mut: GithubRelease = best
+    let best_sv_mut: Option<SemVer> = best_semver
+    let i: u64 = 1u64
+    while i < matching.len() {
+        match ReleaseTag.parse(matching[i].tag_name.clone()) {
+            .Ok(p) => {
+                let candidate: SemVer = p.version.clone()
+                let better: bool = match best_sv_mut {
+                    .Some(current) => semver_cmp(candidate.clone(), current) > 0i32,
+                    .None => true,
+                }
+                if better {
+                    best_sv_mut = .Some(candidate)
+                    best_mut = matching[i].clone()
+                }
+            }
+            .Err(_) => {}
+        }
+        i += 1u64
+    }
+    .Ok(best_mut)
+}
+
+priv fn today_utc() -> str needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 {
+        return "1970-01-01".clone()
+    }
+    let secs: i64 = ns / 1_000_000_000i64
+    let days: i64 = secs / 86_400i64
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y2: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    let ys: str = pad_number(y2, 4u64)
+    let ms: str = pad_number(m, 2u64)
+    let ds: str = pad_number(d, 2u64)
+    "${ys}-${ms}-${ds}".clone()
+}
+
+priv fn pad_number(value: i64, width: u64) -> str {
+    let raw: str = "${value}".clone()
+    let out: str = raw.clone()
+    while out.len < width {
+        out = "0${out}"
+    }
+    out
+}
+
+priv fn normalize_markdown(value: str) -> str {
+    let lines: Vec<str> = ops_lines(value)
+    let cleaned: Vec<str> = []
+    for line in lines {
+        let trimmed: str = ops_trim_end_ws(line)
+        if trimmed.len == 0u64 && cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64].len == 0u64 {
+            continue
+        }
+        cleaned.push(trimmed)
+    }
+    while cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64].len == 0u64 {
+        try {
+            let _ = cleaned.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let joined: str = std.text.join(cleaned, "\n")
+    "${joined}\n".clone()
+}
+
+priv fn compose_body(
+    channel: str,
+    repo: str,
+    version: str,
+    tag: str,
+    source: str,
+    previous_tag: Option<str>,
+    changes: str,
+    highlights: str,
+) -> str needs { std.sys.Clock } {
+    let prev: str = match previous_tag.clone() { .Some(t) => t, .None => source.clone() }
+    let compare: str = "https://github.com/${repo}/compare/${prev}...${tag}".clone()
+    let date: str = today_utc()
+    let header: str = "".clone()
+    if channel == "stable" {
+        header = "# ZeroDeck ${tag}\n\n`Stable` · ${date} · [Changelog](https://github.com/${repo}/blob/${tag}/CHANGELOG.md) · [Compare](${compare})\n"
+    } else {
+        let base: str = version
+        let dash: u64 = match ops_find_char(base.clone(), 45u8) { .Some(p) => p, .None => base.len }
+        let base_short: str = base[0u64..dash].clone()
+        let prev_label: str = match previous_tag { .Some(t) => t, .None => "none".clone() }
+        header = "# ZeroDeck ${tag}\n\n`Pre-release` · Beta · base ${base_short} · previous ${prev_label} · [Compare](${compare})\n"
+    }
+    let warning: str = if channel == "stable" {
+        "".clone()
+    } else {
+        "> This is a Beta. It is not a Stable release, never moves the Stable channel, and is not recommended for daily use.\n".clone()
+    }
+    let update: str = if channel == "stable" {
+        "## Update\n\n```bash\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck update --check` reports the signed candidate without changing anything; `zerodeck upgrade` checks, downloads, verifies and activates it. Stable follows the signed `stable` channel; rollback stays offline.\n".clone()
+    } else {
+        "## Opt in\n\n```bash\nzerodeck switch beta\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck switch beta` opts into the prerelease channel; `zerodeck update --check` reports the candidate and `zerodeck upgrade` activates it.\n".clone()
+    }
+    let parts: Vec<str> = []
+    parts.push(header)
+    if warning.len > 0u64 {
+        parts.push(warning)
+    }
+    if highlights.len > 0u64 {
+        parts.push("## Highlights\n\n${highlights}\n")
+    }
+    if changes.len > 0u64 {
+        parts.push("${changes}\n")
+    }
+    parts.push(update)
+    parts.push("## Assets\n\n<!-- zerodeck-assets -->\n")
+    let profile: str = if channel == "stable" { "full".clone() } else { "pr".clone() }
+    parts.push("## Verification\n\n- Immutable GitHub Release with build provenance attestations.\n- Packaged-archive lifecycle tests on the exact draft bytes.\n- Qualification profile: `${profile}`.\n")
+    normalize_markdown(std.text.join(parts, "\n"))
+}
+
+priv fn prepend_changelog(base: str, entry: str) -> str {
+    let lines: Vec<str> = ops_lines(base)
+    let header: str = if lines.len() > 0u64 && lines[0u64].starts_with("# Changelog") {
+        lines[0u64].clone()
+    } else {
+        "# Changelog".clone()
+    }
+    let rest_lines: Vec<str> = []
+    if lines.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < lines.len() {
+            rest_lines.push(lines[i].clone())
+            i += 1u64
+        }
+    }
+    let rest: str = std.text.join(rest_lines, "\n")
+    let rest_clean: str = ops_trim_trailing_newlines(ops_trim_start_newlines(rest))
+    "${header}\n\n${entry}\n\n${rest_clean}\n".clone()
+}
+
+priv fn changelog_top(text: str) -> Option<str> {
+    for line in ops_lines(text) {
+        let rest: str = match ops_strip_prefix(line.clone(), "## [".clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let close: u64 = match ops_find_char(rest.clone(), 93u8) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let version: str = rest[0u64..close].clone()
+        if !is_stable_release_version(version.clone()) {
+            continue
+        }
+        return .Some(version)
+    }
+    .None
+}
+
+priv fn read_highlights(root: str, source: str, version: str) -> str needs { std.sys.Process } {
+    let dash: u64 = match ops_find_char(version.clone(), 45u8) { .Some(p) => p, .None => version.len }
+    let base: str = version[0u64..dash].clone()
+    let candidates: Vec<str> = [
+        "docs/releases/${version}.md".clone(),
+        "docs/releases/${base}.md".clone(),
+    ]
+    for path in candidates {
+        match git_show(root.clone(), source.clone(), path) {
+            .Ok(text) => return text.trim().clone(),
+            .Err(_) => {}
+        }
+    }
+    "".clone()
+}
+
+priv fn allowed_release_file(name: str, channel: str) -> bool {
+    let fixed: [str; 11] = [
+        "Cargo.toml".clone(), "Cargo.lock".clone(), "fuzz/Cargo.lock".clone(),
+        "Dockerfile".clone(), "frontend/package.json".clone(),
+        "hosts/python/pyproject.toml".clone(), "VERSION".clone(),
+        "packages/contracts/version.blood".clone(), "apps/recover/version.blood".clone(),
+        "CHANGELOG.md".clone(), "package.blood".clone(),
+    ]
+    for item in fixed {
+        if name == item {
+            if name == "CHANGELOG.md" {
+                return channel == "stable"
+            }
+            return true
+        }
+    }
+    if name.ends_with("/package.blood") {
+        return true
+    }
+    false
+}
+
+priv fn push_git_auth(mut args: Vec<str>, remote: str) -> Vec<str> needs { std.sys.Env } {
+    if remote.starts_with("https://github.com/") {
+        let token: Option<str> = match std.sys.Env.var("GH_TOKEN") {
+            .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
+            .None => match std.sys.Env.var("GITHUB_TOKEN") {
+                .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
+                .None => .None,
+            },
+        }
+        match token {
+            .Some(tok) => {
+                let text: str = "x-access-token:${tok}"
+                let bytes: [u8] = text
+                let encoded: str = std.enc.base64_str(bytes, .Standard)
+                args.push("-c".clone())
+                args.push("http.extraheader=AUTHORIZATION: basic ${encoded}")
+            }
+            .None => {}
+        }
+    }
+    args.clone()
+}
+
+pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random,
+        trust_crypto.SodiumHost,
+    }
+{
+    if opts.channel != "stable" && opts.channel != "beta" {
+        return .Err("--channel must be beta or stable")
+    }
+    if opts.operation != "release" && opts.operation != "prepare" && opts.operation != "publish" {
+        return .Err("--operation must be release, prepare or publish, got ${opts.operation}")
+    }
+    if opts.operation == "publish" {
+        let tag_opt: Option<str> = match opts.tag.clone() {
+            .Some(t) => .Some(t),
+            .None => match opts.version.clone() {
+                .Some(v) => {
+                    let stripped: str = if v.starts_with("v") { v[1u64..v.len].clone() } else { v }
+                    .Some("v${stripped}".clone())
+                }
+                .None => .None,
+            },
+        }
+        let draft_opt: Option<GithubRelease> = find_draft(cfg.clone(), tag_opt.clone(), opts.channel.clone())?
+        let candidate: GithubRelease = match draft_opt {
+            .Some(d) => d,
+            .None => find_published(cfg.clone(), tag_opt, opts.channel.clone())?,
+        }
+        let dispatch: std.json.Value = dispatch_publish(
+            cfg, candidate.tag_name.clone(), candidate.id, opts.channel.clone(), "publish".clone(),
+        )?
+        return .Ok(CutOutcome {
+            tag: candidate.tag_name,
+            version: .None,
+            release_id: candidate.id,
+            source_sha: .None,
+            resumed: .None,
+            dispatch,
+        })
+    }
+    let source: str = match opts.sha.clone() {
+        .Some(s) => s,
+        .None => {
+            let out: str = git_run(opts.root.clone(), ["rev-parse".clone(), "origin/main".clone()])?
+            out.trim().clone()
+        }
+    }
+    let plan: ReleasePlan = compute_plan_remote(
+        cfg.clone(), opts.root.clone(), opts.channel.clone(), source.clone(), opts.cliff.clone(),
+        opts.version.clone(),
+    )?
+    match plan.blocked_reason.clone() {
+        .Some(reason) => return .Err(reason),
+        .None => {}
+    }
+    match plan.active_draft.clone() {
+        .Some(draft) => {
+            if draft.resumable {
+                let dispatch: std.json.Value = dispatch_publish(
+                    cfg, draft.tag.clone(), draft.id, opts.channel.clone(), opts.operation.clone(),
+                )?
+                return .Ok(CutOutcome {
+                    tag: draft.tag,
+                    version: .Some(plan.version.clone()),
+                    release_id: draft.id,
+                    source_sha: .Some(source),
+                    resumed: .Some(true),
+                    dispatch,
+                })
+            }
+        }
+        .None => {}
+    }
+    let work: str = ops_temp_dir("zerodeck-cut".clone())?
+    defer ops_delete_tree_quiet(work.clone())
+    let clone: str = path_join(work.clone(), "clone".clone())
+    let clone_args: Vec<str> = [
+        "clone".clone(), "--quiet".clone(), opts.root.clone(), clone.clone(),
+    ]
+    let _ = git_run(opts.root.clone(), clone_args)?
+    let _ = git_run(clone.clone(), ["checkout".clone(), "--quiet".clone(), source.clone()])?
+    bump_version(clone.clone(), plan.version.clone())?
+    if opts.channel == "stable" {
+        let base_changelog: str = git_show(opts.root.clone(), plan.changelog_base_ref.clone(), "CHANGELOG.md".clone())?
+        let previous_ref: str = match changelog_top(base_changelog.clone()) {
+            .Some(top) => {
+                if git_tag_exists(opts.root.clone(), "v${top}".clone()) {
+                    "v${top}".clone()
+                } else {
+                    plan.changelog_base_ref.clone()
+                }
+            }
+            .None => plan.changelog_base_ref.clone(),
+        }
+        let sections: str = cliff_output(
+            opts.root.clone(), clone.clone(), source.clone(), plan.version_base_sha.clone(),
+            plan.tag.clone(), opts.cliff.clone(), .None, opts.offline, cfg.repo.clone(),
+        )?
+        let day: str = today_utc()
+        let entry: str = "## [${plan.version}](https://github.com/${cfg.repo}/compare/${previous_ref}...v${plan.version}) (${day})\n\n${sections}\n"
+        let new_changelog: str = prepend_changelog(base_changelog, entry)
+        ops_write_text_file(path_join(clone.clone(), "CHANGELOG.md".clone()), new_changelog)?
+    }
+    let body_template: str = ops_root_join(opts.root.clone(), "deploy/update/release-notes/body.md.tera".clone())
+    let changes: str = cliff_output(
+        opts.root.clone(), clone.clone(), source.clone(), plan.notes_base_sha.clone(),
+        plan.tag.clone(), opts.cliff.clone(), .Some(body_template), opts.offline, cfg.repo.clone(),
+    )?
+    let highlights: str = read_highlights(opts.root.clone(), source.clone(), plan.version.clone())
+    let body: str = compose_body(
+        opts.channel.clone(), cfg.repo.clone(), plan.version.clone(), plan.tag.clone(),
+        source.clone(), plan.notes_base_tag.clone(), changes, highlights,
+    )
+    // Guard the release commit: only version markers, lockfiles and (on stable) the changelog.
+    let changed_out: str = git_run(clone.clone(), ["diff".clone(), "--name-only".clone()])?
+    let changed_files: Vec<str> = []
+    for line in ops_lines(changed_out) {
+        let name: str = line.trim().clone()
+        if name.len == 0u64 {
+            continue
+        }
+        if !allowed_release_file(name.clone(), opts.channel.clone()) {
+            return .Err("the release commit changed unexpected files: ${name}")
+        }
+        changed_files.push(name)
+    }
+    if changed_files.len() == 0u64 {
+        return .Err("the release commit changed no version markers")
+    }
+    let add_args: Vec<str> = []
+    add_args.push("add".clone())
+    for f in changed_files.clone() {
+        add_args.push(f.clone())
+    }
+    let _ = git_run(clone.clone(), add_args)?
+    let commit_args: Vec<str> = [
+        "-c".clone(), "user.name=github-actions[bot]".clone(),
+        "-c".clone(), "user.email=41898282+github-actions[bot]@users.noreply.github.com".clone(),
+        "commit".clone(), "--quiet".clone(), "-m".clone(), "chore(release): cut ${plan.tag}".clone(),
+        "-m".clone(), "Generated by zerodeck-release: version markers, lockfiles and changelog only.".clone(),
+    ]
+    let _ = git_run(clone.clone(), commit_args)?
+    let commit_out: str = git_run(clone.clone(), ["rev-parse".clone(), "HEAD".clone()])?
+    let commit: str = commit_out.trim().clone()
+    let _ = git_run(clone.clone(), ["tag".clone(), plan.tag.clone()])?
+    let remote_out: str = git_run(opts.root.clone(), ["remote".clone(), "get-url".clone(), "origin".clone()])?
+    let remote: str = remote_out.trim().clone()
+    // Build git arguments for an atomic tag-only push.
+    let git_args: Vec<str> = ["-C".clone(), clone.clone()]
+    git_args = push_git_auth(mut git_args, remote.clone())
+    git_args.push("push".clone())
+    git_args.push("--quiet".clone())
+    git_args.push("--atomic".clone())
+    git_args.push(remote)
+    git_args.push("refs/tags/${plan.tag}".clone())
+    let push_out: ProcOutput = run_program("git".clone(), git_args)?
+    if !push_out.success() {
+        return .Err("cannot push the release tag ${plan.tag}: ${push_out.stderr.trim()}")
+    }
+    let visible: bool = false
+    let attempt: u64 = 0u64
+    while attempt < 15u64 {
+        visible = tag_exists(cfg.clone(), plan.tag.clone())?
+        if visible {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        attempt += 1u64
+    }
+    if !visible {
+        return .Err("tag ${plan.tag} was pushed but is not visible through the GitHub API")
+    }
+    let created_res: Result<GithubRelease, str> = create_release(
+        cfg.clone(), plan.tag.clone(), commit.clone(), plan.tag.clone(), body.clone(), true,
+        opts.channel == "beta",
+    )
+    let created: GithubRelease = match created_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            let _ = delete_tag(cfg.clone(), plan.tag.clone())
+            return .Err(err)
+        }
+    }
+    if created.tag_name != plan.tag {
+        let _ = delete_release(cfg.clone(), created.id)
+        let _ = delete_tag(cfg.clone(), plan.tag.clone())
+        return .Err("GitHub attached '${created.tag_name}' to the draft instead of ${plan.tag}; the draft and tag were removed")
+    }
+    let dispatch: std.json.Value = dispatch_publish(
+        cfg, plan.tag.clone(), created.id, opts.channel.clone(), opts.operation.clone(),
+    )?
+    .Ok(CutOutcome {
+        tag: plan.tag,
+        version: .Some(plan.version),
+        release_id: created.id,
+        source_sha: .Some(source),
+        resumed: .Some(false),
+        dispatch,
+    })
+}
+
+// --- Postconditions ---
+
+pub fn verify_postconditions(
+    cfg: ApiConfig,
+    operation: str,
+    tag: str,
+    release_id: u64,
+    channel: str,
+    root: str,
+) -> Result<GithubRelease, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    if operation != "release" && operation != "publish" && operation != "prepare" {
+        return .Err("--operation must be release, publish or prepare, got ${operation}")
+    }
+    if channel != "stable" && channel != "beta" && channel != "testing" {
+        return .Err("--channel must be stable, beta or testing, got ${channel}")
+    }
+    let _ = ReleaseTag.parse(tag.clone())?
+    let release_opt: Option<GithubRelease> = get_release(cfg.clone(), release_id)?
+    let release: GithubRelease = match release_opt {
+        .Some(r) => r,
+        .None => match get_release_by_tag(cfg.clone(), tag.clone())? {
+            .Some(r) => r,
+            .None => return .Err("release ${tag} not found"),
+        },
+    }
+    if release.tag_name != tag {
+        return .Err("release ${release_id} has tag ${release.tag_name}, expected ${tag}")
+    }
+    let published: bool = !release.draft
+    if (operation == "release" || operation == "publish") && (!published || !release.immutable) {
+        return .Err("release ${tag} is not published and immutable (draft=${release.draft}, immutable=${release.immutable})")
+    }
+    if operation == "prepare" {
+        if published {
+            return .Err("prepare left ${tag} published")
+        }
+        if release.asset(CANDIDATE.clone()) is .None {
+            return .Err("prepare left ${tag} without candidate.json")
+        }
+    }
+    if operation == "release" || operation == "publish" {
+        let selected: Option<str> = channel_selected_tag(cfg, channel.clone(), root)?
+        if selected != .Some(tag.clone()) {
+            return .Err("the ${channel} channel does not select ${tag}")
+        }
+    }
+    .Ok(release)
+}
+
+// --- Outcome JSON ---
+
+priv fn write_merged_value(mut w: std.json.Writer, value: std.json.Value) {
+    match value {
+        std.json.Value.Null => w.null(),
+        std.json.Value.Bool { value } => w.bool(value),
+        std.json.Value.Number { value } => {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(value.text.clone())?) } catch { _ => .None }
+            match parsed {
+                .Some(n) => w.u64(n),
+                .None => w.str(value.text.clone()),
+            }
+        }
+        std.json.Value.Str { value } => w.str(value),
+        std.json.Value.Object { keys, values } => {
+            w.begin_object()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                w.key(keys[i].clone())
+                write_merged_value(mut w, values[i].clone())
+                i += 1u64
+            }
+            w.end_object()
+        }
+        _ => w.null(),
+    }
+}
+
+pub fn cut_outcome_json(outcome: CutOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tag")
+    w.str(outcome.tag)
+    match outcome.version.clone() {
+        .Some(v) => { w.key("version"); w.str(v) }
+        .None => {}
+    }
+    w.key("release_id")
+    w.u64(outcome.release_id)
+    match outcome.source_sha.clone() {
+        .Some(v) => { w.key("source_sha"); w.str(v) }
+        .None => {}
+    }
+    match outcome.resumed {
+        .Some(v) => { w.key("resumed"); w.bool(v) }
+        .None => {}
+    }
+    match outcome.dispatch {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                w.key(keys[i].clone())
+                write_merged_value(mut w, values[i].clone())
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}

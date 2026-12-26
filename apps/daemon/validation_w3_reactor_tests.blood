@@ -1,0 +1,338 @@
+/// Independent Wave-3 validation regression tests (W3-2.7 blocking reactor ops and W3-3.x
+/// shutdown draining / sequential worker stop).
+///
+/// These tests are expected to FAIL on `refactor/zerodeck-blood` HEAD (`45aee7e`), demonstrating
+/// each defect directly against the production daemon / gateway code paths without modifying any
+/// production file.
+namespace daemon
+
+priv const SLOW_PLUGIN_SOURCE: str = "import os, time\nclass Plugin:\n    async def slow(self, marker):\n        with open(marker, 'w') as f:\n            f.write('1')\n        time.sleep(0.5)\n        return \"late-ok\"\n"
+
+priv fn v_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn v_chmod(path: str, mode: u32) needs { std.sys.Fs } {
+    chmod_path(path, mode)
+}
+
+priv fn v_listen_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+    match (try std.sys.Net.local_port(l)) {
+        .Ok(p) => (move l, p),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            fail err
+        }
+    }
+}
+
+priv fn v_read_until_eof(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 4096u64)) {
+            .Ok(0u64) | .Err(_) => break,
+            .Ok(_) => out.push_bytes(scratch.view_of()),
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn v_slow_upstream_hold(listener: std.os.Fd, hold_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = match (try std.sys.Net.accept(listener)) {
+        .Ok(conn) => .Some(move conn),
+        .Err(_) => .None,
+    }
+    if move conn_opt is .Some(conn) {
+        let sink = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut sink, 4096u64)
+        std.sys.Clock.sleep(std.time.millis(hold_ms))
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn v_send_raw_and_read(port: u16, req: str) -> (u64, str) needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let fd_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let body = match move fd_res {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.send(fd, req)
+            let text = v_read_until_eof(fd)
+            std.sys.Net.close_quiet(move fd)
+            text
+        }
+        .Err(_) => "".clone(),
+    }
+    let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+    (elapsed_ms, body)
+}
+
+priv fn v_delayed_healthz(port: u16, delay_ms: i64) -> (u64, str) needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(delay_ms))
+    let req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    v_send_raw_and_read(port, req)
+}
+
+priv fn v_delayed_fetch(port: u16, slow_port: u16, auth: str) -> (u64, str) needs { std.sys.Net, std.sys.Clock } {
+    let req = "GET /fetch?fetch_url=http%3A%2F%2F127.0.0.1%3A${slow_port}%2Fhang HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Decky-Auth: ${auth}\r\nConnection: close\r\n\r\n"
+    v_send_raw_and_read(port, req)
+}
+
+priv fn v_pump_server_for(
+    mut server: gateway_http.GatewayServer,
+    duration_ms: u64,
+) needs {
+    gateway_http.PluginAssetLoader,
+    gateway_http.GatewayBackend,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} {
+    let deadline = std.sys.Clock.now() + duration_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let _ = try server.step()
+    }
+}
+
+test "W3-2.7: slow /fetch upstream headers block GatewayServer.step and starve /healthz" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+        gateway_http.NoPluginAssets,
+        gateway_http.NoGatewayBackend,
+    } {
+        let (slow_l, slow_port) = v_listen_loopback()?
+        defer std.sys.Net.close_quiet(move slow_l)
+        let ports = Vec.new<u16>()
+        ports.push(slow_port)
+        let fetch_cfg = gateway_fetch.FetchConfig.for_loopback_ports_for_testing(ports)
+        fetch_cfg.connect_timeout_ms = 2000u64
+        fetch_cfg.header_timeout_ms = 800u64
+        fetch_cfg.idle_timeout_ms = 800u64
+
+        let auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let gw_cfg = gateway_http.GatewayConfig {
+            version: "0.1.7",
+            build_id: "w3-validation",
+            python_host_ready: false,
+            safe_mode: true,
+            invocation_id: "w3-2-7",
+            auth_token: auth.clone(),
+            fetch_config: .Some(fetch_cfg),
+        }
+        let srv_cfg = gateway_http.GatewayServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            max_conns: 32u64,
+            drain_ms: 1000u64,
+            tick_ms: 5u64,
+        }
+        let queue = gateway_http.WsDetachQueue.new()
+        defer queue.release()
+        let server = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
+        defer server.close()
+        let gw_port = server.port()
+
+        let fetch_res: (u64, str) = (0u64, "")
+        let health_res: (u64, str) = (0u64, "")
+        scope {
+            let up = fork { v_slow_upstream_hold(slow_l, 1200i64) }
+            let t_fetch = fork { v_delayed_fetch(gw_port, slow_port, auth.clone()) }
+            let t_health = fork { v_delayed_healthz(gw_port, 60i64) }
+            v_pump_server_for(mut server, 1300u64)
+            fetch_res = std.tasks.Task.join_ok<(u64, str)>(move t_fetch)
+            health_res = std.tasks.Task.join_ok<(u64, str)>(move t_health)
+            std.tasks.Task.join_ok<()>(move up)
+        }
+        std.sys.Stdio.eprintln("W3-2.7 /fetch: status_body=${fetch_res.1} elapsed_ms=${fetch_res.0}")
+        let health_ok = health_res.1.contains("200")
+        std.sys.Stdio.eprintln("W3-2.7 /healthz: elapsed_ms=${health_res.0} ok=${health_ok}")
+        assert health_ok
+        // Expected: /healthz must stay responsive (< 200ms) while /fetch waits for slow upstream headers (800ms).
+        assert health_res.0 < 200u64
+    }
+}
+
+test "W3-2.7: admin_apply_json blocks calling thread with Clock.sleep(20ms) x 50" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-admin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let state_dir = "${root}/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let bin_dir = "${root}/bin"
+        std.sys.Fs.make_dir_all(bin_dir)?
+
+        let fake_ctl = "${bin_dir}/zerodeckctl"
+        v_write_text(fake_ctl.clone(), "#!/bin/sh\nexit 0\n")?
+        v_chmod(fake_ctl.clone(), 0o755u32)
+
+        let fake_sc = "${bin_dir}/systemctl"
+        v_write_text(fake_sc.clone(), "#!/bin/sh\nexit 0\n")?
+        v_chmod(fake_sc.clone(), 0o755u32)
+
+        let now_s = admin_now_secs()
+        let plan_id = "11111111-1111-4111-8111-111111111111"
+        let op_id = "22222222-2222-4222-8222-222222222222"
+        let expires_s = now_s + 300u64
+        let plan_json = "{\"schema\":1,\"id\":\"${plan_id}\",\"operation_id\":\"${op_id}\",\"action\":{\"kind\":\"upgrade\",\"channel\":null},\"from\":{\"version\":\"0.1.7\",\"build_id\":\"b1\",\"channel\":\"stable\",\"digest\":\"sha256:0000\"},\"target\":{\"version\":\"0.1.8\",\"channel\":\"stable\",\"digest\":\"sha256:1111\",\"host_digest\":null,\"preview\":null},\"source_generation\":null,\"source_anchor\":null,\"authorization\":\"cli-only\",\"created_at\":${now_s},\"expires_at\":${expires_s},\"authorized_at\":${now_s},\"consumed\":false}"
+        v_write_text("${state_dir}/admin-plan.json", plan_json)?
+
+        let coord = CallCoordinator.new()
+        coord.update_root = root.clone()
+        coord.controller_path = fake_ctl
+        coord.systemctl_path = fake_sc
+        coord.admin_available = true
+        coord.admin_authorization = "cli-only"
+
+        let start = std.sys.Clock.now()
+        let res = admin_apply_json(coord, plan_id.clone())
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        std.sys.Stdio.eprintln("W3-2.7 admin_apply_json: elapsed_ms=${elapsed_ms} is_err=${res is .Err(_)}")
+        assert res is .Err(_)
+        // Expected: non-blocking dispatch should return immediately instead of sleeping ~1000ms on the reactor.
+        assert elapsed_ms < 200u64
+    }
+}
+
+test "W3-3.x: daemon SIGTERM drops detached WS call still pending in coord.pending" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.Host,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-shutdown")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let plugin_dir = "${plugins_dir}/slow-echo"
+        std.sys.Fs.make_dir_all(plugin_dir)?
+        v_write_text("${plugin_dir}/plugin.json", "{\"name\":\"slow-echo\",\"author\":\"validation\",\"flags\":[],\"api_version\":1}")?
+        v_write_text("${plugin_dir}/main.py", SLOW_PLUGIN_SOURCE)?
+        v_chmod(plugins_dir, 0o755u32)
+        v_chmod(plugin_dir, 0o755u32)
+        v_chmod("${plugin_dir}/main.py", 0o644u32)
+        prepare_worker_dirs(root)?
+
+        let (tmp_l, chosen_port) = v_listen_loopback()?
+        std.sys.Net.close_quiet(move tmp_l)
+
+        let cfg = integration_config(root)
+        cfg.port = chosen_port
+        cfg.safe_mode = false
+
+        let marker_dir = "${root}/markers"
+        std.sys.Fs.make_dir_all(marker_dir)?
+        v_chmod(root, 0o755u32)
+        v_chmod(marker_dir, 0o755u32)
+        let ch = std.sys.argv_command(["/bin/chown", "65534:65534", marker_dir.clone()])
+        let _ = try std.sys.Process.run_status(ch)
+        let marker_path = "${marker_dir}/in_flight"
+        let result_path = "${root}/result.txt"
+
+        let (ready_tx, ready_rx) = std.sys.Unix.pair()?
+        let ready_tx_raw = std.os.into_raw(move ready_tx)
+        let ready_rx_raw = std.os.into_raw(move ready_rx)
+        let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
+
+        let py_script = "import base64, hashlib, json, os, signal, socket, struct, sys, time\nport = int(sys.argv[1])\nready_fd = int(sys.argv[2])\nmarker = sys.argv[3]\nresult_path = sys.argv[4]\nppid = os.getppid()\ndef write_res(ok, detail):\n    with open(result_path, 'w') as f:\n        f.write(('OK ' if ok else 'FAIL ') + detail)\ndata = os.read(ready_fd, 16)\nif not data.startswith(b'READY'):\n    write_res(False, 'bad_ready'); os.kill(ppid, signal.SIGTERM); sys.exit(1)\ns = socket.create_connection(('127.0.0.1', port), timeout=5)\ns.sendall(f'GET /auth/token HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\ntok_resp = b''\nwhile True:\n    c = s.recv(4096)\n    if not c: break\n    tok_resp += c\ns.close()\ntok = tok_resp.split(b'\\r\\n\\r\\n', 1)[1].decode().strip()\nws = socket.create_connection(('127.0.0.1', port), timeout=5)\nws.settimeout(3.0)\nkey = base64.b64encode(b'0123456789abcdef').decode()\nws.sendall(f'GET /ws?auth={tok} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: {key}\\r\\n\\r\\n'.encode())\nbuf = b''\nwhile b'\\r\\n\\r\\n' not in buf:\n    c = ws.recv(4096)\n    if not c: break\n    buf += c\nif b'101 ' not in buf:\n    write_res(False, 'no_101'); os.kill(ppid, signal.SIGTERM); sys.exit(1)\nleft = buf.split(b'\\r\\n\\r\\n', 1)[1]\ndef send_text(obj):\n    payload = json.dumps(obj).encode()\n    mask = b'\\x11\\x22\\x33\\x44'\n    hdr = bytearray([0x81])\n    n = len(payload)\n    if n < 126:\n        hdr.append(0x80 | n)\n    else:\n        hdr.append(0x80 | 126)\n        hdr.extend(struct.pack('!H', n))\n    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))\n    ws.sendall(bytes(hdr) + mask + masked)\nsend_text({'type': 0, 'id': 1, 'route': 'loader/call_plugin_method', 'args': ['slow-echo', 'slow', marker]})\ndeadline = time.monotonic() + 5.0\nwhile not os.path.exists(marker) and time.monotonic() < deadline:\n    time.sleep(0.01)\nif not os.path.exists(marker):\n    write_res(False, 'marker_missing'); os.kill(ppid, signal.SIGTERM); sys.exit(1)\nt_sig = time.monotonic_ns()\nos.kill(ppid, signal.SIGTERM)\n# Wait for reply frame (0x81) before EOF\nws_buf = left\ngot = False\ndetail = 'eof_before_reply'\ntry:\n    while time.monotonic() < t_sig/1e9 + 3.0:\n        if len(ws_buf) >= 2:\n            op = ws_buf[0] & 0x0f\n            ln = ws_buf[1] & 0x7f\n            off = 2\n            if ln == 126:\n                if len(ws_buf) < 4: pass\n                else:\n                    ln = struct.unpack('!H', ws_buf[2:4])[0]; off = 4\n            if ln < 126 or (off == 4 and len(ws_buf) >= 4):\n                if len(ws_buf) >= off + ln:\n                    frame = ws_buf[off:off+ln]\n                    ws_buf = ws_buf[off+ln:]\n                    if op == 1 and b'late-ok' in frame:\n                        got = True\n                        detail = f'reply_after_ms={(time.monotonic_ns()-t_sig)//1000000}'\n                        break\n                    elif op == 8:\n                        detail = f'close_frame_after_ms={(time.monotonic_ns()-t_sig)//1000000}'\n                        break\n                    continue\n        c = ws.recv(4096)\n        if not c:\n            detail = f'eof_after_ms={(time.monotonic_ns()-t_sig)//1000000}'\n            break\n        ws_buf += c\nexcept Exception as e:\n    detail = f'err_{type(e).__name__}:{e}'\nwrite_res(got, detail)\nws.close()\n"
+        let req = processes.SpawnRequest.new("/usr/bin/python3")
+        req.arg("-c")
+        req.arg(py_script)
+        req.arg("${chosen_port}")
+        req.arg("${pass_ready_rx}")
+        req.arg(marker_path)
+        req.arg(result_path.clone())
+        req.env("PATH", "/usr/bin:/bin")
+        req.inherit_fd(ready_rx_raw)
+        let child = req.spawn()?
+        std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
+        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+
+        let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+        let wait_sig = if exit_code == 0i32 { 0i32 } else { 15i32 }
+        let _ = processes.wait_kill(child.pid, wait_sig)?
+        let outcome = std.sys.Fs.read_text(result_path)?
+        std.sys.Stdio.eprintln("W3-3.x pending WS shutdown: exit_code=${exit_code} outcome=${outcome}")
+        assert outcome.starts_with("OK ")
+    }
+}
+
+test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)" {
+    provide { processes.SpawnHost, std.sys.Host } {
+        let workers = Vec.new_linear<PluginWorker>()
+        for i in 0u64..2u64 {
+            let req = processes.SpawnRequest.new("/bin/sh")
+            req.arg("-c")
+            req.arg("trap '' TERM; printf READY; sleep 30")
+            let spawned = match (try req.spawn()) {
+                .Ok(s) => s,
+                .Err(err) => {
+                    stop_all_workers(move workers)
+                    fail err
+                }
+            }
+            let out_fd = std.os.from_raw(spawned.out_fd)
+            let err_fd = std.os.from_raw(spawned.err_fd)
+            let ready = std.bytes.Bytes.with_capacity(16u64)
+            let _ = try std.sys.Fs.read_some_max(out_fd, mut ready, 16u64)
+            let pair = match (try std.sys.Unix.pair_nonblocking()) {
+                .Ok(p) => move p,
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move out_fd)
+                    std.sys.Net.close_quiet(move err_fd)
+                    let _ = try processes.wait_kill_timeout(spawned.pid, 9i32, 1000u64)
+                    stop_all_workers(move workers)
+                    fail err
+                }
+            }
+            let (sock_a, sock_b) = move pair
+            std.sys.Net.close_quiet(move sock_b)
+            let w = PluginWorker {
+                info: DiscoveredPlugin {
+                    name: "stubborn-${i}",
+                    dir: "/var/tmp",
+                    entrypoint: "/var/tmp/main.py",
+                    version: .None,
+                    api_version: 1i64,
+                    passive: false,
+                    root_flag: false,
+                },
+                pid: spawned.pid,
+                generation: "gen-stubborn-${i}",
+                state: "running",
+                sock: sock_a,
+                out_fd,
+                err_fd,
+                rx_buf: std.bytes.Bytes.new(),
+                tx_buf: std.bytes.Bytes.new(),
+                scratch: std.bytes.Bytes.new(),
+                tx_off: 0u64,
+                dead: false,
+            }
+            workers.push_linear(move w)
+        }
+        let start = std.sys.Clock.now()
+        stop_all_workers(move workers)
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        std.sys.Stdio.eprintln("W3-3.x stop_all_workers (2 stubborn workers): elapsed_ms=${elapsed_ms}")
+        // Expected: parallel stop within a shared 2000ms budget finishes in < 2800ms, not ~4000ms.
+        assert elapsed_ms < 2800u64
+    }
+}

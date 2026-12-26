@@ -1,0 +1,142 @@
+/// Neutral ZeroDeck HTTP and WebSocket route tables.
+/// Authority: `crates/zerodeck-server/src/routes/mod.rs:64-90` (18 HTTP routes),
+/// `crates/zerodeck-server/src/ws/dispatch.rs:29-90` (25 WS routes + replay allowlist),
+/// `crates/zerodeck-server/src/ws/socket.rs:299-308` (default call timeouts),
+/// `crates/zerodeck-server/src/auth.rs:11-109` (CSRF / auth rules).
+/// Data only: no file parsing, no sockets, no `caps`.
+namespace contracts.routes
+
+/// One Axum route from `build_router`. `auth` describes the CSRF requirement after
+/// `host_guard` (loopback-only `Host`) and `has_unsafe_path_tokens` have both passed.
+@derive(Eq, Show)
+pub struct HttpRoute {
+    pub pattern: str
+    pub method: str
+    pub auth: str
+    pub handlerKind: str
+}
+
+/// One `CALL` route from `dispatch_call`. `replaySafe` is the positive allowlist of
+/// `is_replay_safe` used to decide whether `FULL_SYNC` may re-execute a lost call.
+/// `defaultTimeoutNs` is `call_timeout` in nanoseconds.
+@derive(Eq, Show)
+pub struct WsRoute {
+    pub name: str
+    pub replaySafe: bool
+    pub defaultTimeoutNs: u64
+    pub handlerKind: str
+}
+
+pub const CORS_ORIGIN: str = "https://steamloopback.host"
+pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
+pub const CAPABILITIES: str = "full-sync-at-most-once,qam-status-v2"
+pub const UNKNOWN_ROUTE_ERROR: str = "RouteNotFoundError"
+pub const UNKNOWN_ROUTE_MESSAGE_PREFIX: str = "Route "
+
+pub const AUTH_PUBLIC: str = "public"
+pub const AUTH_PUBLIC_GET: str = "public-get"
+pub const AUTH_TOKEN_HEADER: str = "X-Decky-Auth"
+pub const AUTH_TOKEN_QUERY: str = "?auth="
+pub const AUTH_TOKEN_ONLY: str = "token"
+
+/// Exact 18 routes, in `build_router` declaration order.
+pub const HTTP_ROUTES: [HttpRoute; 18] = [
+    HttpRoute { pattern: "/healthz", method: "GET", auth: AUTH_PUBLIC, handlerKind: "health" }
+    HttpRoute { pattern: "/readyz", method: "GET", auth: AUTH_TOKEN_ONLY, handlerKind: "health" }
+    HttpRoute { pattern: "/cef/status", method: "GET", auth: AUTH_TOKEN_ONLY, handlerKind: "cef" }
+    HttpRoute { pattern: "/cef/bootstrap", method: "POST", auth: AUTH_TOKEN_ONLY, handlerKind: "cef" }
+    HttpRoute { pattern: "/cef/reset", method: "POST", auth: AUTH_TOKEN_ONLY, handlerKind: "cef" }
+    HttpRoute { pattern: "/auth/token", method: "GET", auth: AUTH_PUBLIC, handlerKind: "auth" }
+    HttpRoute { pattern: "/ws", method: "GET", auth: "token-header-or-query", handlerKind: "ws" }
+    HttpRoute { pattern: "/fetch", method: "ANY", auth: "token-header-or-query", handlerKind: "proxy" }
+    HttpRoute { pattern: "/methods/{method_name}", method: "POST", auth: AUTH_TOKEN_ONLY, handlerKind: "legacy-method" }
+    HttpRoute { pattern: "/frontend/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "static" }
+    HttpRoute { pattern: "/static/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "static" }
+    HttpRoute { pattern: "/locales/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "static" }
+    HttpRoute { pattern: "/plugins/load_main/{name}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "static" }
+    HttpRoute { pattern: "/plugins/{name}/frontend_bundle", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "plugin-asset" }
+    HttpRoute { pattern: "/plugins/{name}/dist/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "plugin-asset" }
+    HttpRoute { pattern: "/plugins/{name}/assets/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "plugin-asset" }
+    HttpRoute { pattern: "/plugins/{name}/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "plugin-asset" }
+    HttpRoute { pattern: "/plugins/{name}/data/{*path}", method: "GET", auth: AUTH_PUBLIC_GET, handlerKind: "plugin-data" }
+]
+
+pub const TIMEOUT_RPC_NS: u64 = 60000000000
+pub const TIMEOUT_INSTALL_NS: u64 = 1800000000000
+pub const TIMEOUT_CHECK_NS: u64 = 180000000000
+pub const TIMEOUT_PLAN_NS: u64 = 120000000000
+
+/// Exact 25 `CALL` routes from `dispatch_call`, in declaration order.
+/// A route not in this table is answered with `RouteNotFoundError` (fail-closed).
+pub const WS_ROUTES: [WsRoute; 25] = [
+    WsRoute { name: "utilities/ping", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "inline" }
+    WsRoute { name: "utilities/filepicker", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "args" }
+    WsRoute { name: "loader/get_plugins", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "sync" }
+    WsRoute { name: "loader/call_plugin_method", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-rpc" }
+    WsRoute { name: "loader/call_legacy_plugin_method", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-rpc" }
+    WsRoute { name: "loader/reload_plugin", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "loader/install_plugin", replaySafe: false, defaultTimeoutNs: TIMEOUT_INSTALL_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "utilities/install_plugin", replaySafe: false, defaultTimeoutNs: TIMEOUT_INSTALL_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "loader/uninstall_plugin", replaySafe: false, defaultTimeoutNs: TIMEOUT_INSTALL_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "loader/enable_plugin", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "loader/disable_plugin", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "loader/set_plugin_order", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "loader/get_settings", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "sync" }
+    WsRoute { name: "loader/set_setting", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "plugin-admin" }
+    WsRoute { name: "zerodeck/health", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "health" }
+    WsRoute { name: "zerodeck/update_status", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "update-status" }
+    WsRoute { name: "zerodeck/system/status", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/system/check", replaySafe: false, defaultTimeoutNs: TIMEOUT_CHECK_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/system/plan", replaySafe: false, defaultTimeoutNs: TIMEOUT_PLAN_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/system/authorize", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/system/apply", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/system/operation", replaySafe: true, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/system/cancel", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "admin" }
+    WsRoute { name: "zerodeck/cef/confirm", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "cef" }
+    WsRoute { name: "zerodeck/cef/heartbeat", replaySafe: false, defaultTimeoutNs: TIMEOUT_RPC_NS, handlerKind: "cef" }
+]
+
+/// Positive replay allowlist (`is_replay_safe`); everything else is fail-closed.
+pub const REPLAY_SAFE_ROUTES: [str; 8] = [
+    "utilities/ping"
+    "utilities/filepicker"
+    "loader/get_plugins"
+    "loader/get_settings"
+    "zerodeck/health"
+    "zerodeck/update_status"
+    "zerodeck/system/status"
+    "zerodeck/system/operation"
+]
+
+pub fn http_route(pattern: str, method: str) -> Option<HttpRoute> {
+    for r in HTTP_ROUTES {
+        if r.pattern == pattern && r.method == method {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn ws_route(name: str) -> Option<WsRoute> {
+    for r in WS_ROUTES {
+        if r.name == name {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn is_replay_safe(name: str) -> bool {
+    for r in REPLAY_SAFE_ROUTES {
+        if r == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Fail-closed timeout for an unknown route: normal RPC deadline.
+pub fn call_timeout_ns(name: str) -> u64 {
+    let .Some(route) = ws_route(name) else { return TIMEOUT_RPC_NS }
+    route.defaultTimeoutNs
+}

@@ -1,0 +1,253 @@
+/// Wave-4 asynchronous plugin install/update job tests (P1-04 streaming + remote_binary).
+namespace daemon
+
+priv fn lca_make_zip_script() -> str {
+    r#"import json, sys, zipfile
+path, url, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(path, 'w') as z:
+    z.writestr('plugin.json', json.dumps({'name': 'AsyncRemoteBin', 'author': 'Tests', 'api_version': 1, 'flags': []}))
+    z.writestr('package.json', json.dumps({'version': '1.0.0', 'type': 'module', 'remote_binary': [{'name': 'helper', 'url': url, 'sha256hash': sha}]}))
+    z.writestr('main.py', 'class Plugin:\n    async def ping(self):\n        return "ok"\n')
+"#
+}
+
+priv fn lca_chmod(path: str, mode: u32) needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move fd_res {
+        .Ok(fd) => {
+            let _ = try std.sys.set_file_mode(fd, mode)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn lca_coord(root: str, python_ready: bool) -> CallCoordinator needs { std.sys.Fs } {
+    let coord = CallCoordinator.new()
+    coord.version = "0.1.7".clone()
+    coord.build_id = "lca".clone()
+    coord.invocation_id = "lca".clone()
+    coord.settings_json = "{}".clone()
+    coord.filepicker_home = root.clone()
+    coord.filepicker_roots = [root.clone()]
+    coord.plugins = Vec.new<DiscoveredPlugin>()
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = "${root}/plugins".clone()
+    coord.settings_dir = "${root}/settings".clone()
+    coord.data_dir = "${root}/data".clone()
+    coord.log_dir = "${root}/logs".clone()
+    coord.user_home = root.clone()
+    coord.python_host_ready = python_ready
+    coord
+}
+
+priv fn lca_prepare(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: [str; 4] = [
+        "${root}/plugins",
+        "${root}/settings",
+        "${root}/data",
+        "${root}/logs",
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d.clone())?
+        lca_chmod(d.clone(), 0o755u32)
+    }
+    lca_chmod(root.clone(), 0o755u32)
+}
+
+priv fn lca_run_install(
+    mut coord: CallCoordinator,
+    req: InstallRequest,
+    now_ns: u64,
+) -> (str, bool, Vec<PluginWorker>) needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let jobs = Vec.new_linear<PluginInstallJob>()
+    let workers = Vec.new_linear<PluginWorker>()
+    let deadline_ns = now_ns + 8_000_000_000u64
+    let ok = false
+    let reply = "".clone()
+    let jobs_run = move jobs
+    let workers_run = move workers
+    // Schedule directly through the same public job entry point the WS path uses.
+    let key = replay.DedupKey {
+        scope: replay.SyncScope.Session("lca-install".clone()),
+        id: 1u64,
+        route: "loader/install_plugin".clone(),
+        args_key: "[]".clone(),
+    }
+    start_plugin_install_job(mut jobs_run, mut coord, req, 1u64, key, 1u64, now_ns)
+    let outs = Vec.new<OutboundWs>()
+    while jobs_run.len_linear() > 0u64 && std.sys.Clock.now() < deadline_ns {
+        let next_outs = step_plugin_install_jobs(mut jobs_run, mut coord, mut workers_run, std.sys.Clock.now())
+        if next_outs.len() > 0u64 {
+            for item in next_outs {
+                outs.push(item.clone())
+            }
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    if outs.len() > 0u64 {
+        let text = outs[0u64].text.clone()
+        reply = text
+        ok = reply.contains("\"type\":1")
+    }
+    dispose_plugin_install_jobs(move jobs_run)
+    (reply, ok, move workers_run)
+}
+
+test "async local plugin install job completes without blocking the reactor" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-async-local")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        lca_prepare(root.clone())?
+        let zip = "${root}/fixture.zip"
+        let bytes = std.sys.Fs.read("tests/fixtures/plugins/fixture-plugin.zip")?
+        std.sys.Fs.write(zip.clone(), bytes)?
+        lca_chmod(zip.clone(), 0o644u32)
+        let zip_bytes = std.sys.Fs.read(zip.clone())?
+        let sha = archives.sha256_hex(zip_bytes.view_of())
+        let coord = lca_coord(root.clone(), false)
+        let req = InstallRequest {
+            url_or_path: zip.clone(),
+            is_remote: false,
+            expected_name: .Some("FixturePlug".clone()),
+            expected_version: .Some("1.0.0".clone()),
+            sha256: .Some(sha.clone()),
+            install_type: "local".clone(),
+            user_confirmed: true,
+            directory_hint: .None,
+        }
+        let (reply, ok, workers) = lca_run_install(mut coord, req, std.sys.Clock.now())
+        defer stop_all_workers(move workers)
+        assert ok
+        assert reply.contains("\"name\":\"FixturePlug\"")
+        assert reply.contains("\"sha256\":\"${sha}\"")
+        let exists = match (try std.sys.Fs.exists("${root}/plugins/FixturePlug/plugin.json")) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        assert exists
+    }
+}
+
+test "async remote install job streams and stages remote_binary asynchronously" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-async-remotebin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        lca_prepare(root.clone())?
+        let serve_dir = "${root}/serve"
+        std.sys.Fs.make_dir_all(serve_dir.clone())?
+        lca_chmod(serve_dir.clone(), 0o755u32)
+        let helper_content = "#!/bin/sh\necho async-remote-helper\n"
+        let helper_path = "${serve_dir}/helper.bin"
+        std.sys.Fs.write(helper_path.clone(), std.bytes.of_str(helper_content))?
+        lca_chmod(helper_path.clone(), 0o644u32)
+        let helper_bytes = std.sys.Fs.read(helper_path.clone())?
+        let helper_sha = archives.sha256_hex(helper_bytes.view_of())
+        let port_file = "${root}/http.port"
+        let srv = processes.SpawnRequest.new(resolve_python_bin(.None))
+        srv.arg("-u".clone())
+        srv.arg("tests/fixtures/plugins/fake_http_server.py".clone())
+        srv.arg(port_file.clone())
+        srv.arg(serve_dir.clone())
+        srv.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        srv.new_pgroup()
+        let child = srv.spawn()?
+        let child_pid = child.pid
+        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+        defer {
+            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
+        }
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let http_port = 0u16
+        while http_port == 0u16 && std.sys.Clock.now() < deadline {
+            let port_ready = match (try std.sys.Fs.exists(port_file.clone())) {
+                .Ok(true) => true,
+                _ => false,
+            }
+            if port_ready {
+                let text_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(port_file.clone())?.trim().clone())
+                } catch {
+                    _ => .None,
+                }
+                if text_opt is .Some(text) {
+                    if text.len() > 0u64 {
+                        let parsed = std.num.parse_i64(text) ?? 0i64
+                        http_port = parsed.to_i32().to_u16()
+                    }
+                }
+            }
+            if http_port == 0u16 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+        if http_port == 0u16 {
+            std.test.fail_msg("fake HTTP server did not report a port")
+            return
+        }
+        let helper_url = "http://127.0.0.1:${http_port}/helper.bin"
+        let make_script = "${root}/make_zip.py"
+        std.sys.Fs.write(make_script.clone(), std.bytes.of_str(lca_make_zip_script()))?
+        let zip_path = "${serve_dir}/plugin.zip"
+        let argv = Vec.new<str>()
+        argv.push(resolve_python_bin(.None))
+        argv.push(make_script)
+        argv.push(zip_path.clone())
+        argv.push(helper_url)
+        argv.push(helper_sha)
+        let cmd = std.sys.argv_command(argv)
+        let _ = try std.sys.Process.run_status(cmd)
+        let zip_bytes = std.sys.Fs.read(zip_path.clone())?
+        let zip_sha = archives.sha256_hex(zip_bytes.view_of())
+        let coord = lca_coord(root.clone(), false)
+        coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
+        let req = InstallRequest {
+            url_or_path: "http://127.0.0.1:${http_port}/plugin.zip".clone(),
+            is_remote: true,
+            expected_name: .Some("AsyncRemoteBin".clone()),
+            expected_version: .Some("1.0.0".clone()),
+            sha256: .Some(zip_sha),
+            install_type: "remote".clone(),
+            user_confirmed: false,
+            directory_hint: .None,
+        }
+        let (reply, ok, workers) = lca_run_install(mut coord, req, std.sys.Clock.now())
+        defer stop_all_workers(move workers)
+        assert ok
+        assert reply.contains("\"name\":\"AsyncRemoteBin\"")
+        let staged = "${root}/plugins/AsyncRemoteBin/bin/helper"
+        let exists = match (try std.sys.Fs.exists(staged.clone())) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        assert exists
+        let staged_bytes = std.sys.Fs.read(staged.clone())?
+        let text = match (try std.bytes.to_str(staged_bytes.view_of())) {
+            .Ok(t) => t.clone(),
+            .Err(_) => "",
+        }
+        assert text == helper_content
+        let st = std.sys.Fs.lstat(staged)?
+        assert (st.mode.to_u32() & 0o777u32) == 0o755u32
+    }
+}

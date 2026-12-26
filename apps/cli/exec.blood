@@ -1,0 +1,504 @@
+/// Real execution of the public `zerodeck` command contract.
+///
+/// `resolve_target` is pure: it maps every parsed `Command` to the exact fixed argv of the
+/// controller (`zerodeckctl`), the pinned installer (`zerodeck-install`), systemd
+/// (`systemctl`), or a direct in-process action. `execute_command` runs that target through
+/// `std.sys.Process` (never a shell), captures stdout/stderr, and returns the child exit code
+/// (including controller exit 75 "start required" and installer/controller arbitrary codes).
+///
+/// Elevation mirrors `crates/zerodeck-updater/src/bin/zerodeck.rs` only: `sudo` when the
+/// command needs root state (`needs_privilege`) and `euid != 0`; repair uses `sudo` for the
+/// non-root caller while the given installer is already the pinned helper; restart uses
+/// `sudo -- /usr/bin/systemctl ...` outside root. No `pkexec`, polkit call or shell is
+/// synthesized here: admin authorization remains the controller's own contract
+/// (`crates/zerodeck-updater/src/admin/authorize.rs`).
+namespace zerodeck_cli
+
+/// Executable and directory paths resolved from the environment before target selection.
+@derive(Eq)
+pub struct TargetPaths {
+    pub config_dir: str,
+    pub systemctl: str,
+    pub logs_dir: str,
+}
+
+/// Environment-derived values that affect target selection or local actions.
+@derive(Eq)
+pub struct TargetEnv {
+    pub euid: u32,
+    pub ready_url: str,
+    pub metadata_url: Option<str>,
+    pub targets_url: Option<str>,
+    pub stdin_tty: bool,
+    pub stdout_tty: bool,
+}
+
+/// Which external program a delegated command invokes.
+@derive(Copy, Eq)
+pub enum TargetRole {
+    Controller,
+    Installer,
+    Systemd,
+}
+
+pub fn TargetRole.as_str(role: TargetRole) -> str {
+    match role {
+        .Controller => "zerodeckctl",
+        .Installer => "zerodeck-install",
+        .Systemd => "systemctl",
+    }
+}
+
+/// The pure selection result for a parsed command.
+@derive(Eq)
+pub enum ResolvedTarget {
+    /// Spawn a fixed-argv process (`Invocation`) and propagate its exit status.
+    External {
+        invocation: Invocation,
+        role: TargetRole,
+        suppress_stdout: bool,
+        no_color_env: bool,
+    },
+    /// Emit the captured clap_complete script directly.
+    Completions { shell: Shell },
+    /// Read and pretty-print the newest desktop installation report.
+    LogsInstall { logs_dir: str },
+    /// Interactive terminal dashboard (guarded by the terminal check).
+    Dashboard { stdin_tty: bool, stdout_tty: bool },
+    /// Reset CEF safe mode through the local daemon HTTP endpoint.
+    ResetCef { ready_url: str, quiet: bool },
+    /// Help and version output handled directly by `main`.
+    InProcess,
+}
+
+/// Result of one CLI command execution, ready to emit without re-running anything.
+@derive(Eq)
+pub struct ExecOutcome {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+    pub error_message: Option<str>,
+}
+
+priv fn failure(message: str) -> ExecOutcome {
+    ExecOutcome {
+        exit_code: 1u8,
+        stdout: "",
+        stderr: "",
+        error_message: .Some(message.clone()),
+    }
+}
+
+/// True when `--quiet` suppresses child stdout for `cmd` (Rust `suppress` rule).
+pub fn quiet_suppresses(cmd: Command) -> bool {
+    let flags: GlobalFlags = cmd.flags()
+    flags.quiet && !flags.json && !keeps_stdout(cmd)
+}
+
+/// Derives the pinned installer path exactly as `zerodeck.rs::repair` does:
+/// `controller.parent()/zerodeck-install`, falling back to `<root>/bin/zerodeck-install`.
+pub fn repair_installer_path(flags: GlobalFlags) -> str {
+    let parent_res: Result<str, NotFound> = try std.path.parent(flags.controller)
+    match parent_res {
+        .Ok(parent) => std.path.join(parent, "zerodeck-install"),
+        .Err(NotFound { .. }) => std.path.join(flags.root, "bin/zerodeck-install"),
+    }
+}
+
+priv fn repair_invocation(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Invocation {
+    let flags: GlobalFlags = cmd.flags()
+    let installer: str = repair_installer_path(flags)
+    let args: Vec<str> = Vec.new()
+    args.push("install")
+    args.push("--force-reinstall")
+    args.push("--root")
+    args.push(flags.root.clone())
+    args.push("--keys")
+    args.push(std.path.join(paths.config_dir, "trusted-root.json"))
+    args.push("--config-dir")
+    args.push(paths.config_dir.clone())
+    if flags.check {
+        args.push("--check")
+    }
+    if flags.yes {
+        args.push("--yes")
+    }
+    match env.metadata_url {
+        .Some(url) => {
+            args.push("--metadata-url")
+            args.push(url.clone())
+        }
+        .None => {}
+    }
+    match env.targets_url {
+        .Some(url) => {
+            args.push("--targets-url")
+            args.push(url.clone())
+        }
+        .None => {}
+    }
+
+    let use_sudo: bool = env.euid != 0u32
+    let program: str = if use_sudo { "sudo" } else { installer.clone() }
+    let full: Vec<str> = Vec.new()
+    if use_sudo {
+        if flags.no_color {
+            full.push("--preserve-env=NO_COLOR")
+        }
+        full.push(installer.clone())
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        full.push(args[i].clone())
+        i = i + 1u64
+    }
+    Invocation { program, args: full }
+}
+
+priv fn restart_invocation(systemctl: str, euid: u32) -> Invocation {
+    if euid == 0u32 {
+        let args: Vec<str> = Vec.new()
+        args.push("restart")
+        args.push("zerodeck.service")
+        return Invocation { program: systemctl.clone(), args }
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("--")
+    args.push(systemctl.clone())
+    args.push("restart")
+    args.push("zerodeck.service")
+    Invocation { program: "sudo", args }
+}
+
+/// Pure target selection for every public subcommand.
+///
+/// The returned `Invocation` argv is byte-for-byte the Rust contract in `zerodeck.rs`:
+/// global flags are resolved during parsing, `--root` is always last for controller and
+/// installer commands, and no argument is ever shell-interpolated.
+pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ResolvedTarget {
+    let flags: GlobalFlags = cmd.flags()
+    match cmd {
+        .Help { .. } | .Version { .. } => .InProcess,
+        .Dashboard { .. } => .Dashboard {
+            stdin_tty: env.stdin_tty,
+            stdout_tty: env.stdout_tty,
+        },
+        .Completions { shell, .. } => .Completions { shell },
+        .Logs { install: true, .. } => .LogsInstall { logs_dir: paths.logs_dir.clone() },
+        .ResetCef { .. } => .ResetCef {
+            ready_url: env.ready_url.clone(),
+            quiet: flags.quiet,
+        },
+        .Repair { .. } => .External {
+            invocation: repair_invocation(cmd, paths, env),
+            role: .Installer,
+            suppress_stdout: flags.quiet && !flags.json,
+            no_color_env: flags.no_color,
+        },
+        .Restart { .. } => .External {
+            invocation: restart_invocation(paths.systemctl, env.euid),
+            role: .Systemd,
+            suppress_stdout: false,
+            no_color_env: false,
+        },
+        _ => {
+            let maybe_invocation: Option<Invocation> = invocation_for(cmd, env.euid)
+            match maybe_invocation {
+                .Some(invocation) => .External {
+                    invocation,
+                    role: .Controller,
+                    suppress_stdout: quiet_suppresses(cmd),
+                    no_color_env: flags.no_color,
+                },
+                .None => .InProcess,
+            }
+        }
+    }
+}
+
+/// Builds a child environment that preserves the active environment while forcing
+/// `NO_COLOR=1` (matching `Command::env("NO_COLOR", "1")` in `zerodeck.rs`).
+priv fn child_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = Vec.new()
+    let raw: Vec<(str, str)> = std.sys.Env.vars()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let key: str = raw[i].0
+        let value: str = raw[i].1
+        if key.len > 0u64 && key != "NO_COLOR" {
+            let entry: str = key.clone()
+            entry.push("=")
+            entry.push(value)
+            entries.push(entry)
+        }
+        i = i + 1u64
+    }
+    entries.push("NO_COLOR=1")
+    entries
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    }
+    match res {
+        .Ok(st) => st.kind == std.sys.FileKind.File,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_invocation(
+    invocation: Invocation,
+    role: TargetRole,
+    suppress_stdout: bool,
+    no_color_env: bool,
+) -> ExecOutcome needs { std.sys.Process, std.sys.Env } {
+    let c: std.sys.Command = std.sys.command(invocation.program)
+    let i: u64 = 0u64
+    while i < invocation.args.len() {
+        std.sys.arg(mut c, invocation.args[i].clone())
+        i = i + 1u64
+    }
+    if no_color_env {
+        let entries: Vec<str> = child_env_with_no_color()
+        c.env = std.Option.Some(entries)
+    }
+    let run: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+    let output: std.sys.Output = match run {
+        .Ok(value) => value,
+        .Err(err) => return failure("cannot run ${invocation.program}: ${err}"),
+    }
+    let code: u8 = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { .. } => 1u8,
+        std.sys.Exit.Unknown => 1u8,
+    }
+    if role == .Systemd && code != 0u8 {
+        return ExecOutcome {
+            exit_code: 1u8,
+            stdout: output.stdout.clone(),
+            stderr: output.stderr.clone(),
+            error_message: .Some("daemon restart failed"),
+        }
+    }
+    let stdout: str = if suppress_stdout { "" } else { output.stdout.clone() }
+    ExecOutcome {
+        exit_code: code,
+        stdout,
+        stderr: output.stderr.clone(),
+        error_message: .None,
+    }
+}
+
+priv fn report_name_greater(a: str, b: str) -> bool {
+    match std.text.cmp(a, b) {
+        std.Ordering.Less => false,
+        std.Ordering.Equal => false,
+        std.Ordering.Greater => true,
+    }
+}
+
+/// Mirrors `install_log.rs::reports_in` naming (`install-<millis>-<uuid>.log`), accepting the
+/// numeric timestamp prefix and `.log` suffix; junk files are ignored.
+priv fn is_install_report_name(name: str) -> bool {
+    if name.len <= 12u64 || !name.starts_with("install-") || !name.ends_with(".log") {
+        return false
+    }
+    let middle: str = name[8u64..name.len - 4u64]
+    let dash: u64 = std.bytes.find_byte(middle, 0u64, middle.len, 45u8)
+    if dash == 0u64 || dash + 1u64 >= middle.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < dash {
+        let b: u8 = middle.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys.Fs } {
+    if logs_dir.len == 0u64 {
+        return failure("no desktop home")
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(logs_dir)
+    let entries: Vec<std.sys.DirEntry> = match listed {
+        .Ok(value) => value,
+        .Err(err) => {
+            if err.kind == std.sys.IoKind.NotFound {
+                Vec.new()
+            } else {
+                return failure("cannot read installation reports at ${logs_dir}: ${err}")
+            }
+        }
+    }
+    let latest: Option<str> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: std.sys.DirEntry = entries[i]
+        if entry.kind == std.sys.FileKind.File && is_install_report_name(entry.name) {
+            match latest {
+                .None => latest = .Some(entry.name.clone()),
+                .Some(current) => if report_name_greater(entry.name, current) {
+                    latest = .Some(entry.name.clone())
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    let .Some(name) = latest else {
+        return failure("no installation report")
+    }
+    let path: str = std.path.join(logs_dir, name)
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return failure("no installation report")
+            }
+            return failure("cannot read installation report at ${path}: ${kind}")
+        },
+        std.Malformed { .. } => return failure("installation report is not valid UTF-8"),
+    }
+    let pretty: str = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => return failure("installation report is not valid JSON"),
+    }
+    let out: str = pretty
+    out.push("\n")
+    ExecOutcome {
+        exit_code: 0u8,
+        stdout: out,
+        stderr: "",
+        error_message: .None,
+    }
+}
+
+/// Executes one parsed command through the selected target.
+///
+/// This function only produces the streams/status; `main` writes them and calls `exit` with
+/// `exit_code`. A spawn/setup failure becomes `error_message` with exit code `1`, matching
+/// `zerodeck: <error>` in the Rust binary. A child's nonzero status is propagated verbatim
+/// for controller and installer targets (including 75); restart mirrors Rust's exit 1
+/// "daemon restart failed".
+pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ExecOutcome
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match resolve_target(cmd, paths, env) {
+        .External { invocation, role, suppress_stdout, no_color_env } => {
+            if role == .Installer {
+                let flags: GlobalFlags = cmd.flags()
+                let installer: str = repair_installer_path(flags)
+                if !is_regular_file(installer) {
+                    return failure(
+                        "repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)",
+                    )
+                }
+                match repair_allowed(flags) {
+                    .Ok(_) => {}
+                    .Err(err) => return failure(err.message),
+                }
+            }
+            run_invocation(invocation, role, suppress_stdout, no_color_env)
+        }
+        .Completions { shell } => ExecOutcome {
+            exit_code: 0u8,
+            stdout: completion_script(shell),
+            stderr: "",
+            error_message: .None,
+        },
+        .LogsInstall { logs_dir } => read_latest_install_report(logs_dir),
+        .Dashboard { stdin_tty, stdout_tty } => {
+            let flags: GlobalFlags = cmd.flags()
+            if flags.json && !flags.json_before {
+                return execute_command(.Status { flags }, paths, env)
+            }
+            if !stdin_tty || !stdout_tty {
+                return failure(NOT_A_TERMINAL_MESSAGE)
+            }
+            failure("dashboard interactive UI runs through the public zerodeck entry point")
+        }
+        .ResetCef { ready_url: _, quiet: _ } => failure(
+            "reset-cef requires daemon HTTP access, which is not enabled for the Blood CLI yet",
+        ),
+        .InProcess => ExecOutcome {
+            exit_code: 0u8,
+            stdout: "",
+            stderr: "",
+            error_message: .None,
+        },
+    }
+}
+
+/// Environment-derived path defaults used by `main` and tests.
+pub fn load_target_paths() -> TargetPaths needs { std.sys.Env } {
+    let config_dir: str = std.sys.Env.var("ZERODECK_CONFIG_DIR") ?? DEFAULT_CONFIG_DIR
+    let logs_dir: str = resolve_logs_dir()
+    TargetPaths {
+        config_dir,
+        systemctl: "/usr/bin/systemctl",
+        logs_dir,
+    }
+}
+
+priv fn resolve_logs_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(xdg) => if xdg.starts_with("/") {
+            return std.path.join(std.path.join(xdg, "zerodeck"), "logs")
+        },
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => if home.starts_with("/") {
+            return std.path.join(std.path.join(std.path.join(home, ".local/state"), "zerodeck"), "logs")
+        },
+        .None => {}
+    }
+    ""
+}
+
+priv fn read_update_env_value(config_dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path: str = std.path.join(config_dir, "update.env")
+    let contents: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    for line in contents.split("\n") {
+        let eq: u64 = std.bytes.find_byte(line, 0u64, line.len, 61u8)
+        if eq < line.len {
+            let key: str = line[0u64..eq].trim()
+            if key == name {
+                return .Some(line[eq + 1u64..line.len].trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Environment-derived runtime values used by `main` and injected in tests.
+pub fn load_target_env(paths: TargetPaths) -> TargetEnv
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let euid: u32 = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 1000u32,
+    }
+    let ready_url: str = std.sys.Env.var("ZERODECK_READY_URL") ?? DEFAULT_READY_URL
+    let metadata_url: Option<str> =
+        read_update_env_value(paths.config_dir, "ZERODECK_UPDATE_METADATA_URL")
+    let targets_url: Option<str> =
+        read_update_env_value(paths.config_dir, "ZERODECK_UPDATE_TARGETS_URL")
+    TargetEnv {
+        euid,
+        ready_url,
+        metadata_url,
+        targets_url,
+        stdin_tty: std.sys.Stdio.is_tty(0),
+        stdout_tty: std.sys.Stdio.is_tty(1),
+    }
+}

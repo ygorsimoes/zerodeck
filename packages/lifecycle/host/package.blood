@@ -1,0 +1,10 @@
+Package {
+    name: "host"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "backup", caps: [] }
+        Dep { name: "journal", caps: [] }
+    ]
+}

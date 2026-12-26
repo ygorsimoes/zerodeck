@@ -1,5 +1,7 @@
 # 0002 — Bound plugin calls without retrying them
 
+> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+
 ## Context
 
 The supervisor awaited a worker reply without a deadline, so one stuck method occupied the caller

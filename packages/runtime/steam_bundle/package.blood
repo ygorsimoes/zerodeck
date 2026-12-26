@@ -1,0 +1,9 @@
+Package {
+    name: "steam_bundle"
+    version: "0.1.7"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "steam", caps: [] }
+    ]
+}

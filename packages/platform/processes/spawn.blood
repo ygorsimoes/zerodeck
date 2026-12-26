@@ -1,0 +1,326 @@
+/// Worker process spawning through the `processes` C shim.
+///
+/// Why this file exists: Blood builds the NUL-separated argv/envp buffers and validates every
+/// request field here; `spawn.c` only performs the Linux syscalls between `fork` and `execve`.
+/// Buffers cross the FFI boundary as slice pointer/length pairs (never as `str`, which is not a C
+/// pointer ABI), and every buffer stays alive across the synchronous call.
+namespace processes
+
+/// C layout of `zc_spawn_req`. Pointer fields are `u64` addresses of Blood-owned buffers. The
+/// extern call below unpacks the buffers as slices (`[u8]` crosses as pointer+length) because
+/// Blood application code cannot take a slice's raw address into a `u64` field; `spawn.c`
+/// rebuilds this exact struct from those pairs before `fork`.
+@derive(Copy)
+@repr(C)
+priv struct SpawnReq {
+    path: u64,
+    argv: u64,
+    argv_len: u64,
+    envp: u64,
+    envp_len: u64,
+    cwd: u64,
+    groups: u64,
+    groups_len: u64,
+    uid: u32,
+    gid: u32,
+    new_pgroup: i32,
+    pdeathsig: i32,
+    inherit_fd: i32,
+    drop_privs: i32,
+    daemon_pid: i64,
+}
+
+/// C layout of `zc_spawn_result`.
+@derive(Copy)
+@repr(C)
+priv struct SpawnResult {
+    pid: i64,
+    out_fd: i32,
+    err_fd: i32,
+    status: i32,
+}
+
+/// The two syscall entry points in `spawn.c`. Slice parameters cross the C ABI as their
+/// pointer/length pairs, which `zc_spawn` assembles into the C-side `zc_spawn_req` layout.
+/// Public bundle for root wiring; consumers write `provide { processes.SpawnHost }` without
+/// naming the package-private extern service.
+pub bundle SpawnHost = { SpawnSys }
+
+@target(os = "linux")
+priv extern service SpawnSys {
+    fn spawn(
+        path: [u8],
+        argv: [u8],
+        envp: [u8],
+        cwd: [u8],
+        groups: [u32],
+        uid: u32,
+        gid: u32,
+        new_pgroup: i32,
+        pdeathsig: i32,
+        inherit_fd: i32,
+        drop_privs: i32,
+        daemon_pid: i64,
+        mut result: SpawnResult,
+    ) -> i32 = "zc_spawn";
+    fn wait_kill(pid: i32, sig: i32, mut status_out: i32) -> i32 = "zc_wait_kill";
+    fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64, mut status_out: i32) -> i32 = "zc_wait_kill_timeout";
+    fn wait_try(pid: i32, mut status_out: i32) -> i32 = "zc_wait_try";
+    fn signal_group(pid: i32, sig: i32) -> i32 = "zc_signal_group";
+    fn exec(path: [u8], argv: [u8], envp: [u8]) -> i32 = "zc_exec";
+}
+
+priv fn has_nul(s: str) -> bool {
+    std.bytes.find_byte(s, 0u64, s.len, 0u8) < s.len
+}
+
+priv fn invalid(path: str) -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Invalid, path)
+}
+
+priv fn push_cstr(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_str(s)
+    buf.push_byte(0u8)
+}
+
+/// A spawn request: program path, `argv` (starts with the program), exact `envp` entries, optional
+/// working directory, process group, parent-death signal, inherited descriptor and credential drop.
+pub struct SpawnRequest {
+    priv path: str,
+    priv argv: Vec<str>,
+    priv envp: Vec<str>,
+    priv cwd: str,
+    priv groups: Vec<u32>,
+    priv uid: u32,
+    priv gid: u32,
+    priv new_pgroup: bool,
+    priv pdeathsig: i32,
+    priv inherit_fd: i32,
+    priv drop_privs: bool,
+    priv daemon_pid: i64,
+}
+
+/// Creates a request for `path`, with `argv[0]` already set to `path`, an empty environment, the
+/// caller's process id as the expected parent, and the worker isolation defaults enabled: its own
+/// process group and `PR_SET_PDEATHSIG(SIGTERM)`. Call `no_new_pgroup` / `pdeathsig(0)` to opt out.
+pub fn SpawnRequest.new(path: str) -> SpawnRequest {
+    let argv: Vec<str> = [path.clone()];
+    SpawnRequest {
+        path: path.clone(),
+        argv,
+        envp: Vec.new<str>(),
+        cwd: "",
+        groups: Vec.new<u32>(),
+        uid: 0u32,
+        gid: 0u32,
+        new_pgroup: true,
+        pdeathsig: 15i32,
+        inherit_fd: -1i32,
+        drop_privs: false,
+        daemon_pid: std.os.current_pid().to_i64(),
+    }
+}
+
+/// Appends one argument to `argv`.
+pub fn SpawnRequest.arg(mut req: SpawnRequest, value: str) {
+    req.argv.push(value.clone())
+}
+
+/// Appends several arguments to `argv`.
+pub fn SpawnRequest.args(mut req: SpawnRequest, values: [str]) {
+    for i in 0u64..values.len() {
+        req.argv.push(values[i].clone())
+    }
+}
+
+/// Appends one exact `KEY=VALUE` environment entry; nothing from the parent environment is
+/// inherited unless it is added here.
+pub fn SpawnRequest.env(mut req: SpawnRequest, key: str, value: str) {
+    let entry: str = "${key}=${value}";
+    req.envp.push(entry);
+}
+
+/// Appends one exact raw `KEY=VALUE` entry.
+pub fn SpawnRequest.env_entry(mut req: SpawnRequest, entry: str) {
+    req.envp.push(entry.clone());
+}
+
+/// Sets the child's working directory (`""` keeps the caller's).
+pub fn SpawnRequest.cwd(mut req: SpawnRequest, path: str) {
+    req.cwd = path.clone();
+}
+
+/// Places the child in its own process group (`setpgid(0, 0)`); already enabled by default.
+pub fn SpawnRequest.new_pgroup(mut req: SpawnRequest) {
+    req.new_pgroup = true;
+}
+
+/// Explicitly keeps the child in the caller's process group.
+pub fn SpawnRequest.no_new_pgroup(mut req: SpawnRequest) {
+    req.new_pgroup = false;
+}
+
+/// Arms `PR_SET_PDEATHSIG` with `signal` after the credential change (`SIGTERM` by default;
+/// `0` disables it).
+pub fn SpawnRequest.pdeathsig(mut req: SpawnRequest, signal: i32) {
+    req.pdeathsig = signal;
+}
+
+/// Sets the parent pid the child verifies with `getppid()` after arming `PR_SET_PDEATHSIG`.
+pub fn SpawnRequest.daemon_pid(mut req: SpawnRequest, pid: i64) {
+    req.daemon_pid = pid;
+}
+
+/// Clears `FD_CLOEXEC` on `fd` in the child so it is inherited across `execve` (descriptors 0..2
+/// are first moved to 3). Pass `-1` to disable.
+pub fn SpawnRequest.inherit_fd(mut req: SpawnRequest, fd: i32) {
+    req.inherit_fd = fd;
+}
+
+/// Drops credentials to `uid`/`gid` and replaces supplementary groups with `groups` before
+/// arming `PR_SET_PDEATHSIG` and executing.
+pub fn SpawnRequest.drop_privs(mut req: SpawnRequest, uid: u32, gid: u32, groups: [u32]) {
+    req.drop_privs = true;
+    req.uid = uid;
+    req.gid = gid;
+    req.groups.clear();
+    for i in 0u64..groups.len() {
+        req.groups.push(groups[i])
+    }
+}
+
+/// A running child: its pid plus the parent-owned stdout and stderr pipe descriptors. The caller
+/// owns `out_fd` and `err_fd` and must close them.
+@derive(std.Eq, std.Show, Copy)
+pub struct Spawned {
+    pub pid: i32,
+    pub out_fd: i32,
+    pub err_fd: i32,
+}
+
+/// Spawns the request. Fails with the child's pre-exec errno (for example `NotFound` for a
+/// missing executable or `Other { code: 3 }` for a failed parent check); a failed child is reaped
+/// before this returns, so no zombie is left behind.
+pub fn SpawnRequest.spawn(req: SpawnRequest) -> Spawned needs { SpawnSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, req.path) }
+    if req.path.len == 0u64 || has_nul(req.path) { fail invalid(req.path) }
+    if has_nul(req.cwd) { fail invalid(req.cwd) }
+    for i in 0u64..req.argv.len() {
+        if has_nul(req.argv[i]) { fail invalid(req.path) }
+    }
+    for i in 0u64..req.envp.len() {
+        let entry: str = req.envp[i];
+        if has_nul(entry) { fail invalid(req.path) }
+        let eq: u64 = std.bytes.find_byte(entry, 0u64, entry.len, 61u8);
+        if eq == 0u64 || eq >= entry.len { fail invalid(req.path) }
+    }
+
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(req.path.len + 1u64);
+    push_cstr(mut path_b, req.path)
+    let argv_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    for i in 0u64..req.argv.len() {
+        push_cstr(mut argv_b, req.argv[i])
+    }
+    let envp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    for i in 0u64..req.envp.len() {
+        push_cstr(mut envp_b, req.envp[i])
+    }
+    let cwd_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(req.cwd.len + 1u64);
+    if req.cwd.len > 0u64 {
+        push_cstr(mut cwd_b, req.cwd)
+    }
+    let gslice: [u32] = req.groups.view_of();
+
+    let result: SpawnResult = SpawnResult { pid: -1i64, out_fd: -1i32, err_fd: -1i32, status: 0i32 };
+    let rc: i32 = SpawnSys.spawn(
+        path_b.view_of(),
+        argv_b.view_of(),
+        envp_b.view_of(),
+        cwd_b.view_of(),
+        gslice,
+        req.uid,
+        req.gid,
+        if req.new_pgroup { 1i32 } else { 0i32 },
+        req.pdeathsig,
+        req.inherit_fd,
+        if req.drop_privs { 1i32 } else { 0i32 },
+        req.daemon_pid,
+        mut result,
+    );
+    if result.status != 0i32 {
+        fail std.sys.io_of(result.status, req.path)
+    }
+    if rc != 0i32 || result.pid <= 0i64 {
+        fail std.sys.io_of(std.os.EIO, req.path)
+    }
+    Spawned { pid: result.pid.to_i32(), out_fd: result.out_fd, err_fd: result.err_fd }
+}
+
+/// Signals `pid` with `sig` when `sig > 0` (0 only waits), then reaps it. Returns the decoded exit
+/// status: the exit code for a normal exit, or `128 + signal` for a signal death.
+pub fn wait_kill(pid: i32, sig: i32) -> i32 needs { SpawnSys } fails { std.sys.IoError } {
+    let status: i32 = -1i32;
+    let rc: i32 = SpawnSys.wait_kill(pid, sig, mut status);
+    if rc != 0i32 {
+        fail std.sys.io_of(rc, "")
+    }
+    status
+}
+
+/// Signals `pid` with `sig` when `sig > 0`, polls for exit up to `timeout_ms`, escalates to
+/// `SIGKILL` if the process is still alive past the deadline, and reaps it. Returns the decoded
+/// exit status: the exit code for a normal exit, or `128 + signal` for a signal death.
+pub fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64) -> i32 needs { SpawnSys } fails { std.sys.IoError } {
+    let status: i32 = -1i32;
+    let rc: i32 = SpawnSys.wait_kill_timeout(pid, sig, timeout_ms, mut status);
+    if rc != 0i32 {
+        fail std.sys.io_of(rc, "")
+    }
+    status
+}
+
+/// Sends `sig` to `pid`'s process group (falling back to the direct pid) without waiting.
+pub fn signal_group(pid: i32, sig: i32) -> bool needs { SpawnSys } {
+    if pid <= 0i32 || sig <= 0i32 {
+        return false
+    }
+    SpawnSys.signal_group(pid, sig) == 0i32
+}
+
+/// Non-blocking reap check for `pid`: `Some(status)` once exited, `None` while still running.
+pub fn wait_try(pid: i32) -> Option<i32> needs { SpawnSys } fails { std.sys.IoError } {
+    let status: i32 = -1i32;
+    let rc: i32 = SpawnSys.wait_try(pid, mut status);
+    if rc != 0i32 {
+        fail std.sys.io_of(rc, "")
+    }
+    if status < 0i32 { .None } else { .Some(status) }
+}
+
+/// Replaces the current process image with `path` and `args` (excluding `argv[0]`, which defaults
+/// to `path`). `env` entries must be exact `KEY=VALUE` strings. Only returns on failure.
+pub fn exec_replace(path: str, args: Vec<str>, env: Vec<str>) -> () needs { SpawnSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, path) }
+    if path.len == 0u64 || has_nul(path) { fail invalid(path) }
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 1u64);
+    push_cstr(mut path_b, path)
+    let argv_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    push_cstr(mut argv_b, path)
+    for i in 0u64..args.len() {
+        if has_nul(args[i]) { fail invalid(path) }
+        push_cstr(mut argv_b, args[i])
+    }
+    let envp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    for i in 0u64..env.len() {
+        let entry: str = env[i];
+        if has_nul(entry) { fail invalid(path) }
+        let eq: u64 = std.bytes.find_byte(entry, 0u64, entry.len, 61u8);
+        if eq == 0u64 || eq >= entry.len { fail invalid(path) }
+        push_cstr(mut envp_b, entry)
+    }
+    let rc: i32 = SpawnSys.exec(path_b.view_of(), argv_b.view_of(), envp_b.view_of());
+    if rc != 0i32 {
+        fail std.sys.io_of(rc, path)
+    }
+    fail std.sys.io_of(std.os.EIO, path)
+}

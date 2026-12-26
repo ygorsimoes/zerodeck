@@ -1,0 +1,256 @@
+/// Loopback HTTP/WebSocket URL validation, authority matching, and query encoding.
+namespace steam_bundle
+
+// --- Loopback URL parsing & validation (`crates/zerodeck-cef/src/tab.rs:8-81`) ---
+
+@derive(Copy, Eq)
+pub enum LoopbackHostKind {
+    Ipv4 { a: u8, b: u8, c: u8, d: u8 },
+    Ipv6Loopback,
+    Localhost,
+}
+
+@derive(Eq)
+pub struct LoopbackEndpoint {
+    pub scheme: str,
+    pub host_kind: LoopbackHostKind,
+    pub host: str,
+    pub port: u16,
+    pub authority: str,
+    pub path: str,
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn eq_ascii_ci_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn parse_port_u16(raw: [u8]) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        val = val * 10u64 + (b - 0x30u8).to_u64()
+        i = i + 1u64
+    }
+    if val > 65535u64 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+priv fn parse_ipv4_loopback(host: [u8]) -> Option<LoopbackHostKind> {
+    let octets = [0u8; 4]
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < host.len() {
+        if count >= 4u64 {
+            return .None
+        }
+        let digits: u64 = 0u64
+        let val: u64 = 0u64
+        while i < host.len() && host[i] != 0x2Eu8 {
+            let b = host[i]
+            if !is_ascii_digit(b) || digits >= 3u64 {
+                return .None
+            }
+            val = val * 10u64 + (b - 0x30u8).to_u64()
+            digits = digits + 1u64
+            i = i + 1u64
+        }
+        if digits == 0u64 || val > 255u64 {
+            return .None
+        }
+        if count == 0u64 && val != 127u64 {
+            return .None
+        }
+        octets[count] = val.to_u8()
+        count = count + 1u64
+        if i < host.len() {
+            if i + 1u64 >= host.len() {
+                return .None
+            }
+            i = i + 1u64
+        }
+    }
+    if count != 4u64 {
+        return .None
+    }
+    .Some(.Ipv4 { a: octets[0u64], b: octets[1u64], c: octets[2u64], d: octets[3u64] })
+}
+
+priv fn has_ctl_bytes(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 0x20u8 || ch == 0x7Fu8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0x2Fu8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Parses a loopback URL with exact scheme (`"http"` or `"ws"`). Rejects TLS (`https`/`wss`),
+/// userinfo (`@`), non-loopback hosts, control bytes, and invalid ports
+/// (`crates/zerodeck-cef/src/tab.rs:8-31,52-61`).
+priv fn parse_loopback_endpoint(raw: str, expected_scheme: str) -> Result<LoopbackEndpoint, steam.CefError> {
+    if has_ctl_bytes(raw) {
+        return .Err(.InvalidConfig { detail: "URL contains control characters" })
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    let bytes = buf.view_of()
+
+    let prefix_len = expected_scheme.len() + 3u64
+    if bytes.len() <= prefix_len {
+        return .Err(.InvalidConfig { detail: "CEF URL must be a loopback ${expected_scheme} URL" })
+    }
+    let expected_prefix = "${expected_scheme}://"
+    let pbuf = std.bytes.Bytes.new()
+    pbuf.push_str(expected_prefix)
+    if !eq_ascii_ci_bytes(bytes[0u64..prefix_len], pbuf.view_of()) {
+        return .Err(.InvalidConfig { detail: "CEF URL must use ${expected_scheme}:// (no TLS)" })
+    }
+
+    let end: u64 = prefix_len
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 {
+            break
+        }
+        if b == 0x40u8 {
+            return .Err(.InvalidConfig { detail: "CEF URL must not include userinfo" })
+        }
+        end = end + 1u64
+    }
+    let auth = bytes[prefix_len..end]
+    if auth.is_empty() {
+        return .Err(.InvalidConfig { detail: "CEF URL is missing host" })
+    }
+
+    let path: str = if end < bytes.len() && bytes[end] == 0x2Fu8 {
+        raw[end..raw.len()].clone()
+    } else if end < bytes.len() && bytes[end] == 0x3Fu8 {
+        "/${raw[end..raw.len()]}"
+    } else {
+        "/"
+    }
+
+    let host_kind: LoopbackHostKind = .Localhost
+    let host_str: str = ""
+    let port: u16 = 80u16
+
+    if auth[0u64] == 0x5Bu8 {
+        if auth.len() < 5u64 || !eq_ascii_ci_bytes(auth[0u64..5u64], b"[::1]") {
+            return .Err(.InvalidConfig { detail: "CEF URL IPv6 host must be [::1]" })
+        }
+        host_kind = .Ipv6Loopback
+        host_str = "[::1]"
+        if auth.len() > 5u64 {
+            if auth[5u64] != 0x3Au8 {
+                return .Err(.InvalidConfig { detail: "invalid CEF URL authority" })
+            }
+            let .Some(p) = parse_port_u16(auth[6u64..auth.len()]) else {
+                return .Err(.InvalidConfig { detail: "invalid CEF URL port" })
+            }
+            port = p
+        }
+    } else {
+        let colon = auth.len()
+        let i: u64 = 0u64
+        while i < auth.len() {
+            if auth[i] == 0x3Au8 {
+                colon = i
+                break
+            }
+            i = i + 1u64
+        }
+        let host_slice = auth[0u64..colon]
+        if eq_ascii_ci_bytes(host_slice, b"localhost") {
+            host_kind = .Localhost
+            host_str = "localhost"
+        } else if parse_ipv4_loopback(host_slice) is .Some(kind) {
+            host_kind = kind
+            host_str = raw[prefix_len..(prefix_len + colon)].clone()
+        } else {
+            return .Err(.InvalidConfig { detail: "CEF URL host must be loopback" })
+        }
+        if colon < auth.len() {
+            let .Some(p) = parse_port_u16(auth[(colon + 1u64)..auth.len()]) else {
+                return .Err(.InvalidConfig { detail: "invalid CEF URL port" })
+            }
+            port = p
+        }
+    }
+
+    let authority = raw[prefix_len..end].clone()
+    .Ok(LoopbackEndpoint {
+        scheme: expected_scheme.clone(),
+        host_kind,
+        host: host_str,
+        port,
+        authority,
+        path,
+    })
+}
+
+/// Parses a loopback `http://` endpoint (`crates/zerodeck-cef/src/tab.rs:17-22,52-61`).
+pub fn parse_loopback_http_endpoint(raw: str) -> Result<LoopbackEndpoint, steam.CefError> {
+    parse_loopback_endpoint(raw, "http")
+}
+
+/// Parses a loopback `ws://` endpoint (`crates/zerodeck-cef/src/tab.rs:8-14`).
+pub fn parse_loopback_ws_endpoint(raw: str) -> Result<LoopbackEndpoint, steam.CefError> {
+    parse_loopback_endpoint(raw, "ws")
+}
+
+/// Returns `true` when `raw` is a loopback `http://` URL without userinfo
+/// (`crates/zerodeck-cef/src/tab.rs:17-22`).
+pub fn is_loopback_http_url(raw: str) -> bool {
+    parse_loopback_http_endpoint(raw) is .Ok(_)
+}
+
+/// Returns `true` when `candidate_ws_url` is a loopback `ws://` URL matching the exact host
+/// and port of `debugger_base_url` (`crates/zerodeck-cef/src/tab.rs:63-81`).
+/// Prevents a local process from redirecting injection to another port or scheme.
+pub fn allows_websocket_url(debugger_base_url: str, candidate_ws_url: str) -> bool {
+    let .Ok(base) = parse_loopback_http_endpoint(debugger_base_url) else {
+        return false
+    }
+    let .Ok(cand) = parse_loopback_ws_endpoint(candidate_ws_url) else {
+        return false
+    }
+    base.host_kind == cand.host_kind && base.port == cand.port
+}

@@ -1,0 +1,145 @@
+/// Independent validation regression for the `/fetch` 16 MiB request-body limit versus the
+/// reactor's 1 MiB default. Drives the live `GatewayServer` reactor with a payload between
+/// 1 MiB and 16 MiB and asserts the route cap (not the global default) is applied.
+namespace gateway_http
+
+priv const GV_FETCH_TOKEN: str = "gv-fetch-token"
+priv const GV_FETCH_MAX_PLUS_ONE: u64 = 16u64 * 1024u64 * 1024u64 + 1u64
+
+priv fn gv_fetch_cfg() -> GatewayConfig {
+    GatewayConfig {
+        version: "0.1.7",
+        build_id: "gv-fetch",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "gv-invocation",
+        auth_token: GV_FETCH_TOKEN,
+    }
+}
+
+priv fn gv_fetch_server_cfg() -> GatewayServerConfig {
+    GatewayServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        max_conns: 8u64,
+        drain_ms: 2000u64,
+        tick_ms: 5u64,
+    }
+}
+
+priv fn gv_fetch_exchange(
+    mut server: GatewayServer,
+    port: u16,
+    head: str,
+    body_len: u64,
+) -> str needs {
+    PluginAssetLoader,
+    GatewayBackend,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+    )?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let req = std.bytes.Bytes.with_capacity(head.len() + body_len)
+    req.push_str(head)
+    if body_len > 0u64 {
+        req.resize(head.len() + body_len, 120u8)
+    }
+    let send_deadline = std.sys.Clock.now() + 20_000_000_000u64
+    let sent = 0u64
+    while sent < req.len() && std.sys.Clock.now() < send_deadline {
+        match (try std.sys.Net.send_vectored2(fd, req.view_range(sent, req.len()), b"")) {
+            .Ok(n) => {
+                if n > 0u64 {
+                    sent = sent + n
+                } else {
+                    let _ = server.step()?
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    let _ = server.step()?
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let resp = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(65_536u64)
+    let read_deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < read_deadline {
+        let _ = server.step()?
+        scratch.clear()
+        match (try std.sys.Net.recv_upto(fd, mut scratch, 65_536u64)) {
+            .Ok(0u64) => break,
+            .Ok(_) => resp.push_bytes(scratch.view_of()),
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(resp.view_of())
+}
+
+test "fetch route accepts a 2 MiB request body (route cap 16 MiB overrides reactor 1 MiB default)" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server_opt: Option<GatewayServer> = try {
+            let s = GatewayServer.open(gv_fetch_server_cfg(), gv_fetch_cfg(), queue)?
+            .Some(move s)
+        } catch {
+            _ => .None,
+        }
+        let .Some(server) = move server_opt else {
+            assert false
+            return
+        }
+        defer server.close()
+        let port = server.port()
+        let body_len: u64 = 2u64 * 1024u64 * 1024u64
+        let head = "POST /fetch?auth=${GV_FETCH_TOKEN}&fetch_url=http%3A%2F%2F127.0.0.1%3A1%2F HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n"
+        let response = gv_fetch_exchange(mut server, port, head, body_len)?
+        // The handler runs only after the 2 MiB body is buffered; the default policy then refuses
+        // loopback with 403. A reactor-level 1 MiB cap would have answered 413 before the handler.
+        assert response.starts_with("HTTP/1.1 403 ")
+        assert !response.starts_with("HTTP/1.1 413 ")
+    }
+}
+
+test "fetch route still rejects 16 MiB + 1 before reading the body" {
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let server_opt: Option<GatewayServer> = try {
+            let s = GatewayServer.open(gv_fetch_server_cfg(), gv_fetch_cfg(), queue)?
+            .Some(move s)
+        } catch {
+            _ => .None,
+        }
+        let .Some(server) = move server_opt else {
+            assert false
+            return
+        }
+        defer server.close()
+        let port = server.port()
+        let head = "POST /fetch?auth=${GV_FETCH_TOKEN}&fetch_url=http%3A%2F%2F127.0.0.1%3A1%2F HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: ${GV_FETCH_MAX_PLUS_ONE}\r\nConnection: close\r\n\r\n"
+        let response = gv_fetch_exchange(mut server, port, head, 0u64)?
+        assert response.starts_with("HTTP/1.1 413 ")
+    }
+}

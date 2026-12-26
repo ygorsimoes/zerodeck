@@ -1,0 +1,49 @@
+/// Known-answer tests for the pure hash package (no `std.crypto`).
+namespace hash
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "sha256 known vectors empty abc and long input" {
+    let empty = bytes_of("").view_of()
+    assert std.enc.hex_str(sha256(empty)) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = bytes_of("abc").view_of()
+    assert std.enc.hex_str(sha256(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let long = bytes_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()
+    assert std.enc.hex_str(sha256(long)) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "sha1 known vectors empty abc and block boundary" {
+    let empty = bytes_of("").view_of()
+    assert std.enc.hex_str(sha1(empty)) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    let abc = bytes_of("abc").view_of()
+    assert std.enc.hex_str(sha1(abc)) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    let two_blocks = bytes_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()
+    assert std.enc.hex_str(sha1(two_blocks)) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+test "streaming Sha256 matches one-shot across split updates" {
+    let data = std.bytes.of_str("the quick brown fox jumps over the lazy dog")
+    let raw = data.view_of()
+    let h = Sha256.new()
+    h = h.update(raw[0u64..7u64])
+    h = h.update(raw[7u64..13u64])
+    h = h.update(raw[13u64..raw.len])
+    assert h.hex() == sha256_hex(raw)
+}
+
+test "streaming Sha256 handles exact 64-byte block multiples without OOB" {
+    let block64 = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let h1 = Sha256.new()
+    h1 = h1.update(block64.view_of())
+    assert h1.hex() == sha256_hex(block64.view_of())
+
+    let block128 = std.bytes.Bytes.new()
+    block128.push_bytes(block64.view_of())
+    block128.push_bytes(block64.view_of())
+    let h2 = Sha256.new()
+    h2 = h2.update(block64.view_of())
+    h2 = h2.update(block64.view_of())
+    assert h2.hex() == sha256_hex(block128.view_of())
+}

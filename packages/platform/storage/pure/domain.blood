@@ -1,0 +1,616 @@
+/// Pure domain rules ported from `crates/zerodeck-platform/src/` and the generation / ownership
+/// rules around it. No `needs`, no `caps`, no filesystem: every OS fact (`stat`, `lstat`, env
+/// lookup, passwd text) is passed in by an adapter in `packages/platform/storage/`.
+///
+/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
+/// this is a clean-room Blood restatement of the public contracts.
+namespace storage_pure
+
+// ---------------------------------------------------------------------------
+// Path-jail component classification
+// ---------------------------------------------------------------------------
+
+/// Rejects NUL bytes, POSIX absolute paths, backslashes, Windows drive/UNC prefixes and `..`,
+/// then returns the normalized non-empty component names (`.` and repeated separators removed).
+///
+/// Sources: `crates/zerodeck-platform/src/safe_path.rs:78-90` (`resolve`),
+/// `crates/zerodeck-platform/src/safe_path.rs:117-131` (`open`), which reject
+/// `Component::Prefix(_) | Component::RootDir | Component::ParentDir` and allow
+/// `Component::CurDir | Component::Normal(_)`. Backslashes are rejected everywhere (fail closed)
+/// so Windows-separator traversals cannot diverge between ZIP/TAR and filesystem paths.
+pub fn relative_components(rel: str) -> Option<Vec<str>> {
+    if rel.len() == 0u64 || has_nul(rel) {
+        return .None
+    }
+    if std.text.contains(rel, "\\") {
+        return .None
+    }
+    if std.text.starts_with(rel, "/") {
+        return .None
+    }
+    if has_win_prefix(rel) {
+        return .None
+    }
+    let out = Vec.new<str>()
+    for part in std.text.split(rel, "/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            return .None
+        }
+        out.push(part.clone())
+    }
+    if out.len() == 0u64 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Equivalent of `zip::ZipFile::enclosed_name()` used at
+/// `crates/zerodeck-core/src/archive.rs:204-206` (Zip-Slip check before extraction).
+///
+/// Returns the normalized relative path when every component stays below the extraction root,
+/// or `.None` for absolute names, Windows prefixes, `..`, NUL, and empty results. The ZIP crate
+/// uses host `Path` components; rejecting `\` and drive prefixes on every host is fail-closed.
+pub fn enclosed(name: str) -> Option<str> {
+    let .Some(parts) = relative_components(name) else { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Windows drive (`C:...`) or UNC (`\\server\share`) prefix, mirroring `Component::Prefix(_)` in
+/// `crates/zerodeck-platform/src/safe_path.rs:82` and `crates/zerodeck-platform/src/safe_path.rs:122`.
+pub fn has_win_prefix(path: str) -> bool {
+    if path.len() >= 2u64
+        && std.text.is_ascii_alpha(std.text.byte(path, 0u64))
+        && std.text.byte(path, 1u64) == 58u8
+    {
+        return true
+    }
+    std.text.starts_with(path, "\\\\")
+}
+
+fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0u64, std.text.len(s), 0u8) < std.text.len(s)
+}
+
+/// Component-wise prefix containment used by `SafePath::resolve` (`safe_path.rs:98`) and
+/// `SafePathSet::resolve` (`safe_path.rs:316`): `/a/b` contains `/a/b/c` but not `/a/bc`.
+pub fn is_under(path: str, root: str) -> bool {
+    let p = trim_seps(path)
+    let r = trim_seps(root)
+    if r.len() == 0u64 {
+        return std.text.starts_with(path, "/")
+    }
+    if p == r {
+        return true
+    }
+    std.text.starts_with(p, r) && std.text.byte(p, r.len()) == 47u8
+}
+
+fn trim_seps(path: str) -> str {
+    let end = std.text.rskip_bytes(path, std.text.len(path), { b => b == 47u8 })
+    let out = std.text.with_capacity(end)
+    for i in 0u64..end {
+        std.text.push_byte(mut out, std.text.byte(path, i))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ownership decision from a caller-supplied `lstat` snapshot
+// ---------------------------------------------------------------------------
+
+/// The `lstat` fields an ownership check looks at
+/// (`crates/zerodeck-platform/src/ownership.rs:10-16`).
+@derive(Copy, Eq)
+pub struct EntryMeta {
+    pub uid: u32
+    pub mode: u32
+    pub is_symlink: bool
+}
+
+/// Why an entry is not safe to run as root
+/// (`crates/zerodeck-platform/src/ownership.rs:18-30`).
+@derive(Eq)
+pub enum ViolationKind {
+    NotRootOwned { uid: u32 }
+    WritableByOthers { mode: u32 }
+    Symlink
+    Unreadable { detail: str }
+}
+
+/// `crates/zerodeck-platform/src/ownership.rs:32-43` (`Display for ViolationKind`).
+pub fn violation_message(kind: ViolationKind) -> str {
+    match kind {
+        .NotRootOwned { uid } => "owned by uid ${uid}, not root",
+        .WritableByOthers { mode } => "writable by group/others (mode ${fmt_octal(mode)})",
+        .Symlink => "symlink",
+        .Unreadable { detail } => "unreadable: ${detail}",
+    }
+}
+
+/// Exact original message from `crates/zerodeck-platform/src/ownership.rs:47`
+/// (`#[error("`{path}` is not safe to run as root: {kind}")]`).
+pub fn ownership_violation_message(path: str, kind: ViolationKind) -> str {
+    "`${path}` is not safe to run as root: ${violation_message(kind)}"
+}
+
+/// Exact priority from `crates/zerodeck-platform/src/ownership.rs:56-68`: symlink first, then
+/// `uid != 0`, then group/world write bits `0o022`.
+pub fn check_entry(meta: EntryMeta) -> Option<ViolationKind> {
+    if meta.is_symlink {
+        return .Some(.Symlink)
+    }
+    if meta.uid != 0u32 {
+        return .Some(.NotRootOwned { uid: meta.uid })
+    }
+    if meta.mode & 0o022u32 != 0u32 {
+        return .Some(.WritableByOthers { mode: meta.mode & 0o7777u32 })
+    }
+    .None
+}
+
+/// Adopt / refuse / quarantine decision over the same `lstat` snapshot.
+///
+/// `check_entry` (`ownership.rs:56-68`) only returns a violation; the recovery policy in
+/// `crates/zerodeck-platform/src/ownership.rs:3-4` (a `"root"` plugin must live in a tree only root
+/// can change) and `crates/zerodeck-platform/src/privilege.rs:254-256` (refuse to follow symlinks
+/// when adopting a directory) gives the three-way action:
+/// - `.Adopt`: root-owned, regular, not group/world writable;
+/// - `.Refuse`: wrong owner or group/world writable — an existing entry may not be trusted;
+/// - `.Quarantine`: symlink or uninspectable entry — active redirection or fail-closed error.
+@derive(Eq)
+pub enum OwnershipDecision {
+    Adopt
+    Refuse { kind: ViolationKind }
+    Quarantine { kind: ViolationKind }
+}
+
+pub fn decide_ownership(meta: EntryMeta) -> OwnershipDecision {
+    let .Some(kind) = check_entry(meta) else { return .Adopt }
+    match kind {
+        .NotRootOwned { .. } => .Refuse { kind },
+        .WritableByOthers { .. } => .Refuse { kind },
+        .Symlink => .Quarantine { kind },
+        .Unreadable { .. } => .Quarantine { kind },
+    }
+}
+
+fn fmt_octal(mode: u32) -> str {
+    // Rust `{mode:#o}` for the small permission words checked here.
+    let digits = std.text.with_capacity(8u64)
+    std.text.push(mut digits, "0o")
+    let n = mode
+    let started = false
+    let weights = [4096u32, 512u32, 64u32, 8u32, 1u32]
+    for w in weights {
+        let d = n / w
+        n = n % w
+        if d > 0u32 || started {
+            std.text.push(mut digits, "${d}")
+            started = true
+        }
+    }
+    if !started {
+        std.text.push(mut digits, "0")
+    }
+    digits
+}
+
+// ---------------------------------------------------------------------------
+// Generation layout validation from caller-supplied `lstat` snapshots
+// ---------------------------------------------------------------------------
+
+pub const DAEMON: str = "bin/zerodeckd"
+pub const CONTROLLER: str = "bin/zerodeckctl"
+pub const PYTHON_DIR: str = "python"
+pub const FRONTEND_DIR: str = "frontend"
+pub const RELEASE_MANIFEST: str = "release.json"
+pub const MAX_RELEASE_MANIFEST_BYTES: u64 = 65536u64
+
+/// `crates/zerodeck-platform/src/generation.rs:17-40` (`LayoutError`), omitting `Manifest`
+/// (manifest parsing belongs to the release-contract crate) and representing `Io` details as `str`.
+@derive(Eq)
+pub enum LayoutError {
+    Missing { entry: str }
+    BadEntry { entry: str }
+    BadMode { entry: str }
+    Io { path: str, detail: str }
+}
+
+/// Original messages from `crates/zerodeck-platform/src/generation.rs:20-39`.
+pub fn layout_error_message(err: LayoutError) -> str {
+    match err {
+        .Missing { entry } => "generation is missing `${entry}`",
+        .BadEntry { entry } => "generation entry `${entry}` is not a plain file or directory inside the generation",
+        .BadMode { entry } => "generation executable `${entry}` must be executable and not group/world writable",
+        .Io { path, detail } => "inspect `${path}`: ${detail}",
+    }
+}
+
+/// `crates/zerodeck-platform/src/generation.rs:185-197`: `mode & 0o111 != 0` and
+/// `mode & 0o022 == 0` (executable, not group/world writable).
+pub fn is_valid_executable_mode(mode: u32) -> bool {
+    mode & 0o111u32 != 0u32 && mode & 0o022u32 == 0u32
+}
+
+/// Kind of an entry reported by `lstat` (`std.sys.FileKind` mapped into the pure domain).
+@derive(Copy, Eq)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+    Other
+    Missing
+}
+
+/// One inspected entry of a generation tree (`lstat` passed in by `layout.blood`).
+@derive(Copy, Eq)
+pub struct EntryStat {
+    pub kind: EntryKind
+    pub mode: u32
+}
+
+/// All entries inspected for one generation.
+@derive(Copy, Eq)
+pub struct GenerationEntryStats {
+    pub daemon: EntryStat
+    pub controller: EntryStat
+    pub python_dir: EntryStat
+    pub frontend_dir: EntryStat
+    pub manifest: EntryStat
+    pub bin_parent: EntryStat
+}
+
+/// Validates the immutable generation entries in the exact order of
+/// `crates/zerodeck-platform/src/generation.rs:60-97`:
+/// `bin/zerodeckd` (required + executable), optional `bin/zerodeckctl` (executable when present),
+/// `python`, `frontend`, `release.json`. Parent components below the root must be real
+/// directories (`generation.rs:147-164`), and symlinks are `BadEntry` (`generation.rs:166-183`).
+pub fn check_generation_entries(s: GenerationEntryStats) -> Option<LayoutError> {
+    match s.bin_parent.kind {
+        .Dir => {}
+        .Missing => {}
+        _ => return .Some(.BadEntry { entry: DAEMON }),
+    }
+    match s.daemon.kind {
+        .Missing => return .Some(.Missing { entry: DAEMON }),
+        .File => {}
+        _ => return .Some(.BadEntry { entry: DAEMON }),
+    }
+    if !is_valid_executable_mode(s.daemon.mode) {
+        return .Some(.BadMode { entry: DAEMON })
+    }
+    match s.controller.kind {
+        .Missing => {}
+        .File => {
+            if !is_valid_executable_mode(s.controller.mode) {
+                return .Some(.BadMode { entry: CONTROLLER })
+            }
+        },
+        _ => return .Some(.BadEntry { entry: CONTROLLER }),
+    }
+    match s.python_dir.kind {
+        .Missing => return .Some(.Missing { entry: PYTHON_DIR }),
+        .Dir => {}
+        _ => return .Some(.BadEntry { entry: PYTHON_DIR }),
+    }
+    match s.frontend_dir.kind {
+        .Missing => return .Some(.Missing { entry: FRONTEND_DIR }),
+        .Dir => {}
+        _ => return .Some(.BadEntry { entry: FRONTEND_DIR }),
+    }
+    match s.manifest.kind {
+        .Missing => return .Some(.Missing { entry: RELEASE_MANIFEST }),
+        .File => {}
+        _ => return .Some(.BadEntry { entry: RELEASE_MANIFEST }),
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Generation identity, current reference and quarantine rules
+// ---------------------------------------------------------------------------
+
+/// Lowercase 64-character SHA-256 hex digest
+/// (`crates/zerodeck-updater/src/generation.rs:192-204`).
+pub fn is_valid_generation_id(id: str) -> bool {
+    if id.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..id.len() {
+        let b = std.text.byte(id, i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+/// `current` reference trim (`crates/zerodeck-updater/src/generation.rs:394-406`).
+pub fn normalize_current_reference(raw: str) -> str {
+    std.text.trim(raw)
+}
+
+/// Deduped quarantine list (`crates/zerodeck-updater/src/state.rs:262-266`).
+pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let found = false
+    for item in list {
+        if item == generation {
+            found = true
+        }
+        out.push(item.clone())
+    }
+    if !found {
+        out.push(generation.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PlatformPaths environment fallback chain
+// ---------------------------------------------------------------------------
+
+/// `(user_home, unprivileged_root, privileged_root)` from injected `(key, value)` pairs.
+/// Sources: `crates/zerodeck-platform/src/paths.rs:20-42`: empty values are skipped,
+/// `DECKY_USER_HOME` -> `HOME` -> `/home/deck`; `UNPRIVILEGED_PATH` -> `DECKY_HOME` ->
+/// `<user_home>/homebrew`; `PRIVILEGED_PATH` -> `<unprivileged_root>`.
+pub fn lookup_env(entries: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in entries {
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+fn non_empty_env(entries: [(str, str)], key: str) -> Option<str> {
+    match lookup_env(entries, key) {
+        .Some(v) => if v.len() == 0u64 { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+pub fn resolve_paths(entries: [(str, str)]) -> (str, str, str) {
+    let user_home = match non_empty_env(entries, "DECKY_USER_HOME") {
+        .Some(v) => v,
+        .None => match non_empty_env(entries, "HOME") {
+            .Some(v) => v,
+            .None => "/home/deck",
+        },
+    }
+    let unprivileged_root = match non_empty_env(entries, "UNPRIVILEGED_PATH") {
+        .Some(v) => v,
+        .None => match non_empty_env(entries, "DECKY_HOME") {
+            .Some(v) => v,
+            .None => "${user_home}/homebrew",
+        },
+    }
+    let privileged_root = match non_empty_env(entries, "PRIVILEGED_PATH") {
+        .Some(v) => v,
+        .None => unprivileged_root,
+    }
+    (user_home, unprivileged_root, privileged_root)
+}
+
+/// Sorted, deduplicated filepicker roots
+/// (`crates/zerodeck-platform/src/paths.rs:86-97`).
+pub fn filepicker_roots(user_home: str, unprivileged_root: str) -> Vec<str> {
+    let roots = [user_home.clone(), "/run/media", unprivileged_root.clone()]
+    let sorted = Vec.new<str>()
+    for r in roots {
+        sorted.push(r.clone())
+    }
+    sorted.sort()
+    let out = Vec.new<str>()
+    for r in sorted {
+        if out.len() == 0u64 || out[out.len() - 1u64] != r {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Privilege target and host-user identity (pure part of privilege.rs)
+// ---------------------------------------------------------------------------
+
+/// `crates/zerodeck-platform/src/privilege.rs:13-38`.
+@derive(Copy, Eq)
+pub enum PrivilegeTarget {
+    HostUser
+    Root
+}
+
+pub fn privilege_target_for_root(requires_root: bool) -> PrivilegeTarget {
+    if requires_root { .Root } else { .HostUser }
+}
+
+/// Identity of the running process passed in by the OS adapter
+/// (`crates/zerodeck-platform/src/privilege.rs:40-48`).
+@derive(Copy, Eq)
+pub struct ProcessIdentity {
+    pub uid: u32
+    pub euid: u32
+    pub gid: u32
+    pub egid: u32
+}
+
+@derive(Eq)
+pub struct HostUserIdentity {
+    pub username: str
+    pub uid: u32
+    pub gid: u32
+    pub supplemental_gids: Vec<u32>
+    pub home_dir: str
+}
+
+struct PasswdEntry {
+    username: str
+    uid: u32
+    gid: u32
+    home_dir: str
+}
+
+/// `crates/zerodeck-platform/src/privilege.rs:183-210`.
+pub fn parse_passwd(contents: str) -> Vec<PasswdEntry> {
+    let out = Vec.new<PasswdEntry>()
+    for raw in std.text.lines(contents) {
+        let line = std.text.trim(raw)
+        if line.len() == 0u64 || std.text.starts_with(line, "#") {
+            continue
+        }
+        let fields = std.text.split(line, ":")
+        if fields.len() < 7u64 {
+            continue
+        }
+        let username = std.text.trim(fields[0u64])
+        let uid = std.text.parse_u64(std.text.trim(fields[2u64])) ?? continue
+        let gid = std.text.parse_u64(std.text.trim(fields[3u64])) ?? continue
+        if uid > 4294967295u64 || gid > 4294967295u64 {
+            continue
+        }
+        let home_dir = std.text.trim(fields[5u64])
+        if username.len() == 0u64 || home_dir.len() == 0u64 {
+            continue
+        }
+        out.push(PasswdEntry {
+            username,
+            uid: uid.to_u32(),
+            gid: gid.to_u32(),
+            home_dir,
+        })
+    }
+    out
+}
+
+/// `crates/zerodeck-platform/src/privilege.rs:212-240`.
+pub fn parse_supplemental_groups(contents: str, username: str, primary_gid: u32) -> Vec<u32> {
+    let gids = Vec.new<u32>()
+    for raw in std.text.lines(contents) {
+        let line = std.text.trim(raw)
+        if line.len() == 0u64 || std.text.starts_with(line, "#") {
+            continue
+        }
+        let fields = std.text.split(line, ":")
+        if fields.len() < 4u64 {
+            continue
+        }
+        let gid = std.text.parse_u64(std.text.trim(fields[2u64])) ?? continue
+        if gid > 4294967295u64 {
+            continue
+        }
+        let members = fields[3u64]
+        if gid.to_u32() != primary_gid && list_contains_trimmed(members, username) {
+            gids.push(gid.to_u32())
+        }
+    }
+    gids.sort()
+    let out = Vec.new<u32>()
+    for g in gids {
+        if out.len() == 0u64 || out[out.len() - 1u64] != g {
+            out.push(g)
+        }
+    }
+    out
+}
+
+fn list_contains_trimmed(members: str, username: str) -> bool {
+    for member in std.text.split(members, ",") {
+        if std.text.trim(member) == username {
+            return true
+        }
+    }
+    false
+}
+
+/// `crates/zerodeck-platform/src/privilege.rs:125-180`: unprivileged bypasses `/etc/passwd`;
+/// root skips uid 0 everywhere and falls back `DECKY_USER` -> home owner uid -> `deck`, failing
+/// closed with `"set DECKY_USER or DECKY_USER_HOME to a non-root user"` when no non-root user is
+/// found (`privilege.rs:166-170`, `error.rs:24-25`).
+pub fn resolve_host_user_from(
+    user_home: str,
+    current: ProcessIdentity,
+    passwd: str,
+    group: str,
+    env_user: Option<str>,
+    home_owner_uid: Option<u32>,
+) -> Result<HostUserIdentity, str> {
+    let name: Option<str> = match env_user {
+        .Some(v) => if v.len() == 0u64 { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+    if current.euid != 0u32 {
+        let username = match name {
+            .Some(v) => v,
+            .None => "uid-${current.uid}",
+        }
+        return .Ok(HostUserIdentity {
+            username,
+            uid: current.uid,
+            gid: current.gid,
+            supplemental_gids: Vec.new<u32>(),
+            home_dir: user_home.clone(),
+        })
+    }
+    let entries = parse_passwd(passwd)
+    let picked: Option<PasswdEntry> = match name {
+        .Some(n) => find_by_name(entries, n),
+        .None => .None,
+    }
+    let picked: Option<PasswdEntry> = match picked {
+        .Some(e) => .Some(e),
+        .None => match home_owner_uid {
+            .Some(uid) => find_by_uid(entries, uid),
+            .None => .None,
+        },
+    }
+    let picked: Option<PasswdEntry> = match picked {
+        .Some(e) => .Some(e),
+        .None => find_by_name(entries, "deck"),
+    }
+    let .Some(e) = picked else {
+        return .Err("set DECKY_USER or DECKY_USER_HOME to a non-root user")
+    }
+    .Ok(HostUserIdentity {
+        username: e.username,
+        uid: e.uid,
+        gid: e.gid,
+        supplemental_gids: parse_supplemental_groups(group, e.username, e.gid),
+        home_dir: e.home_dir,
+    })
+}
+
+fn owned_entry(e: PasswdEntry) -> PasswdEntry {
+    PasswdEntry {
+        username: e.username.clone(),
+        uid: e.uid,
+        gid: e.gid,
+        home_dir: e.home_dir.clone(),
+    }
+}
+
+fn find_by_name(entries: Vec<PasswdEntry>, want: str) -> Option<PasswdEntry> {
+    for e in entries {
+        if e.username == want && e.uid != 0u32 {
+            return .Some(owned_entry(e))
+        }
+    }
+    .None
+}
+
+fn find_by_uid(entries: Vec<PasswdEntry>, want: u32) -> Option<PasswdEntry> {
+    if want == 0u32 {
+        return .None
+    }
+    for e in entries {
+        if e.uid == want {
+            return .Some(owned_entry(e))
+        }
+    }
+    .None
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "recover_reader"
+    version: "0.1.7"
+    caps: []
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "journal" }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

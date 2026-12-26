@@ -1,0 +1,86 @@
+/// Archive entry-path policy shared by ZIP and TAR readers.
+///
+/// Path normalization and lexical safety are delegated to `storage_pure` (the single path-policy
+/// authority, matching `SafePath`). This module adds only archive-specific limits: reject
+/// absolute paths, drive prefixes, `..`, backslashes, NUL, empty names, components over
+/// `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/` are normalized away, matching Rust
+/// `Path::components()` used by `zip::ZipFile::enclosed_name`
+/// (`crates/zerodeck-core/src/archive.rs:204`) and `normalized()` in release staging
+/// (`crates/zerodeck-release/src/archive.rs:235-250`).
+namespace archives
+
+/// POSIX `NAME_MAX`: longest accepted single path component in bytes.
+pub const NAME_MAX: u64 = 255u64
+
+/// POSIX `PATH_MAX`: longest accepted normalized entry path in bytes.
+pub const PATH_MAX: u64 = 4096u64
+
+/// Why an archive entry name was rejected before any filesystem use.
+@derive(Eq, Show, Copy)
+pub enum PathFault {
+    Empty,
+    Absolute,
+    DrivePrefix,
+    ParentTraversal,
+    Backslash,
+    Nul,
+    ComponentTooLong,
+    PathTooLong,
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Maps a rejected name to a typed archive fault for callers/tests; the decision to reject it
+/// and the normalized output both come from `storage_pure.enclosed`.
+priv fn classify_rejected_name(name: str) -> PathFault {
+    let n: u64 = name.len
+    if n == 0u64 {
+        return .Empty
+    }
+    if std.bytes.find_byte(name, 0u64, n, 0u8) < n {
+        return .Nul
+    }
+    if std.bytes.find_byte(name, 0u64, n, 92u8) < n {
+        return .Backslash
+    }
+    if name.byte(0u64) == 47u8 {
+        return .Absolute
+    }
+    if n >= 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
+        return .DrivePrefix
+    }
+    for seg in std.text.split(name, "/") {
+        if seg == ".." {
+            return .ParentTraversal
+        }
+    }
+    .Empty
+}
+
+/// Validates `name` and returns its canonical `/`-joined relative path. A trailing `/` on a
+/// directory entry is dropped; an empty result is rejected.
+pub fn normalize_entry_path(name: str) -> Result<str, PathFault> {
+    let n: u64 = name.len
+    if n == 0u64 {
+        return .Err(.Empty)
+    }
+    if n > PATH_MAX {
+        return .Err(.PathTooLong)
+    }
+    // Single authority for lexical validation and `.`/`//` normalization.
+    let .Some(normalized) = storage_pure.enclosed(name) else {
+        return .Err(classify_rejected_name(name))
+    }
+    if normalized.len > PATH_MAX {
+        return .Err(.PathTooLong)
+    }
+    for seg in std.text.split(normalized, "/") {
+        if seg.len > NAME_MAX {
+            return .Err(.ComponentTooLong)
+        }
+    }
+    .Ok(normalized)
+}

@@ -1,53 +1,8 @@
-# Dependency update policy. Tools pinned by version ARG + SHA-256 in the Dockerfile (cargo-deny,
-# just, ruff, pyright, cargo-fuzz) are bumped by hand; see CONTRIBUTING.md.
+# Dependency update policy. Tools pinned by version ARG + SHA-256 in `tools/blood/Dockerfile`
+# (Blood, just, ruff, pyright) are bumped by hand; see CONTRIBUTING.md. `.Blood` packages are
+# pinned in `package.lock` and updated with `blood pkg update` / `blood pkg lock`.
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:00"
-      timezone: UTC
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "chore"
-      include: scope
-    labels:
-      - dependencies
-      - rust
-    groups:
-      rust-non-major:
-        applies-to: version-updates
-        update-types:
-          - minor
-          - patch
-
-  - package-ecosystem: cargo
-    directory: /fuzz
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:00"
-      timezone: UTC
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 3
-    commit-message:
-      prefix: "chore"
-      include: scope
-    labels:
-      - dependencies
-      - rust
-    groups:
-      fuzz-non-major:
-        applies-to: version-updates
-        update-types:
-          - minor
-          - patch
-
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -90,10 +45,8 @@ updates:
 
   - package-ecosystem: docker
     directory: /
-    # The `rust` image tag must equal rust-toolchain.toml (checked by `just lint-infra`), which
-    # Dependabot cannot edit; bump the Rust toolchain by hand in both places.
-    ignore:
-      - dependency-name: rust
+    # Base images are pinned by digest; the Blood toolchain in `workspace.blood` and
+    # `tools/blood/Dockerfile` is bumped by hand together.
     schedule:
       interval: weekly
       day: monday

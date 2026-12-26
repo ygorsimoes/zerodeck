@@ -1,0 +1,151 @@
+/// Independent Wave-4 validation regression for P1-09: `UpstreamOpen` has no deadline or
+/// cancellation while waiting in the asynchronous `.Resolve` phase.
+///
+/// Expected to FAIL on `refactor/zerodeck-blood` HEAD (`71a3562`), proving the defect against
+/// the production `UpstreamOpen.step` state machine without altering production code.
+namespace gateway_fetch
+
+priv struct NeverResolveCounts {
+    priv starts: u64,
+    priv polls: u64,
+    priv cancels: u64,
+}
+
+priv struct NeverResolveState {
+    priv inner: std.sync.Shared<std.sync.Mutex<NeverResolveCounts>>,
+}
+
+priv fn NeverResolveState.new() -> NeverResolveState {
+    NeverResolveState {
+        inner: std.sync.Shared.new<std.sync.Mutex<NeverResolveCounts>>(
+            std.sync.Mutex.new<NeverResolveCounts>(NeverResolveCounts {
+                starts: 0u64,
+                polls: 0u64,
+                cancels: 0u64,
+            }),
+        ),
+    }
+}
+
+priv fn NeverResolveState.share(s: NeverResolveState) -> NeverResolveState {
+    NeverResolveState { inner: std.sync.Shared.share<std.sync.Mutex<NeverResolveCounts>>(s.inner) }
+}
+
+priv fn NeverResolveState.inc_starts(s: NeverResolveState) {
+    std.sync.Shared.with<std.sync.Mutex<NeverResolveCounts>, ()>(
+        s.inner,
+        |m: std.sync.Mutex<NeverResolveCounts>| {
+            std.sync.Mutex.with<NeverResolveCounts, ()>(m, |mut c: NeverResolveCounts| {
+                c.starts = c.starts + 1u64
+            })
+        },
+    )
+}
+
+priv fn NeverResolveState.inc_polls(s: NeverResolveState) {
+    std.sync.Shared.with<std.sync.Mutex<NeverResolveCounts>, ()>(
+        s.inner,
+        |m: std.sync.Mutex<NeverResolveCounts>| {
+            std.sync.Mutex.with<NeverResolveCounts, ()>(m, |mut c: NeverResolveCounts| {
+                c.polls = c.polls + 1u64
+            })
+        },
+    )
+}
+
+priv fn NeverResolveState.inc_cancels(s: NeverResolveState) {
+    std.sync.Shared.with<std.sync.Mutex<NeverResolveCounts>, ()>(
+        s.inner,
+        |m: std.sync.Mutex<NeverResolveCounts>| {
+            std.sync.Mutex.with<NeverResolveCounts, ()>(m, |mut c: NeverResolveCounts| {
+                c.cancels = c.cancels + 1u64
+            })
+        },
+    )
+}
+
+priv fn NeverResolveState.snapshot(s: NeverResolveState) -> (u64, u64, u64) {
+    std.sync.Shared.with<std.sync.Mutex<NeverResolveCounts>, (u64, u64, u64)>(
+        s.inner,
+        |m: std.sync.Mutex<NeverResolveCounts>| -> (u64, u64, u64) {
+            std.sync.Mutex.with<NeverResolveCounts, (u64, u64, u64)>(m, |mut c: NeverResolveCounts| -> (u64, u64, u64) {
+                (c.starts, c.polls, c.cancels)
+            })
+        },
+    )
+}
+
+priv fn NeverResolveState.release(move s: NeverResolveState) {
+    let NeverResolveState { inner } = move s
+    std.sync.Shared.release_with<std.sync.Mutex<NeverResolveCounts>>(
+        move inner,
+        |move m: std.sync.Mutex<NeverResolveCounts>| {
+            let _c = std.sync.Mutex.into_inner<NeverResolveCounts>(move m)
+        },
+    )
+}
+
+priv layer NeverResolve(st: NeverResolveState): HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        st.inc_starts()
+        fail ResolveError { host: host.clone(), detail: "hanging resolver".clone() }
+    }
+
+    fn resolve_start(host: str) -> ResolveStart {
+        st.inc_starts()
+        .Pending { job: ResolveJob { host: host.clone(), raw: 42u64 } }
+    }
+
+    fn resolve_poll(_job: ResolveJob) -> ResolvePoll {
+        st.inc_polls()
+        .Pending
+    }
+
+    fn resolve_cancel(_job: ResolveJob) {
+        st.inc_cancels()
+    }
+}
+
+test "P1-09 UpstreamOpen.step must enforce a deadline while waiting in Resolve phase" {
+    let st = NeverResolveState.new()
+    let st_layer = st.share()
+    defer st.release()
+    defer st_layer.release()
+    provide { NeverResolve(st_layer), DisabledFetchTls, std.sys.Host } {
+        let cfg = FetchConfig.default()
+        cfg.connect_timeout_ms = 50u64
+        cfg.header_timeout_ms = 50u64
+        cfg.idle_timeout_ms = 50u64
+        cfg.policy = network_policy.OutboundPolicy.for_loopback_ports_for_testing([80u16])
+        let params = PendingOpenParams {
+            cfg,
+            method: .Get,
+            raw_url: "http://hanging-dns.test/resource".clone(),
+            headers: Vec.new<network_policy.HeaderPair>(),
+            body: Vec.new<u8>(),
+        }
+        let open = match params.start() {
+            .Ok(o) => move o,
+            .Err(err) => {
+                std.test.fail_msg("PendingOpenParams.start failed unexpectedly: ${fetch_error_message(err)}")
+                return
+            }
+        }
+        let t0: u64 = 1_000_000_000_000u64
+        // First step enters .Resolve and invokes resolve_start.
+        let s1 = open.step(t0)
+        assert s1 == .Pending
+        // Advance monotonic clock 60 seconds past all 50 ms timeouts.
+        let s2 = open.step(t0 + 60_000_000_000u64)
+        let s3 = open.step(t0 + 120_000_000_000u64)
+        let (starts, polls, cancels) = st.snapshot()
+        open.close()
+        if s2 == .Pending || s3 == .Pending {
+            std.test.fail_msg("P1-09 REPRODUCED: UpstreamOpen remained Pending after +120s in Resolve phase (connect_timeout_ms=50); starts=${starts} polls=${polls} cancels=${cancels}")
+            return
+        }
+        if cancels == 0u64 {
+            std.test.fail_msg("P1-09 REPRODUCED: UpstreamOpen timed out without calling resolve_cancel; starts=${starts} polls=${polls} cancels=${cancels}")
+        }
+    }
+}

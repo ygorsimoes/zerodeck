@@ -1,0 +1,682 @@
+/// Release asset hashing, dist validation and idempotent GitHub draft upload/publish.
+namespace release
+
+pub struct PublishOptions {
+    pub release_id: u64,
+    pub tag: str,
+    pub dist: str,
+    pub publish: bool,
+    pub prerelease: bool,
+    pub from_draft: bool,
+    pub body_text: Option<str>,
+    pub immutable_confirmed: bool,
+    pub profile: Option<str>,
+    pub source_sha: Option<str>,
+}
+
+pub struct PublishOutcome {
+    pub published: bool,
+    pub changed: bool,
+}
+
+/// Sorts strings lexicographically (insertion sort; release asset sets are small).
+pub fn sorted_strings(mut items: Vec<str>) -> Vec<str> {
+    let a: u64 = 1u64
+    while a < items.len() {
+        let b: u64 = a
+        while b > 0u64 && items[b] < items[b - 1u64] {
+            let tmp: str = items[b].clone()
+            items[b] = items[b - 1u64].clone()
+            items[b - 1u64] = tmp
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    items.clone()
+}
+
+priv fn contains_name(names: [str], target: str) -> bool {
+    for n in names {
+        if n == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn file_exists(dist: str, name: str) -> bool needs { std.sys.Fs } {
+    let path: str = path_join(dist.clone(), name.clone())
+    match (try { std.sys.Fs.lstat(path)? } catch { _ => return false }) {
+        st => st.kind is .File,
+    }
+}
+
+/// Release assets that must exist in a complete dist: the canonical set plus `release.json` and
+/// `release.json.sig` when those files are present (signed release-descriptor assets).
+pub fn expected_asset_names(dist: str, tag: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
+    if file_exists(dist.clone(), "release.json".clone()) {
+        names.push("release.json".clone())
+    }
+    if file_exists(dist.clone(), "release.json.sig".clone()) {
+        names.push("release.json.sig".clone())
+    }
+    sorted_strings(mut names)
+}
+
+/// Builds the sorted asset table with SHA-256 and size for every release asset except
+/// `candidate.json` (mirrors Rust `publish::asset_table`; `SHA256SUMS.txt` is optional there).
+pub fn build_asset_table(dist: str, tag: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
+    let names: Vec<str> = expected_asset_names(dist.clone(), tag.clone())
+    let records: Vec<AssetRecord> = []
+    for name in names {
+        if name == CANDIDATE {
+            continue
+        }
+        let path: str = path_join(dist.clone(), name.clone())
+        let st: std.sys.Stat = try {
+            std.sys.Fs.lstat(path.clone())?
+        } catch {
+            err => {
+                if name == SUMS {
+                    continue
+                }
+                return .Err("missing release asset ${path}: ${err.kind}")
+            },
+        }
+        if !(st.kind is .File) {
+            return .Err("release asset ${path} is not a regular file")
+        }
+        let digest: str = sha256_file(path)?
+        records.push(AssetRecord { name: name.clone(), sha256: digest, size: st.len })
+    }
+    .Ok(records)
+}
+
+/// Serializes the asset table as `{"<name>": {"sha256": "<hex>", "size": N}, ...}`.
+pub fn format_asset_table_json(records: [AssetRecord]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for rec in records {
+        w.key(rec.name)
+        w.begin_object()
+        w.key("sha256")
+        w.str(rec.sha256)
+        w.key("size")
+        w.u64(rec.size)
+        w.end_object()
+    }
+    w.end_object()
+    let out: str = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Writes the asset table JSON to `output` atomically.
+pub fn write_asset_table(dist: str, tag: str, output: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
+    let records: Vec<AssetRecord> = build_asset_table(dist, tag)?
+    let text: str = format_asset_table_json(records.view_of())
+    let bytes: [u8] = text
+    let parent: str = parent_dir(output.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(output.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write asset table ${output}: ${err.kind}"),
+    }
+    .Ok(records)
+}
+
+priv fn parse_candidate_assets(
+    manifest: std.json.Value,
+) -> Result<Vec<AssetRecord>, str> {
+    let assets_val: std.json.Value = match manifest.get_view("assets") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("candidate.json has no asset table"),
+    }
+    let keys_vals = match assets_val {
+        .Object { keys, values } => (keys, values),
+        _ => return .Err("candidate.json has no asset table"),
+    }
+    let keys = keys_vals.0
+    let values = keys_vals.1
+    if keys.len() != values.len() {
+        return .Err("candidate.json asset table is malformed")
+    }
+    let out: Vec<AssetRecord> = []
+    for i in 0u64..keys.len() {
+        let rec_val = values[i].clone()
+        let sha: str = match rec_val.get_view("sha256") {
+            .Some(std.json.Value.Str { value }) => value.clone(),
+            _ => return .Err("candidate.json asset ${keys[i]} has no sha256"),
+        }
+        let size: u64 = match rec_val.get_view("size") {
+            .Some(std.json.Value.Number { value }) => {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(value.text.clone())?)
+                } catch {
+                    _ => .None,
+                }
+                match parsed {
+                    .Some(n) => n,
+                    .None => return .Err("candidate.json asset ${keys[i]} has no size"),
+                }
+            }
+            _ => return .Err("candidate.json asset ${keys[i]} has no size"),
+        }
+        out.push(AssetRecord { name: keys[i].clone(), sha256: sha, size })
+    }
+    .Ok(out)
+}
+
+/// Validates a local dist directory against `SHA256SUMS.txt`, `install.sh.sha256`,
+/// `candidate.json` (exact asset set, digests and sizes) and the tag/release id identity.
+pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let _ = ReleaseTag.parse(tag.clone())?
+    let names: Vec<str> = expected_asset_names(dist.clone(), tag.clone())
+    for name in names {
+        let path: str = path_join(dist.clone(), name.clone())
+        let st: std.sys.Stat = try {
+            std.sys.Fs.lstat(path.clone())?
+        } catch {
+            err => return .Err("missing release asset ${path}: ${err.kind}"),
+        }
+        if !(st.kind is .File) {
+            return .Err("release asset ${path} is not a regular file")
+        }
+    }
+    let sums_path: str = path_join(dist.clone(), SUMS.clone())
+    let sums_text: str = try {
+        std.sys.Fs.read_text(sums_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${sums_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("checksum manifest ${sums_path} is not UTF-8"),
+    }
+    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+    let entries: Vec<ChecksumEntry> = parse_checksums_text(sums_text, manual_name)?
+    let expected_checksums: Vec<str> = []
+    for name in names {
+        if name != SUMS && name != CANDIDATE {
+            expected_checksums.push(name.clone())
+        }
+    }
+    if entries.len() != expected_checksums.len() {
+        return .Err("SHA256SUMS.txt does not list exactly the release assets")
+    }
+    for entry in entries {
+        if !contains_name(expected_checksums.view_of(), entry.name.clone()) {
+            return .Err("SHA256SUMS.txt lists an unexpected asset: ${entry.name}")
+        }
+        let path: str = path_join(dist.clone(), entry.name.clone())
+        let actual: str = sha256_file(path)?
+        if actual != entry.digest {
+            return .Err("local checksum mismatch for ${entry.name}")
+        }
+    }
+    // install.sh.sha256
+    let install_sums_path: str = path_join(dist.clone(), INSTALL_CHECKSUM.clone())
+    let install_sums: str = try {
+        std.sys.Fs.read_text(install_sums_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${install_sums_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("${install_sums_path} is not UTF-8"),
+    }
+    let trimmed: str = install_sums.trim().clone()
+    let mut_dummy: u64 = 0u64
+    let _ = mut_dummy
+    let ws: u64 = 0u64
+    while ws < trimmed.len && trimmed.byte(ws) != 32u8 && trimmed.byte(ws) != 9u8 {
+        ws = ws + 1u64
+    }
+    let expected_install: str = trimmed[0u64..ws].clone()
+    let rest: str = trimmed[ws..trimmed.len].trim().clone()
+    let name_install: str = if rest.starts_with("*") { rest[1u64..rest.len].clone() } else { rest.clone() }
+    if name_install != INSTALL || !is_lower_hex_sha256(expected_install.clone()) {
+        return .Err("install.sh.sha256 does not match install.sh")
+    }
+    let actual_install: str = sha256_file(path_join(dist.clone(), INSTALL.clone()))?
+    if actual_install != expected_install {
+        return .Err("install.sh.sha256 does not match install.sh")
+    }
+    // candidate.json
+    let candidate_path: str = path_join(dist.clone(), CANDIDATE.clone())
+    let candidate_text: str = try {
+        std.sys.Fs.read_text(candidate_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${candidate_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("${candidate_path} is not UTF-8"),
+    }
+    let manifest: std.json.Value = try {
+        std.json.Value.parse_bytes(candidate_text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("candidate.json is not valid JSON"),
+    }
+    let schema_ok: bool = match manifest.get_view("schema") {
+        .Some(std.json.Value.Number { value }) => value.text == "1" || value.text == "1.0",
+        _ => false,
+    }
+    let tag_ok: bool = match manifest.get_view("tag") {
+        .Some(std.json.Value.Str { value }) => value == tag,
+        _ => false,
+    }
+    let id_ok: bool = match manifest.get_view("releaseId") {
+        .Some(std.json.Value.Number { value }) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value.text.clone())?)
+            } catch {
+                _ => .None,
+            }
+            parsed == .Some(release_id)
+        }
+        _ => false,
+    }
+    if !schema_ok || !tag_ok || !id_ok {
+        return .Err("candidate.json names a different release")
+    }
+    let table: Vec<AssetRecord> = parse_candidate_assets(manifest)?
+    let expected_table: Vec<str> = []
+    for name in names {
+        if name != CANDIDATE {
+            expected_table.push(name.clone())
+        }
+    }
+    if table.len() != expected_table.len() {
+        return .Err("candidate.json asset table does not match the release asset set")
+    }
+    for rec in table {
+        if !contains_name(expected_table.view_of(), rec.name.clone()) {
+            return .Err("candidate.json asset table does not match the release asset set")
+        }
+        let path: str = path_join(dist.clone(), rec.name.clone())
+        let st: std.sys.Stat = try {
+            std.sys.Fs.lstat(path.clone())?
+        } catch {
+            err => return .Err("cannot stat ${path}: ${err.kind}"),
+        }
+        if !(st.kind is .File) {
+            return .Err("release asset ${path} is not a regular file")
+        }
+        let actual: str = sha256_file(path)?
+        if st.len != rec.size || actual != rec.sha256 {
+            return .Err("candidate.json digest or size does not match ${rec.name}")
+        }
+    }
+    .Ok(names)
+}
+
+priv fn fetch_release(cfg: ApiConfig, release_id: u64) -> Result<GithubRelease, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match get_release(cfg, release_id)? {
+        .Some(r) => .Ok(r),
+        .None => .Err("release id ${release_id} is not accessible"),
+    }
+}
+
+priv fn assert_tag(release: GithubRelease, expected: str) -> Result<(), str> {
+    if release.tag_name != expected {
+        return .Err("release id ${release.id} has tag ${release.tag_name}, expected ${expected}")
+    }
+    .Ok(())
+}
+
+priv fn assert_draft(release: GithubRelease, tag: str) -> Result<(), str> {
+    if !release.draft {
+        return .Err("release ${tag} is no longer a draft; refusing any asset mutation")
+    }
+    .Ok(())
+}
+
+priv fn assert_remote_asset_set(release: GithubRelease, names: [str]) -> Result<(), str> {
+    let actual: Vec<str> = []
+    for a in release.assets {
+        actual.push(a.name.clone())
+    }
+    if actual.len() != names.len() {
+        return .Err("release asset set is not exactly the release assets")
+    }
+    for name in names {
+        if !contains_name(actual.view_of(), name.clone()) {
+            return .Err("release asset set is not exactly the release assets: missing ${name}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn publish_write_file(path: str, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let parent: str = parent_dir(path.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write ${path}: ${err.kind}"),
+    }
+    .Ok(())
+}
+
+priv fn download_asset_to(cfg: ApiConfig, asset_id: u64, path: str) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let bytes: Vec<u8> = download_asset(cfg, asset_id)?
+    publish_write_file(path, bytes.view_of())
+}
+
+priv fn download_matches(cfg: ApiConfig, asset_id: u64, expected_sha: str) -> Result<bool, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let bytes: Vec<u8> = download_asset(cfg, asset_id)?
+    let actual: str = sha256_hex(bytes.view_of())
+    .Ok(actual == expected_sha)
+}
+
+priv fn remote_matches(cfg: ApiConfig, release: GithubRelease, dist: str, names: [str]) -> Result<bool, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    assert_remote_asset_set(release.clone(), names)?
+    for name in names {
+        let asset: GithubAsset = match release.asset(name.clone()) {
+            .Some(a) => a,
+            .None => return .Err("release asset set is not exactly the release assets"),
+        }
+        let expected: str = sha256_file(path_join(dist.clone(), name.clone()))?
+        if !download_matches(cfg.clone(), asset.id, expected)? {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn upload_one(cfg: ApiConfig, release: GithubRelease, dist: str, name: str) -> Result<(), str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let path: str = path_join(dist.clone(), name.clone())
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        err => return .Err("cannot read ${path}: ${err.kind}"),
+    }
+    upload_asset(cfg, release.upload_url.clone(), name, bytes.view_of())
+}
+
+/// Uploads, re-downloads, verifies and optionally publishes one immutable release.
+///
+/// A published release is never modified: mismatched bytes fail closed and ask for a new version.
+/// Draft uploads are idempotent and replace only assets whose remote digest differs.
+pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOutcome, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let _ = ReleaseTag.parse(opts.tag.clone())?
+    match opts.profile {
+        .Some(profile) => {
+            if profile != "pr" && profile != "full" {
+                return .Err("--profile must be pr or full")
+            }
+            match opts.source_sha {
+                .Some(sha) => {
+                    if !is_valid_source_sha(sha) {
+                        return .Err("--source-sha must be a 40-character lowercase commit")
+                    }
+                }
+                .None => return .Err("--profile needs --source-sha"),
+            }
+        }
+        .None => match opts.source_sha {
+            .Some(sha) => {
+                if !is_valid_source_sha(sha) {
+                    return .Err("--source-sha must be a 40-character lowercase commit")
+                }
+            }
+            .None => {}
+        },
+    }
+    let changed: bool = opts.from_draft
+    let release: GithubRelease = fetch_release(cfg.clone(), opts.release_id)?
+    assert_tag(release.clone(), opts.tag.clone())?
+
+    match opts.body_text {
+        .Some(body_text) => {
+            assert_draft(release.clone(), opts.tag.clone())?
+            let payload: str = patch_body_payload(opts.tag.clone(), body_text)
+            let _ = patch_release(cfg.clone(), opts.release_id, payload)?
+            release = fetch_release(cfg.clone(), opts.release_id)?
+            assert_tag(release.clone(), opts.tag.clone())?
+            changed = true
+        }
+        .None => {}
+    }
+
+    if opts.from_draft {
+        let names: Vec<str> = expected_asset_names(opts.dist.clone(), opts.tag.clone())
+        for name in names {
+            let asset: GithubAsset = match release.asset(name.clone()) {
+                .Some(a) => a,
+                .None => return .Err("release ${opts.tag} has no asset ${name}"),
+            }
+            let path: str = path_join(opts.dist.clone(), name.clone())
+            download_asset_to(cfg.clone(), asset.id, path)?
+        }
+    }
+    let names: Vec<str> = validate_dist(opts.dist.clone(), opts.tag.clone(), opts.release_id)?
+
+    if !release.draft {
+        if !release.immutable {
+            return .Err("published release ${opts.tag} is not immutable; refusing to treat it as release bytes")
+        }
+        if remote_matches(cfg.clone(), release, opts.dist.clone(), names.view_of())? {
+            return .Ok(PublishOutcome { published: true, changed })
+        }
+        return .Err("published release ${opts.tag} has different bytes; a published digest is immutable, create a new version")
+    }
+
+    for name in names.clone() {
+        let expected: str = sha256_file(path_join(opts.dist.clone(), name.clone()))?
+        release = fetch_release(cfg.clone(), opts.release_id)?
+        assert_draft(release.clone(), opts.tag.clone())?
+        match release.asset(name.clone()) {
+            .Some(asset) => {
+                if download_matches(cfg.clone(), asset.id, expected.clone())? {
+                    continue
+                }
+                delete_asset(cfg.clone(), asset.id)?
+                changed = true
+            }
+            .None => {}
+        }
+        release = fetch_release(cfg.clone(), opts.release_id)?
+        assert_draft(release.clone(), opts.tag.clone())?
+        upload_one(cfg.clone(), release, opts.dist.clone(), name.clone())?
+        changed = true
+    }
+
+    release = fetch_release(cfg.clone(), opts.release_id)?
+    assert_draft(release.clone(), opts.tag.clone())?
+    assert_remote_asset_set(release.clone(), names.view_of())?
+    if !remote_matches(cfg.clone(), release, opts.dist.clone(), names.view_of())? {
+        return .Err("the draft does not match the local bytes after upload")
+    }
+    if !opts.publish {
+        return .Ok(PublishOutcome { published: false, changed })
+    }
+    if !opts.immutable_confirmed {
+        return .Err("immutable releases were not confirmed by the isolated policy step")
+    }
+    let tag_obj = match ReleaseTag.parse(opts.tag.clone()) {
+        .Ok(t) => t,
+        .Err(err) => return .Err("invalid tag: ${err}"),
+    }
+    let is_prerelease: bool = tag_obj.is_prerelease()
+    if is_prerelease != opts.prerelease {
+        return .Err("${opts.tag} prerelease flag does not match the tag")
+    }
+    let payload: str = publish_payload(opts.tag.clone(), opts.prerelease)
+    assert_draft(release.clone(), opts.tag.clone())?
+    let _ = patch_release(cfg.clone(), opts.release_id, payload)?
+    let published: GithubRelease = fetch_release(cfg.clone(), opts.release_id)?
+    if published.draft {
+        return .Err("release ${opts.tag} is still a draft after the publish request")
+    }
+    if published.prerelease != opts.prerelease {
+        return .Err("release ${opts.tag} has prerelease=${published.prerelease}, expected ${opts.prerelease}")
+    }
+    if !published.immutable {
+        let _ = delete_release(cfg.clone(), opts.release_id)
+        return .Err("release ${opts.tag} is not immutable; the mutable release was deleted and tag ${opts.tag} is kept as a reservation")
+    }
+    assert_remote_asset_set(published.clone(), names.view_of())?
+    if !remote_matches(cfg.clone(), published, opts.dist.clone(), names.view_of())? {
+        return .Err("the published release does not match the local bytes")
+    }
+    .Ok(PublishOutcome { published: true, changed: true })
+}
+
+/// Creates a draft release (or a full release when `draft=false`) through the API.
+pub fn tag_release(
+    cfg: ApiConfig,
+    tag: str,
+    target_commitish: str,
+    name: str,
+    body: str,
+    draft: bool,
+    prerelease: bool,
+) -> Result<GithubRelease, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let _ = ReleaseTag.parse(tag.clone())?
+    if target_commitish.len > 0u64 && target_commitish.len != 40u64 {
+        return .Err("--target-commitish must be a 40-character commit")
+    }
+    create_release(cfg, tag, target_commitish, name, body, draft, prerelease)
+}
+
+priv fn trim_end_ws(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 {
+        let b: u8 = text.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    text[0u64..end].clone()
+}
+
+priv fn body_asset_table(records: [AssetRecord]) -> str {
+    let names: Vec<str> = []
+    for rec in records {
+        names.push(rec.name.clone())
+    }
+    // Sort records by name (insertion sort keeps this deterministic and dependency-free).
+    let sorted_names: Vec<str> = sorted_strings(mut names)
+    let lines: Vec<str> = []
+    lines.push("| Asset | Size | SHA-256 |".clone())
+    lines.push("|---|---|---|".clone())
+    for name in sorted_names {
+        for rec in records {
+            if rec.name == name {
+                lines.push("| `${name}` | ${rec.size} | `${rec.sha256}` |")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn parse_asset_table_file(path: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
+    let text_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
+    } catch {
+        err => return .Err("cannot read asset table ${path}: ${err.kind}"),
+    }
+    let text_str: str = try {
+        std.bytes.to_str(text_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("asset table ${path} is not UTF-8"),
+    }
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text_str)?
+    } catch {
+        std.json.Bad { .. } => return .Err("asset table ${path} is not valid JSON"),
+    }
+    let keys_vals = match doc {
+        std.json.Value.Object { keys, values } => (keys, values),
+        _ => return .Err("asset table ${path} must be a JSON object"),
+    }
+    let keys = keys_vals.0
+    let values = keys_vals.1
+    if keys.len() != values.len() {
+        return .Err("asset table ${path} is malformed")
+    }
+    let records: Vec<AssetRecord> = []
+    for i in 0u64..keys.len() {
+        let rec = values[i].clone()
+        let sha: str = match rec.get_view("sha256") {
+            .Some(std.json.Value.Str { value }) => value.clone(),
+            _ => return .Err("asset ${keys[i]} has no sha256"),
+        }
+        let size: u64 = match rec.get_view("size") {
+            .Some(std.json.Value.Number { value }) => {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(value.text.clone())?)
+                } catch {
+                    _ => .None,
+                }
+                match parsed {
+                    .Some(n) => n,
+                    .None => return .Err("asset ${keys[i]} has no size"),
+                }
+            }
+            _ => return .Err("asset ${keys[i]} has no size"),
+        }
+        records.push(AssetRecord { name: keys[i].clone(), sha256: sha, size })
+    }
+    .Ok(records)
+}
+
+/// Renders the asset table into `<!-- zerodeck-assets -->` in the release notes body.
+pub fn render_release_body(input: str, assets: Option<str>, output: str) -> Result<(), str> needs { std.sys.Fs } {
+    let body_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(input.clone(), 16_777_216u64)?
+    } catch {
+        err => return .Err("cannot read ${input}: ${err.kind}"),
+    }
+    let body: str = try {
+        std.bytes.to_str(body_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${input} is not UTF-8"),
+    }
+    let table: str = match assets {
+        .Some(path) => {
+            let records: Vec<AssetRecord> = parse_asset_table_file(path)?
+            body_asset_table(records.view_of())
+        }
+        .None => "_Assets are attached by CI._".clone(),
+    }
+    let rendered: str = trim_end_ws(body.replace("<!-- zerodeck-assets -->", table))
+    let parent: str = parent_dir(output.clone())
+    if parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => return .Err("cannot create ${parent}: ${err.kind}"),
+        }
+    }
+    let bytes: [u8] = rendered
+    try {
+        std.sys.Fs.write_durable(output.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err("cannot write ${output}: ${err.kind}"),
+    }
+    .Ok(())
+}

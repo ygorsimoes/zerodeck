@@ -1,0 +1,305 @@
+/// Pure backup manifest (schema v1/v2) and restore plan builder.
+///
+/// Rewritten in Blood from the contracts documented in:
+/// - `docs/architecture/adr/0004-backup-and-restore.md`
+/// - `crates/zerodeck-updater/src/backup.rs`
+/// - `crates/zerodeck-updater/tests/backup_found04.rs`
+///
+/// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG). Callers pass raw
+/// bytes, precomputed SHA-256 hex digests, archive metadata, and transaction ids explicitly.
+namespace backup
+
+// `crates/zerodeck-updater/src/backup.rs:27-33`.
+pub const BACKUP_SCHEMA: u32 = 2u32
+pub const LEGACY_BACKUP_SCHEMA: u32 = 1u32
+pub const BACKUP_MANIFEST: str = "manifest.json"
+// 256 MiB maximum compressed archive size (`crates/zerodeck-updater/src/backup.rs:32`).
+pub const MAX_BACKUP_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+// 64 KiB maximum manifest size (`crates/zerodeck-updater/src/backup.rs:1405`).
+pub const MAX_MANIFEST_BYTES: u64 = 64u64 * 1024u64
+// Default POSIX file/dir modes (`crates/zerodeck-updater/src/backup.rs:403,1473`).
+pub const DEFAULT_DIR_MODE: u32 = 493u32   // 0o755
+pub const DEFAULT_FILE_MODE: u32 = 384u32  // 0o600
+// Known covered root names (`crates/zerodeck-updater/src/backup.rs:33`).
+pub const ROOT_SETTINGS: str = "settings"
+pub const ROOT_DATA: str = "data"
+
+const U64_MAX: u64 = 18446744073709551615u64
+const U32_MAX: u64 = 4294967295u64
+
+/// State of one backed-up root at backup time (`crates/zerodeck-updater/src/backup.rs:37-43`).
+@derive(Copy, Eq)
+pub enum RootState {
+    Absent,
+    Empty,
+    Present,
+}
+
+/// Wire name for a `RootState` (`crates/zerodeck-updater/src/backup.rs:38`).
+pub fn RootState.as_str(state: RootState) -> str {
+    match state {
+        .Absent => "absent",
+        .Empty => "empty",
+        .Present => "present",
+    }
+}
+
+priv fn parse_root_state(value: str) -> Option<RootState> {
+    if value == "absent" {
+        .Some(.Absent)
+    } else if value == "empty" {
+        .Some(.Empty)
+    } else if value == "present" {
+        .Some(.Present)
+    } else {
+        .None
+    }
+}
+
+/// File metadata recorded inside a root snapshot or observed inside an archive entry.
+@derive(Eq)
+pub struct FileEntry {
+    pub path: str,
+    pub sha256: str,
+    pub size: u64,
+    pub mode: u32,
+}
+
+/// Per-root snapshot recorded in schema 2 manifests (`backup.rs:47-51`).
+///
+/// The wire shape is exactly `{ root, state }`; schema 2 is frozen and has no per-file inventory.
+/// Unknown JSON fields (for example an experimental `files` key) are ignored on parse just like
+/// Rust serde, and never re-encoded.
+@derive(Eq)
+pub struct RootEntry {
+    pub root: str,
+    pub state: RootState,
+}
+
+/// Backup manifest stored at `manifest.json` (`crates/zerodeck-updater/src/backup.rs:54-62`).
+@derive(Eq)
+pub struct Manifest {
+    pub schema: u32,
+    pub created_unix: u64,
+    pub source: str,
+    pub roots: Vec<str>,
+    /// Empty for schema 1 manifests; exactly one entry per covered root for schema 2.
+    pub root_states: Vec<RootEntry>,
+}
+
+/// Typed failures for manifest parsing, validation, and restore planning.
+@derive(Eq)
+pub enum BackupError {
+    MalformedJson,
+    MissingField { field: str },
+    InvalidField { field: str },
+    UnsupportedSchema { schema: u64 },
+    OverLimit { size: u64, max: u64 },
+    ArchiveTooLarge { size: u64, max: u64 },
+    DigestMismatch { expected: str, actual: str },
+    InvalidDigest { value: str },
+    InvalidTxId { value: str },
+    UnknownRoot { root: str },
+    DuplicateRoot { root: str },
+    MissingRootState { root: str },
+    UncoveredRootState { root: str },
+    DuplicateRootState { root: str },
+    InvalidRootState { value: str },
+    UnexpectedContents { root: str, state: RootState },
+    MissingContents { root: str },
+    InvalidPath { path: str },
+    DuplicatePath { path: str },
+    ForbiddenPath { path: str },
+    OutsideRoot { root: str, path: str },
+}
+
+/// Stable machine-readable error code for tests and diagnostics.
+pub fn BackupError.code(err: BackupError) -> str {
+    match err {
+        .MalformedJson => "malformed_json",
+        .MissingField { .. } => "missing_field",
+        .InvalidField { .. } => "invalid_field",
+        .UnsupportedSchema { .. } => "unsupported_schema",
+        .OverLimit { .. } => "over_limit",
+        .ArchiveTooLarge { .. } => "archive_too_large",
+        .DigestMismatch { .. } => "digest_mismatch",
+        .InvalidDigest { .. } => "invalid_digest",
+        .InvalidTxId { .. } => "invalid_tx_id",
+        .UnknownRoot { .. } => "unknown_root",
+        .DuplicateRoot { .. } => "duplicate_root",
+        .MissingRootState { .. } => "missing_root_state",
+        .UncoveredRootState { .. } => "uncovered_root_state",
+        .DuplicateRootState { .. } => "duplicate_root_state",
+        .InvalidRootState { .. } => "invalid_root_state",
+        .UnexpectedContents { .. } => "unexpected_contents",
+        .MissingContents { .. } => "missing_contents",
+        .InvalidPath { .. } => "invalid_path",
+        .DuplicatePath { .. } => "duplicate_path",
+        .ForbiddenPath { .. } => "forbidden_path",
+        .OutsideRoot { .. } => "outside_root",
+    }
+}
+
+/// Per-root action inside a validated `RestorePlan` (`backup.rs:321-331`).
+@derive(Eq)
+pub enum RootPlanAction {
+    /// Replace target with the validated file set (schema 2 `present`, or schema 1 with entries).
+    Replace { files: Vec<FileEntry> },
+    /// Recreate target as an empty directory (schema 2 `empty`).
+    RecreateEmpty,
+    /// Remove target from destination (schema 2 `absent`).
+    Remove,
+    /// Legacy schema 1 root with no archive entries: keep existing tree and emit warning.
+    PreserveWithWarning { warning: str },
+}
+
+/// One covered root and its planned mutation (`backup.rs:327-331`).
+@derive(Eq)
+pub struct RootPlan {
+    pub root: str,
+    pub action: RootPlanAction,
+}
+
+/// Ordered execution step in a `RestorePlan`.
+///
+/// The ordering enforces ADR 0004: all validation steps precede every mutation step, and the
+/// confirmation marker is written only after all target swaps succeed.
+@derive(Eq)
+pub enum RestoreStep {
+    ValidateArchive { expected_sha256: str, actual_sha256: str, archive_bytes: u64 },
+    RecoverStaleArtifacts,
+    ValidateManifest,
+    StageRoot { root: str },
+    ParkPrevious { root: str, parked_as: str },
+    InstallStaged { root: str },
+    RemoveTarget { root: str },
+    PreserveExisting { root: str, warning: str },
+    WriteConfirmMarker { marker: str },
+    CleanupPrevious { root: str, parked_as: str },
+    RemoveConfirmMarker { marker: str },
+    SyncDir,
+}
+
+/// Full pure restore plan produced before touching any destination path.
+@derive(Eq)
+pub struct RestorePlan {
+    pub transaction_id: str,
+    pub confirm_marker: str,
+    pub abort_marker: str,
+    pub expected_sha256: str,
+    pub archive_bytes: u64,
+    pub covered_roots: Vec<str>,
+    pub untouched_roots: Vec<str>,
+    pub root_plans: Vec<RootPlan>,
+    pub warnings: Vec<str>,
+    pub steps: Vec<RestoreStep>,
+}
+
+/// Returns true for every step that validates or recovers without mutating target roots.
+pub fn is_validation_step(step: RestoreStep) -> bool {
+    match step {
+        .ValidateArchive { .. } => true,
+        .RecoverStaleArtifacts => true,
+        .ValidateManifest => true,
+        _ => false,
+    }
+}
+
+/// Returns true for every step that mutates a destination root.
+pub fn is_mutation_step(step: RestoreStep) -> bool {
+    match step {
+        .ParkPrevious { .. } => true,
+        .InstallStaged { .. } => true,
+        .RemoveTarget { .. } => true,
+        .WriteConfirmMarker { .. } => true,
+        _ => false,
+    }
+}
+
+/// Verifies the structural invariant: every validation step precedes every mutation step.
+pub fn RestorePlan.validates_before_mutating(plan: RestorePlan) -> bool {
+    let seen_mutation = false
+    for step in plan.steps {
+        if is_mutation_step(step) {
+            seen_mutation = true
+        } else if seen_mutation && is_validation_step(step) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `root` is one of the backup-covered root names (`backup.rs:33`).
+pub fn is_known_root(root: str) -> bool {
+    root == ROOT_SETTINGS || root == ROOT_DATA
+}
+
+/// Returns the confirmation marker file name for `tx_id` (`backup.rs:629-631`).
+pub fn confirm_marker_name(tx_id: str) -> str {
+    ".restore-confirm-$tx_id"
+}
+
+/// Returns the abort marker file name for `tx_id` (`backup.rs:633-635`).
+pub fn abort_marker_name(tx_id: str) -> str {
+    ".restore-abort-$tx_id"
+}
+
+/// Returns the parked previous-tree artifact name for `root` and `tx_id` (`backup.rs:475`).
+pub fn previous_artifact_name(root: str, tx_id: str) -> str {
+    ".$root.previous-$tx_id"
+}
+
+priv fn trim_trailing_slashes_path(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == path.len() {
+        path
+    } else {
+        path[0u64..end].clone()
+    }
+}
+
+/// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
+///
+/// Only the exact relative path `state/trust.json` or `<canonical_root>/state/trust.json`
+/// is forbidden. Paths under `<canonical_root>/settings/`, `<canonical_root>/data/`, or
+/// `<canonical_root>/logs/` are allowed even when `canonical_root` itself contains a `data`
+/// or `settings` segment (for example `/home/deck/data/zerodeck`).
+pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
+    let norm_path = trim_trailing_slashes_path(path)
+    if norm_path == "state/trust.json" {
+        return true
+    }
+    let norm_root = trim_trailing_slashes_path(canonical_root)
+    if norm_root.is_empty() {
+        return false
+    }
+    let trust_path: str = if norm_root == "/" {
+        "/state/trust.json"
+    } else {
+        "${norm_root}/state/trust.json"
+    }
+    norm_path == trust_path
+}
+
+/// Root-less fallback check for relative archive entries and legacy fixtures where no
+/// `canonical_root` is available (`journal.rs:6`, `recover/src/main.rs:4-6`, ADR 0017).
+/// Prefer `is_forbidden_path_in_root` whenever the canonical update root is known.
+pub fn is_forbidden_path(path: str) -> bool {
+    if path == "state/trust.json" {
+        return true
+    }
+    let suffix = "/state/trust.json"
+    if path.len() <= suffix.len() || !path.ends_with(suffix) {
+        return false
+    }
+    let prefix: str = path[0u64..path.len() - suffix.len()].clone()
+    for part in prefix.split("/") {
+        if part == "settings" || part == "data" {
+            return false
+        }
+    }
+    true
+}

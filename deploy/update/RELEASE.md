@@ -12,7 +12,7 @@ a branch, and there is no release pull request.
 |---|---|
 | `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | the managed generation root: `release.json`, `bin/zerodeckd`, `python/`, `frontend/` |
-| `zerodeck-install-linux-x86_64` | the Rust installer verified by the minimal `install.sh` |
+| `zerodeck-install-linux-x86_64` | the Blood installer verified by the minimal `install.sh` |
 | `zerodeck-recover-linux-x86_64` | independent journal recovery binary |
 | `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; use `releases/latest/download/install.sh` or `uninstall.sh` |
 | `candidate.json` | attested candidate identity and asset table |
@@ -59,18 +59,19 @@ from a reviewed `main` commit:
 Useful commands:
 
 ```bash
-cargo run -p zerodeck-release -- --repo owner/repo plan --channel stable
-cargo run -p zerodeck-release -- --repo owner/repo cut --channel stable --operation release --sha <sha>
-cargo run -p zerodeck-release -- --repo owner/repo candidate --verify --channel stable \
+just release -- --repo owner/repo plan --channel stable
+just release -- --repo owner/repo cut --channel stable --operation release --sha <sha>
+just release -- --repo owner/repo candidate --verify --channel stable \
   --operation release --tag v0.2.0 --release-id 123 --source-sha <sha> --work-dir /tmp/candidate
-cargo run -p zerodeck-release -- --repo owner/repo verify --channel stable \
+just release -- --repo owner/repo verify --channel stable \
   --operation release --tag v0.2.0 --release-id 123
 ```
 
 ## Qualification (`release-qualification/v2`)
 
 The retired VM/QEMU/KVM gate is gone. Repository branch protection must require the CI job ids
-`rust`, `deny`, `python`, `frontend`, `docker` **and** `lifecycle` (the packaged host/recovery run)
+`rust` (the retained required check id, running the Blood verification), `deny`, `python`,
+`frontend`, `docker` **and** `lifecycle` (the packaged host/recovery run)
 for `main`; `coverage` remains informative. `.github/workflows/qualify-release.yml`:
 
 - checks out protected `main` and records its commit as `harnessSha`; the workflow run itself must
@@ -150,7 +151,7 @@ curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/unins
 `uninstall.sh` delegates to the installed `zerodeck uninstall` command and keeps the same interactive
 confirmation and data-preservation rules as the CLI.
 
-`install.sh` is a minimal entry point. It verifies the pinned Rust installer digest, then runs
+`install.sh` is a minimal entry point. It verifies the pinned Blood installer digest, then runs
 `zerodeck-install`. Channel installs use `--channel stable|beta|testing` (`--beta` is an alias);
 `--version vX.Y.Z` follows the signed `channels/releases/<tag>/install-release.json` descriptor; and
 `--pr N [--full]` installs the official baseline and then runs the approved preview switch with the
@@ -268,6 +269,6 @@ just test-qualification   # requires linux/x86_64 and expected digests
 just ci
 ```
 
-`just check-release` covers the Rust release tooling, archive identity, version markers, channel
+`just check-release` covers the Blood release tooling, archive identity, version markers, channel
 signing, install manifest and documentation links. `just ci` adds the Python matrix, infra lint,
 lifecycle/recovery, runtime smoke and root-only tests.

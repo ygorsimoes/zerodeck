@@ -1,0 +1,293 @@
+/// Shared pure numeric, hash, string, and path helpers for `namespace host`.
+namespace host
+
+// --- Shared pure helpers used across `namespace host` ---
+
+pub fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > U64_MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+pub fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > U64_MAX / b {
+        U64_MAX
+    } else {
+        a * b
+    }
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pub fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn is_ascii_hex_byte(b: u8) -> bool {
+    is_lower_hex_byte(ascii_lower_byte(b))
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Validates a 64-character lowercase hex SHA-256 digest (`install_manifest.rs:124-131`).
+pub fn is_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a 64-character ASCII hex SHA-256 digest (either case).
+pub fn is_valid_sha256_any_case(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !is_ascii_hex_byte(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Constant-time, case-insensitive SHA-256 comparison (`plugin_adoption.rs:70-82`).
+pub fn sha256_matches_ci(actual: str, expected: str) -> bool {
+    let a = actual.trim().clone()
+    let e = expected.trim().clone()
+    if a.len() != 64u64 || e.len() != 64u64 {
+        return false
+    }
+    let diff = 0u8
+    for i in 0u64..64u64 {
+        let ab = ascii_lower_byte(a.byte(i))
+        let eb = ascii_lower_byte(e.byte(i))
+        if !is_lower_hex_byte(ab) || !is_lower_hex_byte(eb) {
+            return false
+        }
+        diff = diff | (ab ^ eb)
+    }
+    diff == 0u8
+}
+
+/// Lowercases a 64-character hex SHA-256 string.
+pub fn to_lower_sha256(raw: str) -> Option<str> {
+    if !is_valid_sha256_any_case(raw) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        out.push_byte(ascii_lower_byte(raw.byte(i)))
+    }
+    try {
+        .Some(out.into_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn has_control_char(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_parent_traversal(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_absolute_normalized(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") {
+        return false
+    }
+    if has_parent_traversal(path) {
+        return false
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `path` is a single plain filename/directory component
+/// (`plugin_adoption.rs:55-61`).
+pub fn is_plain_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.contains("/") || name.contains("\\") {
+        return false
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Byte-range substring helper returning an owned `str` (falls back to `""` on invalid UTF-8).
+pub fn str_slice(s: str, start: u64, end: u64) -> str {
+    let hi = if end > s.len() { s.len() } else { end }
+    if start >= hi {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Strips trailing slashes (keeping `"/"` intact) for prefix/overlap comparisons.
+pub fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == path.len() {
+        path.clone()
+    } else {
+        str_slice(path, 0u64, end)
+    }
+}
+
+/// True when `path` equals `root` or lies strictly beneath `root` on a segment boundary.
+pub fn path_is_within(path: str, root: str) -> bool {
+    let p = trim_trailing_slashes(path)
+    let r = trim_trailing_slashes(root)
+    if p == r {
+        return true
+    }
+    if r == "/" {
+        return p.starts_with("/")
+    }
+    if !p.starts_with(r) {
+        return false
+    }
+    p.len() > r.len() && p.byte(r.len()) == 47u8
+}
+
+/// True when either path equals or contains the other (`uninstall.rs:254-256`).
+pub fn paths_overlap(a: str, b: str) -> bool {
+    path_is_within(a, b) || path_is_within(b, a)
+}
+
+/// Returns the final path component after `'/'` (after stripping trailing slashes).
+pub fn path_basename(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    if trimmed == "/" {
+        return "/"
+    }
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found {
+        str_slice(trimmed, last_slash + 1u64, trimmed.len())
+    } else {
+        trimmed
+    }
+}
+
+/// Returns the parent directory of an absolute path (or `"/"`).
+pub fn path_parent(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    if trimmed == "/" || trimmed.is_empty() {
+        return "/"
+    }
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    if last_slash == 0u64 {
+        return "/"
+    }
+    str_slice(trimmed, 0u64, last_slash)
+}
+
+/// Joins `base` and `rel` with a single `'/'`.
+pub fn path_join(base: str, rel: str) -> str {
+    let b = trim_trailing_slashes(base)
+    if b == "/" {
+        "/$rel"
+    } else {
+        "$b/$rel"
+    }
+}
+
+pub fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
+/// Delegates to the shared helper in `backup.is_forbidden_path_in_root`.
+pub fn is_forbidden_host_path_in_root(path: str, canonical_root: str) -> bool {
+    backup.is_forbidden_path_in_root(path, canonical_root)
+}
+
+/// Root-less fallback check delegating to `backup.is_forbidden_path`.
+/// Prefer `is_forbidden_host_path_in_root` whenever `canonical_root` is known.
+pub fn is_forbidden_host_path(path: str) -> bool {
+    backup.is_forbidden_path(path)
+}

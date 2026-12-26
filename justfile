@@ -1,7 +1,8 @@
 # ZeroDeck task runner. Run `just` to list recipes.
 #
 # Docker is the default: each recipe below runs inside the pinned `dev` container (see compose.yaml
-# and the `dev` stage in the Dockerfile), the same image CI uses. To run on this machine's own
+# and the `dev` stage in the Dockerfile) or, for Blood-only checks, the pinned
+# `zerodeck-blood-dev:0.0.22` image (see tools/blood/Dockerfile). To run on this machine's own
 # toolchain instead, set ZERODECK_NATIVE=1 (e.g. `ZERODECK_NATIVE=1 just check`).
 #
 # Each public recipe forwards to a private `_recipe` that holds the actual commands, so the logic is
@@ -19,6 +20,12 @@ native := if env("ZERODECK_NATIVE", "") =~ '^(1|true|yes)$' { "true" } else if e
 # Prefix that runs a command in the dev container (`-T` without a terminal, as in CI).
 dev := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) dev" }
 
+# Prefix that runs a Blood command in the pinned Blood dev image (`tools/blood/Dockerfile`).
+# The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
+# (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
+blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.22")
+blood := if native == "true" { "" } else { "docker run --rm --user 0:0 -e HOME=/root -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood\" -w /workspace " + blood_image }
+
 # Python versions the worker host supports: 3.10 is the `requires-python` floor; the rest cover
 # SteamOS and newer hosts.
 python_versions := "3.10 3.11 3.12 3.13"
@@ -29,13 +36,14 @@ default:
 
 # ─── Everyday ────────────────────────────────────────────────────────────────────────────────────
 
-# Build the dev image and install workspace dependencies (rerun after toolchain changes)
+# Build the dev images and install workspace dependencies (rerun after toolchain changes)
 [group('dev')]
 setup:
     {{ if native == "true" { "true" } else { "docker compose build dev" } }}
+    {{ if native == "true" { "true" } else { "docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
-# Core checks before a PR: formatting, lints, tests, licenses (CI jobs rust/deny/python/frontend/website)
+# Core checks before a PR: Blood checks/tests/builds, lints, Python/frontend/website (CI jobs blood/python/frontend/website)
 [group('dev')]
 check:
     {{ dev }} just _check
@@ -44,7 +52,7 @@ check:
 [group('dev')]
 ci: check py-matrix lint-infra test-lifecycle test-recovery smoke test-privileged
 
-# Format Rust and frontend code
+# Format frontend code
 [group('dev')]
 fmt:
     {{ dev }} just _fmt
@@ -52,19 +60,19 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _fmt-check _clippy _doc _py-lint _deps _fe-lint
+    {{ dev }} just _blood-lint _py-lint _deps _fe-lint
 
-# Run every test suite (Rust, Python worker host, frontend)
+# Run every test suite (Blood native + VM, Python worker host, frontend)
 [group('dev')]
 test:
-    {{ dev }} just _cargo-test _py-test _fe-test
+    {{ dev }} just _blood-test _py-test _fe-test
 
 # QAM unit and contract tests
 [group('checks')]
 test-qam:
     {{ dev }} just _test-qam
 
-# Packaged lifecycle: real bootstrap/controller install in a disposable redirected root
+# Lifecycle: installer, host transaction, recovery journal and activation Blood suites
 [group('checks')]
 test-lifecycle:
     {{ dev }} just _test-lifecycle
@@ -74,7 +82,7 @@ test-lifecycle:
 test-qualification:
     {{ dev }} just _test-qualification
 
-# Independent recovery journal and binary tests
+# Independent recovery journal and zerodeck-recover tests
 [group('checks')]
 test-recovery:
     {{ dev }} just _test-recovery
@@ -82,7 +90,7 @@ test-recovery:
 # Run zerodeckd from source on 127.0.0.1:1337, using ./.dev-homebrew as its home
 [group('dev')]
 dev:
-    {{ if native == "true" { "UNPRIVILEGED_PATH=\"$PWD/.dev-homebrew\" PYTHONPATH=hosts/python cargo run --bin zerodeckd" } else { "docker compose run --rm --service-ports daemon" } }}
+    {{ if native == "true" { "UNPRIVILEGED_PATH=\"$PWD/.dev-homebrew\" PYTHONPATH=hosts/python ZERODECK_FRONTEND_DIR=\"$PWD/frontend/dist\" blood run daemon.main" } else { "docker compose run --rm --service-ports daemon" } }}
 
 # Probe Steam's loopback CEF targets (development only; not part of the release)
 [group('dev')]
@@ -94,35 +102,32 @@ qam-probe *args:
 shell:
     docker compose run --rm dev bash
 
-# Remove dev containers and their cached volumes (target, cargo, node_modules)
+# Remove dev containers and their cached volumes (Blood, node_modules)
 [group('dev')]
 clean:
     docker compose --profile dev --profile fuzz --profile privileged down --volumes --remove-orphans
 
 # ─── Focused checks (one per CI job) ─────────────────────────────────────────────────────────────
 
-# Rust: rustfmt, clippy (-D warnings), rustdoc (-D warnings), tests
+# Blood: workspace check, graph/version policy, DTO parity, native/VM tests and 7 app builds
 [group('checks')]
-check-rust:
-    {{ dev }} just _fmt-check _clippy _doc _cargo-test _protocol-contracts
+check-blood:
+    just _blood-lint
+    just _blood-test
+    just _dto-check
+    just _blood-build
 
-# Protocol DTO bindings, fixtures and feature-gated Rust contract tests
+# Protocol DTO bindings: regenerate 44 TS files and compare byte-for-byte with the committed goldens
 [group('checks')]
 check-protocol:
-    {{ dev }} just _protocol-contracts
+    just _dto-check
 
-# Regenerate committed TypeScript bindings and Rust-serialized fixtures
+# Regenerate committed TypeScript bindings from contracts/dto/*.json
 [group('checks')]
 update-protocol:
-    ZERODECK_UPDATE_TS_BINDINGS=1 cargo test -p zerodeck-protocol --features ts --test ts_bindings --locked
-    ZERODECK_UPDATE_PROTOCOL_FIXTURES=1 cargo test -p zerodeck-protocol --test wire_dto --locked
+    just _dto-update
 
-# Rust test coverage report (HTML + lcov) into ./coverage (open coverage/html/index.html)
-[group('checks')]
-coverage:
-    {{ dev }} just _coverage
-
-# Licenses, advisories and sources (deny.toml)
+# Package graph, capabilities, FFI policy and declared version markers
 [group('checks')]
 deny:
     {{ dev }} just _deny
@@ -189,7 +194,7 @@ py-matrix:
 docs-links:
     {{ dev }} just _docs-links
 
-# Release tooling tests: packaging, publish, channel signing, installer and release planning
+# Release tooling: install/uninstall entrypoints, git-cliff baseline and Blood apps/release tests
 [group('checks')]
 check-release:
     {{ dev }} just _release-scripts
@@ -207,21 +212,30 @@ browser-smoke base="http://127.0.0.1:1337":
 browser-e2e base="http://127.0.0.1:1337":
     ZERODECK_E2E_URL="{{ base }}" pnpm --dir frontend exec playwright test
 
-# Release version markers: manifests, Dockerfile, Python, frontend and both Rust lockfiles agree
+# Declared version markers across VERSION, Blood manifests, Python and frontend
 [group('checks')]
 check-release-versions:
     {{ dev }} just _check-release-versions
 
-# After a manual version change: rewrite local crate versions in Cargo.lock and fuzz/Cargo.lock
+# After a manual version change: rewrite the declared version markers via Blood `apps/release`.
 [group('checks')]
 sync-release-locks:
-    {{ dev }} just _sync-release-locks
+    just _sync-release-locks
 
-# Run the release tool in the pinned dev image.
+# Run the Blood release tool (`apps/release`, `.blood/bin/zerodeck-release`) in the pinned Blood dev image.
+# Implemented commands: `versions check|sync|bump`, `archive validate|identity|mutate|pack`,
+# `assets`, `body`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`,
+# `attest`, `verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`,
+# `provenance verify-build|verify-qualification`, `qualify`, `verify-predicate`,
+# `preview-prepare|preview-publish|preview-revoke|sign-preview-index|verify-preview-index`,
+# `promote-image-aliases`, `docs-links`, `doctor`.
 [group('runtime')]
 [positional-arguments]
 release *args:
-    exec {{ dev }} cargo run --locked -p zerodeck-release -- "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _blood-build-release
+    exec {{ blood }} ./.blood/bin/zerodeck-release "$@"
 
 # Publish a Managed (or `--full`) preview for one approved same-repository PR.
 [group('checks')]
@@ -233,23 +247,27 @@ preview pr *flags:
     gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
     gh run list --workflow preview.yml --limit 1
 
-# Prepare/sign a preview descriptor or publish it (runs in the pinned dev image). The private key
-# is mounted read-only at a fixed container path; it never enters the workspace.
+# Prepare/sign a preview descriptor or publish it (runs in the pinned Blood dev image). The private
+# key is mounted read-only at a fixed container path; it never enters the workspace.
 [group('runtime')]
 [positional-arguments]
 preview-prepare key *args:
     #!/usr/bin/env bash
     set -euo pipefail
     shift
-    if [[ "{{ native }}" == "true" ]]; then
-        exec cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "{{ key }}"
-    fi
+    just _blood-build-release
     key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
     [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
     container_key="/run/zerodeck/preview-signing-key"
-    exec docker compose run --rm -T \
+    if [[ "{{ native }}" == "true" ]]; then
+        exec ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${key_path}"
+    fi
+    exec docker run --rm --user 0:0 -e HOME=/root \
+        -v "$PWD:/workspace" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
-        dev cargo run --locked -p zerodeck-release -- preview-prepare "$@" --key "${container_key}"
+        -w /workspace "{{ blood_image }}" \
+        ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${container_key}"
 
 [group('runtime')]
 [positional-arguments]
@@ -257,31 +275,37 @@ preview-publish key *args:
     #!/usr/bin/env bash
     set -euo pipefail
     shift
-    if [[ "{{ native }}" == "true" ]]; then
-        exec cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "{{ key }}"
-    fi
+    just _blood-build-release
     key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
     [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
     container_key="/run/zerodeck/preview-signing-key"
-    exec docker compose run --rm -T \
+    if [[ "{{ native }}" == "true" ]]; then
+        exec ./.blood/bin/zerodeck-release preview-publish "$@" --key "${key_path}"
+    fi
+    exec docker run --rm --user 0:0 -e HOME=/root \
+        -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
+        -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE \
+        -v "$PWD:/workspace" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
-        dev cargo run --locked -p zerodeck-release -- preview-publish "$@" --key "${container_key}"
+        -w /workspace "{{ blood_image }}" \
+        ./.blood/bin/zerodeck-release preview-publish "$@" --key "${container_key}"
 
 # Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
 # protected main and write the scenarios file; never pass arbitrary caller strings.
 [group('checks')]
 [positional-arguments]
 qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
-    {{ dev }} just _qualify-release "$@"
+    just _qualify-release "$@"
 
 [private]
 [positional-arguments]
-_qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
-    cargo run --locked -p zerodeck-release -- qualify \
+_qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release qualify \
         --dist "{{ dist }}" --tag "{{ tag }}" --profile "{{ profile }}" \
         --source-sha "{{ source_sha }}" --source-ref "{{ source_ref }}" \
-        --release-id "{{ release_id }}" --run-id "{{ run_id }}" \
-        --run-attempt "{{ run_attempt }}" --harness-sha "{{ harness_sha }}" \
+        --release-id "{{ release_id }}" --run-id "{{ run_id }}" --run-attempt "{{ run_attempt }}" \
+        --harness-sha "{{ harness_sha }}" \
         --expected-manual-sha256 "{{ manual_sha256 }}" \
         --expected-managed-sha256 "{{ managed_sha256 }}" \
         --scenarios-file "{{ scenarios_file }}" \
@@ -304,15 +328,15 @@ lint-infra: _toolchain-sync
 test-privileged:
     {{ if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) privileged-test" } }} just _test-privileged
 
-# Fuzz one target, e.g. `just fuzz zip_extract 120` (targets: fuzz/fuzz_targets/)
+# Fuzz one package's seeded roots, e.g. `just fuzz packages/runtime/ws_session 120`
 [group('checks')]
-fuzz target seconds="60":
-    {{ if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) fuzz" } }} just _fuzz {{ target }} {{ seconds }}
+fuzz target="packages/runtime/ws_session" seconds="60":
+    just _fuzz {{ target }} {{ seconds }}
 
-# Fuzz every target for the given number of seconds each
+# Fuzz every seeded package for the given number of seconds each
 [group('checks')]
 fuzz-all seconds="30":
-    {{ if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) fuzz" } }} just _fuzz-all {{ seconds }}
+    just _fuzz-all {{ seconds }}
 
 # ─── Runtime image (what ships) ──────────────────────────────────────────────────────────────────
 
@@ -398,22 +422,27 @@ test-release-package archive:
     just _test-release-package "{{ archive }}"
 
 # Re-sign the stable/beta/testing channel documents when a release changed or one is close to
-# expiry. Runs in the pinned dev image; the private key is mounted read-only at a fixed path.
+# expiry. Runs in the pinned Blood dev image; the private key is mounted read-only at a fixed path.
 [group('runtime')]
 update-channels repository channels_dir key:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "{{ native }}" == "true" ]]; then
-        cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" update-channels \
-            --directory "{{ channels_dir }}" --key "{{ key }}"
-        exit 0
-    fi
+    just _blood-build-release
     key_path="$(cd "$(dirname "{{ key }}")" && pwd)/$(basename "{{ key }}")"
     [[ -f "${key_path}" ]] || { echo "signing key not found: ${key_path}" >&2; exit 1; }
     container_key="/run/zerodeck/channel-signing-key"
-    exec docker compose run --rm -T \
+    if [[ "{{ native }}" == "true" ]]; then
+        exec ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
+            update-channels --directory "{{ channels_dir }}" --key "${key_path}"
+    fi
+    exec docker run --rm --user 0:0 -e HOME=/root \
+        -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
+        -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE \
+        -v "$PWD:/workspace" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
-        dev cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" \
+        -w /workspace "{{ blood_image }}" \
+        ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
         update-channels --directory "{{ channels_dir }}" --key "${container_key}"
 
 # Tag the image after the release workflow publishes it. Host-native on purpose: the command calls
@@ -425,9 +454,8 @@ promote-image-aliases repository tag digest image_version:
 
 [private]
 [positional-arguments]
-_promote-image-aliases repository tag digest image_version:
-    cargo run --locked -p zerodeck-release -- --repo "{{ repository }}" promote-image-aliases \
-        --tag "{{ tag }}" --digest "{{ digest }}" --image-version "{{ image_version }}"
+_promote-image-aliases repository tag digest image_version: _blood-build-release
+    ./.blood/bin/zerodeck-release --repo "{{ repository }}" promote-image-aliases --tag "{{ tag }}" --digest "{{ digest }}" --image-version "{{ image_version }}"
 
 # Unpack a managed archive and require the packaged daemon to accept its embedded identity and
 # importable Python worker host
@@ -442,25 +470,44 @@ verify-managed-image image archive:
     # container must be able to traverse the bind mount to execute the packaged daemon.
     chmod -R a+rX "${generation}"
     image_arch="$(docker image inspect --format '{{{{.Architecture}}' '{{ image }}')"
+    image_env_value() {
+        docker image inspect '{{ image }}' | python3 -c 'import json, sys; key = sys.argv[1] + "="; env = json.load(sys.stdin)[0]["Config"]["Env"]; print(next((v[len(key):] for v in env if v.startswith(key)), ""))' "$1"
+    }
+    image_version="$(image_env_value ZERODECK_VERSION)"
+    image_build_id="$(image_env_value ZERODECK_BUILD_ID)"
+    [[ -f "${generation}/release.json" ]] || { echo "error: managed archive has no release.json" >&2; exit 1; }
+    release_version="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "${generation}/release.json")"
+    release_build_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["build_id"])' "${generation}/release.json")"
+    [[ -n "${image_version}" && -n "${image_build_id}" ]] || {
+        echo "error: runtime image '{{ image }}' does not declare ZERODECK_VERSION/ZERODECK_BUILD_ID" >&2
+        exit 1
+    }
+    [[ "${release_version}/${release_build_id}" == "${image_version}/${image_build_id}" ]] || {
+        echo "error: managed archive identity ${release_version}/${release_build_id} differs from image identity ${image_version}/${image_build_id}" >&2
+        exit 1
+    }
     docker run --rm --platform "linux/${image_arch}" -v "${generation}:/generation:ro" \
         -e UNPRIVILEGED_PATH=/homebrew -e PRIVILEGED_PATH=/homebrew -e PYTHONPATH= \
+        -e ZERODECK_PYTHON_HOST=/generation/python -e ZERODECK_FRONTEND_DIR=/generation/frontend \
+        -e ZERODECK_VERSION="${release_version}" -e ZERODECK_BUILD_ID="${release_build_id}" \
         --entrypoint /generation/bin/zerodeckd "{{ image }}" \
-        --managed-generation /generation --check-config
+        --check-config
 
 [private]
-_dist mode tag image:
-    cargo run --locked -p zerodeck-release -- package --mode "{{ mode }}" --tag "{{ tag }}" \
-        --image "{{ image }}" --outdir dist
+_dist mode tag image: _blood-build-release
+    ./.blood/bin/zerodeck-release --root . package --mode "{{ mode }}" --tag "{{ tag }}" --image "{{ image }}" --outdir dist
 
 [private]
 _perf:
-    cargo build --release --locked -p zerodeckd
-    bash deploy/perf/measure.sh target/release/zerodeckd
+    mkdir -p .blood/bin
+    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
+    bash deploy/perf/measure.sh .blood/bin/zerodeckd
 
 [private]
 _perf-workload:
-    cargo build --release --locked -p zerodeckd
-    python3 deploy/perf/workload.py target/release/zerodeckd
+    mkdir -p .blood/bin
+    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
+    python3 deploy/perf/workload.py .blood/bin/zerodeckd
 
 [private]
 _test-release-package archive:
@@ -597,36 +644,74 @@ _check-runtime tag image:
         echo "warning: the managed archive is only built for linux-x86_64; skipping it on ${arch_name}"
     fi
 
+
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _fmt-check _clippy _doc _cargo-test _protocol-contracts _py-lint _py-test _deny _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
+_check: _blood-lint _blood-test _dto-check _blood-build _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
 
 [private]
 _fmt: _deps
-    cargo fmt --all
     pnpm exec biome format --write frontend website
 
 [private]
-_fmt-check:
-    cargo fmt --all --check
+_blood-lint:
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood check
+    {{ blood }} ./tools/check-graph.sh
+    {{ blood }} ./tools/check-license.sh
+    {{ blood }} ./tools/check-version.sh
 
 [private]
-_clippy:
-    cargo clippy --workspace --all-targets --locked -- -D warnings
+_blood-test:
+    {{ blood }} blood pkg fetch
+    {{ blood }} python3 tools/test-harness.py --engine native
+    # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
+    # 4 tests that hit Blood 0.0.22's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
+    # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
+    {{ blood }} env BLOOD_TEST_VM=1 python3 tools/test-harness.py
 
 [private]
-_doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+_blood-build-release:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build release.main -o .blood/bin/zerodeck-release
 
 [private]
-_protocol-contracts:
-    cargo test -p zerodeck-protocol --features ts --locked
-    cargo clippy -p zerodeck-protocol --all-targets --features ts --locked -- -D warnings
+_blood-build-signer:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build signer.main -o .blood/bin/zerodeck-signer
 
 [private]
-_cargo-test:
-    cargo test --workspace --locked
+_blood-build:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build daemon.main -o .blood/bin/zerodeckd
+    {{ blood }} blood build zerodeck_cli.main -o .blood/bin/zerodeck
+    {{ blood }} blood build controller.main -o .blood/bin/zerodeckctl
+    {{ blood }} blood build installer.main -o .blood/bin/zerodeck-install
+    {{ blood }} blood build recover.main -o .blood/bin/zerodeck-recover
+    {{ blood }} blood build release.main -o .blood/bin/zerodeck-release
+    {{ blood }} blood build signer.main -o .blood/bin/zerodeck-signer
+
+[private]
+_dto-check:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} rm -rf .blood/dto-gen-out
+    {{ blood }} blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
+    {{ blood }} ./.blood/bin/zerodeck-dto-gen
+    {{ blood }} bash -lc 'set -euo pipefail; golden="$(find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; generated="$(find .blood/dto-gen-out -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; test "${golden}" = 44; test "${generated}" = 44; diff -ru frontend/src/protocol/generated .blood/dto-gen-out'
+
+[private]
+_dto-update:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} rm -rf .blood/dto-gen-out
+    {{ blood }} blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
+    {{ blood }} ./.blood/bin/zerodeck-dto-gen
+    {{ blood }} bash -lc 'set -euo pipefail; find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" -delete; cp .blood/dto-gen-out/*.ts frontend/src/protocol/generated/'
 
 [private]
 _test-qam:
@@ -634,10 +719,16 @@ _test-qam:
 
 [private]
 _test-lifecycle:
-    ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
-    ZERODECK_LIFECYCLE_ALLOW_NON_X86_64=1 ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
-        cargo test -p zerodeck-updater --test lifecycle --locked -- \
-        --ignored --skip packaged_ --nocapture
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --engine native \
+        apps/installer apps/recover \
+        packages/lifecycle/activation packages/lifecycle/admin \
+        packages/lifecycle/backup packages/lifecycle/boot_fs \
+        packages/lifecycle/host packages/lifecycle/host_fs \
+        packages/lifecycle/journal packages/lifecycle/journal_fs \
+        packages/lifecycle/recover_reader packages/lifecycle/selection \
+        packages/lifecycle/staging packages/lifecycle/trust \
+        packages/lifecycle/trust_crypto
 
 [private]
 _test-qualification:
@@ -651,58 +742,27 @@ _test-qualification:
     else
         echo "warning: non-x86_64 qualification override is set; evidence is not release-qualifying" >&2
     fi
+    [[ -n "${ZERODECK_LIFECYCLE_MANUAL:-}" && -n "${ZERODECK_LIFECYCLE_MANAGED:-}" ]] || {
+        echo "error: set ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED to candidate archive paths" >&2
+        exit 1
+    }
     [[ -n "${ZERODECK_LIFECYCLE_MANUAL_SHA256:-}" && -n "${ZERODECK_LIFECYCLE_MANAGED_SHA256:-}" ]] || {
         echo "error: set ZERODECK_LIFECYCLE_MANUAL_SHA256 and ZERODECK_LIFECYCLE_MANAGED_SHA256 from signed evidence" >&2
         exit 1
     }
-    ZERODECK_BUILD_ID=test-build cargo build --locked -p zerodeckd -p zerodeck-recover
     mkdir -p dist
-    rm -rf dist/lifecycle-scenarios
-    mkdir -p dist/lifecycle-scenarios
-    ZERODECK_DAEMON_BIN="$PWD/target/debug/zerodeckd" \
-        ZERODECK_LIFECYCLE_RESULT_DIR="$PWD/dist/lifecycle-scenarios" \
-        cargo test -p zerodeck-updater --test lifecycle --locked -- \
-        --ignored packaged_ --nocapture
-    profile="${ZERODECK_LIFECYCLE_PROFILE:-full}"
-    python3 - "${profile}" <<'PY'
-    import json
-    import pathlib
-    import sys
-
-    profile = sys.argv[1]
-    required = {
-        "pr": {"install", "confirm", "recovery", "negative-identity"},
-        "full": {
-            "install",
-            "confirm",
-            "baseline",
-            "upgrade",
-            "rollback",
-            "recovery",
-            "negative-identity",
-        },
-    }[profile]
-    directory = pathlib.Path("dist/lifecycle-scenarios")
-    reported = set()
-    for path in directory.glob("*.json"):
-        document = json.loads(path.read_text())
-        if document.get("status") == "passed":
-            reported.add(document["scenario"])
-    missing = required - reported
-    if missing:
-        raise SystemExit(f"lifecycle harness did not run required scenarios: {sorted(missing)}")
-    result = {
-        "suite": "lifecycle-v2",
-        "profile": profile,
-        "scenarios": sorted(reported),
+    rm -f dist/lifecycle-result.json
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --engine native apps/installer -k "qualification packaged lifecycle"
+    [[ -f dist/lifecycle-result.json ]] || {
+        echo "error: the packaged lifecycle harness produced no dist/lifecycle-result.json" >&2
+        exit 1
     }
-    pathlib.Path("dist/lifecycle-result.json").write_text(json.dumps(result) + "\n")
-    PY
 
 [private]
 _test-recovery:
-    cargo test --locked -p zerodeck-recover
-    cargo test --locked -p zerodeck-updater journal::tests
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --engine native apps/recover packages/lifecycle/recover_reader packages/lifecycle/journal packages/lifecycle/journal_fs
 
 [private]
 _test-privileged:
@@ -712,30 +772,28 @@ _test-privileged:
         echo "error: privileged tests require root; run \`just test-privileged\` from the host" >&2
         exit 1
     fi
-    cargo test --workspace --locked -- --ignored privileged_
+    blood pkg fetch
+    blood test --engine native
 
 [private]
 _release-scripts:
-    bash deploy/update/tests/release-fixture.sh
+    bash deploy/update/tests/entrypoints.sh
+    bash deploy/update/tests/install-local-e2e.sh
     bash deploy/update/tests/git_cliff_baseline.sh
-    cargo test --locked -p zerodeck-release
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --engine native apps/release
 
 [private]
-_docs-links:
-    cargo test --locked -p zerodeck-release --test docs_links
+_docs-links: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release docs-links check . --require README.md --require docs/README.md --require docs/guides/steamdeck.md
 
 [private]
-_sync-release-locks:
-    cargo run --locked -p zerodeck-release -- versions sync
+_sync-release-locks: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release versions sync
 
 [private]
 _check-release-versions:
-    cargo run --locked -p zerodeck-release -- versions check
-
-[private]
-_coverage:
-    cargo llvm-cov --workspace --locked --html --output-dir coverage
-    cargo llvm-cov report --lcov --output-path coverage/lcov.info
+    {{ blood }} ./tools/check-version.sh
 
 [private]
 _py-test:
@@ -761,16 +819,10 @@ _py-lint:
 
 [private]
 _deny:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if command -v cargo-deny >/dev/null 2>&1; then
-        cargo deny --locked check
-    elif [[ -z "${ZERODECK_IN_CONTAINER:-}" ]]; then
-        echo "warning: cargo-deny not found; skipping deny.toml checks (\`just check\` in Docker runs it)" >&2
-    else
-        echo "error: cargo-deny missing from the dev image" >&2
-        exit 1
-    fi
+    {{ blood }} blood pkg fetch
+    {{ blood }} ./tools/check-graph.sh
+    {{ blood }} ./tools/check-license.sh
+    {{ blood }} ./tools/check-version.sh
 
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).
 [private]
@@ -787,11 +839,13 @@ _toolchain-sync:
             fi
         done
     }
-    rust="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-    expect "Dockerfile rust image vs rust-toolchain.toml" "${rust}" \
-        $(grep -oE '^FROM rust:[0-9.]+' Dockerfile | cut -d: -f2)
-    expect "Cargo.toml rust-version vs rust-toolchain.toml" "${rust%.*}" \
-        "$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+    blood="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood | head -n1)"
+    expect "Dockerfile BLOOD_VERSION vs workspace.blood toolchain" "${blood}" \
+        "$(sed -n 's/^ARG BLOOD_VERSION=//p' Dockerfile | head -n1)" \
+        "$(sed -n 's/^ARG BLOOD_VERSION=//p' tools/blood/Dockerfile | head -n1)"
+    expect "Dockerfile BLOOD_SHA256_AMD64 vs tools/blood/Dockerfile" \
+        "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' tools/blood/Dockerfile | head -n1)" \
+        "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' Dockerfile | head -n1)"
     pnpm="$(sed -n 's/.*"packageManager": "pnpm@\([^"]*\)".*/\1/p' package.json)"
     expect "Dockerfile pnpm vs package.json packageManager" "${pnpm}" \
         $(grep -oE 'pnpm@[0-9][0-9.]*' Dockerfile | cut -d@ -f2) \
@@ -810,7 +864,7 @@ _toolchain-sync:
             fail=1
         fi
     done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile)
-    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (rust ${rust}, pnpm ${pnpm})"
+    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm})"
     exit "${fail}"
 
 [private]
@@ -868,15 +922,16 @@ _qam-probe *args:
 
 [private]
 _fuzz target seconds:
-    cargo +nightly fuzz run --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" {{ target }} -- -max_total_time={{ seconds }}
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --fuzz {{ seconds }}s {{ target }}
 
 [private]
 _fuzz-all seconds:
     #!/usr/bin/env bash
     set -euo pipefail
-    host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
-    for target in $(cargo +nightly fuzz list); do
-        echo "::group::fuzz ${target}"
-        cargo +nightly fuzz run --target "${host}" "${target}" -- -max_total_time={{ seconds }}
+    {{ blood }} blood pkg fetch
+    for package in packages/platform/archives packages/runtime/ws_session; do
+        echo "::group::fuzz ${package}"
+        {{ blood }} blood test --fuzz {{ seconds }}s "${package}"
         echo "::endgroup::"
     done

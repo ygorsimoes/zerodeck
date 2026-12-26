@@ -56,5 +56,5 @@ forces the attempt for QA without weakening any structural check.
 | Overlay mounted after failure | degraded | false | true | depends on surface |
 | No visible surface | failed | false | false | false |
 
-The Rust supervisor remains the authority for instance, context, attempt and stale confirmation.
+The Blood CEF supervisor remains the authority for instance, context, attempt and stale confirmation.
 Heartbeat proves integration health, not that the user has the QAM open.

@@ -1,0 +1,131 @@
+/// Acceptance tests for `notify`: a real Unix datagram round-trip on a filesystem path, the
+/// Linux abstract address form, the unset/empty no-op contract, and descriptor cleanup.
+namespace notify
+
+priv fn set_env(value: str) needs { NotifySys } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let val: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(value)?
+        } catch {
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, value),
+        };
+        let rc: i32 = NotifySys.setenv_raw(c"NOTIFY_SOCKET", val, 1i32);
+        if rc != 0i32 { fail std.sys.io_of(std.os.EIO, "NOTIFY_SOCKET") }
+    }
+}
+
+priv fn unset_env() needs { NotifySys } {
+    let _ = NotifySys.unsetenv_raw(c"NOTIFY_SOCKET");
+}
+
+priv fn receiver(path: str) -> std.os.Fd needs { std.os.Libc, NotifySys } fails { std.sys.IoError } {
+    let (addr, addrlen): (UnixSockAddr, u32) = build_addr(path)?;
+    let raw: i32 = try {
+        std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, 0i32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    };
+    let fd: std.os.Fd = std.os.from_raw(raw);
+    try {
+        let _ = NotifySys.bind_unix(raw, addr, addrlen)?;
+        fd
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move fd);
+            fail std.sys.io_of(code, path)
+        },
+    }
+}
+
+priv fn recv_msg(raw_fd: i32) -> str needs { NotifySys } fails { std.sys.IoError } {
+    let buf: [u8; 256] = [0u8; 256];
+    let n: i64 = try {
+        NotifySys.recv_dgram(raw_fd, mut buf, 0i32)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+    let len: u64 = n.to_u64();
+    try {
+        std.bytes.to_str(buf[0u64..len])?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+priv fn fd_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/proc/self/fd")?.len()
+}
+
+test "notify sends a datagram to a real filesystem Unix socket" {
+    provide { NotifyHost, std.os.Libc, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-notify-path")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock_path: str = std.r#test.TempDir.join(td, "notify.sock")?;
+        let recv_fd: std.os.Fd = receiver(sock_path)?;
+        defer std.os.close_quiet(move recv_fd)
+        set_env(sock_path)?;
+        defer unset_env()
+        notify("READY=1")?;
+        let got: str = recv_msg(recv_fd.borrow().raw_fd())?;
+        assert got == "READY=1";
+        assert ready();
+    }
+}
+
+test "notify sends a datagram to a Linux abstract socket address" {
+    provide { NotifyHost, std.os.Libc } {
+        let addr: str = "@zc-notify-${std.os.current_pid()}";
+        let recv_fd: std.os.Fd = receiver(addr)?;
+        defer std.os.close_quiet(move recv_fd)
+        set_env(addr)?;
+        defer unset_env()
+        notify("ABSTRACT=1")?;
+        let got: str = recv_msg(recv_fd.borrow().raw_fd())?;
+        assert got == "ABSTRACT=1";
+    }
+}
+
+test "notify is a silent no-op success when NOTIFY_SOCKET is unset or empty" {
+    provide { NotifyHost, std.os.Libc } {
+        unset_env();
+        notify("READY=1")?;
+        assert ready();
+        set_env("")?;
+        defer unset_env()
+        notify("READY=1")?;
+        assert ready();
+    }
+}
+
+test "notify closes its descriptor on every send and failure" {
+    provide { NotifyHost, std.os.Libc, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-notify-fd")?;
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock_path: str = std.r#test.TempDir.join(td, "notify.sock")?;
+        let recv_fd: std.os.Fd = receiver(sock_path)?;
+        defer std.os.close_quiet(move recv_fd)
+        set_env(sock_path)?;
+        defer unset_env()
+        let before: u64 = fd_count()?;
+        for _i in 0u64..100u64 {
+            notify("FDLEAK=1")?;
+            let drained: str = recv_msg(recv_fd.borrow().raw_fd())?;
+            assert drained == "FDLEAK=1";
+        };
+        let after_send: u64 = fd_count()?;
+        assert after_send == before;
+        let missing: str = std.r#test.TempDir.join(td, "missing.sock")?;
+        set_env(missing)?;
+        for _i in 0u64..100u64 {
+            let failed: bool = try {
+                notify("FAIL=1")?;
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            };
+            assert failed;
+        };
+        let after_fail: u64 = fd_count()?;
+        assert after_fail == before;
+    }
+}

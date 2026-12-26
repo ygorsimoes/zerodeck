@@ -1,0 +1,617 @@
+/// Pure tests for `packages/runtime/plugins/`.
+///
+/// Ports pure-decision cases from:
+/// - `crates/zerodeck-core/src/tests/installer.rs`
+/// - `crates/zerodeck-core/src/tests/manager.rs`
+/// - `crates/zerodeck-core/src/tests/discovery.rs`
+/// - `docs/architecture/adr/{0001,0002,0003,0007}*.md`
+namespace plugins
+
+priv fn make_entry(
+    name: str,
+    dir: str,
+    version: Option<str>,
+    passive: bool,
+    native: bool,
+    root: bool,
+    debug: bool,
+    revision: Option<str>,
+) -> PluginEntry {
+    PluginEntry {
+        name: name.clone(),
+        directory: dir.clone(),
+        version: version.clone(),
+        load_type: .EsModuleV1,
+        passive,
+        has_native_backend: native,
+        requires_root: root,
+        is_debug: debug,
+        revision: revision.clone(),
+    }
+}
+
+// --- install.blood tests (ADR 0001, tests/installer.rs) ---
+
+test "install happy path: begin -> on_published -> on_confirmed" {
+    let prev = parked_dir_name("demo", "0000")
+    let j0 = begin("demo", "rev-2", "install-2", .Some(prev.clone()), true)
+    let .Ok(prepared) = j0 else { assert false; return }
+    assert prepared.schema == INSTALL_JOURNAL_SCHEMA
+    assert prepared.state == .Prepared
+    assert prepared.previous == .Some(prev.clone())
+    assert journal_file_name("demo") == ".zerodeck-install-demo.json"
+
+    let .Ok(published) = on_published(prepared) else { assert false; return }
+    assert published.state == .Published
+
+    let .Ok(confirmed) = on_confirmed(published) else { assert false; return }
+    assert confirmed.state == .Confirmed
+
+    // Invalid skips/replays fail cleanly.
+    assert on_confirmed(prepared).is_err()
+    assert on_published(published).is_err()
+    assert on_published(confirmed).is_err()
+}
+
+test "install begin rejects mismatched previous_name vs existing_target" {
+    assert begin("demo", "rev-1", "id-1", .None, true)
+        == .Err(.MissingPreviousForExistingTarget)
+    assert begin("demo", "rev-1", "id-1", .Some(".demo.previous-0"), false)
+        == .Err(.UnexpectedPreviousForFirstInstall)
+    assert begin(".hidden", "rev-1", "id-1", .None, false).is_err()
+    assert begin("a/b", "rev-1", "id-1", .None, false).is_err()
+    assert begin("demo", "rev-1", "id-1", .Some(".other.previous-0"), true).is_err()
+    assert begin("demo", "", "id-1", .None, false) == .Err(.InvalidRevision)
+    assert begin("demo", "rev-1", "", .None, false) == .Err(.InvalidInstallId)
+}
+
+test "recover: published unconfirmed replacement rolls back when install_id matches" {
+    let .Ok(prep) = begin("demo", "rev-2", "install-2", .Some(".demo.previous-0000"), true) else {
+        assert false; return
+    }
+    let .Ok(pub_j) = on_published(prep) else { assert false; return }
+    let disk = DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-2"),
+        previous_exists: true,
+    }
+    assert recover(pub_j, disk) == .RemoveTargetAndRestorePrevious
+}
+
+test "recover: prepared swap whose target was already parked restores previous" {
+    let .Ok(prep) = begin("demo", "rev-2", "install-1", .Some(".demo.previous-0000"), true) else {
+        assert false; return
+    }
+    let disk = DiskState {
+        target_exists: false,
+        target_install_id: .None,
+        previous_exists: true,
+    }
+    assert recover(prep, disk) == .RestorePreviousAndRemoveJournal
+}
+
+test "recover: prepared swap that never started keeps old tree even on same revision" {
+    let .Ok(prep) = begin("demo", "same-archive-digest", "install-2", .Some(".demo.previous-0000"), true) else {
+        assert false; return
+    }
+    let disk = DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-1"),
+        previous_exists: false,
+    }
+    assert recover(prep, disk) == .RemoveJournalKeepTarget
+}
+
+test "recover: same revision with different install_id beside parked backup fails closed" {
+    let .Ok(prep) = begin("demo", "same-archive-digest", "install-2", .Some(".demo.previous-0000"), true) else {
+        assert false; return
+    }
+    let .Ok(pub_j) = on_published(prep) else { assert false; return }
+    let disk = DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-1"),
+        previous_exists: true,
+    }
+    match recover(pub_j, disk) {
+        .FailAmbiguous { .. } => {}
+        _ => assert false,
+    }
+}
+
+test "recover: unconfirmed candidate that lost its backup fails closed" {
+    let .Ok(prep) = begin("demo", "candidate-revision", "install-1", .Some(".demo.previous-0000"), true) else {
+        assert false; return
+    }
+    let .Ok(pub_j) = on_published(prep) else { assert false; return }
+    let disk = DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-1"),
+        previous_exists: false,
+    }
+    match recover(pub_j, disk) {
+        .FailAmbiguous { .. } => {}
+        _ => assert false,
+    }
+    // Both target and backup missing also fails closed.
+    let missing_both = DiskState {
+        target_exists: false,
+        target_install_id: .None,
+        previous_exists: false,
+    }
+    match recover(pub_j, missing_both) {
+        .FailAmbiguous { .. } => {}
+        _ => assert false,
+    }
+}
+
+test "recover: unconfirmed first install removes matching candidate and rejects missing id" {
+    let .Ok(prep) = begin("fresh", "rev-1", "install-1", .None, false) else {
+        assert false; return
+    }
+    let .Ok(pub_j) = on_published(prep) else { assert false; return }
+
+    let matching = DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-1"),
+        previous_exists: false,
+    }
+    assert recover(pub_j.clone(), matching) == .RemoveCandidateAndJournal
+
+    let no_id = DiskState {
+        target_exists: true,
+        target_install_id: .None,
+        previous_exists: false,
+    }
+    match recover(pub_j.clone(), no_id) {
+        .FailAmbiguous { .. } => {}
+        _ => assert false,
+    }
+
+    let missing_published = DiskState {
+        target_exists: false,
+        target_install_id: .None,
+        previous_exists: false,
+    }
+    match recover(pub_j, missing_published) {
+        .FailAmbiguous { .. } => {}
+        _ => assert false,
+    }
+
+    // In prepared state, missing first-install target just removes journal.
+    assert recover(prep, missing_published) == .RemoveJournal
+}
+
+test "recover: confirmed journal only cleans up even when backup is missing" {
+    let .Ok(prep) = begin("demo", "rev-2", "install-2", .Some(".demo.previous-0000"), true) else {
+        assert false; return
+    }
+    let .Ok(pub_j) = on_published(prep) else { assert false; return }
+    let .Ok(conf) = on_confirmed(pub_j) else { assert false; return }
+
+    assert recover(conf.clone(), DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-2"),
+        previous_exists: true,
+    }) == .CleanupConfirmed { remove_previous: true, remove_journal: true }
+
+    assert recover(conf, DiskState {
+        target_exists: true,
+        target_install_id: .Some("install-2"),
+        previous_exists: false,
+    }) == .CleanupConfirmed { remove_previous: false, remove_journal: true }
+}
+
+test "reconcile_legacy restores only when target is absent and exactly one backup exists" {
+    assert reconcile_legacy(false, 0u64) == .Nothing
+    assert reconcile_legacy(false, 1u64) == .RestoreSingleBackup
+    assert reconcile_legacy(false, 2u64) == .PreserveMultiple
+    assert reconcile_legacy(true, 1u64) == .PreserveBesideTarget
+}
+
+test "rollback and failed confirmation restart previous worker only if it was active" {
+    // Previously running, non-passive, enabled -> restart.
+    let p1 = plan_rollback(true, true, false, false)
+    assert p1.restore_previous_tree && p1.rediscover_previous && p1.restart_previous_worker
+    // Previously stopped -> restore tree & inventory, do NOT start worker.
+    let p2 = plan_rollback(true, false, false, false)
+    assert p2.restore_previous_tree && !p2.restart_previous_worker
+    // Previously disabled or passive -> do NOT restart.
+    assert !plan_rollback(true, true, true, false).restart_previous_worker
+    assert !plan_rollback(true, true, false, true).restart_previous_worker
+    // First install failure -> remove inventory, do not restore/restart.
+    let p_first = plan_rollback(false, false, false, false)
+    assert !p_first.restore_previous_tree && !p_first.restart_previous_worker
+
+    // Confirmation failure after start: tree already rolled back by Drop, manager restarts active previous.
+    let pc = plan_failed_confirmation(true, true, false, false)
+    assert pc.stop_candidate_worker && pc.remove_inventory_entry
+    assert !pc.restore_previous_tree && pc.rediscover_previous && pc.restart_previous_worker
+    assert !plan_failed_confirmation(true, false, false, false).restart_previous_worker
+}
+
+test "journal JSON round-trip and validation" {
+    let .Ok(prep) = begin("demo", "abc123", "install-42", .Some(".demo.previous-99"), true) else {
+        assert false; return
+    }
+    let .Ok(pub_j) = on_published(prep) else { assert false; return }
+    let bytes = journal_to_bytes(pub_j.clone())
+    let .Ok(decoded) = parse_journal(bytes.view_of(), MAX_INSTALL_JOURNAL_BYTES) else {
+        assert false; return
+    }
+    assert decoded == pub_j
+    assert parse_journal(bytes.view_of(), 8u64).is_err()
+    assert parse_journal(b"{\"schema\":2,\"directory\":\"d\",\"candidate_revision\":\"r\",\"install_id\":\"i\",\"state\":\"prepared\"}", MAX_INSTALL_JOURNAL_BYTES)
+        == .Err(.UnsupportedSchema { schema: 2u64 })
+}
+
+test "sanitize_directory_name, disambiguate, hints, source policy, and expected manifest" {
+    assert sanitize_directory_name("My Cool Plugin!") == "My-Cool-Plugin"
+    assert sanitize_directory_name("demo-v1.2.3") == "demo-v1.2.3"
+    assert sanitize_directory_name(".hidden") == "hidden"
+    assert sanitize_directory_name("..") == "plugin"
+    assert sanitize_directory_name("../etc/passwd") == "etc-passwd"
+    assert sanitize_directory_name("") == "plugin"
+
+    assert normalize_directory_hint(.Some("../escape")).is_err()
+    assert normalize_directory_hint(.Some("  ")).is_ok()
+    assert normalize_directory_hint(.Some("Custom Dir!")) == .Ok(.Some("Custom-Dir"))
+
+    let occupied = Vec.new<str>()
+    occupied.push("DemoPlug")
+    occupied.push("DemoPlug-2")
+    assert disambiguate_directory("DemoPlug", occupied) == "DemoPlug-3"
+    assert disambiguate_directory("Fresh", Vec.new<str>()) == "Fresh"
+
+    assert validate_single_filename("../evil").is_err()
+    assert validate_single_filename(".dot").is_err()
+    assert validate_single_filename("helper").is_ok()
+
+    assert validate_source_policy(.RemoteZip, .None, false, false).is_err()
+    assert match validate_source_policy(.RemoteZip, .None, false, false) {
+        .Err(.MissingSha256) => true,
+        _ => false,
+    }
+    assert validate_source_policy(.RemoteZip, .None, false, true).is_ok()
+    assert match validate_source_policy(.LocalZip, .None, false, false) {
+        .Err(.ConfirmationRequired) => true,
+        _ => false,
+    }
+    assert validate_source_policy(.LocalZip, .None, true, false).is_ok()
+    assert validate_source_policy(.RemoteZip, .Some("deadbeef"), false, false).is_ok()
+
+    assert validate_expected_manifest(.Some("Demo"), "Demo", .Some("1.0.0"), .None).is_ok()
+    assert validate_expected_manifest(.Some("Demo"), "Other", .None, .None).is_err()
+    assert validate_expected_manifest(.Some("Demo"), "Demo", .Some("1.0.0"), .Some("2.0.0")).is_err()
+}
+
+// --- lifecycle.blood tests (ADR 0002, ADR 0003, tests/manager.rs, tests/discovery.rs) ---
+
+test "plugin order, disabled legacy fallback, dedup, and reload rename conflict" {
+    let entries = Vec.new<PluginEntry>()
+    entries.push(make_entry("Alpha", "alpha", .Some("1.0.0"), true, false, false, false, .None))
+    entries.push(make_entry("Beta", "beta", .Some("1.0.0"), true, false, false, false, .None))
+    entries.push(make_entry("Delta", "delta", .Some("1.0.0"), true, false, false, false, .None))
+    entries.push(make_entry("Gamma", "gamma", .Some("1.0.0"), false, false, false, false, .None))
+
+    let ord = Vec.new<str>()
+    ord.push("Beta")
+    ord.push("Alpha")
+    let ordered = order_plugins(entries.clone(), ord)
+    assert ordered[0u64].name == "Beta"
+    assert ordered[1u64].name == "Alpha"
+    assert ordered[2u64].name == "Delta"
+    assert ordered[3u64].name == "Gamma"
+
+    let legacy = Vec.new<str>()
+    legacy.push("Gamma")
+    legacy.push("Gamma")
+    let disabled = resolve_disabled_list(.None, .Some(legacy))
+    assert disabled.len() == 1u64
+    assert disabled[0u64] == "Gamma"
+
+    // Duplicate discovery keeps first sorted directory (`a-copy` before `b-orig`).
+    let dups = Vec.new<PluginEntry>()
+    dups.push(make_entry("Same", "b-orig", .None, true, false, false, false, .None))
+    dups.push(make_entry("Same", "a-copy", .None, true, false, false, false, .None))
+    let (kept, skipped) = dedup_discovered_plugins(dups)
+    assert kept.len() == 1u64
+    assert kept[0u64].directory == "a-copy"
+    assert skipped.len() == 1u64
+    assert skipped[0u64] == "b-orig"
+
+    // Reload rename onto another directory's name is rejected.
+    assert check_reload_rename("beta", "Alpha", entries).is_err()
+    assert check_reload_rename("beta", "Beta", entries).is_ok()
+}
+
+test "snapshot revision is monotonic, ESM cache invalidates on revision change, and resync carries origin and count" {
+    let entries = Vec.new<PluginEntry>()
+    entries.push(make_entry("Live", "live", .Some("1.0.0"), false, false, false, false, .Some("rev-1")))
+    let statuses = Vec.new<PluginRuntimeStatus>()
+    statuses.push(PluginRuntimeStatus { name: "Live", state: .Stopped, failure_reason: .None })
+
+    let counter = RevisionCounter.new()
+    let s1 = next_inventory_snapshot(mut counter, entries.clone(), Vec.new<str>(), Vec.new<str>(), false, statuses)
+    assert s1.revision == 1u64
+    assert s1.summaries[0u64].state == .Stopped
+    assert s1.summaries[0u64].loadable
+
+    let live_statuses = Vec.new<PluginRuntimeStatus>()
+    live_statuses.push(PluginRuntimeStatus { name: "Live", state: .Running, failure_reason: .None })
+    let s2 = next_inventory_snapshot(mut counter, entries.clone(), Vec.new<str>(), Vec.new<str>(), true, live_statuses)
+    assert s2.revision > s1.revision
+    assert s2.summaries[0u64].state == .Running
+    assert !s2.summaries[0u64].loadable
+    assert !s2.summaries[0u64].disabled
+
+    let resync = build_resync_event("lagged", 7u64, s2)
+    assert resync.event == "zerodeck/resync"
+    assert resync.source == "lagged"
+    assert resync.skipped == 7u64
+    assert resync.revision == 2u64
+    assert resync.plugin_count == 1u64
+
+    assert esm_cache_invalidated(.Some("rev-1"), .Some("rev-2"))
+    assert !esm_cache_invalidated(.Some("rev-1"), .Some("rev-1"))
+    assert esm_cache_invalidated(.None, .Some("rev-1"))
+    assert !esm_cache_invalidated(.None, .None)
+}
+
+test "safe mode blocks start, mutations, debug watch, and frontend bundle access while keeping data" {
+    assert !can_start_all(true)
+    assert can_start_all(false)
+    assert match check_safe_mode_mutation(true) {
+        .Err(.SafeMode) => true,
+        _ => false,
+    }
+    assert check_safe_mode_mutation(false).is_ok()
+
+    assert match check_file_scope_access(true, false, "P", .FrontendBundle) {
+        .Err(.SafeMode) => true,
+        _ => false,
+    }
+    assert match check_file_scope_access(true, false, "P", .Dist) {
+        .Err(.SafeMode) => true,
+        _ => false,
+    }
+    assert match check_file_scope_access(true, false, "P", .Assets) {
+        .Err(.SafeMode) => true,
+        _ => false,
+    }
+    assert check_file_scope_access(true, false, "P", .Data).is_ok()
+    assert match check_file_scope_access(false, true, "P", .Dist) {
+        .Err(.PluginDisabled { name }) => name == "P",
+        _ => false,
+    }
+
+    let entries = Vec.new<PluginEntry>()
+    entries.push(make_entry("Dbg", "dbg", .None, false, false, false, true, .None))
+    assert debug_plugins_for_watch(entries.clone(), Vec.new<str>(), true).is_empty()
+    assert debug_plugins_for_watch(entries, Vec.new<str>(), false).len() == 1u64
+}
+
+test "preflight refuses root plugin on unprivileged daemon, native+root, and missing python host for python only" {
+    // Root plugin on unprivileged daemon -> refused before spawn.
+    assert check_preflight(PreflightInput {
+        name: "RootUnpriv",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: false,
+        requires_root: true,
+        daemon_is_root: false,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    }) == .Refuse { error: .RootPluginRequiresPrivileges { name: "RootUnpriv" } }
+
+    // Root + native backend -> always refused.
+    assert check_preflight(PreflightInput {
+        name: "NativeRoot",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: true,
+        requires_root: true,
+        daemon_is_root: true,
+        allow_unsafe_root_plugins: true,
+        python_host_missing: .None,
+    }) == .Refuse { error: .NativeRootPlugin { name: "NativeRoot" } }
+
+    // Safe mode refuses before anything else.
+    assert check_preflight(PreflightInput {
+        name: "Any",
+        safe_mode: true,
+        disabled: false,
+        passive: false,
+        has_native_backend: false,
+        requires_root: false,
+        daemon_is_root: true,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    }) == .Refuse { error: .SafeMode }
+
+    // Missing Python host blocks Python plugin, allows native backend.
+    assert check_preflight(PreflightInput {
+        name: "PyPlug",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: false,
+        requires_root: false,
+        daemon_is_root: false,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .Some("missing"),
+    }) == .Refuse { error: .PluginBlocked { name: "PyPlug", reason: "missing" } }
+
+    assert check_preflight(PreflightInput {
+        name: "NativePlug",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: true,
+        requires_root: false,
+        daemon_is_root: false,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .Some("missing"),
+    }) == .Allow { require_root_ownership_check: false }
+
+    // Root plugin on root daemon requires ownership check unless overridden.
+    assert check_preflight(PreflightInput {
+        name: "RootPlug",
+        safe_mode: false,
+        disabled: false,
+        passive: false,
+        has_native_backend: false,
+        requires_root: true,
+        daemon_is_root: true,
+        allow_unsafe_root_plugins: false,
+        python_host_missing: .None,
+    }) == .Allow { require_root_ownership_check: true }
+
+    // Privileged admin guard: root daemon refuses UI install of root plugin.
+    assert match check_privileged_admin(true, false, true, "RootPlug") {
+        .Err(.PluginAdministrationRequired { name }) => name == "RootPlug",
+        _ => false,
+    }
+    assert check_privileged_admin(false, false, true, "RootPlug").is_ok()
+}
+
+test "bounded call admission, managed settings keys, static paths, and admin operations" {
+    assert check_call_allowed("P", true, false, false, .Running, .None, "ping", 100u64, 0u64, 0u64).is_ok()
+    assert check_call_allowed("P", true, false, false, .Running, .None, "_private", 100u64, 0u64, 0u64).is_err()
+    assert match check_call_allowed("P", true, false, false, .Failed, .None, "ping", 100u64, 0u64, 0u64) {
+        .Err(.PluginFailed { name }) => name == "P",
+        _ => false,
+    }
+    assert match check_call_allowed("P", true, false, false, .Running, .None, "big", MAX_IPC_LINE_BYTES + 1u64, 0u64, 0u64) {
+        .Err(.CallTooLarge { method, max_bytes }) => method == "big" && max_bytes == MAX_IPC_LINE_BYTES,
+        _ => false,
+    }
+    assert match check_call_allowed("P", true, false, false, .Running, .None, "q", 10u64, WS_MAX_IN_FLIGHT_CALLS, WS_MAX_QUEUED_CALLS) {
+        .Err(.TooManyPendingCalls) => true,
+        _ => false,
+    }
+
+    assert is_managed_setting_key("pluginOrder")
+    assert is_managed_setting_key("disabledPlugins.0")
+    assert is_managed_setting_key("disabled_plugins")
+    assert !is_managed_setting_key("developer.allow_unverified_installs")
+
+    assert validate_static_rel_path("assets/icon.svg").is_ok()
+    assert validate_static_rel_path("../secret").is_err()
+    assert validate_static_rel_path("/etc/passwd").is_err()
+    assert validate_static_rel_path("a\\b").is_err()
+    assert match validate_static_rel_path("") {
+        .Err(.EmptyStaticPath) => true,
+        _ => false,
+    }
+
+    let .Ok(ops1) = begin_operation(Vec.new<ActiveOperation>(), .Install, "Demo", "op-1") else {
+        assert false; return
+    }
+    assert begin_operation(ops1.clone(), .Uninstall, "Demo", "op-2")
+        == .Err(.OperationConflict { target: "Demo", operation_id: "op-1" })
+    let .Ok(ops2) = begin_operation(ops1.clone(), .Reload, "Other", "op-3") else {
+        assert false; return
+    }
+    assert ops2.len() == 2u64
+    let ops3 = end_operation(ops2, "Demo", "wrong-id")
+    assert ops3.len() == 2u64
+    let ops4 = end_operation(ops3, "Demo", "op-1")
+    assert ops4.len() == 1u64
+}
+
+// --- policy.blood tests (ADR 0007, tests/discovery.rs, supervisor.rs) ---
+
+test "backend manifest syntax and FileFact walk enforce relative non-symlink executables" {
+    let flags = Vec.new<str>()
+    flags.push("root")
+    assert privilege_target_for_flags(flags) == .Root
+    assert privilege_target_for_flags(Vec.new<str>()) == .HostUser
+
+    assert validate_manifest_backend_syntax("/bin/sh") == .Err(.BackendMustBeRelative)
+    assert validate_manifest_backend_syntax("../outside") == .Err(.BackendContainsParentDir)
+    assert validate_manifest_backend_syntax("bin\\backend") == .Err(.BackendContainsBackslash)
+    assert validate_manifest_backend_syntax(".") == .Err(.BackendMissingFileName)
+    assert validate_manifest_backend_syntax("") == .Err(.EmptyBackendPath)
+
+    let ok_chain = Vec.new<FileFact>()
+    ok_chain.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Directory, is_symlink: false })
+    ok_chain.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Regular, is_symlink: false })
+    assert validate_manifest_backend(false, "bin/backend", ok_chain.clone()).is_ok()
+    assert match validate_manifest_backend(true, "bin/backend", ok_chain.clone()) {
+        .Err(.NativeRootPlugin) => true,
+        _ => false,
+    }
+
+    let link_dir = Vec.new<FileFact>()
+    link_dir.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Directory, is_symlink: true })
+    link_dir.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Regular, is_symlink: false })
+    assert match validate_manifest_backend(false, "bin/backend", link_dir) {
+        .Err(.BackendComponentIsSymlink) => true,
+        _ => false,
+    }
+
+    let link_bin = Vec.new<FileFact>()
+    link_bin.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Directory, is_symlink: false })
+    link_bin.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Symlink, is_symlink: true })
+    assert match validate_manifest_backend(false, "bin/backend", link_bin) {
+        .Err(.BackendComponentIsSymlink) => true,
+        _ => false,
+    }
+
+    let no_exec = Vec.new<FileFact>()
+    no_exec.push(FileFact { mode: 493u32, uid: 1000u32, kind: .Directory, is_symlink: false })
+    no_exec.push(FileFact { mode: 420u32, uid: 1000u32, kind: .Regular, is_symlink: false }) // 0o644
+    assert match validate_manifest_backend(false, "bin/backend", no_exec) {
+        .Err(.BackendNotExecutable) => true,
+        _ => false,
+    }
+}
+
+test "DECKY_PLUGIN_SOCKET enforces 0711/0700 dirs, 0600 socket, ownership, and path length" {
+    assert validate_socket_path("/run/zerodeck/ipc/plugin.sock").is_ok()
+    assert match validate_socket_path("") {
+        .Err(.SocketPathEmpty) => true,
+        _ => false,
+    }
+    // 108 bytes exceeds MAX_UNIX_SOCKET_PATH_BYTES (107).
+    let too_long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert too_long.len() == 108u64
+    assert validate_socket_path(too_long).is_err()
+
+    // Root daemon + HostUser plugin -> 0711 root-owned dir, 0600 host-owned socket.
+    assert validate_socket_dir_fact(0u32, .HostUser, FileFact {
+        mode: 457u32, uid: 0u32, kind: .Directory, is_symlink: false,
+    }).is_ok()
+    assert validate_socket_dir_fact(0u32, .HostUser, FileFact {
+        mode: 448u32, uid: 0u32, kind: .Directory, is_symlink: false,
+    }).is_err()
+    assert validate_socket_file_fact(0u32, 1000u32, .HostUser, FileFact {
+        mode: 384u32, uid: 1000u32, kind: .Socket, is_symlink: false,
+    }).is_ok()
+    assert validate_socket_file_fact(0u32, 1000u32, .HostUser, FileFact {
+        mode: 420u32, uid: 1000u32, kind: .Socket, is_symlink: false,
+    }).is_err()
+
+    // Unprivileged daemon -> 0700 user-owned dir, 0600 user-owned socket.
+    assert validate_socket_dir_fact(1000u32, .HostUser, FileFact {
+        mode: 448u32, uid: 1000u32, kind: .Directory, is_symlink: false,
+    }).is_ok()
+    assert validate_socket_file_fact(1000u32, 1000u32, .HostUser, FileFact {
+        mode: 384u32, uid: 1000u32, kind: .Socket, is_symlink: false,
+    }).is_ok()
+
+    // Root-only tree checks and safe install modes (never 0777).
+    assert validate_root_only_fact(FileFact {
+        mode: 493u32, uid: 0u32, kind: .Directory, is_symlink: false,
+    }).is_ok()
+    assert validate_root_only_fact(FileFact {
+        mode: 511u32, uid: 0u32, kind: .Directory, is_symlink: false,
+    }).is_err()
+    assert validate_root_only_fact(FileFact {
+        mode: 493u32, uid: 1000u32, kind: .Directory, is_symlink: false,
+    }).is_err()
+    assert validate_safe_install_mode(493u32).is_ok() // 0o755
+    assert validate_safe_install_mode(511u32).is_err()   // 0o777
+}

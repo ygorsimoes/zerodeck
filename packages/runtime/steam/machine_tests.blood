@@ -1,0 +1,1004 @@
+/// Deterministic tests for `steam` (`CefMachine` + `QamMode` + ownership/duplicate guards).
+///
+/// Ports all 30 tests from `crates/zerodeck-cef/src/state.rs:854-1496`, plus the §5.4 contract
+/// tests, loopback/tab checks from `crates/zerodeck-cef/src/lib.rs`, and QAM live-mode /
+/// ownership-scoped teardown / duplicate-mount guards from `qam_mode.rs`, `supervisor.rs`,
+/// `qam_mode_regression.rs`, `bootstrap-page.js`, `patch.ts`, `tab.ts`, `host.ts` and `guard.ts`.
+///
+/// Pure tests only (`test_caps: []`, no sockets, no threads, no real clock).
+namespace steam
+
+const NS_MS: u64 = 1_000_000u64
+const NS_S: u64 = 1_000_000_000u64
+
+fn make_tab(id: str) -> CdpTabDescriptor {
+    CdpTabDescriptor {
+        id: id.clone(),
+        title: "SharedJSContext",
+        url: "https://steamloopback.host/index.html",
+        websocket_debugger_url: .Some("ws://127.0.0.1:8080/devtools/page/${id}"),
+    }
+}
+
+fn make_machine(now_ns: u64) -> CefMachine {
+    CefMachine.new("instance-a", CefTiming.default(), true, .Auto, now_ns)
+}
+
+fn drive_to_bootstrapping(mut m: CefMachine, now_ns: u64) -> InjectionAttempt {
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    m.on_tabs(tabs.view_of(), now_ns)
+    match m.next_decision(now_ns) {
+        .Inject { attempt } => {
+            m.on_injection_result(.Ok(()), now_ns)
+            attempt
+        }
+        _ => {
+            assert false
+            InjectionAttempt {
+                instance: "",
+                context: "",
+                attempt: "",
+                websocket_url: "",
+            }
+        }
+    }
+}
+
+fn make_confirm(att: InjectionAttempt) -> CefConfirmation {
+    CefConfirmation {
+        instance: att.instance.clone(),
+        context: att.context.clone(),
+        attempt: att.attempt.clone(),
+        qam_ready: true,
+        qam: .None,
+    }
+}
+
+fn make_report(att: InjectionAttempt, outcome: BootstrapOutcome, reason: Option<str>) -> BootstrapReport {
+    BootstrapReport {
+        instance: att.instance.clone(),
+        context: att.context.clone(),
+        attempt: att.attempt.clone(),
+        outcome,
+        strategy: .Some("esm"),
+        reason: reason.clone(),
+    }
+}
+
+fn make_qam(surface: QamSurface, phase: QamPhase, registered: bool, mounted: bool, visible: bool) -> QamStatus {
+    QamStatus { surface, phase, registered, mounted, visible, reason: .None }
+}
+
+fn make_confirm_qam(att: InjectionAttempt, qam: QamStatus) -> CefConfirmation {
+    CefConfirmation {
+        instance: att.instance.clone(),
+        context: att.context.clone(),
+        attempt: att.attempt.clone(),
+        qam_ready: qam.mounted,
+        qam: .Some(qam.clone()),
+    }
+}
+
+// =====================================================================
+// Ported tests 1..30 from `crates/zerodeck-cef/src/state.rs:854-1496`
+// =====================================================================
+
+// 1. state.rs:854
+test "confirmation binds instance context and attempt" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.status(now).state == "bootstrapping"
+
+    let bad_inst = CefConfirmation { instance: "other", context: att.context.clone(), attempt: att.attempt.clone(), qam_ready: true, qam: .None }
+    let bad_ctx = CefConfirmation { instance: att.instance.clone(), context: "ctx-2", attempt: att.attempt.clone(), qam_ready: true, qam: .None }
+    let bad_att = CefConfirmation { instance: att.instance.clone(), context: att.context.clone(), attempt: "other", qam_ready: true, qam: .None }
+    assert m.confirm(bad_inst, now) is .Err(.StaleConfirmation)
+    assert m.confirm(bad_ctx, now) is .Err(.StaleConfirmation)
+    assert m.confirm(bad_att, now) is .Err(.StaleConfirmation)
+
+    let unmounted = CefConfirmation { instance: att.instance.clone(), context: att.context.clone(), attempt: att.attempt.clone(), qam_ready: false, qam: .None }
+    assert m.confirm(unmounted, now) is .Ok(())
+    assert m.status(now).state == "bootstrapping"
+    assert !m.status(now).qam_ready
+
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    assert m.status(now).state == "active"
+    assert m.status(now).qam_ready
+}
+
+// 2. state.rs:892
+test "context change starts a new attempt and rejects the old confirmation" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let first = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(first), now) is .Ok(())
+
+    let next_tabs = Vec.new<CdpTabDescriptor>()
+    next_tabs.push(make_tab("ctx-2"))
+    let t1 = now + NS_MS
+    m.on_tabs(next_tabs.view_of(), t1)
+    let .Inject { attempt: second } = m.next_decision(t1) else {
+        assert false
+        return
+    }
+    assert first.attempt != second.attempt
+    assert second.context == "ctx-2"
+    assert m.confirm(make_confirm(first), t1) is .Err(.StaleConfirmation)
+}
+
+// 3. state.rs:914
+test "repeated failures enter safe mode within the window" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    m.report_failure("inject failed", now)
+    assert m.status(now).state == "backoff"
+    m.report_failure("inject failed", now + NS_S)
+    assert m.status(now + NS_S).state == "backoff"
+    m.report_failure("inject failed", now + 2u64 * NS_S)
+
+    let safe = m.status(now + 2u64 * NS_S)
+    assert safe.state == "safe_mode"
+    assert safe.reason_code == .Some("safe_mode")
+    let .Some(r) = safe.reason else { assert false; return }
+    assert r.contains("last: inject failed")
+    let .Some(f) = safe.last_failure else { assert false; return }
+    assert f.code == "bootstrap_failed"
+    assert f.count == 3u64
+    let .Some(fr) = f.reason else { assert false; return }
+    assert fr.contains("inject failed")
+
+    assert m.reset_safe_mode(now + 4u64 * NS_S)
+    assert m.status(now + 4u64 * NS_S).state == "waiting_for_steam"
+    assert m.status(now + 4u64 * NS_S).last_failure.is_none()
+    assert !m.reset_safe_mode(now + 4u64 * NS_S)
+}
+
+// 4. state.rs:948
+test "structured failure survives a restored safe mode" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    m.enter_safe_mode_with(
+        "persisted CEF safe mode",
+        .Some(CefFailure {
+            code: "bootstrap_failed",
+            reason: .Some("inject failed"),
+            count: 3u64,
+            at_s: 1_700_000_000u64,
+        }),
+    )
+    let st = m.status(now)
+    assert st.state == "safe_mode"
+    let .Some(f) = st.last_failure else { assert false; return }
+    assert f.code == "bootstrap_failed"
+    assert f.reason == .Some("inject failed")
+    assert f.count == 3u64
+    assert f.at_s == 1_700_000_000u64
+}
+
+// 5. state.rs:968
+test "failures outside the window do not trip safe mode" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    m.report_failure("first", now)
+    m.report_failure("second", now + 61u64 * NS_S)
+    m.report_failure("third", now + 62u64 * NS_S)
+    let st = m.status(now + 62u64 * NS_S)
+    assert st.state == "backoff"
+    assert st.consecutive_failures == 2u64
+}
+
+// 6. state.rs:987
+test "backoff is bounded and eventually retries" {
+    let now = 1_000u64 * NS_S
+    let timing = CefTiming {
+        poll_interval_ns: DEFAULT_POLL_INTERVAL_NS,
+        confirm_timeout_ns: DEFAULT_CONFIRM_TIMEOUT_NS,
+        heartbeat_timeout_ns: DEFAULT_HEARTBEAT_TIMEOUT_NS,
+        retry_base_ns: DEFAULT_RETRY_BASE_NS,
+        retry_max_ns: DEFAULT_RETRY_MAX_NS,
+        incompatible_probe_ns: DEFAULT_INCOMPATIBLE_PROBE_NS,
+        failure_window_ns: 3_600u64 * NS_S,
+        failures_before_safe_mode: 100u64,
+    }
+    let m = CefMachine.new("instance-a", timing, true, .Auto, now)
+    m.report_failure("inject failed", now)
+    let .Retry { wait_ns: d1, failure_count: c1 } = m.next_decision(now) else {
+        assert false
+        return
+    }
+    assert c1 == 1u64
+    assert d1 >= 800u64 * NS_MS
+    assert d1 <= 2u64 * NS_S
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        m.report_failure("inject failed", now + NS_S)
+        i = i + 1u64
+    }
+    let .Retry { wait_ns: d2, failure_count: c2 } = m.next_decision(now + NS_S) else {
+        assert false
+        return
+    }
+    assert c2 == 9u64
+    assert d2 <= timing.retry_max_ns
+
+    // Once retry window expires, transitions back to WaitingForSteam and emits Discover.
+    assert m.next_decision(now + NS_S + d2) == .Discover
+    assert m.status(now + NS_S + d2).state == "waiting_for_steam"
+}
+
+// 7. state.rs:1014
+test "disabled supervisor stays idle" {
+    let now = 1_000u64 * NS_S
+    let m = CefMachine.new("instance-a", CefTiming.default(), false, .Auto, now)
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    m.on_tabs(tabs.view_of(), now)
+    assert m.next_decision(now) == .Idle
+    assert m.status(now).state == "disabled"
+}
+
+// 8. state.rs:1024
+test "only one injection is in flight at a time" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    m.on_tabs(tabs.view_of(), now)
+    assert m.next_decision(now) is .Inject { .. }
+    assert m.next_decision(now) == .Wait { duration_ns: DEFAULT_POLL_INTERVAL_NS }
+}
+
+// 9. state.rs:1033
+test "transient discovery error does not tear down an active context" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    m.on_discovery_error("connection refused", now)
+    let st = m.status(now)
+    assert st.state == "active"
+    assert st.reason.is_some()
+    assert st.reason_code == .Some("debugger_unavailable")
+}
+
+// 10. state.rs:1048
+test "discovery timeout has its own reason code" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    m.on_discovery_timeout("request timed out", now)
+    let st = m.status(now)
+    assert st.reason_code == .Some("debugger_timeout")
+    assert st.consecutive_failures == 0u64
+}
+
+// 11. state.rs:1058
+test "a reachable debugger without an eligible target is reported" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let empty = Vec.new<CdpTabDescriptor>()
+    m.on_tabs(empty.view_of(), now)
+    let st = m.status(now)
+    assert st.state == "waiting_for_steam"
+    assert st.reason_code == .Some("no_eligible_context")
+    assert st.consecutive_failures == 0u64
+}
+
+// 12. state.rs:1069
+test "target loss returns to waiting and clears the attempt" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    let empty = Vec.new<CdpTabDescriptor>()
+    m.on_tabs(empty.view_of(), now + NS_MS)
+    let st = m.status(now + NS_MS)
+    assert st.state == "waiting_for_steam"
+    assert st.reason_code == .Some("context_gone")
+    assert st.attempt.is_none()
+    assert st.context.is_none()
+}
+
+// 13. state.rs:1085
+test "unconfirmed injection times out into backoff" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    let after = now + DEFAULT_CONFIRM_TIMEOUT_NS + NS_MS
+    assert m.next_decision(after) is .Retry { .. }
+    let st = m.status(after)
+    assert st.state == "backoff"
+    assert st.reason_code == .Some("confirmation_timeout")
+    assert m.confirm(make_confirm(att), after) is .Err(.StaleConfirmation)
+}
+
+// 14. state.rs:1104
+test "non loopback websocket targets are not injected" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let remote = CdpTabDescriptor {
+        id: "ctx-remote",
+        title: "SharedJSContext",
+        url: "https://steamloopback.host/index.html",
+        websocket_debugger_url: .Some("ws://10.0.0.5:8080/devtools/page/1"),
+    }
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(remote)
+    m.on_tabs(tabs.view_of(), now)
+    assert m.status(now).state == "waiting_for_steam"
+}
+
+// 15. state.rs:1114
+test "active context expires without a heartbeat" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    assert m.status(now).state == "active"
+
+    let stale = now + DEFAULT_HEARTBEAT_TIMEOUT_NS + NS_MS
+    assert m.next_decision(stale) == .Discover
+    let st = m.status(stale)
+    assert st.state == "waiting_for_steam"
+    assert st.reason_code == .Some("heartbeat_lost")
+    assert st.attempt.is_none()
+}
+
+// 16. state.rs:1132
+test "heartbeat keeps an active context alive" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+
+    let hb_at = now + 20u64 * NS_S
+    assert m.heartbeat(make_confirm(att), hb_at) is .Ok(())
+    let _ = m.next_decision(hb_at + 5u64 * NS_S)
+    assert m.status(hb_at + 5u64 * NS_S).state == "active"
+}
+
+// 17. state.rs:1152
+test "a connected but unmounted bundle reports waiting for qam mount" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    let conn = CefConfirmation {
+        instance: att.instance.clone(),
+        context: att.context.clone(),
+        attempt: att.attempt.clone(),
+        qam_ready: false,
+        qam: .None,
+    }
+    assert m.confirm(conn, now) is .Ok(())
+    let st = m.status(now)
+    assert st.state == "bootstrapping"
+    assert st.reason_code == .Some("waiting_for_qam_mount")
+
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    assert m.status(now).reason_code.is_none()
+}
+
+// 18. state.rs:1171
+test "a failed bootstrap reports a stable code" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(make_report(att, .Failed, .Some("React missing")), now) is .Ok(())
+    let st = m.status(now)
+    assert st.state == "backoff"
+    assert st.reason_code == .Some("bootstrap_failed")
+}
+
+// 19. state.rs:1203
+test "incompatible runtime is reported without consuming the failure budget" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(
+        make_report(att, .Incompatible, .Some("Steam uses native ES modules")),
+        now,
+    ) is .Ok(())
+
+    let st = m.status(now)
+    assert st.state == "incompatible"
+    assert st.client.runtime == "incompatible"
+    assert st.client.reason == .Some("Steam uses native ES modules")
+    assert st.consecutive_failures == 0u64
+    assert st.reason_code == .Some("runtime_incompatible")
+    assert m.next_decision(now) == .ProbeLater { wait_ns: DEFAULT_INCOMPATIBLE_PROBE_NS }
+
+    let probe = now + DEFAULT_INCOMPATIBLE_PROBE_NS
+    assert m.next_decision(probe) == .Discover
+    assert m.status(probe).state == "incompatible"
+}
+
+// 20. state.rs:1237
+test "duplicate incompatible reports are idempotent" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    let first = make_report(att, .Incompatible, .Some("no bridge"))
+    assert m.report_bootstrap(first, now) is .Ok(())
+    assert m.report_bootstrap(first, now + NS_S) is .Ok(())
+    let st = m.status(now + NS_S)
+    assert st.state == "incompatible"
+    assert st.consecutive_failures == 0u64
+}
+
+// 21. state.rs:1254
+test "late incompatible report cannot downgrade an active mount" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    assert m.status(now).state == "active"
+
+    assert m.report_bootstrap(make_report(att, .Incompatible, .Some("late")), now + NS_S) is .Ok(())
+    let st = m.status(now + NS_S)
+    assert st.state == "active"
+    assert st.qam_ready
+    assert st.client.runtime == "ready"
+    assert st.client.reason.is_none()
+}
+
+// 22. state.rs:1278
+test "stale reports from other attempts are rejected" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    let stale = BootstrapReport {
+        instance: att.instance.clone(),
+        context: att.context.clone(),
+        attempt: "attempt-from-another-page",
+        outcome: .Incompatible,
+        strategy: .Some("esm"),
+        reason: .Some("old page"),
+    }
+    assert m.report_bootstrap(stale, now) is .Err(.StaleConfirmation)
+    assert m.status(now).state == "bootstrapping"
+}
+
+// 23. state.rs:1293
+test "a new context clears the incompatible diagnosis immediately" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(make_report(att, .Incompatible, .Some("no bridge")), now) is .Ok(())
+
+    let same_tabs = Vec.new<CdpTabDescriptor>()
+    same_tabs.push(make_tab("ctx-1"))
+    m.on_tabs(same_tabs.view_of(), now + NS_S)
+    assert m.status(now + NS_S).state == "incompatible"
+
+    let next_tabs = Vec.new<CdpTabDescriptor>()
+    next_tabs.push(make_tab("ctx-2"))
+    m.on_tabs(next_tabs.view_of(), now + 2u64 * NS_S)
+    let st = m.status(now + 2u64 * NS_S)
+    assert st.state == "attaching"
+    assert st.client == CefClientStatus.default()
+
+    let .Inject { attempt: fresh } = m.next_decision(now + 2u64 * NS_S) else {
+        assert false
+        return
+    }
+    assert fresh.attempt != att.attempt
+}
+
+// 24. state.rs:1323
+test "the probe interval reattempts an incompatible client" {
+    let now = 1_000u64 * NS_S
+    let timing = CefTiming {
+        poll_interval_ns: DEFAULT_POLL_INTERVAL_NS,
+        confirm_timeout_ns: DEFAULT_CONFIRM_TIMEOUT_NS,
+        heartbeat_timeout_ns: DEFAULT_HEARTBEAT_TIMEOUT_NS,
+        retry_base_ns: DEFAULT_RETRY_BASE_NS,
+        retry_max_ns: DEFAULT_RETRY_MAX_NS,
+        incompatible_probe_ns: 5u64 * NS_S,
+        failure_window_ns: DEFAULT_FAILURE_WINDOW_NS,
+        failures_before_safe_mode: DEFAULT_FAILURES_BEFORE_SAFE_MODE,
+    }
+    let m = CefMachine.new("instance-a", timing, true, .Auto, now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(make_report(att, .Incompatible, .Some("no bridge")), now) is .Ok(())
+
+    let probe = now + 5u64 * NS_S
+    assert m.next_decision(probe) == .Discover
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    m.on_tabs(tabs.view_of(), probe)
+    let st = m.status(probe)
+    assert st.state == "attaching"
+    assert st.client == CefClientStatus.default()
+}
+
+// 25. state.rs:1347
+test "a ready report does not claim the qam is mounted" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(make_report(att, .Ready, .None), now) is .Ok(())
+    let st = m.status(now)
+    assert st.client.runtime == "ready"
+    assert !st.qam_ready
+    assert st.state == "bootstrapping"
+}
+
+// 26. state.rs:1362
+test "a failed report still uses the failure budget" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(make_report(att, .Failed, .Some("React missing")), now) is .Ok(())
+    let st = m.status(now)
+    assert st.state == "backoff"
+    assert st.consecutive_failures == 1u64
+    assert st.client.reason == .Some("React missing")
+}
+
+// 27. state.rs:1407
+test "a prepared patch is active without claiming the panel is mounted" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    let qam = make_qam(.Native, .Prepared, false, false, false)
+    assert m.confirm(make_confirm_qam(att, qam), now) is .Ok(())
+    let st = m.status(now + 30u64 * NS_S)
+    assert st.state == "active"
+    assert st.qam.phase == .Prepared
+    assert !st.qam_ready
+    assert st.reason_code == .Some("waiting_for_qam_mount")
+    assert st.state != "safe_mode"
+}
+
+// 28. state.rs:1430
+test "closing the qam is not a heartbeat failure" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm_qam(att, make_qam(.Native, .Ready, true, true, true)), now) is .Ok(())
+    let hb = make_confirm_qam(att, make_qam(.Native, .Ready, true, true, false))
+    assert m.heartbeat(hb, now + NS_S) is .Ok(())
+    let st = m.status(now + NS_S)
+    assert st.state == "active"
+    assert !st.qam.visible
+    assert st.qam_ready
+}
+
+// 29. state.rs:1458
+test "legacy qam ready confirmation maps to a mounted overlay" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+    let st = m.status(now)
+    assert st.qam.surface == .Overlay
+    assert st.qam.phase == .Ready
+    assert st.qam.mounted
+    assert st.qam_ready
+}
+
+// 30. state.rs:1473
+test "active tab recovery clears transient discovery failure reason" {
+    let now = 1_000u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.confirm(make_confirm(att), now) is .Ok(())
+
+    let t1 = now + NS_S
+    m.on_discovery_error("connection refused", t1)
+    let degraded = m.status(t1)
+    assert degraded.state == "active"
+    assert degraded.reason_code == .Some("debugger_unavailable")
+
+    let t2 = now + 2u64 * NS_S
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab(att.context))
+    m.on_tabs(tabs.view_of(), t2)
+    let recovered = m.status(t2)
+    assert recovered.state == "active"
+    assert recovered.reason.is_none()
+    assert recovered.reason_code.is_none()
+}
+
+// =====================================================================
+// §5.4 Event/Decision contract & timing tests
+// =====================================================================
+
+test "happy sequence through apply with exact timings" {
+    let t0 = 100u64 * NS_S
+    let m = make_machine(t0)
+
+    // Initially waiting at t0 -> Discover immediately.
+    let d0 = m.apply(.Tick, t0)
+    assert d0.len() == 1u64
+    assert d0[0u64] == .Discover
+
+    // Steam missing -> poll again in 1 s without spending failure budget.
+    let d1 = m.apply(.SteamMissing, t0)
+    assert d1.len() == 1u64
+    assert d1[0u64] == .Wait { duration_ns: DEFAULT_POLL_INTERVAL_NS }
+    assert m.status(t0).consecutive_failures == 0u64
+    assert m.status(t0).reason_code == .Some("no_eligible_context")
+
+    // Tab appears at t0 + 1 s -> OpenAttempt.
+    let t1 = t0 + NS_S
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    let d2 = m.apply(.TabsObserved { tabs }, t1)
+    assert d2.len() == 1u64
+    let .OpenAttempt { attempt: att1 } = d2[0u64].clone() else {
+        assert false
+        return
+    }
+    assert m.phase() == .Attaching
+
+    // Tick emits Inject.
+    let d3 = m.apply(.Tick, t1)
+    assert d3.len() == 1u64
+    assert d3[0u64] is .Inject { .. }
+
+    // Runtime.evaluate ok does NOT confirm yet: waits up to 10 s.
+    let d4 = m.apply(.EvaluateFinished { ok: true, detail: "" }, t1)
+    assert d4.len() == 1u64
+    assert d4[0u64] == .AwaitConfirmation {
+        attempt: att1.attempt.clone(),
+        deadline_ns: t1 + DEFAULT_CONFIRM_TIMEOUT_NS,
+    }
+    assert m.phase() == .Bootstrapping
+    assert !m.status(t1).qam_ready
+
+    // Confirmation arrives at t1 + 2 s -> Active.
+    let t2 = t1 + 2u64 * NS_S
+    let d5 = m.apply(.Confirm { confirmation: make_confirm(att1) }, t2)
+    assert d5.len() == 1u64
+    assert d5[0u64] == .Confirmed { attempt: att1.attempt.clone(), qam_ready: true }
+    assert m.phase() == .Active
+    assert m.status(t2).qam_ready
+
+    // Heartbeat at t2 + 25 s keeps active past t2 + 30 s.
+    let t3 = t2 + 25u64 * NS_S
+    let d6 = m.apply(.Heartbeat { confirmation: make_confirm(att1) }, t3)
+    assert d6.is_empty()
+    let _ = m.apply(.Tick, t2 + 35u64 * NS_S)
+    assert m.phase() == .Active
+
+    // Silence > 30 s after last heartbeat (t3 + 30 s + 1 ns) -> InvalidateAttempt + Discover.
+    let t4 = t3 + DEFAULT_HEARTBEAT_TIMEOUT_NS + 1u64
+    let d7 = m.apply(.Tick, t4)
+    assert d7.len() == 2u64
+    assert d7[0u64] is .InvalidateAttempt { .. }
+    assert d7[1u64] == .Discover
+    assert m.phase() == .WaitingForSteam
+    assert m.status(t4).reason_code == .Some("heartbeat_lost")
+}
+
+test "context rotation mid-attempt invalidates previous attempt before opening new one" {
+    let t0 = 50u64 * NS_S
+    let m = make_machine(t0)
+
+    let tabs1 = Vec.new<CdpTabDescriptor>()
+    tabs1.push(make_tab("ctx-1"))
+    let d1 = m.apply(.TabsObserved { tabs: tabs1 }, t0)
+    let .OpenAttempt { attempt: att1 } = d1[0u64].clone() else {
+        assert false
+        return
+    }
+    let _ = m.apply(.Tick, t0)
+    let _ = m.apply(.EvaluateFinished { ok: true, detail: "" }, t0)
+    assert m.phase() == .Bootstrapping
+
+    // Context rotates BEFORE confirmation arrives.
+    let tabs2 = Vec.new<CdpTabDescriptor>()
+    tabs2.push(make_tab("ctx-2"))
+    let d2 = m.apply(.TabsObserved { tabs: tabs2 }, t0 + NS_S)
+    assert d2.len() == 2u64
+    assert d2[0u64] == .InvalidateAttempt { attempt: att1.attempt.clone() }
+    let .OpenAttempt { attempt: att2 } = d2[1u64].clone() else {
+        assert false
+        return
+    }
+    assert att2.context == "ctx-2"
+    assert att2.attempt != att1.attempt
+
+    // Old context message cannot confirm the rotated state.
+    let d_stale = m.apply(.Confirm { confirmation: make_confirm(att1) }, t0 + NS_S)
+    assert d_stale.is_empty()
+    assert m.phase() == .Attaching
+}
+
+test "evaluate ok alone does not confirm and times out at exact 10s boundary" {
+    let t0 = 10u64 * NS_S
+    let m = make_machine(t0)
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    let _ = m.apply(.TabsObserved { tabs }, t0)
+    let _ = m.apply(.Tick, t0)
+    let d_eval = m.apply(.EvaluateFinished { ok: true, detail: "" }, t0)
+    assert d_eval[0u64] is .AwaitConfirmation { .. }
+    assert m.phase() == .Bootstrapping
+
+    // 1 ns before deadline: still Bootstrapping.
+    let _ = m.apply(.Tick, t0 + DEFAULT_CONFIRM_TIMEOUT_NS - 1u64)
+    assert m.phase() == .Bootstrapping
+
+    // Exactly at 10 s deadline: invalidates attempt and enters Backoff.
+    let d_to = m.apply(.Tick, t0 + DEFAULT_CONFIRM_TIMEOUT_NS)
+    assert d_to.len() == 2u64
+    assert d_to[0u64] is .InvalidateAttempt { .. }
+    assert d_to[1u64] is .Retry { .. }
+    assert m.phase() == .Backoff
+    assert m.status(t0 + DEFAULT_CONFIRM_TIMEOUT_NS).reason_code == .Some("confirmation_timeout")
+}
+
+test "incompatible event emits probe later 60s without spending failure budget across multiple probes" {
+    let t0 = 10u64 * NS_S
+    let m = make_machine(t0)
+    let att = drive_to_bootstrapping(mut m, t0)
+    let d = m.apply(
+        .BootstrapReported {
+            report: make_report(att, .Incompatible, .Some("webpack missing")),
+        },
+        t0,
+    )
+    assert d.len() == 1u64
+    assert d[0u64] == .ProbeLater { wait_ns: DEFAULT_INCOMPATIBLE_PROBE_NS }
+    assert m.status(t0).consecutive_failures == 0u64
+
+    // Discovery error while incompatible preserves diagnosis and does not spend failure budget.
+    let d_err = m.apply(.DiscoveryError { detail: "refused" }, t0 + NS_S)
+    assert d_err.len() == 1u64
+    assert d_err[0u64] == .ProbeLater { wait_ns: DEFAULT_POLL_INTERVAL_NS }
+    assert m.status(t0 + NS_S).state == "incompatible"
+    assert m.status(t0 + NS_S).reason_code == .Some("runtime_incompatible")
+    assert m.status(t0 + NS_S).consecutive_failures == 0u64
+}
+
+// =====================================================================
+// QAM mode (`off`/`auto`/`on`), live transition & ownership guard tests
+// =====================================================================
+
+test "qam mode normalize parse and live auto off auto transition separates desired and confirmed" {
+    assert QamMode.parse("off") == .Some(.Off)
+    assert QamMode.parse("auto") == .Some(.Auto)
+    assert QamMode.parse("on") == .Some(.On)
+    assert QamMode.parse("bogus") == .None
+    assert QamMode.normalize("bogus") == .Auto
+    assert QamMode.as_str(.Off) == "off"
+    assert QamMode.as_str(.Auto) == "auto"
+    assert QamMode.as_str(.On) == "on"
+    assert !QamMode.wants_native(.Off)
+    assert QamMode.wants_native(.Auto)
+    assert QamMode.wants_native(.On)
+
+    let t0 = 10u64 * NS_S
+    let m = make_machine(t0)
+    let snap0 = m.qam_mode_snapshot()
+    assert snap0.desired == .Auto
+    assert snap0.active.is_none()
+    assert snap0.pending
+
+    // Inject & confirm auto.
+    let tabs = Vec.new<CdpTabDescriptor>()
+    tabs.push(make_tab("ctx-1"))
+    let _ = m.apply(.TabsObserved { tabs }, t0)
+    let .Inject { attempt: att1 } = m.next_decision(t0) else { assert false; return }
+    let _ = m.apply(.EvaluateFinished { ok: true, detail: "" }, t0)
+    let _ = m.apply(.Confirm { confirmation: make_confirm(att1) }, t0)
+
+    let snap1 = m.qam_mode_snapshot()
+    assert snap1.desired == .Auto
+    assert snap1.active == .Some(.Auto)
+    assert !snap1.pending
+
+    // Live switch auto -> off invalidates active attempt and opens a new one.
+    let d_off = m.apply(.ModeChanged { mode: .Off }, t0 + NS_S)
+    assert d_off.len() == 2u64
+    assert d_off[0u64] == .InvalidateAttempt { attempt: att1.attempt.clone() }
+    let .OpenAttempt { attempt: att2 } = d_off[1u64].clone() else { assert false; return }
+    assert att2.attempt != att1.attempt
+
+    // While pending confirmation: desired=off, active=None, pending=true.
+    let snap2 = m.qam_mode_snapshot()
+    assert snap2.desired == .Off
+    assert snap2.active.is_none()
+    assert snap2.pending
+
+    // Complete injection and confirm off.
+    let _ = m.apply(.Tick, t0 + NS_S)
+    let _ = m.apply(.EvaluateFinished { ok: true, detail: "" }, t0 + NS_S)
+    let _ = m.apply(.Confirm { confirmation: make_confirm(att2) }, t0 + 2u64 * NS_S)
+    let snap3 = m.qam_mode_snapshot()
+    assert snap3.desired == .Off
+    assert snap3.active == .Some(.Off)
+    assert !snap3.pending
+
+    // Live switch off -> auto picks up cleanly without restart.
+    let d_auto = m.apply(.ModeChanged { mode: .Auto }, t0 + 3u64 * NS_S)
+    assert d_auto.len() == 2u64
+    assert d_auto[0u64] is .InvalidateAttempt { .. }
+    assert d_auto[1u64] is .OpenAttempt { .. }
+    let snap4 = m.qam_mode_snapshot()
+    assert snap4.desired == .Auto
+    assert snap4.active.is_none()
+    assert snap4.pending
+}
+
+test "stale qam mode source read cannot overwrite a newer version" {
+    let s = QamModeState.new(.Auto)
+    let stale_v = s.version()
+    // Newer update wins and bumps version.
+    assert s.set_mode(.Off)
+    assert s.desired() == .Off
+    assert s.version() > stale_v
+    // Stale read carrying old version is discarded.
+    assert !s.apply_source_read(stale_v, "auto")
+    assert s.desired() == .Off
+    // Fresh read carrying current version succeeds.
+    assert s.apply_source_read(s.version(), "on")
+    assert s.desired() == .On
+}
+
+test "bootstrap reuse decision matches active context instance and mode only" {
+    assert decide_bootstrap_reuse(true, "ctx-1", "inst-a", "auto", "ctx-1", "inst-a", "auto") == .ReuseActive
+    assert decide_bootstrap_reuse(false, "ctx-1", "inst-a", "auto", "ctx-1", "inst-a", "auto") == .Replace
+    assert decide_bootstrap_reuse(true, "ctx-1", "inst-a", "auto", "ctx-2", "inst-a", "auto") == .Replace
+    assert decide_bootstrap_reuse(true, "ctx-1", "inst-a", "auto", "ctx-1", "inst-b", "auto") == .Replace
+    assert decide_bootstrap_reuse(true, "ctx-1", "inst-a", "auto", "ctx-1", "inst-a", "off") == .Replace
+}
+
+test "patch slot prevents duplicate wrapper and restores only owned reference" {
+    let slot = PatchSlot.new()
+    let .Some(tok1) = slot.install() else { assert false; return }
+    assert slot.current_owner == tok1
+    // Duplicate install while active is refused.
+    assert slot.install().is_none()
+
+    // Owned restore returns slot to original (0) and repeated restore is inert.
+    assert slot.restore(tok1) == .Restored
+    assert slot.current_owner == 0u64
+    assert slot.restore(tok1) == .InertAlreadyDisposed
+
+    // If a third party overwrites the slot, our teardown preserves it untouched.
+    let .Some(tok2) = slot.install() else { assert false; return }
+    slot.external_replace(999u64)
+    assert slot.restore(tok2) == .PreservedThirdParty
+    assert slot.current_owner == 999u64
+    assert slot.restore(tok2) == .InertAlreadyDisposed
+}
+
+test "tab list prevents duplicate zerodeck tab and removes only owned tab" {
+    let list = TabList.new()
+    assert list.append_unique("steam-home")
+    assert list.append_unique("steam-settings")
+    assert list.append_unique(ZERODECK_TAB_ID)
+    // Duplicate ZeroDeck tab is prevented.
+    assert !list.append_unique(ZERODECK_TAB_ID)
+    assert list.len() == 3u64
+
+    // Removing ZeroDeck tab leaves Steam's tabs untouched.
+    assert list.remove_owned(ZERODECK_TAB_ID)
+    assert !list.contains(ZERODECK_TAB_ID)
+    assert list.contains("steam-home")
+    assert list.contains("steam-settings")
+    assert list.len() == 2u64
+    assert !list.remove_owned(ZERODECK_TAB_ID)
+}
+
+test "mount slot prevents duplicate root and ignores stale generation callbacks" {
+    let slot = MountSlot.new()
+    let .Mounted { generation: g1 } = slot.try_mount(.Native, false, "inst-a") else {
+        assert false
+        return
+    }
+    assert slot.is_current_generation(g1)
+    // Duplicate mount returns AlreadyMounted with the same generation.
+    assert slot.try_mount(.Overlay, true, "inst-a") == .AlreadyMounted { generation: g1 }
+    assert slot.surface == .Native
+
+    // Stale generation cannot unmount current root.
+    assert !slot.unmount_owned(g1 + 99u64)
+    assert slot.mounted
+
+    // Current owner unmounts cleanly and bumps generation.
+    assert slot.unmount_owned(g1)
+    assert !slot.mounted
+    assert !slot.is_current_generation(g1)
+
+    // Remount gets a strictly newer generation; old generation cannot touch it.
+    let .Mounted { generation: g2 } = slot.try_mount(.Overlay, true, "inst-b") else {
+        assert false
+        return
+    }
+    assert g2 > g1
+    assert !slot.unmount_owned(g1)
+    assert slot.mounted
+}
+
+test "qam guard bounds failures per steam build and resets on new build" {
+    let g = QamGuard.new(DEFAULT_QAM_GUARD_MAX_FAILURES)
+    assert g.can_attempt(.Some("build-1"))
+    g.record_failure(.Some("build-1"))
+    assert g.can_attempt(.Some("build-1"))
+    g.record_failure(.Some("build-1"))
+    assert !g.can_attempt(.Some("build-1"))
+
+    // New Steam build clears the block automatically.
+    assert g.can_attempt(.Some("build-2"))
+    assert g.failures() == 0u64
+    g.record_failure(.Some("build-2"))
+    g.record_success()
+    assert g.failures() == 0u64
+    assert g.can_attempt(.Some("build-2"))
+}
+
+// =====================================================================
+// Loopback WS URL, GamepadUI tab filtering & diagnostic bounding
+// =====================================================================
+
+test "loopback websocket url and gamepadui tab filters" {
+    assert is_loopback_ws_url("ws://127.0.0.1:8080/devtools/page/1")
+    assert is_loopback_ws_url("ws://localhost:8080/devtools/page/1")
+    assert is_loopback_ws_url("ws://[::1]:8080/devtools/page/1")
+    assert is_loopback_ws_url("ws://LOCALHOST/devtools/page/1")
+    assert !is_loopback_ws_url("ws://10.0.0.5:8080/devtools/page/1")
+    assert !is_loopback_ws_url("wss://127.0.0.1:8080/devtools/page/1")
+    assert !is_loopback_ws_url("http://127.0.0.1:8080/json")
+    assert !is_loopback_ws_url("ws://user@127.0.0.1:8080/devtools/page/1")
+    assert !is_loopback_ws_url("ws://evil.example/devtools/page/1")
+    assert !is_loopback_ws_url("ws://127.0.0.999:8080/devtools/page/1")
+
+    assert is_gamepadui_tab(make_tab("1"))
+    let routes = CdpTabDescriptor {
+        id: "r1",
+        title: "Steam",
+        url: "https://steamloopback.host/routes/library",
+        websocket_debugger_url: .Some("ws://127.0.0.1:8080/devtools/page/r1"),
+    }
+    assert is_gamepadui_tab(routes)
+    let blank = CdpTabDescriptor { id: "2", title: "SharedJSContext", url: "about:blank", websocket_debugger_url: .None }
+    assert !is_gamepadui_tab(blank)
+    let other_title = CdpTabDescriptor { id: "3", title: "Other", url: "https://steamloopback.host/routes/store", websocket_debugger_url: .None }
+    assert !is_gamepadui_tab(other_title)
+    let spoofed = CdpTabDescriptor { id: "4", title: "SharedJSContext", url: "https://evil.example/?next=https://steamloopback.host/index.html", websocket_debugger_url: .None }
+    assert !is_gamepadui_tab(spoofed)
+}
+
+test "CefMachine.new accepts configured initial QAM mode and SteamMissing is Idle in SafeMode/Disabled" {
+    let now = 10u64 * NS_S
+    let off = CefMachine.new("instance-off", CefTiming.default(), true, .Off, now)
+    assert off.qam_mode_snapshot().desired == .Off
+    let on = CefMachine.new("instance-on", CefTiming.default(), true, .On, now)
+    assert on.qam_mode_snapshot().desired == .On
+    let auto = CefMachine.new("instance-auto", CefTiming.default(), true, .Auto, now)
+    assert auto.qam_mode_snapshot().desired == .Auto
+
+    let disabled = CefMachine.new("instance-disabled", CefTiming.default(), false, .Auto, now)
+    let d_disabled = disabled.apply(.SteamMissing, now)
+    assert d_disabled.len() == 1u64
+    assert d_disabled[0u64] == .Idle
+
+    let safe = make_machine(now)
+    safe.enter_safe_mode("test safe mode")
+    assert safe.phase() == .SafeMode
+    let d_safe = safe.apply(.SteamMissing, now)
+    assert d_safe.len() == 1u64
+    assert d_safe[0u64] == .Idle
+}
+
+test "diagnostic text is bounded to 200 characters" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 250u64 {
+        b.push_byte(0x78u8) // 'x'
+        i = i + 1u64
+    }
+    let long_reason = b.into_str()?
+    let now = 10u64 * NS_S
+    let m = make_machine(now)
+    let att = drive_to_bootstrapping(mut m, now)
+    assert m.report_bootstrap(make_report(att, .Incompatible, .Some(long_reason)), now) is .Ok(())
+    let .Some(got) = m.status(now).client.reason else { assert false; return }
+    assert got.len() == MAX_DIAGNOSTIC_CHARS
+}

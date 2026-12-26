@@ -1,0 +1,161 @@
+/// Pure text rewrites for every version marker and lockfile.
+namespace release
+
+/// Updates `version = "..." # x-zerodeck-version` and `# x-zerodeck-start-version` ..
+/// `# x-zerodeck-end` inside `Cargo.toml` text. Aborts if markers are missing or malformed.
+pub fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
+    let lines: Vec<str> = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let bumped_marker: bool = false
+    let saw_start: bool = false
+    let saw_end: bool = false
+    let in_block: bool = false
+    let out: Vec<str> = []
+    for line in lines {
+        if line.ends_with(" # x-zerodeck-version") && line.starts_with("version = \"") {
+            if bumped_marker {
+                return .Err("Cargo.toml has duplicate # x-zerodeck-version markers")
+            }
+            out.push("version = \"${version}\" # x-zerodeck-version")
+            bumped_marker = true
+            continue
+        }
+        if line.trim() == "# x-zerodeck-start-version" {
+            if saw_start {
+                return .Err("Cargo.toml has duplicate # x-zerodeck-start-version markers")
+            }
+            saw_start = true
+            in_block = true
+            out.push(line.clone())
+            continue
+        }
+        if line.trim() == "# x-zerodeck-end" && in_block {
+            saw_end = true
+            in_block = false
+            out.push(line.clone())
+            continue
+        }
+        if in_block && line.starts_with("zerodeck-") {
+            let needle: str = " = { version = \""
+            if find_substr(line, needle, 0u64) is .Some(pos) {
+                let vstart: u64 = pos + needle.len
+                let vend: u64 = std.bytes.find_byte(line, vstart, line.len, 34u8)
+                if vend >= line.len {
+                    return .Err("Cargo.toml has malformed version marker line: ${line}")
+                }
+                let updated: str = "${line[0u64..vstart]}${version}${line[vend..line.len]}"
+                out.push(updated)
+                continue
+            }
+        }
+        out.push(line.clone())
+    }
+    if !bumped_marker {
+        return .Err("Cargo.toml has no # x-zerodeck-version marker")
+    }
+    if !saw_start {
+        return .Err("Cargo.toml has no x-zerodeck-start-version")
+    }
+    if !saw_end {
+        return .Err("Cargo.toml has no x-zerodeck-end")
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    .Ok(rebuilt)
+}
+
+/// Updates `ARG VERSION=...` in `Dockerfile` text. Aborts if the marker is missing.
+pub fn bump_dockerfile_text(text: str, version: str) -> Result<str, str> {
+    let lines: Vec<str> = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let replaced: bool = false
+    let out: Vec<str> = []
+    for line in lines {
+        if !replaced && line.starts_with("ARG VERSION=") {
+            out.push("ARG VERSION=${version}")
+            replaced = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if !replaced {
+        return .Err("Dockerfile has no ARG VERSION= line")
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    .Ok(rebuilt)
+}
+
+/// Updates `[project].version` in `hosts/python/pyproject.toml` text using PEP 440 translation.
+pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
+    let py_ver: str = python_version(version)
+    let lines: Vec<str> = split_lines(text)
+    if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let in_project: bool = false
+    let replaced: bool = false
+    let out: Vec<str> = []
+    for line in lines {
+        let clean: str = strip_comment(line)
+        if clean.starts_with("[") && clean.ends_with("]") {
+            in_project = clean == "[project]"
+            out.push(line.clone())
+            continue
+        }
+        if in_project && !replaced && clean.starts_with("version = \"") {
+            out.push("version = \"${py_ver}\"")
+            replaced = true
+            continue
+        }
+        out.push(line.clone())
+    }
+    if !replaced {
+        return .Err("hosts/python/pyproject.toml has no [project].version")
+    }
+    let rebuilt: str = std.text.join(out, "\n")
+    rebuilt.push("\n")
+    .Ok(rebuilt)
+}
+
+/// Updates `"version": "..."` in `frontend/package.json` text, preserving formatting.
+pub fn bump_package_json_text(text: str, version: str) -> Result<str, str> {
+    // Validate JSON first so invalid input always aborts cleanly.
+    let _ = parse_package_json_version(text)?
+    let needle: str = "\"version\": \""
+    let .Some(pos) = find_substr(text, needle, 0u64) else {
+        // Fallback for compact JSON (`"version":"..."`).
+        let compact: str = "\"version\":\""
+        let .Some(cpos) = find_substr(text, compact, 0u64) else {
+            return .Err("frontend/package.json has no version string to update")
+        }
+        let vstart: u64 = cpos + compact.len
+        let vend: u64 = std.bytes.find_byte(text, vstart, text.len, 34u8)
+        if vend >= text.len {
+            return .Err("frontend/package.json has unterminated version string")
+        }
+        return .Ok("${text[0u64..vstart]}${version}${text[vend..text.len]}")
+    }
+    let vstart: u64 = pos + needle.len
+    let vend: u64 = std.bytes.find_byte(text, vstart, text.len, 34u8)
+    if vend >= text.len {
+        return .Err("frontend/package.json has unterminated version string")
+    }
+    .Ok("${text[0u64..vstart]}${version}${text[vend..text.len]}")
+}

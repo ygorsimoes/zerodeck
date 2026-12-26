@@ -1,7 +1,7 @@
 # Release tooling
 
-This directory contains templates and pinned inputs for the Rust release train in
-`crates/zerodeck-release`. The user guide is
+This directory contains templates and pinned inputs for the Blood release train in
+`apps/release`. The user guide is
 [`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md); the maintainer runbook is
 [`RELEASE.md`](RELEASE.md); the complete documentation map is
 [`docs/README.md`](../../docs/README.md).
@@ -16,22 +16,27 @@ This directory contains templates and pinned inputs for the Rust release train i
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
 | `RELEASE.md` | The full release, signing, qualification and recovery runbook. |
-| `tests/` | Fixture and archive tests for the Rust release tooling. |
+| `tests/` | Fixture and archive tests for the Blood release tooling. |
 
 ## Quick commands
 
 ```bash
-just dist v0.1.7                 # build both archives, installer assets and SHA256SUMS
+just dist v0.1.7                 # package both release archives into dist/
 just test-release-package dist/<archive>
-just check-release                     # Rust release tests, version markers and documentation links
+just check-release                     # Blood release tests, version markers and documentation links
 just test-lifecycle                    # packaged fixture with the real daemon and controller
 just test-recovery                     # recovery journal and independent binary
-just test-qualification                # exact archives; linux/x86_64 only
+just test-qualification                # packaged qualification harness on exact archives
 ```
 
-`just dist`, channel signing, publishing, candidate verification, version bumps and qualification
-predicates all run through `cargo run -p zerodeck-release -- …`. There are no Python or Bash release
-scripts left to maintain.
+`just release -- …` dispatches the Blood `apps/release` subcommands (`versions`, `archive`,
+`assets`, `body`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`, `attest`,
+`verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`, `provenance`,
+`qualify`, `verify-predicate`, `preview-prepare`, `preview-publish`, `preview-revoke`,
+`sign-preview-index`, `verify-preview-index`, `promote-image-aliases`, `docs-links`, `doctor`).
+The release, qualification, channel, preview and online `install.sh` workflows are active;
+`install.sh` verifies the pinned helper, signed metadata and bounded archive downloads before
+delegating to the authenticated host transaction.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
 signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable

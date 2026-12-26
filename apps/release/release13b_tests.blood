@@ -1,0 +1,463 @@
+/// Release signing/attestation, GitHub HTTP client against loopback servers, and doctor tests.
+namespace release
+
+priv fn r13_write_file(path: str, bytes: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    let dir: str = parent_dir(path.clone())
+    if dir != "." && dir != "/" {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => std.test.fail_msg("mkdir ${dir}: ${e.kind}"),
+        }
+    }
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn r13_write_text(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let bytes: [u8] = text
+    r13_write_file(path, bytes)
+}
+
+priv fn r13_chmod(path: str, mode: u32) needs { std.sys.Fs, std.test.Asserts } {
+    let fd = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        e => {
+            std.test.fail_msg("open ${path}: ${e.kind}")
+            return
+        },
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    match res {
+        .Ok(()) => {}
+        .Err(e) => std.test.fail_msg("chmod ${path}: ${e.kind}"),
+    }
+}
+
+priv fn r13_write_seed_key(path: str, seed: [u8; 32]) needs { std.sys.Fs, std.test.Asserts } {
+    let bytes: [u8] = seed
+    r13_write_file(path.clone(), bytes)
+    r13_chmod(path, 0o600u32)
+}
+
+priv fn r13_generate_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64)?
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = raw[i]
+    }
+    seed
+}
+
+priv fn r13_seed_dist(dist: str, tag: str) needs { std.sys.Fs, std.test.Asserts } {
+    let files: [[str; 2]; 5] = [
+        [manual_asset_name(tag.clone(), "x86_64".clone()), "manual-archive-bytes"],
+        [managed_asset_name(tag.clone(), "x86_64".clone()), "managed-archive-bytes"],
+        [INSTALL.clone(), "#!/bin/sh\necho install\n"],
+        [LAUNCHER.clone(), "[Desktop Entry]\n"],
+        [installer_asset_name("x86_64".clone()), "installer-helper-bytes"],
+    ]
+    for pair in files {
+        r13_write_text(path_join(dist.clone(), pair[0].clone()), pair[1].clone())
+    }
+}
+
+test "attest and verify release descriptor with generated keypair and wrong-key rejection" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-attest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let dist = path_join(dir.clone(), "dist".clone())
+        try { std.sys.Fs.make_dir_all(dist.clone())? }
+        let tag: str = "v1.2.3"
+        r13_seed_dist(dist.clone(), tag.clone())
+        let seed: [u8; 32] = try { r13_generate_seed()? } catch { _ => [7u8; 32] }
+        let pk: [u8; 32] = match trust_crypto.public_key(seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let key_path = path_join(dir.clone(), "key.raw".clone())
+        r13_write_seed_key(key_path.clone(), seed)
+        let root_path = path_join(dir.clone(), "trusted-root.json".clone())
+        r13_write_text(root_path.clone(), "{\"keys\":[\"${std.enc.hex_str(pk)}\"]}\n")
+
+        let output = path_join(dist.clone(), "install-release.json".clone())
+        let opts = AttestOptions {
+            dist: dist.clone(),
+            tag: tag.clone(),
+            version: "1.2.3".clone(),
+            build_id: "v1.2.3-build".clone(),
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            expires: 4_000_000_000u64,
+            sequence: 42u64,
+            key: key_path.clone(),
+            output: .Some(output.clone()),
+        }
+        let outcome = match attest_release(opts) {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                AttestOutcome { descriptor: "".clone(), signature: "".clone() }
+            },
+        }
+        assert outcome.descriptor == output
+        assert outcome.signature == "${output}.sig"
+        let verified = match verify_release_descriptor(
+            output.clone(),
+            outcome.signature.clone(),
+            root_path.clone(),
+            .Some(tag.clone()),
+            1_700_000_000u64,
+            .Some(42u64),
+        ) {
+            .Ok(d) => d,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                ReleaseDescriptor {
+                    schema: 0u32,
+                    tag: "".clone(),
+                    version: "".clone(),
+                    build_id: "".clone(),
+                    source_sha: "".clone(),
+                    expires: 0u64,
+                    sequence: 0u64,
+                    manual: NamedAsset { name: "".clone(), digest: "".clone(), size: 0u64 },
+                    managed: NamedAsset { name: "".clone(), digest: "".clone(), size: 0u64 },
+                    installer: NamedAsset { name: "".clone(), digest: "".clone(), size: 0u64 },
+                    launcher: NamedAsset { name: "".clone(), digest: "".clone(), size: 0u64 },
+                    helper: NamedAsset { name: "".clone(), digest: "".clone(), size: 0u64 },
+                }
+            },
+        }
+        assert verified.tag == tag
+        assert verified.sequence == 42u64
+        assert verified.manual.digest == sha256_hex(std.bytes.of_str("manual-archive-bytes").view_of())
+        assert verified.managed.name == managed_asset_name(tag.clone(), "x86_64".clone())
+
+        // Tampered descriptor bytes fail.
+        let tampered_path = path_join(dir.clone(), "tampered.json".clone())
+        let original_text: str = std.sys.Fs.read_text(output.clone())?
+        r13_write_text(tampered_path.clone(), "${original_text} ")
+        assert verify_release_descriptor(
+            tampered_path,
+            outcome.signature.clone(),
+            root_path.clone(),
+            .Some(tag.clone()),
+            1_700_000_000u64,
+            .None,
+        ) is .Err(_)
+
+        // Wrong key fails.
+        let wrong_seed: [u8; 32] = try { r13_generate_seed()? } catch { _ => [9u8; 32] }
+        let wrong_pk = match trust_crypto.public_key(wrong_seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let wrong_root = path_join(dir.clone(), "wrong-root.json".clone())
+        r13_write_text(wrong_root.clone(), "{\"keys\":[\"${std.enc.hex_str(wrong_pk)}\"]}\n")
+        assert verify_release_descriptor(
+            output.clone(),
+            outcome.signature.clone(),
+            wrong_root,
+            .Some(tag.clone()),
+            1_700_000_000u64,
+            .None,
+        ) is .Err(_)
+
+        // Expired and sequence-floor violations fail after signature verification.
+        assert verify_release_descriptor(
+            output.clone(),
+            outcome.signature.clone(),
+            root_path.clone(),
+            .Some(tag.clone()),
+            4_000_000_001u64,
+            .None,
+        ) is .Err(_)
+        assert verify_release_descriptor(
+            output.clone(),
+            outcome.signature.clone(),
+            root_path.clone(),
+            .Some(tag.clone()),
+            1_700_000_000u64,
+            .Some(43u64),
+        ) is .Err(_)
+
+        // Insecure key permissions refuse signing.
+        r13_chmod(key_path.clone(), 0o644u32)
+        let bad_opts = AttestOptions {
+            dist,
+            tag,
+            version: "1.2.3".clone(),
+            build_id: "v1.2.3-build".clone(),
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            expires: 4_000_000_000u64,
+            sequence: 43u64,
+            key: key_path,
+            output: .None,
+        }
+        match attest_release(bad_opts) {
+            .Err(msg) => assert msg.contains("insecure mode"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "detached crypto helpers detect tamper and wrong key" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-crypto")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let seed: [u8; 32] = try { r13_generate_seed()? } catch { _ => [3u8; 32] }
+        let pk: [u8; 32] = match trust_crypto.public_key(seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let doc: [u8] = "exact wire bytes\n"
+        let sig = match sign_bytes_hex(seed, doc) {
+            .Ok(s) => s,
+            .Err(_) => "".clone(),
+        }
+        let keys: Vec<[u8; 32]> = [pk]
+        assert verify_detached_bytes(doc, sig.clone(), keys.clone()) is .Ok(())
+        let tampered: [u8] = "exact wire bytes \n"
+        assert verify_detached_bytes(tampered, sig.clone(), keys.clone()) is .Err(_)
+        let other_seed: [u8; 32] = try { r13_generate_seed()? } catch { _ => [4u8; 32] }
+        let other_pk = match trust_crypto.public_key(other_seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let other_keys: Vec<[u8; 32]> = [other_pk]
+        assert verify_detached_bytes(doc, sig.clone(), other_keys) is .Err(_)
+        assert verify_detached_bytes(doc, "zz", keys) is .Err(_)
+        let key_path = path_join(dir, "key.raw".clone())
+        r13_write_seed_key(key_path.clone(), seed)
+        let doc_path = path_join(dir, "release.json".clone())
+        r13_write_text(doc_path.clone(), "{\"schema\":1}\n")
+        let signed = match sign_document_file(doc_path.clone(), key_path.clone(), .None) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                "".clone()
+            },
+        }
+        assert signed == "${doc_path}.sig"
+        let root_path = path_join(dir, "trusted-root.json".clone())
+        r13_write_text(root_path.clone(), "{\"keys\":[\"${std.enc.hex_str(pk)}\"]}\n")
+        assert verify_document_file(doc_path, signed, root_path) is .Ok(())
+    }
+}
+
+test "release doctor checks layout, digests, candidate manifest and signature" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-doctor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let dist = path_join(dir.clone(), "dist".clone())
+        let tag: str = "v1.2.3"
+        r13h_seed_complete_dist(dist.clone(), tag.clone(), 1u64)
+        let seed: [u8; 32] = try { r13_generate_seed()? } catch { _ => [5u8; 32] }
+        let pk: [u8; 32] = match trust_crypto.public_key(seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let key_path = path_join(dir.clone(), "key.raw".clone())
+        r13_write_seed_key(key_path.clone(), seed)
+        let root_path = path_join(dir.clone(), "trusted-root.json".clone())
+        r13_write_text(root_path.clone(), "{\"keys\":[\"${std.enc.hex_str(pk)}\"]}\n")
+        let out_path = path_join(dist.clone(), "install-release.json".clone())
+        let attest = match attest_release(AttestOptions {
+            dist: dist.clone(),
+            tag: tag.clone(),
+            version: "1.2.3".clone(),
+            build_id: "v1.2.3-build".clone(),
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            expires: 4_000_000_000u64,
+            sequence: 1u64,
+            key: key_path,
+            output: .Some(out_path.clone()),
+        }) {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                AttestOutcome { descriptor: "".clone(), signature: "".clone() }
+            },
+        }
+        let report = match run_release_doctor(ReleaseDoctorOptions {
+            dist: .Some(dist.clone()),
+            tag: .Some(tag.clone()),
+            descriptor: .Some(attest.descriptor.clone()),
+            signature: .Some(attest.signature.clone()),
+            trusted_root: .Some(root_path.clone()),
+            now_secs: 1_700_000_000u64,
+        }) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                DoctorReport { checks: Vec.new<Check>() }
+            },
+        }
+        assert report.is_healthy()
+        assert report.checks.len() > 4u64
+        let rendered: str = report.render()
+        assert rendered.contains("release layout")
+        assert rendered.contains("release checksums")
+        assert rendered.contains("candidate manifest")
+        assert rendered.contains("release signature")
+
+        // Wrong trusted root makes the signature check fail.
+        let wrong_seed: [u8; 32] = try { r13_generate_seed()? } catch { _ => [6u8; 32] }
+        let wrong_pk = match trust_crypto.public_key(wrong_seed) {
+            .Some(p) => p,
+            .None => [0u8; 32],
+        }
+        let wrong_root = path_join(dir.clone(), "wrong-root.json".clone())
+        r13_write_text(wrong_root.clone(), "{\"keys\":[\"${std.enc.hex_str(wrong_pk)}\"]}\n")
+        let bad_sig_report = match run_release_doctor(ReleaseDoctorOptions {
+            dist: .None,
+            tag: .Some(tag.clone()),
+            descriptor: .Some(attest.descriptor.clone()),
+            signature: .Some(attest.signature.clone()),
+            trusted_root: .Some(wrong_root),
+            now_secs: 1_700_000_000u64,
+        }) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                DoctorReport { checks: Vec.new<Check>() }
+            },
+        }
+        assert !bad_sig_report.is_healthy()
+
+        // Tampering a checked file makes the digest check fail.
+        r13_write_text(path_join(dist.clone(), INSTALL.clone()), "tampered")
+        let tampered_report = match run_release_doctor(ReleaseDoctorOptions {
+            dist: .Some(dist.clone()),
+            tag: .Some(tag.clone()),
+            descriptor: .None,
+            signature: .None,
+            trusted_root: .None,
+            now_secs: 1_700_000_000u64,
+        }) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                DoctorReport { checks: Vec.new<Check>() }
+            },
+        }
+        assert !tampered_report.is_healthy()
+
+        // Removing an asset makes the layout check fail.
+        let _ = try { std.sys.Fs.remove(path_join(dist.clone(), LAUNCHER.clone()))?; () } catch { _ => () }
+        let missing_report = match run_release_doctor(ReleaseDoctorOptions {
+            dist: .Some(dist),
+            tag: .Some(tag),
+            descriptor: .None,
+            signature: .None,
+            trusted_root: .None,
+            now_secs: 1_700_000_000u64,
+        }) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                DoctorReport { checks: Vec.new<Check>() }
+            },
+        }
+        assert !missing_report.is_healthy()
+    }
+}
+
+test "candidate manifest generation hashes the manual archive systemd units" {
+    provide { std.sys.SystemFs, trust_crypto.SodiumHost } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-cand")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let dist = path_join(dir.clone(), "dist".clone())
+        let tag: str = "v1.2.3"
+        r13h_seed_complete_dist(dist.clone(), tag.clone(), 1u64)
+        let wrapper: str = "zerodeck-${tag}-linux-x86_64"
+        let entries: Vec<TarWriteEntry> = []
+        entries.push(TarWriteEntry { name: "${wrapper}/systemd/zerodeck.service".clone(), is_dir: false, mode: 0o644u32, data: {
+            let b: [u8] = "[Unit]\n"
+            b.to_vec()
+        } })
+        entries.push(TarWriteEntry { name: "${wrapper}/systemd/zerodeck-check.timer".clone(), is_dir: false, mode: 0o644u32, data: {
+            let b: [u8] = "[Timer]\n"
+            b.to_vec()
+        } })
+        let gz: Vec<u8> = match build_deterministic_tar_gz(entries, 1u8) {
+            .Ok(b) => b,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                Vec.new<u8>()
+            },
+        }
+        r13_write_file(path_join(dist.clone(), manual_asset_name(tag.clone(), "x86_64".clone())), gz.view_of())
+        // Refresh SHA256SUMS after overwriting the manual archive.
+        let checksum_names: Vec<str> = checksum_assets(tag.clone(), "x86_64".clone())
+        let digests: Vec<str> = []
+        for name in checksum_names.clone() {
+            let d: str = match sha256_file(path_join(dist.clone(), name.clone())) {
+                .Ok(v) => v,
+                .Err(err) => {
+                    std.test.fail_msg(err)
+                    "".clone()
+                },
+            }
+            digests.push(d)
+        }
+        let sums_text: str = format_checksums(checksum_names.view_of(), digests.view_of())
+        r13_write_text(path_join(dist.clone(), SUMS.clone()), sums_text)
+        let candidate_path = path_join(dist.clone(), CANDIDATE.clone())
+        let output = path_join(dir.clone(), "out/candidate.json".clone())
+        let records = match write_candidate_manifest_file(CandidateManifestOptions {
+            dist: dist.clone(),
+            output: output.clone(),
+            tag: tag.clone(),
+            version: "1.2.3".clone(),
+            channel: "stable".clone(),
+            release_id: 1u64,
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            release_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            build_id: "v1.2.3-build".clone(),
+            image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            profile: "full".clone(),
+        }) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                Vec.new<AssetRecord>()
+            },
+        }
+        assert records.len() > 0u64
+        // Copy generated candidate into dist and validate the complete dist.
+        let generated: str = std.sys.Fs.read_text(output.clone())?
+        r13_write_text(candidate_path.clone(), generated.clone())
+        assert generated.contains("\"unitsSha256\"")
+        assert validate_dist(dist.clone(), tag.clone(), 1u64) is .Ok(_)
+        let report = match run_release_doctor(ReleaseDoctorOptions {
+            dist: .Some(dist),
+            tag: .Some(tag),
+            descriptor: .None,
+            signature: .None,
+            trusted_root: .None,
+            now_secs: 1_700_000_000u64,
+        }) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.test.fail_msg(err)
+                DoctorReport { checks: Vec.new<Check>() }
+            },
+        }
+        assert report.is_healthy()
+    }
+}

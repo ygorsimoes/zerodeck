@@ -1,0 +1,42 @@
+/// `zerodeck-recover` entry point (also supports `recover-boot` subcommand).
+namespace recover
+
+fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    match parse_cli(args.view_of()) {
+        .Ok(.Help) => {
+            write_stdout_line(help_text())
+        }
+        .Ok(.Version) => {
+            write_stdout_line(version_text())
+        }
+        .Ok(.Run { opts }) => {
+            match run_with_limit(opts, DEFAULT_MAX_JOURNAL_BYTES, BOOT_ID_PATH) {
+                .Ok(lines) => {
+                    for line in lines {
+                        write_stdout_line(line)
+                    }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("zerodeck-recover: ${err.format()}")
+                    std.sys.Process.exit(EXIT_ERROR.to_u8())
+                }
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("zerodeck-recover: ${err.message}")
+            std.sys.Process.exit(err.exit_code.to_u8())
+        }
+    }
+}

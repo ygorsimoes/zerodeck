@@ -1,0 +1,303 @@
+/// Pure channel, pin, and preview selection plus offline anchor/rollback transitions.
+///
+/// Rewritten in Blood from the contracts documented in:
+/// - `crates/zerodeck-updater/src/catalog.rs:38-151,154-201,450-498,633-680,733-748,849-880`
+///   (channels `stable`/`beta`/`testing`, selection policy, `min_updater`, downgrade policy,
+///   version conflict, quarantine, target validation)
+/// - `crates/zerodeck-updater/src/state.rs:23-74,172-267` (`ConfirmedGeneration`, `HostIdentity`,
+///   `Selection`, `UpdateState::confirm` and `revert`, preview entry/exit/replacement semantics)
+/// - `crates/zerodeck-updater/src/preview.rs:48-115,314-325` (`PreviewSession`, `select_preview`)
+/// - `crates/zerodeck-updater/src/update_check.rs:39-149` (update-check snapshot & coarse codes)
+/// - `docs/architecture/adr/0018-channel-selection-and-pinning.md` (channel selection, pinning,
+///   offline rollback, Beta never silently returns to Stable)
+/// - `docs/architecture/adr/0019-preview-publication.md` (preview index outside channel sequence,
+///   local authoritative revocations, offline return with host anchor)
+///
+/// All monotonic trust floor checks (clock rollback, expiry, pinned root, sequence floor,
+/// permanent revocations, `min_updater`) delegate directly to `trust.accept`.
+/// Sequence admission matches Rust `catalog.rs:465` (`sequence < floor` rejected; equal accepted).
+///
+/// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG).
+namespace selection
+
+/// Schema of a durable preview session (`crates/zerodeck-updater/src/preview.rs:50`).
+pub const PREVIEW_SESSION_SCHEMA: u32 = 1u32
+/// Schema of `UpdateState` v2 (`crates/zerodeck-updater/src/state.rs:11`).
+pub const UPDATE_STATE_SCHEMA: u32 = 2u32
+/// Default data schema (`crates/zerodeck-updater/src/state.rs:19`).
+pub const CURRENT_DATA_SCHEMA: u32 = 1u32
+/// Update check snapshot schema (`crates/zerodeck-protocol/src/update.rs`).
+pub const UPDATE_STATUS_SCHEMA: u32 = 1u32
+
+// --- Core data shapes ---
+
+/// What a preview replaces (`crates/zerodeck-protocol/src/preview.rs:14-20`).
+@derive(Copy, Eq)
+pub enum PreviewScope {
+    Managed,
+    Full,
+}
+
+/// Signed channel release entry presented to `choose` (`catalog.rs:155-201`).
+@derive(Eq)
+pub struct CatalogEntry {
+    pub channel: trust.Channel,
+    pub sequence: u64,
+    pub expires_ns: u64,
+    pub tag: str,
+    pub version: str,
+    pub digest: str,
+    pub size: u64,
+    pub build_id: str,
+    pub min_updater: str,
+    pub target: str,
+    pub trusted_root: str,
+}
+
+/// Signed exact-release descriptor for explicit pinning (`ADR 0013`, `ADR 0018`).
+@derive(Eq)
+pub struct DescriptorEntry {
+    pub tag: str,
+    pub sequence: u64,
+    pub expires_ns: u64,
+    pub version: str,
+    pub digest: str,
+    pub size: u64,
+    pub build_id: str,
+    pub min_updater: str,
+    pub target: str,
+    pub trusted_root: str,
+}
+
+/// Signed preview index entry (`crates/zerodeck-protocol/src/preview.rs:120-165`).
+/// Previews live strictly outside channel and exact-descriptor sequences (`ADR 0019`).
+@derive(Eq)
+pub struct PreviewEntry {
+    pub pr: u64,
+    pub tag: str,
+    pub release_id: u64,
+    pub scope: PreviewScope,
+    pub tested_sha: str,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub size: u64,
+    pub expires_ns: u64,
+    pub index_sequence: u64,
+    pub index_expires_ns: u64,
+    pub preview_root: str,
+}
+
+/// Read-only snapshot of verified/available catalog metadata passed to `choose`.
+@derive(Eq)
+pub struct CatalogSnapshot {
+    pub channel_releases: Vec<CatalogEntry>,
+    pub exact_descriptors: Vec<DescriptorEntry>,
+    pub preview_revocations: Vec<str>,
+    pub previews: Vec<PreviewEntry>,
+}
+
+/// Explicit release pin requested by the operator (`ADR 0018`).
+@derive(Eq)
+pub struct PinTarget {
+    pub tag: str,
+    pub version: str,
+    pub build_id: str,
+}
+
+/// Currently installed backend/updater context (`catalog.rs:88-100`).
+@derive(Eq)
+pub struct BackendContext {
+    pub updater_version: str,
+    pub installed_digest: Option<str>,
+    pub quarantined: Vec<str>,
+    pub allow_prerelease: bool,
+    pub allow_downgrade: bool,
+    pub trusted_root: str,
+    pub preview_root: str,
+}
+
+/// Selected release target plus the advanced monotonic trust floor.
+@derive(Eq)
+pub enum Target {
+    ChannelRelease {
+        channel: trust.Channel,
+        tag: str,
+        version: str,
+        digest: str,
+        size: u64,
+        build_id: str,
+        min_updater: str,
+        target: str,
+        sequence: u64,
+        next_floor: trust.TrustState,
+    },
+    PinnedRelease {
+        tag: str,
+        version: str,
+        digest: str,
+        size: u64,
+        build_id: str,
+        min_updater: str,
+        target: str,
+        sequence: u64,
+        next_floor: trust.TrustState,
+    },
+}
+
+/// Typed refusal or no-op reason returned by `choose`.
+@derive(Eq)
+pub enum Reason {
+    NoRelease { channel: trust.Channel },
+    ChannelMismatch { requested: trust.Channel, found: trust.Channel },
+    BetaReserved { channel: trust.Channel, version: str },
+    UpdaterTooOld { release_version: str, required: str, current: str },
+    PinNotFound { tag: str },
+    PinIdentityMismatch { tag: str, field: str, expected: str, actual: str },
+    DowngradeBlocked { candidate: str, installed: str },
+    AlreadyInstalled { version: str, digest: str },
+    VersionConflict { version: str, installed_digest: str, candidate_digest: str },
+    Quarantined { digest: str },
+    UnsafeTarget { target: str },
+    InvalidDigest { value: str },
+    InvalidVersion { field: str, value: str },
+    InvalidBuildId,
+    TrustRejected { reason: trust.RejectReason },
+}
+
+/// Outcome of `choose(...)`.
+@derive(Eq)
+pub enum ChooseResult {
+    Target(Target),
+    Reason(Reason),
+}
+
+// --- Offline anchor, host identity, preview session & switch-back state ---
+
+/// Installed host transaction identity (`crates/zerodeck-updater/src/state.rs:63-73`).
+@derive(Eq)
+pub struct HostIdentity {
+    pub version: str,
+    pub digest: str,
+    pub units_digest: str,
+    pub min_controller: str,
+}
+
+/// One confirmed generation plus the operator selection policy (`state.rs:23-31`).
+@derive(Eq)
+pub struct ConfirmedGeneration {
+    pub generation: str,
+    pub selection: trust.Selection,
+    pub data_schema: u32,
+}
+
+/// Durable preview session retaining anchor generation, selection, host and backup (`preview.rs:53-83`).
+@derive(Eq)
+pub struct PreviewSession {
+    pub schema: u32,
+    pub pr: u64,
+    pub tested_sha: str,
+    pub scope: PreviewScope,
+    pub version: str,
+    pub build_id: str,
+    pub digest: str,
+    pub anchor: Option<ConfirmedGeneration>,
+    pub anchor_host: Option<HostIdentity>,
+    pub anchor_host_backup: Option<str>,
+    pub previous_preview: Option<str>,
+    pub entered_at: u64,
+    pub expires: u64,
+}
+
+/// Pending activation transaction subset (`state.rs:463-485`).
+@derive(Eq)
+pub struct PendingChoice {
+    pub id: str,
+    pub previous: Option<str>,
+    pub candidate: str,
+    pub candidate_host: Option<HostIdentity>,
+    pub rollback_target: Option<str>,
+    pub selection: trust.Selection,
+    pub data_schema: u32,
+    pub preview: Option<PreviewSession>,
+    pub preview_exit: bool,
+}
+
+/// Pure subset of `UpdateState` governing selection, generation, host, rollback, and previews
+/// (`crates/zerodeck-updater/src/state.rs:76-112`).
+@derive(Eq)
+pub struct SelectionState {
+    pub schema: u32,
+    pub confirmed: Option<ConfirmedGeneration>,
+    pub rollback_target: Option<str>,
+    pub rollback_selection: Option<trust.Selection>,
+    pub rollback_data_schema: u32,
+    pub host: Option<HostIdentity>,
+    pub preview: Option<PreviewSession>,
+    pub pending: Option<PendingChoice>,
+    pub quarantined: Vec<str>,
+    pub last_committed_tx: Option<str>,
+}
+
+/// Errors produced by `preview_switch`, `switch_back`, or `bump`.
+@derive(Eq)
+pub enum SwitchError {
+    BaselineMismatch { expected: str, actual: str },
+    InvalidDigest { value: str },
+    Quarantined { digest: str },
+    PreviewExpired { expires: u64, now: u64 },
+    MissingAnchor,
+    MissingAnchorHost,
+    NoRollbackTarget,
+    PendingInFlight,
+}
+
+/// Outcome of a state transition (`preview_switch`, `switch_back`, `bump`).
+@derive(Eq)
+pub enum SwitchOutcome {
+    State(SelectionState),
+    Error(SwitchError),
+}
+
+/// Outcome of `select_preview(...)` (kept outside channel sequences).
+@derive(Eq)
+pub enum PreviewChoice {
+    Selected { entry: PreviewEntry, next_floor: trust.TrustState },
+    NoneAvailable,
+    Rejected { reason: trust.RejectReason },
+}
+
+// --- Public update-check snapshot (`crates/zerodeck-updater/src/update_check.rs`) ---
+
+@derive(Copy, Eq)
+pub enum CheckOutcome {
+    Available,
+    UpToDate,
+    Failed,
+}
+
+@derive(Copy, Eq)
+pub enum CheckFailureCode {
+    Unreachable,
+    Rejected,
+    Expired,
+    Invalid,
+}
+
+@derive(Eq)
+pub struct AvailableSummary {
+    pub version: str,
+    pub digest: str,
+    pub channel: str,
+}
+
+@derive(Eq)
+pub struct UpdateCheckSnapshot {
+    pub schema: u32,
+    pub checked_at: u64,
+    pub channel: str,
+    pub outcome: CheckOutcome,
+    pub available: Option<AvailableSummary>,
+    pub valid_until: Option<u64>,
+    pub failure: Option<CheckFailureCode>,
+}

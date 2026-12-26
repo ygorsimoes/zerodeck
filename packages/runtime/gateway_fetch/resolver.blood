@@ -1,0 +1,151 @@
+/// Injected DNS resolution service for `gateway_fetch`.
+///
+/// Keeps outbound address resolution explicit and testable without hitting system DNS or the
+/// internet. Every returned address list is validated and pinned per hop by `network_policy`
+/// before opening a socket.
+namespace gateway_fetch
+
+/// DNS resolution failure returned by `HostResolver.resolve`.
+@derive(Eq)
+pub struct ResolveError {
+    pub host: str,
+    pub detail: str,
+}
+
+/// Pending asynchronous resolver job handle.
+pub struct ResolveJob {
+    pub host: str,
+    pub raw: u64,
+}
+
+/// Initial outcome of `HostResolver.resolve_start`.
+pub enum ResolveStart {
+    Ready { addrs: Vec<network_policy.IpAddr> },
+    Failed { err: ResolveError },
+    Pending { job: ResolveJob },
+}
+
+/// Outcome of polling a pending resolver job.
+pub enum ResolvePoll {
+    Pending,
+    Ready { addrs: Vec<network_policy.IpAddr> },
+    Failed { err: ResolveError },
+}
+
+/// Shareable resolver interface injected into `gateway_fetch`.
+///
+/// Implementations return canonical `network_policy.IpAddr` values (IPv4 and/or IPv6).
+pub shareable service HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError };
+    fn resolve_start(host: str) -> ResolveStart;
+    fn resolve_poll(job: ResolveJob) -> ResolvePoll;
+    fn resolve_cancel(job: ResolveJob);
+}
+
+/// One deterministic hostname -> address list mapping for `StaticResolver`.
+pub struct DnsEntry {
+    pub host: str,
+    pub addrs: Vec<network_policy.IpAddr>,
+}
+
+/// Resolver accepting only canonical IPv4/IPv6 literals (never performs DNS).
+priv fn literal_resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+    match network_policy.parse_ip(host) {
+        .Some(ip) => [ip],
+        .None => fail ResolveError {
+            host: host.clone(),
+            detail: "no DNS resolver configured for hostname",
+        },
+    }
+}
+
+pub layer LiteralResolver: HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        literal_resolve(host)?
+    }
+
+    fn resolve_start(host: str) -> ResolveStart {
+        match (try literal_resolve(host)) {
+            .Ok(addrs) => .Ready { addrs },
+            .Err(err) => .Failed { err },
+        }
+    }
+
+    fn resolve_poll(_job: ResolveJob) -> ResolvePoll {
+        .Failed { err: ResolveError { host: "".clone(), detail: "no pending resolution".clone() } }
+    }
+
+    fn resolve_cancel(_job: ResolveJob) {}
+}
+
+/// Deterministic in-memory resolver for tests: IP literals parse directly; hostnames match
+/// `entries` (ASCII case-insensitive, trailing dots stripped).
+priv fn static_resolve(entries: Vec<DnsEntry>, host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+    let norm = network_policy.normalize_host(host)
+    if network_policy.parse_ip(norm) is .Some(ip) {
+        return [ip]
+    }
+    for entry in entries {
+        if network_policy.normalize_host(entry.host) == norm {
+            return entry.addrs.clone()
+        }
+    }
+    fail ResolveError {
+        host: host.clone(),
+        detail: "host not found in static resolver",
+    }
+}
+
+pub layer StaticResolver(entries: Vec<DnsEntry>): HostResolver {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        static_resolve(entries.clone(), host)?
+    }
+
+    fn resolve_start(host: str) -> ResolveStart {
+        match (try static_resolve(entries.clone(), host)) {
+            .Ok(addrs) => .Ready { addrs },
+            .Err(err) => .Failed { err },
+        }
+    }
+
+    fn resolve_poll(_job: ResolveJob) -> ResolvePoll {
+        .Failed { err: ResolveError { host: "".clone(), detail: "no pending resolution".clone() } }
+    }
+
+    fn resolve_cancel(_job: ResolveJob) {}
+}
+
+/// System resolver backed by `dns_native.DnsClient` (`getaddrinfo`).
+///
+/// Returned addresses are still validated and pinned per hop by `network_policy.validate_and_pin`
+/// before any socket is connected.
+pub layer SystemResolver: HostResolver needs { dns_native.DnsClient } {
+    fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
+        match (try dns_native.DnsClient.resolve(host)) {
+            .Ok(addrs) => addrs,
+            .Err(err) => fail ResolveError {
+                host: host.clone(),
+                detail: err.detail.clone(),
+            },
+        }
+    }
+
+    fn resolve_start(host: str) -> ResolveStart {
+        match (try dns_native.DnsClient.resolve_start(host.clone())) {
+            .Ok(job) => .Pending { job: ResolveJob { host: host.clone(), raw: job.raw } },
+            .Err(err) => .Failed { err: ResolveError { host: err.host.clone(), detail: err.detail.clone() } },
+        }
+    }
+
+    fn resolve_poll(job: ResolveJob) -> ResolvePoll {
+        match dns_native.DnsClient.resolve_poll(dns_native.DnsResolveJob { host: job.host.clone(), raw: job.raw }) {
+            .Pending => .Pending,
+            .Ready { addrs } => .Ready { addrs },
+            .Failed { host, detail } => .Failed { err: ResolveError { host, detail } },
+        }
+    }
+
+    fn resolve_cancel(job: ResolveJob) {
+        dns_native.DnsClient.resolve_cancel(dns_native.DnsResolveJob { host: job.host.clone(), raw: job.raw })
+    }
+}

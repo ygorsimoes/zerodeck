@@ -867,6 +867,17 @@ _toolchain-sync:
     expect "Dockerfile BLOOD_SHA256_AMD64 vs tools/blood/Dockerfile" \
         "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' tools/blood/Dockerfile | head -n1)" \
         "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' Dockerfile | head -n1)"
+    ubuntu_main="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)[[:space:]]+AS[[:space:]]+blood$/\1/p' Dockerfile | head -n1)"
+    ubuntu_blood="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)([[:space:]]|$).*/\1/p' tools/blood/Dockerfile | head -n1)"
+    if [[ -z "${ubuntu_main}" ]]; then
+        echo "error: Dockerfile has no ubuntu base image for stage blood" >&2
+        fail=1
+    elif [[ -z "${ubuntu_blood}" ]]; then
+        echo "error: tools/blood/Dockerfile has no ubuntu base image" >&2
+        fail=1
+    else
+        expect "Dockerfile blood Ubuntu base vs tools/blood/Dockerfile" "${ubuntu_main}" "${ubuntu_blood}"
+    fi
     pnpm="$(sed -n 's/.*"packageManager": "pnpm@\([^"]*\)".*/\1/p' package.json)"
     expect "Dockerfile pnpm vs package.json packageManager" "${pnpm}" \
         $(grep -oE 'pnpm@[0-9][0-9.]*' Dockerfile | cut -d@ -f2) \
@@ -879,13 +890,15 @@ _toolchain-sync:
     expect "git-cliff in workflows vs Dockerfile GIT_CLIFF_VERSION" "$(sed -n 's/^ARG GIT_CLIFF_VERSION=//p' Dockerfile)" \
         $(grep -rhoE 'git-cliff@[0-9][0-9.]*' .github | cut -d@ -f2)
     # Every external base image is pinned by digest; stage-to-stage references have no `:` or `/`.
-    while read -r image; do
-        if [[ "${image}" == *[:/]* && "${image}" != *@sha256:* ]]; then
-            echo "error: Dockerfile base image is not pinned by digest: ${image}" >&2
-            fail=1
-        fi
-    done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile)
-    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm})"
+    for df in Dockerfile tools/blood/Dockerfile; do
+        while read -r image; do
+            if [[ "${image}" == *[:/]* && "${image}" != *@sha256:* ]]; then
+                echo "error: ${df} base image is not pinned by digest: ${image}" >&2
+                fail=1
+            fi
+        done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "${df}")
+    done
+    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, ${ubuntu_main})"
     exit "${fail}"
 
 [private]

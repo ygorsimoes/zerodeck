@@ -30,7 +30,7 @@
 #   4. Re-run `blood check`, `blood test --engine native`, `blood build`, and record the
 #      new `ldd` output and `GLIBC_` symbol floor.
 
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ARG BLOOD_VERSION=0.0.22
 ARG BLOOD_SHA256_AMD64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b

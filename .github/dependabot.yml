@@ -44,7 +44,9 @@ updates:
       - python
 
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /
+      - /tools/blood
     # Base images are pinned by digest; the Blood toolchain in `workspace.blood` and
     # `tools/blood/Dockerfile` is bumped by hand together.
     schedule:
@@ -60,6 +62,10 @@ updates:
     labels:
       - dependencies
       - docker
+    groups:
+      ubuntu:
+        patterns:
+          - ubuntu
 
   - package-ecosystem: github-actions
     directories:

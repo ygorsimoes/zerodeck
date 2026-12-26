@@ -20,6 +20,10 @@ native := if env("ZERODECK_NATIVE", "") =~ '^(1|true|yes)$' { "true" } else if e
 # Prefix that runs a command in the dev container (`-T` without a terminal, as in CI).
 dev := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) dev" }
 
+# Prefix that runs a command in the root `privileged-test` container (`-T` without a terminal, as
+# in CI). Root-only suites always use Docker outside a container, even with ZERODECK_NATIVE=1.
+prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) privileged-test" }
+
 # Prefix that runs a Blood command in the pinned Blood dev image (`tools/blood/Dockerfile`).
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
@@ -77,10 +81,11 @@ test-qam:
 test-lifecycle:
     {{ dev }} just _test-lifecycle
 
-# Qualify exact packaged archives (set ZERODECK_LIFECYCLE_MANUAL/MANAGED to /workspace paths)
+# Qualify exact packaged archives (set ZERODECK_LIFECYCLE_MANUAL/MANAGED to /workspace paths).
+# The packaged lifecycle harness requires root, so it runs in the compose privileged-test service.
 [group('checks')]
 test-qualification:
-    {{ dev }} just _test-qualification
+    {{ prv }} just _test-qualification
 
 # Independent recovery journal and zerodeck-recover tests
 [group('checks')]
@@ -326,7 +331,7 @@ lint-infra: _toolchain-sync
 # (always Docker, even with ZERODECK_NATIVE=1; inside a container it runs directly and needs root)
 [group('checks')]
 test-privileged:
-    {{ if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) privileged-test" } }} just _test-privileged
+    {{ prv }} just _test-privileged
 
 # Fuzz one package's seeded roots, e.g. `just fuzz packages/runtime/ws_session 120`
 [group('checks')]
@@ -750,14 +755,30 @@ _test-qualification:
         echo "error: set ZERODECK_LIFECYCLE_MANUAL_SHA256 and ZERODECK_LIFECYCLE_MANAGED_SHA256 from signed evidence" >&2
         exit 1
     }
-    mkdir -p dist
-    rm -f dist/lifecycle-result.json
+    result_dir="${ZERODECK_LIFECYCLE_RESULT_DIR:-dist}"
+    workspace_owner="$(stat -c '%u:%g' /workspace)"
+    missing_dirs=()
+    probe="${result_dir}"
+    while [[ "${probe}" != "/" && ! -e "${probe}" ]]; do
+        missing_dirs+=("${probe}")
+        probe="$(dirname "${probe}")"
+    done
+    mkdir -p "${result_dir}"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        for directory in "${missing_dirs[@]}"; do
+            chown "${workspace_owner}" "${directory}"
+        done
+    fi
+    rm -f "${result_dir}/lifecycle-result.json"
     {{ blood }} blood pkg fetch
     {{ blood }} blood test --engine native apps/installer -k "qualification packaged lifecycle"
-    [[ -f dist/lifecycle-result.json ]] || {
-        echo "error: the packaged lifecycle harness produced no dist/lifecycle-result.json" >&2
+    [[ -f "${result_dir}/lifecycle-result.json" ]] || {
+        echo "error: the packaged lifecycle harness produced no ${result_dir}/lifecycle-result.json" >&2
         exit 1
     }
+    if [[ "$(id -u)" -eq 0 ]]; then
+        chown "${workspace_owner}" "${result_dir}/lifecycle-result.json"
+    fi
 
 [private]
 _test-recovery:

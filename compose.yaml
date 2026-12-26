@@ -48,6 +48,7 @@ x-dev: &dev
     - ZERODECK_LIFECYCLE_MANAGED_SHA256
     - ZERODECK_LIFECYCLE_PROFILE
     - ZERODECK_LIFECYCLE_TAG
+    - ZERODECK_LIFECYCLE_RESULT_DIR
     - ZERODECK_LIFECYCLE_ALLOW_NON_X86_64
     - ZERODECK_PREVIEW_INDEX_URL
     - ZERODECK_PREVIEW_TARGETS_URL
@@ -135,6 +136,16 @@ services:
       - ZERODECK_TEST_HOST_USER=dev
       # No `__pycache__`: root-owned bytecode would land in the bind-mounted checkout.
       - PYTHONDONTWRITEBYTECODE=1
+      # Packaged lifecycle qualification also runs here: it needs root for host transactions and
+      # writes its result into the bind-mounted checkout (the recipe restores the owner).
+      - ZERODECK_LIFECYCLE_MANUAL
+      - ZERODECK_LIFECYCLE_MANAGED
+      - ZERODECK_LIFECYCLE_MANUAL_SHA256
+      - ZERODECK_LIFECYCLE_MANAGED_SHA256
+      - ZERODECK_LIFECYCLE_PROFILE
+      - ZERODECK_LIFECYCLE_TAG
+      - ZERODECK_LIFECYCLE_RESULT_DIR
+      - ZERODECK_LIFECYCLE_ALLOW_NON_X86_64
 
 volumes:
   blood-build:

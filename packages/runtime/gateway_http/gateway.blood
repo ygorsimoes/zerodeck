@@ -100,6 +100,20 @@ pub struct PluginCallHttpReply {
     pub body: str,
 }
 
+/// Result of admitting a legacy HTTP `call_plugin_method` without blocking the reactor.
+@derive(Eq)
+pub enum PluginCallStart {
+    Ready { reply: PluginCallHttpReply },
+    Pending { call_id: u64 },
+}
+
+/// Completed asynchronous legacy HTTP `call_plugin_method` reply keyed by its `call_id`.
+@derive(Eq)
+pub struct CompletedHttpRpc {
+    pub call_id: u64,
+    pub reply: PluginCallHttpReply,
+}
+
 /// Runtime services injected into the HTTP gateway by the daemon (CEF supervisor and legacy
 /// plugin RPC dispatch). Keeping this boundary as a service preserves the gateway package's
 /// dependency direction: `daemon` implements the layer over its `CallCoordinator`/workers.
@@ -113,6 +127,14 @@ pub service GatewayBackend {
         args_json: Option<str>,
         legacy: Option<bool>,
     ) -> PluginCallHttpReply;
+    fn start_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> PluginCallStart;
+    fn drain_http_plugin_replies() -> Vec<CompletedHttpRpc>;
+    fn has_http_plugin_replies() -> bool;
 }
 
 /// Fail-closed backend used by route tests and servers without a live daemon supervisor.
@@ -135,6 +157,23 @@ pub layer NoGatewayBackend: GatewayBackend {
             body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
         }
     }
+    fn start_plugin_method(
+        _plugin_name: str,
+        _method_name: str,
+        _args_json: Option<str>,
+        _legacy: Option<bool>,
+    ) -> PluginCallStart {
+        .Ready {
+            reply: PluginCallHttpReply {
+                status: 503u16,
+                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+            },
+        }
+    }
+    fn drain_http_plugin_replies() -> Vec<CompletedHttpRpc> {
+        Vec.new<CompletedHttpRpc>()
+    }
+    fn has_http_plugin_replies() -> bool { false }
 }
 
 /// Runtime configuration injected into the HTTP gateway.
@@ -484,7 +523,23 @@ priv fn legacy_get_plugins_response() -> http.Response needs { PluginAssetLoader
     json_response(200u16, text)
 }
 
-priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
+/// Returns `true` when `req` targets the legacy HTTP `call_plugin_method` route.
+pub fn is_legacy_call_method_route(req: http.Request) -> bool {
+    if req.route_id != ROUTE_LEGACY_METHOD {
+        return false
+    }
+    let raw_name = req.param(0u64) ?? ""
+    match decode_safe_segment(raw_name) {
+        .Ok(n) => n == "call_plugin_method",
+        .Err(_) => false,
+    }
+}
+
+/// Validates and parses a legacy `POST /methods/call_plugin_method` request against the loaded
+/// plugin inventory.
+pub fn parse_legacy_call_request(
+    req: http.Request,
+) -> Result<(str, str, Option<str>, Option<bool>), http.Response> needs { PluginAssetLoader } {
     let raw_body = req.body_bytes()
     let text_opt: Option<str> = try {
         .Some(std.bytes.to_str(raw_body)?)
@@ -492,14 +547,14 @@ priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { 
         std.Malformed { .. } => .None,
     }
     let .Some(body_text) = text_opt else {
-        return json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
     let parsed = match (try std.json.Value.parse(body_text)) {
         .Ok(v) => v,
-        .Err(_) => return json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"),
+        .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
     }
     if !(parsed is .Object { .. }) {
-        return json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
     let plugin_name = ""
     let method_name = ""
@@ -544,10 +599,10 @@ priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { 
         }
     }
     if bad_types || !got_plugin || !got_method {
-        return json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
     if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
-        return json_response(400u16, "{\"success\":false,\"result\":\"invalid or private plugin method name\"}")
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid or private plugin method name\"}"))
     }
     let names = PluginAssetLoader.plugin_names()
     let found = false
@@ -559,7 +614,15 @@ priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { 
     }
     if !found {
         let msg = "{\"success\":false,\"result\":${std.json.encode("plugin `${plugin_name}` not found")}}"
-        return json_response(404u16, msg)
+        return .Err(json_response(404u16, msg))
+    }
+    .Ok((plugin_name, method_name, args_json, legacy))
+}
+
+priv fn legacy_call_method_response(req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
+    let (plugin_name, method_name, args_json, legacy) = match parse_legacy_call_request(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
     }
     let result = GatewayBackend.call_plugin_method(plugin_name.clone(), method_name, args_json, legacy)
     json_response(result.status, result.body)

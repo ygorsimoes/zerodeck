@@ -1,123 +1,11 @@
 /// Daemon implementation of `gateway_http.GatewayBackend`: CEF supervisor endpoints and legacy
-/// HTTP plugin RPC routed through the same `CallCoordinator`/worker dispatch path as WebSocket.
+/// HTTP plugin RPC routed asynchronously through the same `CallCoordinator`/worker path as WS.
 namespace daemon
 
-priv fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
-    match frame {
-        .Reply { id: _, result_json } => gateway_http.PluginCallHttpReply {
-            status: 200u16,
-            body: "{\"success\":true,\"result\":${result_json}}",
-        },
-        .Error { id: _, name, message } => backend_error_reply(name, message),
-        .Discard { id: _ } => gateway_http.PluginCallHttpReply {
-            status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}",
-        },
-    }
-}
-
-priv fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
-    let msg_json = std.json.encode(message.clone())
-    let name_json = std.json.encode(name.clone())
-    if name == "CallTimeoutError" {
-        return gateway_http.PluginCallHttpReply {
-            status: 504u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
-        }
-    }
-    if name == "PluginNotFoundError" {
-        return gateway_http.PluginCallHttpReply {
-            status: 404u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
-        }
-    }
-    if name == "ValueError" {
-        return gateway_http.PluginCallHttpReply {
-            status: 400u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
-        }
-    }
-    if name == "TooManyPendingCalls" {
-        return gateway_http.PluginCallHttpReply {
-            status: 413u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
-        }
-    }
-    if name == "PluginDisabledError"
-        || name == "SafeModeError"
-        || name == "PluginBlockedError"
-        || name == "PassivePluginError"
-        || name == "PluginFailedError"
-        || name == "WorkerStopped"
-        || name == "BackendError"
-    {
-        return gateway_http.PluginCallHttpReply {
-            status: 503u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
-        }
-    }
-    // Python plugin exception from the worker: Rust returns 200 with a typed failure object.
-    gateway_http.PluginCallHttpReply {
-        status: 200u16,
-        body: "{\"success\":false,\"result\":{\"name\":${name_json},\"error\":${msg_json},\"traceback\":null}}",
-    }
-}
-
-priv fn backend_output_reply(text: str) -> Option<gateway_http.PluginCallHttpReply> {
-    let parsed = match (try std.json.Value.parse(text)) {
-        .Ok(v) => v,
-        .Err(_) => return .None,
-    }
-    let some_type = parsed.get_view("type")
-    let type_code: i64 = match some_type {
-        .Some(v) => v.as_i64() ?? 0i64,
-        .None => 0i64,
-    }
-    if type_code == 1i64 {
-        let result_json = match parsed.get_view("result") {
-            .Some(v) => std.json.encode(v),
-            .None => "null".clone(),
-        }
-        return .Some(gateway_http.PluginCallHttpReply {
-            status: 200u16,
-            body: "{\"success\":true,\"result\":${result_json}}",
-        })
-    }
-    if type_code == -1i64 {
-        let name = match parsed.get_view("error") {
-            .Some(err) => match err.get_view("name") {
-                .Some(v) => v.as_str() ?? "".clone(),
-                .None => "".clone(),
-            },
-            .None => "".clone(),
-        }
-        let message = match parsed.get_view("error") {
-            .Some(err) => match err.get_view("error") {
-                .Some(v) => v.as_str() ?? "".clone(),
-                .None => "".clone(),
-            },
-            .None => "".clone(),
-        }
-        return .Some(backend_error_reply(name, message))
-    }
-    if type_code == 2i64 {
-        return .Some(gateway_http.PluginCallHttpReply {
-            status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}",
-        })
-    }
-    .None
-}
-
-priv fn backend_handle_outputs(outputs: Vec<OutboundWs>) -> Option<gateway_http.PluginCallHttpReply> {
+priv fn queue_deferred_ws(mut coord: CallCoordinator, outputs: Vec<OutboundWs>) {
     for item in outputs {
-        if item.token_raw == 0u64 {
-            if backend_output_reply(item.text) is .Some(reply) {
-                return .Some(reply)
-            }
-        }
+        coord.deferred_ws_outputs.push(OutboundWs { token_raw: item.token_raw, text: item.text.clone() })
     }
-    .None
 }
 
 priv fn backend_plugin_api_version(coord: CallCoordinator, plugin_name: str) -> Option<i64> {
@@ -175,6 +63,48 @@ priv fn backend_build_rpc(
     ("loader/call_plugin_method".clone(), rest, false)
 }
 
+/// Non-blocking legacy HTTP RPC admission used by `GatewayServer`: admits the request into
+/// `CallCoordinator`, dispatches immediately if a permit is available, and returns `.Pending`
+/// without sleeping or polling workers on the reactor thread.
+priv fn backend_start_plugin_locked(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    plugin_name: str,
+    method_name: str,
+    args_json: Option<str>,
+    legacy: Option<bool>,
+) -> gateway_http.PluginCallStart needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Process,
+} {
+    let api_version = backend_plugin_api_version(coord.clone(), plugin_name.clone()) ?? 1i64
+    let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
+    let now_ns = std.sys.Clock.now()
+    let call_id = coord.http_call_seq + 1u64
+    coord.http_call_seq = call_id
+    match coord.handle_http_plugin_rpc(now_ns, call_id, route, rpc_args) {
+        .SendNow { frame } => .Ready { reply: backend_frame_reply(frame) },
+        .InstallPlugin { .. } => .Ready {
+            reply: gateway_http.PluginCallHttpReply {
+                status: 500u16,
+                body: "{\"success\":false,\"result\":\"unexpected install route\"}",
+            },
+        },
+        .Joined | .Queued => .Pending { call_id },
+        .InvokePlugin { ipc_id, plugin_name: pname, method_name: mname, args_json: fargs, key: _, legacy: lflag } => {
+            let outs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, pname, mname, fargs, lflag)
+            queue_deferred_ws(mut coord, outs)
+            match coord.take_completed_http_rpc(call_id) {
+                .Some(reply) => .Ready { reply },
+                .None => .Pending { call_id },
+            }
+        }
+    }
+}
+
+/// Synchronous legacy helper retained for direct unit tests; routes WS completions to
+/// `coord.deferred_ws_outputs` and drains `pending_events` on every polled worker.
 priv fn backend_call_plugin_locked(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
@@ -212,14 +142,16 @@ priv fn backend_call_plugin_locked(
         }
         .InvokePlugin { ipc_id, plugin_name: pname, method_name: mname, args_json: fargs, key: _, legacy: lflag } => {
             let outs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, pname, mname, fargs, lflag)
-            finished = backend_handle_outputs(outs)
+            queue_deferred_ws(mut coord, outs)
+            finished = coord.take_completed_http_rpc(call_id)
         }
     }
     while finished is .None {
         let now = std.sys.Clock.now()
         if now >= deadline_ns {
             let outs = coord.expire_pending_calls(now)
-            if backend_handle_outputs(outs) is .Some(r) {
+            queue_deferred_ws(mut coord, outs)
+            if coord.take_completed_http_rpc(call_id) is .Some(r) {
                 finished = .Some(r)
                 break
             }
@@ -229,13 +161,15 @@ priv fn backend_call_plugin_locked(
         let n = workers.len_linear()
         for i in 0u64..n {
             let replies = workers.items[i].poll()
+            let _ = workers.items[i].take_events()
             if !replies.is_empty() {
                 let pname = workers.items[i].info.name.clone()
                 for rep in replies {
                     let outs = coord.complete_ipc(now, pname.clone(), rep)
-                    if backend_handle_outputs(outs) is .Some(r) {
-                        finished = .Some(r)
-                    }
+                    queue_deferred_ws(mut coord, outs)
+                }
+                if coord.take_completed_http_rpc(call_id) is .Some(r) {
+                    finished = .Some(r)
                 }
             }
         }
@@ -243,14 +177,16 @@ priv fn backend_call_plugin_locked(
             let invs = coord.take_invocations()
             for inv in invs {
                 let outs = dispatch_invoke_plugin(mut workers, mut coord, now, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json, inv.legacy)
-                if backend_handle_outputs(outs) is .Some(r) {
-                    finished = .Some(r)
-                }
+                queue_deferred_ws(mut coord, outs)
+            }
+            if coord.take_completed_http_rpc(call_id) is .Some(r) {
+                finished = .Some(r)
             }
         }
         if finished is .None {
             let expired = coord.expire_pending_calls(now)
-            if backend_handle_outputs(expired) is .Some(r) {
+            queue_deferred_ws(mut coord, expired)
+            if coord.take_completed_http_rpc(call_id) is .Some(r) {
                 finished = .Some(r)
             }
         }
@@ -323,5 +259,49 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
         )
         runtime.put(st)
         out
+    }
+
+    fn start_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> gateway_http.PluginCallStart {
+        let .Some(st) = runtime.take() else {
+            return .Ready {
+                reply: gateway_http.PluginCallHttpReply {
+                    status: 503u16,
+                    body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
+                },
+            }
+        }
+        let out = backend_start_plugin_locked(
+            mut st.coord,
+            mut st.workers,
+            plugin_name.clone(),
+            method_name.clone(),
+            args_json.clone(),
+            legacy,
+        )
+        runtime.put(st)
+        out
+    }
+
+    fn drain_http_plugin_replies() -> Vec<gateway_http.CompletedHttpRpc> {
+        let .Some(st) = runtime.take() else {
+            return Vec.new<gateway_http.CompletedHttpRpc>()
+        }
+        let out = st.coord.take_completed_http_rpcs()
+        runtime.put(st)
+        out
+    }
+
+    fn has_http_plugin_replies() -> bool {
+        let .Some(st) = runtime.take() else {
+            return false
+        }
+        let ready = !st.coord.completed_http_rpcs.is_empty()
+        runtime.put(st)
+        ready
     }
 }

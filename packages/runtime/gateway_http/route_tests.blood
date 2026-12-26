@@ -116,6 +116,33 @@ layer ActiveRouteBackend: GatewayBackend {
         }
         PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}".clone() }
     }
+
+    fn start_plugin_method(
+        plugin_name: str,
+        method_name: str,
+        args_json: Option<str>,
+        legacy: Option<bool>,
+    ) -> PluginCallStart {
+        let _ = args_json
+        let _ = legacy
+        if plugin_name == "ci-echo" && method_name == "echo" {
+            return .Ready {
+                reply: PluginCallHttpReply {
+                    status: 200u16,
+                    body: "{\"success\":true,\"result\":{\"plugin\":\"CI Echo\",\"value\":\"hello\"}}".clone(),
+                },
+            }
+        }
+        .Ready {
+            reply: PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}".clone() },
+        }
+    }
+
+    fn drain_http_plugin_replies() -> Vec<CompletedHttpRpc> {
+        Vec.new<CompletedHttpRpc>()
+    }
+
+    fn has_http_plugin_replies() -> bool { false }
 }
 
 test "declared HTTP route table matches frozen contract exactly" {

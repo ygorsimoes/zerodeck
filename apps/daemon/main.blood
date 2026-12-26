@@ -80,6 +80,16 @@ priv fn enqueue_to_token(mut ws_loop: gateway_http.WsLoop, token_raw: u64, text:
     let _ = ws_loop.enqueue_text(std.sys.Token { raw: token_raw }, text)
 }
 
+priv fn flush_deferred_ws_outputs(
+    mut coord: CallCoordinator,
+    mut ws_loop: gateway_http.WsLoop,
+) needs { std.sys.Net, std.sys.Poll } {
+    let outs = coord.take_deferred_ws_outputs()
+    for item in outs {
+        enqueue_to_token(mut ws_loop, item.token_raw, item.text)
+    }
+}
+
 priv fn dispatch_invoke_plugin(
     mut workers: Vec<PluginWorker>,
     mut coord: CallCoordinator,
@@ -163,6 +173,7 @@ priv fn process_ws_message(
             let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
             match coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json, fp_json, fp_err) {
                 .SendNow { frame } => {
+                    flush_deferred_ws_outputs(mut coord, mut ws_loop)
                     enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                 }
                 .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _, legacy } => {
@@ -177,11 +188,14 @@ priv fn process_ws_message(
                         .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
                     }
                     let _ = coord.cache.complete(now_ns, key, frame)
+                    flush_deferred_ws_outputs(mut coord, mut ws_loop)
                     enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                 }
                 .Joined => {}
                 .Queued => {}
             }
+            flush_deferred_ws_outputs(mut coord, mut ws_loop)
+            dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
         }
         .FullSync { calls } => {
             for call in calls {
@@ -198,6 +212,7 @@ priv fn process_ws_message(
                 let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
                 match coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, fp_json, fp_err) {
                     .SendNow { frame } => {
+                        flush_deferred_ws_outputs(mut coord, mut ws_loop)
                         enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
                     .InvokePlugin { ipc_id, plugin_name, method_name, args_json, key: _, legacy } => {
@@ -212,11 +227,14 @@ priv fn process_ws_message(
                             .Err((ename, emsg)) => replay.ReplyFrame.Error { id, name: ename, message: emsg },
                         }
                         let _ = coord.cache.complete(now_ns, key, frame)
+                        flush_deferred_ws_outputs(mut coord, mut ws_loop)
                         enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
                     }
                     .Joined => {}
                     .Queued => {}
                 }
+                flush_deferred_ws_outputs(mut coord, mut ws_loop)
+                dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
             }
         }
     }
@@ -302,6 +320,7 @@ priv fn poll_workers(
     for item in admin_outs {
         enqueue_to_token(mut ws_loop, item.token_raw, item.text)
     }
+    flush_deferred_ws_outputs(mut coord, mut ws_loop)
     let expired_outs = coord.expire_pending_calls(now_ns)
     if !expired_outs.is_empty() {
         for item in expired_outs {
@@ -843,9 +862,13 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             // advance the debug hot-reload watcher.
             poll_workers(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
             reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
+            flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+            dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
             persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir)
             refresh_update_status_at(mut rt_state.coord, now_ns, false)
             let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
+            flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+            dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
             for wev in watch_events {
                 let args_json = "[{\"plugin\":${std.json.encode(wev.plugin)},\"directory\":${std.json.encode(wev.directory)}}]"
                 let event_text = encode_ws_event(wev.event, args_json)

@@ -230,6 +230,170 @@ priv fn PendingFetchQueue.release(move q: PendingFetchQueue) {
     )
 }
 
+/// One admitted asynchronous legacy HTTP `call_plugin_method` awaiting its coordinator reply.
+priv struct PendingRpcRequest {
+    priv conn_id: http.ConnId,
+    priv call_id: u64,
+    priv allow_cors: bool,
+    priv mode: http.BodyMode,
+}
+
+priv struct PendingRpcState {
+    priv items: Vec<PendingRpcRequest>,
+}
+
+/// Shareable hand-off queue from `GatewayDaemonStreamAppLive.handle` to `GatewayServer.step`.
+priv struct PendingRpcQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<PendingRpcState>>,
+}
+
+priv fn PendingRpcQueue.new() -> PendingRpcQueue {
+    PendingRpcQueue {
+        inner: std.sync.Shared.new<std.sync.Mutex<PendingRpcState>>(
+            std.sync.Mutex.new<PendingRpcState>(PendingRpcState {
+                items: Vec.new<PendingRpcRequest>(),
+            }),
+        ),
+    }
+}
+
+priv fn mutex_push_pending_rpc(m: std.sync.Mutex<PendingRpcState>, mut slot: Option<PendingRpcRequest>) {
+    std.sync.Mutex.with<PendingRpcState, ()>(m, |mut st: PendingRpcState| {
+        let taken = std.mem.replace<Option<PendingRpcRequest>>(mut slot, .None)
+        if move taken is .Some(entry) {
+            st.items.push(entry)
+        }
+    })
+}
+
+priv fn PendingRpcQueue.push(q: PendingRpcQueue, move item: PendingRpcRequest) {
+    let slot: Option<PendingRpcRequest> = .Some(item)
+    std.sync.Shared.with<std.sync.Mutex<PendingRpcState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<PendingRpcState>| {
+            mutex_push_pending_rpc(m, mut slot)
+        },
+    )
+}
+
+priv fn PendingRpcQueue.take_all(q: PendingRpcQueue) -> Vec<PendingRpcRequest> {
+    std.sync.Shared.with<std.sync.Mutex<PendingRpcState>, Vec<PendingRpcRequest>>(
+        q.inner,
+        |m: std.sync.Mutex<PendingRpcState>| -> Vec<PendingRpcRequest> {
+            std.sync.Mutex.with<PendingRpcState, Vec<PendingRpcRequest>>(
+                m,
+                |mut st: PendingRpcState| -> Vec<PendingRpcRequest> {
+                    std.mem.replace<Vec<PendingRpcRequest>>(mut st.items, Vec.new<PendingRpcRequest>())
+                },
+            )
+        },
+    )
+}
+
+priv fn PendingRpcQueue.release(move q: PendingRpcQueue) {
+    let PendingRpcQueue { inner } = move q
+    std.sync.Shared.release_with<std.sync.Mutex<PendingRpcState>>(
+        move inner,
+        |move m: std.sync.Mutex<PendingRpcState>| {
+            let _st = std.sync.Mutex.into_inner<PendingRpcState>(move m)
+        },
+    )
+}
+
+priv const RPC_STREAM_MAX_QUEUE_BYTES: u64 = 16_777_216u64
+priv const RPC_STREAM_WRITE_TIMEOUT_MS: u64 = 30_000u64
+
+priv fn write_rpc_http_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    body_text: str,
+    date: [u8],
+    allow_cors: bool,
+    mode: http.BodyMode,
+) {
+    let out = std.bytes.Bytes.new()
+    let rw = http.begin_response(mut out, status, date)
+    let _ = http.push_header(mut out, rw, "Content-Type", "application/json")
+    let _ = http.push_header(mut out, rw, "Connection", "close")
+    if allow_cors {
+        let _ = http.push_header(mut out, rw, "Access-Control-Allow-Origin", STEAM_ORIGIN)
+        let _ = http.push_header(mut out, rw, "Access-Control-Allow-Credentials", "true")
+        let _ = http.push_header(mut out, rw, "Vary", "Origin")
+    }
+    let body = http.begin_body_sized(mut out, move rw, body_text.len())
+    if !(mode is .HeadOnly) {
+        out.push_str(body_text)
+    }
+    http.end_response(mut out, move body)
+    tx.push_bytes(out.view_of())
+}
+
+priv fn handle_legacy_call_stream(
+    cfg: GatewayConfig,
+    pending_rpc_queue: PendingRpcQueue,
+    conn_id: http.ConnId,
+    mut req: http.Request,
+    date: [u8],
+    close: bool,
+    mode: http.BodyMode,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction needs { PluginAssetLoader, GatewayBackend } {
+    let cors = steam_cors_config()
+    let allow_q = is_query_auth_path(req.path())
+    if authorize_request(req, cfg.auth_token, allow_q) != .Allow {
+        let resp = http.Response.text(403u16, "Forbidden")
+        req.apply_cors(mut resp, cors)
+        http.write_response(mut tx, move resp, date, close, mode)
+        return .Respond
+    }
+    if req.cors_preflight(cors) is .Some(preflight) {
+        http.write_response(mut tx, move preflight, date, close, mode)
+        return .Respond
+    }
+    if http.unmatched_response(req) is .Some(unmatched) {
+        let resp = unmatched
+        req.apply_cors(mut resp, cors)
+        http.write_response(mut tx, move resp, date, close, mode)
+        return .Respond
+    }
+    let (plugin_name, method_name, args_json, legacy) = match parse_legacy_call_request(req) {
+        .Ok(v) => v,
+        .Err(err_resp) => {
+            let resp = err_resp
+            req.apply_cors(mut resp, cors)
+            http.write_response(mut tx, move resp, date, close, mode)
+            return .Respond
+        }
+    }
+    match GatewayBackend.start_plugin_method(plugin_name, method_name, args_json, legacy) {
+        .Ready { reply } => {
+            let resp = json_response(reply.status, reply.body)
+            req.apply_cors(mut resp, cors)
+            http.write_response(mut tx, move resp, date, close, mode)
+            .Respond
+        }
+        .Pending { call_id } => {
+            let allow_cors = is_steam_cors_origin(req)
+            pending_rpc_queue.push(PendingRpcRequest {
+                conn_id,
+                call_id,
+                allow_cors,
+                mode,
+            })
+            // Reserve the HTTP/1.1 prefix; the full response is pushed asynchronously when the
+            // coordinator completes `call_id` (without blocking the reactor loop).
+            tx.push_str("HTTP/1.1 ")
+            http.StreamAction.StartSse {
+                config: http.SseConfig {
+                    max_queue_bytes: RPC_STREAM_MAX_QUEUE_BYTES,
+                    heartbeat_ms: 0u64,
+                    write_timeout_ms: RPC_STREAM_WRITE_TIMEOUT_MS,
+                },
+            }
+        }
+    }
+}
+
 /// Active non-blocking upstream open owned by `GatewayServer`.
 priv linear struct ActiveFetchOpen {
     priv conn_id: http.ConnId,
@@ -561,6 +725,7 @@ priv fn handle_daemon_stream_request_live(
     queue: WsDetachQueue,
     fetch_queue: FetchStreamQueue,
     pending_queue: PendingFetchQueue,
+    pending_rpc_queue: PendingRpcQueue,
     conn_id: http.ConnId,
     mut req: http.Request,
     date: [u8],
@@ -578,6 +743,9 @@ priv fn handle_daemon_stream_request_live(
     }
     if is_fetch_route_id(req.route_id) {
         return handle_fetch_stream(cfg, pending_queue, conn_id, mut req, date, close, mode, mut tx)
+    }
+    if is_legacy_call_method_route(req) {
+        return handle_legacy_call_stream(cfg, pending_rpc_queue, conn_id, mut req, date, close, mode, mut tx)
     }
     let resp = handle_http_request_with_assets(cfg, mut req)
     http.write_response(mut tx, move resp, date, close, mode)
@@ -616,6 +784,7 @@ priv layer GatewayDaemonStreamAppLive(
     queue: WsDetachQueue,
     fetch_queue: FetchStreamQueue,
     pending_queue: PendingFetchQueue,
+    pending_rpc_queue: PendingRpcQueue,
 ): http.StreamApp needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_daemon_routes(mut b)?
@@ -632,7 +801,7 @@ priv layer GatewayDaemonStreamAppLive(
         close: bool,
         mut tx: std.bytes.Bytes,
     ) -> http.StreamAction {
-        handle_daemon_stream_request_live(cfg, queue, fetch_queue, pending_queue, id, mut req, date, close, mut tx)
+        handle_daemon_stream_request_live(cfg, queue, fetch_queue, pending_queue, pending_rpc_queue, id, mut req, date, close, mut tx)
     }
 
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
@@ -654,6 +823,8 @@ pub linear struct GatewayServer {
     priv queue: WsDetachQueue,
     priv fetch_queue: FetchStreamQueue,
     priv pending_queue: PendingFetchQueue,
+    priv pending_rpc_queue: PendingRpcQueue,
+    priv pending_rpcs: Vec<PendingRpcRequest>,
     priv pending_fetches: Vec<ActiveFetchOpen>,
     priv fetch_streams: Vec<ActiveFetchStream>,
     priv finishing_fetches: Vec<http.ConnId>,
@@ -676,12 +847,14 @@ pub fn GatewayServer.open(
     }
     let fetch_queue = FetchStreamQueue.new()
     let pending_queue = PendingFetchQueue.new()
+    let pending_rpc_queue = PendingRpcQueue.new()
     let router = try {
-        provide { GatewayDaemonStreamAppLive(gw_cfg, queue, fetch_queue, pending_queue) } {
+        provide { GatewayDaemonStreamAppLive(gw_cfg, queue, fetch_queue, pending_queue, pending_rpc_queue) } {
             http.compile_stream_app()?
         }
     } catch {
         err => {
+            pending_rpc_queue.release()
             pending_queue.release()
             fetch_queue.release()
             fail err
@@ -690,6 +863,7 @@ pub fn GatewayServer.open(
     let listener = match (try http.listen_on(bind_ip, srv_cfg.port)) {
         .Ok(l) => move l,
         .Err(err) => {
+            pending_rpc_queue.release()
             pending_queue.release()
             fetch_queue.release()
             fail err
@@ -699,6 +873,7 @@ pub fn GatewayServer.open(
         std.sys.Net.local_port(listener)?
     } catch {
         err => {
+            pending_rpc_queue.release()
             pending_queue.release()
             fetch_queue.release()
             std.sys.Net.close_quiet(move listener)
@@ -709,6 +884,7 @@ pub fn GatewayServer.open(
         std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
     } catch {
         err => {
+            pending_rpc_queue.release()
             pending_queue.release()
             fetch_queue.release()
             std.sys.Net.close_quiet(move listener)
@@ -736,6 +912,8 @@ pub fn GatewayServer.open(
             queue: queue.share(),
             fetch_queue,
             pending_queue,
+            pending_rpc_queue,
+            pending_rpcs: Vec.new<PendingRpcRequest>(),
             pending_fetches: Vec.new_linear<ActiveFetchOpen>(),
             fetch_streams: Vec.new_linear<ActiveFetchStream>(),
             finishing_fetches: Vec.new<http.ConnId>(),
@@ -751,6 +929,7 @@ pub fn GatewayServer.open(
             } catch {
                 std.sys.IoError { .. } => ()
             }
+            pending_rpc_queue.release()
             pending_queue.release()
             fetch_queue.release()
             std.sys.Net.close_quiet(move listener)
@@ -1003,6 +1182,69 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) needs
     s.finishing_fetches = still_finishing
 }
 
+priv fn pump_pending_rpcs(mut s: GatewayServer, now_ms: u64) needs { GatewayBackend, std.sys.Net, std.sys.Poll } {
+    let incoming = s.pending_rpc_queue.take_all()
+    for item in incoming {
+        s.pending_rpcs.push(PendingRpcRequest {
+            conn_id: item.conn_id,
+            call_id: item.call_id,
+            allow_cors: item.allow_cors,
+            mode: item.mode,
+        })
+    }
+    if s.pending_rpcs.is_empty() {
+        if GatewayBackend.has_http_plugin_replies() {
+            let _ = GatewayBackend.drain_http_plugin_replies()
+        }
+        return
+    }
+    let live = Vec.new<PendingRpcRequest>()
+    for entry in s.pending_rpcs {
+        if s.reactor.stream_queued(entry.conn_id) is .Some(_) {
+            live.push(PendingRpcRequest {
+                conn_id: entry.conn_id,
+                call_id: entry.call_id,
+                allow_cors: entry.allow_cors,
+                mode: entry.mode,
+            })
+        }
+    }
+    s.pending_rpcs = live
+    if !GatewayBackend.has_http_plugin_replies() {
+        return
+    }
+    let completed = GatewayBackend.drain_http_plugin_replies()
+    if completed.is_empty() {
+        return
+    }
+    let remaining = Vec.new<PendingRpcRequest>()
+    for entry in s.pending_rpcs {
+        let matched: Option<PluginCallHttpReply> = .None
+        for item in completed {
+            if item.call_id == entry.call_id {
+                matched = .Some(item.reply.clone())
+                break
+            }
+        }
+        match matched {
+            .Some(reply) => {
+                let out = std.bytes.Bytes.new()
+                write_rpc_http_response(mut out, reply.status, reply.body, s.date_buf, entry.allow_cors, entry.mode)
+                let _ = push_raw_finish(mut s, entry.conn_id, out.view_of()[9u64..out.len()], now_ms)
+            }
+            .None => {
+                remaining.push(PendingRpcRequest {
+                    conn_id: entry.conn_id,
+                    call_id: entry.call_id,
+                    allow_cors: entry.allow_cors,
+                    mode: entry.mode,
+                })
+            }
+        }
+    }
+    s.pending_rpcs = remaining
+}
+
 /// Runs one bounded reactor turn: checks `SIGTERM`/`SIGINT`, waits up to `tick_ms`,
 /// dispatches stream I/O, pumps active streaming `/fetch` responses, and returns `false`
 /// once draining has finished.
@@ -1024,16 +1266,22 @@ pub fn GatewayServer.step(mut s: GatewayServer) -> bool needs { PluginAssetLoade
     if sig is .Some(_) && !s.reactor.is_draining() {
         s.reactor.begin_drain_sockets(s.transport, now_ms, s.drain_ms)
     }
-    let has_active_fetch = s.fetch_streams.len_linear() > 0u64
-        || s.finishing_fetches.len() > 0u64
-        || s.pending_fetches.len_linear() > 0u64
-    let wait_ms = if has_active_fetch { 1u64 } else { s.tick_ms }
-    s.reactor.wait_capped(now_ms, wait_ms)?
-    provide { GatewayDaemonStreamAppLive(s.gw_cfg, s.queue, s.fetch_queue, s.pending_queue) } {
-        http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
+    let has_ready_rpc = s.pending_rpcs.len() > 0u64 && GatewayBackend.has_http_plugin_replies()
+    if has_ready_rpc {
+        pump_pending_rpcs(mut s, now_ms)
+    } else {
+        let has_active_fetch = s.fetch_streams.len_linear() > 0u64
+            || s.finishing_fetches.len() > 0u64
+            || s.pending_fetches.len_linear() > 0u64
+        let wait_ms = if has_active_fetch { 1u64 } else { s.tick_ms }
+        s.reactor.wait_capped(now_ms, wait_ms)?
+        provide { GatewayDaemonStreamAppLive(s.gw_cfg, s.queue, s.fetch_queue, s.pending_queue, s.pending_rpc_queue) } {
+            http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
+        }
     }
     let after_ns = std.sys.Clock.now()
     let after_ms = after_ns / 1_000_000u64
+    pump_pending_rpcs(mut s, after_ms)
     pump_pending_fetches(mut s, after_ns, after_ms)
     pump_fetch_streams(mut s, after_ns, after_ms)
     if s.reactor.is_draining() {
@@ -1055,6 +1303,8 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.HostReso
         queue,
         fetch_queue,
         pending_queue,
+        pending_rpc_queue,
+        pending_rpcs: _,
         pending_fetches,
         fetch_streams,
         finishing_fetches: _,
@@ -1071,6 +1321,7 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.HostReso
         let ActiveFetchStream { id: _, upstream } = move entry
         upstream.close()
     }
+    pending_rpc_queue.release()
     pending_queue.release()
     fetch_queue.release()
     reactor.close_sockets(transport)

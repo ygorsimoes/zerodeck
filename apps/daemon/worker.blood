@@ -1699,6 +1699,11 @@ priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) 
 }
 
 /// Queues a plugin method IPC call onto `worker` (non-blocking).
+///
+/// `CallCoordinator` is the single source of truth for `WORKER_MAX_CONCURRENT_CALLS` (mirroring
+/// Rust `supervisor.rs` where dropping a timed-out call's permit allows new calls while the old
+/// worker method finishes). `w.in_flight_calls` only tracks unanswered wire IPC frames, and
+/// `WORKER_MAX_QUEUED_CALL_BYTES` bounds outbound socket buffering.
 pub fn PluginWorker.enqueue_call(
     mut w: PluginWorker,
     ipc_id: str,
@@ -1707,9 +1712,6 @@ pub fn PluginWorker.enqueue_call(
     legacy: bool = false,
 ) -> bool needs { std.sys.Net, std.sys.Process } {
     if w.dead {
-        return false
-    }
-    if w.in_flight_calls >= contracts.limits.WORKER_MAX_CONCURRENT_CALLS {
         return false
     }
     let legacy_tail = if legacy { ",\"legacy\":true" } else { "" }

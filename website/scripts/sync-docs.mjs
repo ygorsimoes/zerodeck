@@ -84,6 +84,7 @@ function descriptionOf(body) {
       /^#{1,6}\s/.test(line) ||
       /^```/.test(line) ||
       /^\|/.test(line) ||
+      /^>/.test(line) ||
       /^\s*(?:[-*+]|\d+\.)\s/.test(line) ||
       /^(?:-{3,}|\*{3,}|_{3,})$/.test(line)
     ) {
@@ -100,11 +101,12 @@ function descriptionOf(body) {
           /^#{1,6}\s/.test(current) ||
           /^```/.test(current) ||
           /^\|/.test(current) ||
+          /^>/.test(current) ||
           /^\s*(?:[-*+]|\d+\.)\s/.test(current))
       ) {
         break;
       }
-      collected.push(current.replace(/^>\s?/, ''));
+      collected.push(current);
       index += 1;
     }
     const text = stripMarkdown(collected.join(' '));

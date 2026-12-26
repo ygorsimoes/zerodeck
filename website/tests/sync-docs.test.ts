@@ -211,3 +211,38 @@ test('sync-docs handles create, edit, remove and rename without stale files', as
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('sync-docs skips leading implementation-note blockquotes for descriptions', async () => {
+  const root = await createFixtureRepo();
+  try {
+    await write(
+      root,
+      'docs/architecture/adr/0002-note.md',
+      [
+        '# ADR with a note',
+        '',
+        '> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023.md).',
+        '',
+        '## Context',
+        '',
+        'The real summary belongs to the first prose paragraph.',
+        '',
+        '## Decision',
+        '',
+        'Details.',
+        '',
+      ].join('\n'),
+    );
+    const outDir = path.join(root, 'website/.generated/content/docs');
+
+    await syncDocs({ repoRoot: root, quiet: true });
+    const generated = await readFile(path.join(outDir, 'architecture/adr/0002-note.md'), 'utf8');
+    assert.match(
+      generated,
+      /^---\ntitle: "ADR with a note"\ndescription: "The real summary belongs to the first prose paragraph\."\n---\n/,
+    );
+    assert.equal(generated.includes('description: "Implementation note'), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

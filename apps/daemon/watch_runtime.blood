@@ -16,12 +16,16 @@ priv struct WatchSlot {
 pub struct WatchRuntimeState {
     priv slots: Vec<WatchSlot>,
     priv pending: Vec<inventory.PendingDirty>,
+    priv last_scan_ms: u64,
+    priv has_scanned: bool,
 }
 
 pub fn WatchRuntimeState.new() -> WatchRuntimeState {
     WatchRuntimeState {
         slots: Vec.new<WatchSlot>(),
         pending: Vec.new<inventory.PendingDirty>(),
+        last_scan_ms: 0u64,
+        has_scanned: false,
     }
 }
 
@@ -64,19 +68,18 @@ priv fn watch_collect_files(base: str, rel_dir: str, mut backend: Vec<inventory.
     }
 }
 
-priv fn watch_scan_scope(base: str, scope: inventory.DirtyScope) -> Vec<inventory.FileStamp> needs { std.sys.Fs } {
+/// Single recursive pass over a plugin directory producing sorted backend/frontend snapshots.
+priv fn watch_scan_plugin(base: str) -> (Vec<inventory.FileStamp>, Vec<inventory.FileStamp>) needs { std.sys.Fs } {
     let backend = Vec.new<inventory.FileStamp>()
     let frontend = Vec.new<inventory.FileStamp>()
     watch_collect_files(base, "", mut backend, mut frontend)
-    let out: Vec<inventory.FileStamp> = if scope is .Frontend {
-        frontend
-    } else {
-        backend
-    }
-    out.sort_by(|a: inventory.FileStamp, b: inventory.FileStamp| -> std.Ordering {
+    backend.sort_by(|a: inventory.FileStamp, b: inventory.FileStamp| -> std.Ordering {
         std.text.cmp(a.rel_path, b.rel_path)
     })
-    out
+    frontend.sort_by(|a: inventory.FileStamp, b: inventory.FileStamp| -> std.Ordering {
+        std.text.cmp(a.rel_path, b.rel_path)
+    })
+    (backend, frontend)
 }
 
 priv fn watch_plugin_disabled(coord: CallCoordinator, name: str) -> bool {
@@ -128,11 +131,12 @@ pub fn watch_tick_locked(
         return events
     }
     let now_ms = now_ns / 1_000_000u64
-    let active = Vec.new<(str, str, str, bool, bool)>() // name, dir, dir_path, is_debug, disabled
+    let sweep_due = !state.watch.has_scanned
+        || now_ms < state.watch.last_scan_ms
+        || (now_ms - state.watch.last_scan_ms) >= inventory.LINUX_SWEEP_INTERVAL_MS
+    let active = Vec.new<str>() // active debug plugin directories
     let old = std.mem.replace<Vec<WatchSlot>>(mut state.watch.slots, Vec.new<WatchSlot>())
     let kept = Vec.new<WatchSlot>()
-    // Keep only slots for currently active debug plugins.
-    let scopes: [inventory.DirtyScope; 2] = [.Backend, .Frontend]
     for i in 0u64..state.coord.plugins.len() {
         let p = state.coord.plugins[i].clone()
         let disabled = watch_plugin_disabled(state.coord.clone(), p.name.clone())
@@ -140,36 +144,62 @@ pub fn watch_tick_locked(
         if !active_debug {
             continue
         }
-        active.push((p.name.clone(), p.directory.clone(), p.dir.clone(), p.is_debug, disabled))
-        for scope in scopes {
-            let next = watch_scan_scope(p.dir.clone(), scope)
-            let idx = watch_find_slot_idx(old.clone(), p.directory.clone(), scope)
-            match idx {
-                .None => {
-                    kept.push(WatchSlot { directory: p.directory.clone(), scope, stamps: next })
-                }
-                .Some(slot_idx) => {
-                    let prev = old[slot_idx].clone()
-                    if inventory.snapshot_changed(prev.stamps, next) {
-                        state.watch.pending = inventory.mark_dirty(
-                            state.watch.pending,
-                            p.directory.clone(),
-                            scope,
-                            now_ms,
-                        )
-                    }
-                    kept.push(WatchSlot { directory: p.directory.clone(), scope, stamps: next })
-                }
-            }
+        active.push(p.directory.clone())
+        let b_idx = watch_find_slot_idx(old.clone(), p.directory.clone(), .Backend)
+        let f_idx = watch_find_slot_idx(old.clone(), p.directory.clone(), .Frontend)
+        if b_idx is .None || f_idx is .None {
+            // Newly tracked debug plugin: seed both snapshots in one pass without reloading.
+            let (next_b, next_f) = watch_scan_plugin(p.dir.clone())
+            kept.push(WatchSlot { directory: p.directory.clone(), scope: .Backend, stamps: next_b })
+            kept.push(WatchSlot { directory: p.directory.clone(), scope: .Frontend, stamps: next_f })
+            continue
         }
+        let .Some(bi) = b_idx else { continue }
+        let .Some(fi) = f_idx else { continue }
+        if !sweep_due {
+            kept.push(WatchSlot {
+                directory: p.directory.clone(),
+                scope: .Backend,
+                stamps: old[bi].stamps.clone(),
+            })
+            kept.push(WatchSlot {
+                directory: p.directory.clone(),
+                scope: .Frontend,
+                stamps: old[fi].stamps.clone(),
+            })
+            continue
+        }
+        // Periodically rescan once per plugin; compare both scopes from that single pass.
+        let (next_b, next_f) = watch_scan_plugin(p.dir.clone())
+        if inventory.snapshot_changed(old[bi].stamps.clone(), next_b.clone()) {
+            state.watch.pending = inventory.mark_dirty(
+                state.watch.pending,
+                p.directory.clone(),
+                .Backend,
+                now_ms,
+            )
+        }
+        if inventory.snapshot_changed(old[fi].stamps.clone(), next_f.clone()) {
+            state.watch.pending = inventory.mark_dirty(
+                state.watch.pending,
+                p.directory.clone(),
+                .Frontend,
+                now_ms,
+            )
+        }
+        kept.push(WatchSlot { directory: p.directory.clone(), scope: .Backend, stamps: next_b })
+        kept.push(WatchSlot { directory: p.directory.clone(), scope: .Frontend, stamps: next_f })
+    }
+    if active.len() > 0u64 && sweep_due {
+        state.watch.last_scan_ms = now_ms
+        state.watch.has_scanned = true
+    } else if active.len() == 0u64 {
+        state.watch.last_scan_ms = 0u64
+        state.watch.has_scanned = false
     }
     state.watch.slots = kept
 
-    let tracked = Vec.with_capacity<str>(active.len())
-    for entry in active {
-        tracked.push(entry.1.clone())
-    }
-    state.watch.pending = inventory.retain_tracked(state.watch.pending, tracked)
+    state.watch.pending = inventory.retain_tracked(state.watch.pending, active)
     let (due, remaining) = inventory.take_due(state.watch.pending, now_ms)
     state.watch.pending = remaining
     let needs_reconcile = false

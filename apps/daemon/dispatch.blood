@@ -357,6 +357,15 @@ pub struct PluginInvocation {
     pub legacy: bool = false,
 }
 
+/// Canonical plugin identity and target directory reserved for the whole async install swap
+/// window. A second install or admin operation touching the same name/directory is refused
+/// with `OperationConflictError` until the owning job commits, rolls back or times out.
+pub struct PluginInstallReservation {
+    pub plugin_name: str,
+    pub directory: str,
+    pub owner_ipc_id: str,
+}
+
 /// Daemon-side replay cache + pending IPC call table.
 pub struct CallCoordinator {
     pub cache: replay.ReplayCache,
@@ -404,6 +413,8 @@ pub struct CallCoordinator {
     /// Per-plugin crash backoff and circuit-breaker state.
     pub plugin_restarts: Vec<PluginRestartState>,
     pub plugin_generation: u64,
+    /// In-flight install identity/directory reservations keyed by owning job ipc id.
+    pub plugin_install_reservations: Vec<PluginInstallReservation>,
     /// Resolved non-root worker identity (populated by `main.blood` when running as root).
     pub host_uid: Option<u32>,
     pub host_gid: Option<u32>,
@@ -490,6 +501,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         plugin_failures: Vec.new<(str, str)>(),
         plugin_restarts: Vec.new<PluginRestartState>(),
         plugin_generation: 0u64,
+        plugin_install_reservations: Vec.new<PluginInstallReservation>(),
         host_uid: Option<u32>.None,
         host_gid: Option<u32>.None,
         host_groups: Vec.new<u32>(),
@@ -566,6 +578,7 @@ pub fn CallCoordinator.with_limits(
         plugin_failures: Vec.new<(str, str)>(),
         plugin_restarts: Vec.new<PluginRestartState>(),
         plugin_generation: 0u64,
+        plugin_install_reservations: Vec.new<PluginInstallReservation>(),
         host_uid: Option<u32>.None,
         host_gid: Option<u32>.None,
         host_groups: Vec.new<u32>(),

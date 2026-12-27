@@ -24,7 +24,7 @@ Key environment variables:
 |---|---|---|
 | `ZERODECK_NATIVE` | Set to `1`/`true`/`yes` to run `just` recipes natively | unset (Docker) |
 | `ZERODECK_DEV_RUNTIME` | `scripts/dev.sh` runtime mode: `auto`, `native`, or `docker` | `auto` |
-| `ZERODECK_BLOOD_CACHE` | Host Blood package/workspace cache directory used by `just` | `$HOME/.cache/blood` |
+| `ZERODECK_BLOOD_CACHE` | Host Blood package/workspace cache directory used by `just` and `scripts/dev.sh` | `$HOME/.cache/blood` |
 | `ZERODECK_BLOOD_IMAGE` | Override the Blood Docker image tag | `zerodeck-blood-dev:0.0.24` |
 | `ZERODECK_DEV_IMAGE` | Override the full dev Docker image tag | `zerodeck-dev:local` |
 | `SERVER_PORT` | Default loopback port for `scripts/dev.sh` and `zerodeckd` | `1337` |
@@ -36,8 +36,8 @@ Important notes:
 - Both Blood Docker images (`zerodeck-dev:local` and `zerodeck-blood-dev:0.0.24`) are `linux/amd64`
   only and link against a pinned Debian bookworm glibc 2.36 sysroot.
 - Blood `0.0.24` rejects a cache inside the checkout and refuses a cache owned by another UID.
-  `scripts/dev.sh` stores the cache at `${HOME}/.cache/blood` (or `${XDG_CACHE_HOME}/blood` if
-  `HOME` is unset) and takes a `flock` lock at `${base}/zerodeck-dev.lock` so concurrent dev builds
+  `scripts/dev.sh` honors `ZERODECK_BLOOD_CACHE`, then `${XDG_CACHE_HOME:-$HOME/.cache}/blood`,
+  and takes a `flock` lock beside the cache (`${base}/zerodeck-dev.lock`) so concurrent dev builds
   do not race on the cache.
 - Native prerequisites (when running with `ZERODECK_NATIVE=1` or `--native`): Blood `0.0.24` (with
   `BLOOD_STD_STORE`), Clang >= 16, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `python3` >= 3.10,
@@ -48,7 +48,8 @@ Important notes:
 ## `scripts/dev.sh` reference
 
 `scripts/dev.sh` is the unified local contributor entrypoint (`scripts/dev-run.sh` is a
-compatibility shim that calls `./scripts/dev.sh run`).
+compatibility shim that calls `./scripts/dev.sh run`). Global options may appear before or after
+the subcommand; flags that do not apply to the selected subcommand are rejected with exit code 2.
 
 ### Subcommands
 
@@ -90,13 +91,13 @@ compatibility shim that calls `./scripts/dev.sh run`).
 | `.dev-home/bin/` | Built `zerodeckd`, `zerodeck`, `zerodeckctl`, and the generated `zd` wrapper |
 | `.dev-home/dev.env` | Generated env exports (`ZERODECK_DEV_HOME`, `UNPRIVILEGED_PATH`, `PRIVILEGED_PATH`, `DECKY_USER_HOME`, `ZERODECK_PYTHON_HOST`, `PYTHONPATH`, `ZERODECK_CONTROLLER`, `ZERODECK_UPDATE_ROOT`, `ZERODECK_DEV_PORT`, `PYTHONDONTWRITEBYTECODE`, and `ZERODECK_FRONTEND_DIR` when built) |
 | `.dev-home/bin/zd` | Sources `../dev.env` and `exec`s `zerodeck` with all arguments |
-| `.dev-home/logs/daemon.log` | Foreground daemon stdout/stderr captured via `tee` |
+| `.dev-home/logs/daemon.log` | Foreground daemon stdout/stderr written directly by `zerodeckd` |
 | `.dev-home/plugins/` | Local plugin directories (includes `ci-echo/` unless `--no-demo-plugin`) |
 | `.dev-home/homebrew/` | Compatibility directory in the dev home |
 | `.dev-home/data/`, `settings/` | Plugin runtime data and settings |
 | `.dev-home/update-root/` | Dev update root passed as `ZERODECK_UPDATE_ROOT` |
 | `.dev-home/daemon.pid` | PID file written while `scripts/dev.sh` is running |
-| `.dev-home/frontend-src/`, `frontend-dist/` | Used when building via Docker or when the checkout root is read-only |
+| `.dev-home/frontend-dist/` | Built frontend when the checkout root is read-only (temporary `frontend-src/` staging is removed) |
 
 Note the difference between local workflows:
 
@@ -118,8 +119,8 @@ the checkout is read-only):
    `pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false`
    (only if `frontend/node_modules` is missing) followed by `pnpm --dir frontend build`.
 2. Otherwise, it stages frontend sources into `<home>/frontend-src`, builds inside
-   `zerodeck-dev:local` (building the image first if absent), and copies `dist/` to the output
-   directory.
+   `zerodeck-dev:local` (building the image first if absent), copies `dist/` to the output
+   directory, and removes the temporary staging tree.
 
 At runtime, `zerodeckd` resolves the frontend directory in `apps/daemon/config.blood`:
 
@@ -143,12 +144,12 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 
 | Recipe | What it runs |
 |---|---|
-| `just setup` | Creates `$HOME/.cache/blood`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.24`, installs workspace deps |
+| `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.24`, installs workspace deps |
 | `just check` | Full PR gate: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend, website, release script checks |
-| `just ci` | `check` + `py-matrix` + `lint-infra` + `test-lifecycle` + `test-recovery` + `smoke` + `test-privileged` |
+| `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` |
 | `just dev [args]` | Calls `./scripts/dev.sh run [args]` (e.g. `just dev --port 1400`) |
 | `just dev-smoke` | Runs `scripts/tests/dev-smoke.sh` (verifies build-only outputs, `/healthz`, `/readyz`, `/frontend/index.js`, `zd status`/`doctor`, graceful `SIGTERM`) |
-| `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-release versions check`, `tools/test-check-symbol-floor.py`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` harness), `_dto-check`, `_blood-build` (all 7 app binaries), `_release-security-check` |
+| `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-release versions check`, `tools/test-check-symbol-floor.py`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` harness), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
 | `just check-policy` | `_policy-check` + `node website/scripts/generate-badge.mjs --check` |
 | `just check-python` | `ruff`, strict `pyright`, and `unittest` for `hosts/python` |
 | `just py-test-on 3.10` | Python host unit tests in `python:3.10-slim-bookworm` |
@@ -198,8 +199,8 @@ removed.
 | `zerodeck-release` (`apps/release`) | `zerodeck-release versions bump <root> <version>` | Bumps declared version markers (used by release automation) |
 
 Run them via `just check-policy`, `just check-release-versions`, `just sync-release-locks`, or
-`./scripts/dev.sh check` (which builds `.blood/bin/zerodeck-policy` and
-`.blood/bin/zerodeck-release` and runs all three checks). Two shell gates remain for infrastructure
+`./scripts/dev.sh check` (which builds `zerodeck-policy` and `zerodeck-release` into
+`<home>/bin` and runs all three checks). Two shell gates remain for infrastructure
 and ABI checks:
 
 - `tools/check-symbol-floor.sh` — ELF `GLIBC`/`OPENSSL`/`GLIBCXX` symbol-floor check (unit-tested

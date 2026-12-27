@@ -5,8 +5,9 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
 
 ## Port `1337` already in use
 
-- **Symptom:** `dev: error: port 1337 on 127.0.0.1 is already in use` or
-  `zerodeckd failed to bind 127.0.0.1:1337: port may already be in use`.
+- **Symptom:** `dev: error: port 1337 on 127.0.0.1 is already in use (Decky Loader or another
+  zerodeckd may be running)` or `zerodeckd port 127.0.0.1:1337 is already in use (stop Decky Loader or
+  another zerodeckd, or pass --port <N>)`.
 - **Cause:** Decky Loader or another `zerodeckd` process is bound to `127.0.0.1:1337`.
 - **Fix:** stop Decky Loader / the stale `zerodeckd` process, or run on another port:
 

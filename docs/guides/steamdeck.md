@@ -88,7 +88,7 @@ read-only root and never create a sudo password.
 
 Use the public `zerodeck` command in Konsole (`/home/.zerodeck/bin/zerodeck` until you add that
 directory to `PATH`). `zerodeckctl` remains the administrative interface at
-`/home/.zerodeck/bin/zerodeckctl`. Mutating commands request `sudo`; read-only diagnostics never do.
+`/home/.zerodeck/bin/zerodeckctl`. Mutating commands request `sudo`; read-only diagnostics that do not read root-owned state never do.
 `--json` is supported by every controller-backed command except `repair`; `restart`, `completions`
 and `help` do not accept it. Exit codes are `0` for success, `1` for an operational failure, `2` for
 a usage error and `75` when a staged update requires starting the service.

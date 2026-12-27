@@ -67,7 +67,7 @@ that forwards to `./scripts/dev.sh run`.
    `--no-demo-plugin`).
 6. Writes `./.dev-home/dev.env` and the `./.dev-home/bin/zd` wrapper.
 7. Runs `zerodeckctl steam-preflight` (skip with `--no-cef-check`).
-8. Launches `zerodeckd` on `127.0.0.1:<port>`, tees logs to `./.dev-home/logs/daemon.log`, and waits
+8. Launches `zerodeckd` on `127.0.0.1:<port>`, writes logs to `./.dev-home/logs/daemon.log`, and waits
    for `/healthz`, `/readyz` (`python_host_ready` and `frontend_ready`), and `/frontend/index.js`.
 
 ## Desktop Linux or macOS (Docker)

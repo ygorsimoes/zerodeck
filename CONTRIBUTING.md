@@ -178,7 +178,7 @@ for branch protection, with the `blood` job running the Blood verification.
 
 | Job | Recipe | Required on `main` |
 |---|---|:---:|
-| `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 app binaries) and `_release-security-check` | ✅ |
+| `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check` | ✅ |
 | `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires `python-tests` matrix `3.10–3.13`) | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
@@ -215,7 +215,7 @@ actionlint, zizmor and hadolint) without building a dev image. The `blood` job r
 `just check-blood`: `_blood-lint` (`_policy-check` = `zerodeck-policy graph`,
 `zerodeck-policy license`, `zerodeck-release versions check` and `tools/test-check-symbol-floor.py`,
 plus `blood check`), `_blood-test` (native **and** VM lanes via `tools/test-harness.py`),
-`_dto-check` (44-file TS parity), `_blood-build` (7 app binaries) and `_release-security-check`
+`_dto-check` (44-file TS parity), `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check`
 (`deploy/update/tests/security_w4_install_manifest_binding.sh`). The local `just check-policy` recipe
 runs the same `_policy-check` plus the website badge check. `blood lint` is advisory only
 and outside the gate: Blood 0.0.24 reports style advisories and exits non-zero, so do not use it

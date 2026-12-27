@@ -283,4 +283,4 @@ with `zerodeck-release versions check`. `just docs-links` checks the repository 
 `just check-policy` enforces the package graph, license and version-marker policy through the Blood
 `zerodeck-policy` and `zerodeck-release` tools, and `just check` aggregates the Blood, Python,
 frontend, website and release checks. `just ci` adds the Python matrix, infra lint,
-lifecycle/recovery, runtime smoke and root-only tests.
+runtime smoke and root-only tests.

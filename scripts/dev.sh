@@ -34,37 +34,48 @@ FRONTEND_EXPECTED=0
 HTTP_TOOL=""
 DAEMON_PID=""
 LOG_FILE=""
+SUBCMD_SET=0
+PORT_SET=0
+MODE_SET=0
 
 usage() {
   cat <<'EOF'
 Usage:
+  ./scripts/dev.sh [GLOBAL OPTIONS] [run|setup|doctor|logs|clean|check] [OPTIONS]
   ./scripts/dev.sh [run] [options]   build, prepare and run ZeroDeck locally
   ./scripts/dev.sh setup [options]   prepare toolchain, cache, binaries, frontend and dev home
-  ./scripts/dev.sh doctor            show an environment diagnostics report
+  ./scripts/dev.sh doctor [options]  show an environment diagnostics report
   ./scripts/dev.sh logs [-f]         show (or follow) the dev daemon log
   ./scripts/dev.sh clean [--yes]     stop the dev daemon and remove the dev home
   ./scripts/dev.sh check             run blood check and available policy gates
   ./scripts/dev.sh --help            show this help
 
-Run/setup options:
-  --port N            Loopback port for zerodeckd (default: 1337 or $SERVER_PORT)
-  --home DIR          Dev home directory (default: <repo>/.dev-home)
+Global options (accepted before or after the subcommand, by every subcommand):
   --root DIR          Repository root containing workspace.blood (default: script parent)
-  --no-frontend       Skip building frontend/dist
-  --no-demo-plugin    Do not install the ci-echo fixture into <home>/plugins
-  --no-cef-check      Skip the Steam/CEF preflight line before launch
-  --build-only        Prepare everything and exit without launching zerodeckd
-  --force-rebuild     Rebuild binaries and frontend even when up to date
-  --rebuild           Alias for --force-rebuild
-  --docker            Use the pinned Blood Docker image even if host Blood exists
-  --native            Use host Blood 0.0.24 and never start Docker
+  --home DIR          Dev home directory (default: <repo>/.dev-home)
   -h, --help          Show this help
 
-Logs/clean options:
-  -f, --follow        Follow the daemon log (logs)
-  -y, --yes           Do not prompt before removing the dev home (clean)
+Run/setup options:
+  --port N            Loopback port for zerodeckd (default: 1337 or $SERVER_PORT; run, setup, doctor)
+  --no-frontend       Skip building frontend/dist (run, setup)
+  --no-demo-plugin    Do not install the ci-echo fixture into <home>/plugins (run, setup)
+  --no-cef-check      Skip the Steam/CEF preflight line before launch (run, setup)
+  --force-rebuild     Rebuild binaries and frontend even when up to date (run, setup)
+  --rebuild           Alias for --force-rebuild (run, setup)
+  --docker            Use the pinned Blood Docker image even if host Blood exists (run, setup, check, doctor)
+  --native            Use host Blood 0.0.24 and never start Docker (run, setup, check, doctor)
 
-Legacy dev-run.sh options accepted by `run`: --check runs `check` instead of launching.
+Run options:
+  --build-only        Prepare everything and exit without launching zerodeckd
+  --check             Legacy dev-run.sh option: run `check` instead of launching
+
+Logs options:
+  -f, --follow        Follow the daemon log
+
+Clean options:
+  -y, --yes           Do not prompt before removing the dev home
+
+Options are validated against the selected subcommand; incompatible flags exit 2.
 EOF
 }
 
@@ -86,41 +97,62 @@ need_value() {
   [[ $# -ge 2 && -n "$2" ]] || die_usage "$1 requires a value"
 }
 
-if [[ $# -gt 0 ]]; then
-  case "$1" in
-    run|setup|doctor|logs|clean|check) SUBCMD="$1"; shift ;;
-    -h|--help) usage; exit 0 ;;
-    -*) ;;
-    *) die_usage "unknown subcommand: $1" ;;
-  esac
-fi
+canonical_path() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$1"
+  elif command -v readlink >/dev/null 2>&1; then
+    readlink -m -- "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    run|setup|doctor|logs|clean|check)
+      if [[ "${SUBCMD_SET}" -eq 1 ]]; then die_usage "unexpected argument: $1"; fi
+      SUBCMD="$1"
+      SUBCMD_SET=1
+      shift
+      ;;
     --home) need_value "$@"; HOME_DIR="$2"; HOME_SET=1; shift 2 ;;
     --root) need_value "$@"; ROOT="$2"; shift 2 ;;
-    --port) need_value "$@"; PORT="$2"; shift 2 ;;
+    --port) need_value "$@"; PORT="$2"; PORT_SET=1; shift 2 ;;
     --no-frontend) BUILD_FRONTEND=0; shift ;;
     --no-demo-plugin) DEMO_PLUGIN=0; shift ;;
     --no-cef-check) CEF_CHECK=0; shift ;;
     --build-only) BUILD_ONLY=1; shift ;;
     --force-rebuild|--rebuild) FORCE_REBUILD=1; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    --docker) MODE="docker"; shift ;;
-    --native) MODE="native"; shift ;;
+    --docker) MODE="docker"; MODE_SET=1; shift ;;
+    --native) MODE="native"; MODE_SET=1; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -y|--yes) YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; [[ $# -eq 0 ]] || die_usage "unexpected argument: $1" ;;
-    *) die_usage "unknown option: $1" ;;
+    -*) die_usage "unknown option: $1" ;;
+    *) if [[ "${SUBCMD_SET}" -eq 1 ]]; then die_usage "unexpected argument: $1"; else die_usage "unknown subcommand: $1"; fi ;;
   esac
 done
 
 [[ "${PORT}" =~ ^[1-9][0-9]*$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
   || die_usage "invalid port: ${PORT} (expected 1-65535)"
+[[ "${PORT_SET}" -eq 0 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "doctor" ]] \
+  || die_usage "--port is only valid for run, setup or doctor"
+[[ "${BUILD_FRONTEND}" -eq 1 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" ]] \
+  || die_usage "--no-frontend is only valid for run or setup"
+[[ "${DEMO_PLUGIN}" -eq 1 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" ]] \
+  || die_usage "--no-demo-plugin is only valid for run or setup"
+[[ "${CEF_CHECK}" -eq 1 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" ]] \
+  || die_usage "--no-cef-check is only valid for run or setup"
+[[ "${FORCE_REBUILD}" -eq 0 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" ]] \
+  || die_usage "--force-rebuild/--rebuild is only valid for run or setup"
+[[ "${BUILD_ONLY}" -eq 0 || "${SUBCMD}" == "run" ]] || die_usage "--build-only is only valid for run"
+[[ "${CHECK_ONLY}" -eq 0 || "${SUBCMD}" == "run" ]] || die_usage "--check is only valid for run"
 [[ "${FOLLOW}" -eq 0 || "${SUBCMD}" == "logs" ]] || die_usage "-f/--follow is only valid for logs"
 [[ "${YES}" -eq 0 || "${SUBCMD}" == "clean" ]] || die_usage "--yes is only valid for clean"
-[[ "${BUILD_ONLY}" -eq 0 || "${SUBCMD}" == "run" ]] || die_usage "--build-only is only valid for run"
+[[ "${MODE_SET}" -eq 0 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "check" || "${SUBCMD}" == "doctor" ]] \
+  || die_usage "--docker/--native is only valid for run, setup, check or doctor"
 
 [[ -f "${ROOT}/workspace.blood" ]] || die "no workspace.blood under ${ROOT}" "pass --root DIR pointing at the ZeroDeck checkout"
 ROOT="$(cd "${ROOT}" && pwd)"
@@ -129,7 +161,7 @@ case "${HOME_DIR}" in
   /*) ;;
   *) HOME_DIR="${PWD}/${HOME_DIR}" ;;
 esac
-if [[ -d "${HOME_DIR}" ]]; then HOME_DIR="$(cd "${HOME_DIR}" && pwd)"; fi
+HOME_DIR="$(canonical_path "${HOME_DIR}")"
 
 tcp_open() {
   (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
@@ -194,16 +226,19 @@ choose_runtime() {
 }
 
 init_cache() {
-  local base
-  if [[ -n "${HOME:-}" ]]; then
-    base="${HOME}/.cache"
+  local base cache_root
+  if [[ -n "${ZERODECK_BLOOD_CACHE:-}" ]]; then
+    cache_root="${ZERODECK_BLOOD_CACHE}"
   elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then
-    base="${XDG_CACHE_HOME}"
+    cache_root="${XDG_CACHE_HOME}/blood"
+  elif [[ -n "${HOME:-}" ]]; then
+    cache_root="${HOME}/.cache/blood"
   else
-    die "cannot locate the Blood cache" "set HOME or XDG_CACHE_HOME to a directory outside the checkout"
+    die "cannot locate the Blood cache" "set ZERODECK_BLOOD_CACHE, XDG_CACHE_HOME or HOME to a directory outside the checkout"
   fi
-  CACHE_HOST="${base}/blood"
-  mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache ${CACHE_HOST}" "set HOME or XDG_CACHE_HOME to a writable directory"
+  base="$(dirname "${cache_root}")"
+  CACHE_HOST="${cache_root}"
+  mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache ${CACHE_HOST}" "set ZERODECK_BLOOD_CACHE to a writable directory"
   if command -v flock >/dev/null 2>&1 && [[ -z "${LOCK_FD}" ]]; then
     exec {LOCK_FD}>"${base}/zerodeck-dev.lock"
     flock -w 900 "${LOCK_FD}" || die "timed out waiting for another dev build lock" "retry once the other ./scripts/dev.sh finishes"
@@ -259,7 +294,7 @@ needs_blood_build() {
   if [[ ! -f "${out}" ]]; then return 0; fi
   if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
   local newer
-  newer="$(find "${ROOT}/apps" "${ROOT}/packages" "${ROOT}/hosts" \
+  newer="$(find "${ROOT}/apps" "${ROOT}/packages" \
     "${ROOT}/workspace.blood" "${ROOT}/package.lock" \
     ! -path '*/__pycache__/*' ! -name '*.pyc' \
     -type f -newer "${out}" -print -quit 2>/dev/null || true)"
@@ -301,7 +336,11 @@ prepare_binaries() {
 host_pnpm_ok() {
   command -v node >/dev/null 2>&1 || return 1
   command -v pnpm >/dev/null 2>&1 || return 1
-  local v
+  local node_v major v
+  node_v="$(node --version 2>/dev/null || true)"
+  node_v="${node_v#v}"
+  major="${node_v%%.*}"
+  [[ "${major}" =~ ^[0-9]+$ ]] && (( major >= 26 )) || return 1
   v="$(pnpm --version 2>/dev/null || true)"
   [[ "${v}" == "${PNPM_VERSION}" ]]
 }
@@ -357,11 +396,14 @@ prepare_frontend() {
   else
     if host_pnpm_ok; then
       stage_frontend_sources "${stage}"
-      (cd "${stage}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build) \
-        || die "frontend build failed" "check network access and pnpm ${PNPM_VERSION}"
+      if ! (cd "${stage}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build); then
+        rm -rf "${stage}"
+        die "frontend build failed" "check network access and pnpm ${PNPM_VERSION}"
+      fi
       rm -rf "${out_dir}"
       mkdir -p "${out_dir}"
-      cp -R "${stage}/frontend/dist/." "${out_dir}/"
+      cp -R "${stage}/frontend/dist/." "${out_dir}/" || { rm -rf "${stage}"; die "failed to copy built frontend" "check permissions on ${out_dir}"; }
+      rm -rf "${stage}"
       FRONTEND_DIR="${out_dir}"
     else
       command -v docker >/dev/null 2>&1 \
@@ -373,13 +415,16 @@ prepare_frontend() {
           || die "failed to build ${DEV_IMAGE}" "install pnpm@${PNPM_VERSION} or build the image manually"
       fi
       stage_frontend_sources "${stage}"
-      docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
+      if ! docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
         -v "${stage}:/app" -w /app "${DEV_IMAGE}" \
-        bash -lc 'pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build' \
-        || die "frontend build in Docker failed" "check network access and the ${DEV_IMAGE} image"
+        bash -lc 'pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build'; then
+        rm -rf "${stage}"
+        die "frontend build in Docker failed" "check network access and the ${DEV_IMAGE} image"
+      fi
       rm -rf "${out_dir}"
       mkdir -p "${out_dir}"
-      cp -R "${stage}/frontend/dist/." "${out_dir}/"
+      cp -R "${stage}/frontend/dist/." "${out_dir}/" || { rm -rf "${stage}"; die "failed to copy built frontend" "check permissions on ${out_dir}"; }
+      rm -rf "${stage}"
       FRONTEND_DIR="${out_dir}"
     fi
   fi
@@ -460,15 +505,17 @@ run_check() {
   printf 'dev: running blood check (%s)...\n' "${RUNTIME}"
   run_blood pkg fetch || die "blood pkg fetch failed" "check network access or seed ~/.cache/blood"
   run_blood check || die "blood check failed" "fix the reported diagnostics and rerun"
-  mkdir -p "${ROOT}/.blood/bin"
-  run_blood build policy.main -o .blood/bin/zerodeck-policy || die "policy build failed" "inspect the output above"
-  run_blood build release.main -o .blood/bin/zerodeck-release || die "release build failed" "inspect the output above"
+  local bin_prefix="${HOME_DIR}/bin"
+  if [[ "${RUNTIME}" == "docker" ]]; then bin_prefix="/dev-home/bin"; fi
+  mkdir -p "${HOME_DIR}/bin" || die "cannot create ${HOME_DIR}/bin" "pass --home DIR pointing to a writable directory"
+  run_blood build policy.main -o "${bin_prefix}/zerodeck-policy" || die "policy build failed" "inspect the output above"
+  run_blood build release.main -o "${bin_prefix}/zerodeck-release" || die "release build failed" "inspect the output above"
   printf 'dev: running zerodeck-policy graph...\n'
-  run_tool ./.blood/bin/zerodeck-policy graph || die "zerodeck-policy graph failed" "inspect the output above"
+  run_tool "${bin_prefix}/zerodeck-policy" graph || die "zerodeck-policy graph failed" "inspect the output above"
   printf 'dev: running zerodeck-policy license...\n'
-  run_tool ./.blood/bin/zerodeck-policy license || die "zerodeck-policy license failed" "inspect the output above"
+  run_tool "${bin_prefix}/zerodeck-policy" license || die "zerodeck-policy license failed" "inspect the output above"
   printf 'dev: running zerodeck-release versions check...\n'
-  run_tool ./.blood/bin/zerodeck-release versions check || die "zerodeck-release versions check failed" "inspect the output above"
+  run_tool "${bin_prefix}/zerodeck-release" versions check || die "zerodeck-release versions check failed" "inspect the output above"
   release_lock
   printf 'dev: check passed (%s).\n' "${RUNTIME}"
 }
@@ -576,7 +623,7 @@ launch_daemon() {
     # shellcheck source=/dev/null
     . "${HOME_DIR}/dev.env"
     if [[ -z "${FRONTEND_DIR}" ]]; then unset ZERODECK_FRONTEND_DIR || true; fi
-    exec "${HOME_DIR}/bin/zerodeckd" --host 127.0.0.1 --port "${PORT}" > >(tee "${LOG_FILE}") 2>&1
+    exec "${HOME_DIR}/bin/zerodeckd" --host 127.0.0.1 --port "${PORT}" > "${LOG_FILE}" 2>&1
   ) &
   DAEMON_PID=$!
   printf '%s\n' "${DAEMON_PID}" > "${HOME_DIR}/daemon.pid"
@@ -748,25 +795,35 @@ show_logs() {
 }
 
 clean_dev() {
-  local pid_file="${HOME_DIR}/daemon.pid" pid="" cmd=""
+  local pid_file="${HOME_DIR}/daemon.pid" pid="" exe="" expected_exe="" cmd=""
+  local target root_canon home_canon=""
+  target="$(canonical_path "${HOME_DIR}")"
+  root_canon="$(canonical_path "${ROOT}")"
+  if [[ -n "${HOME:-}" ]]; then home_canon="$(canonical_path "${HOME}")"; fi
+  if [[ -z "${target}" || "${target}" == "/" || "${target}" == "/home" || "${target}" == "/root" \
+    || "${target}" == "/tmp" || "${target}" == "${root_canon}" || "${root_canon}" == "${target}/"* \
+    || ( -n "${home_canon}" && "${target}" == "${home_canon}" ) ]]; then
+    die "refusing to remove unsafe dev home path: ${HOME_DIR}" "pass --home DIR pointing at the dev home"
+  fi
   if [[ -f "${pid_file}" ]]; then
     pid="$(tr -dc '0-9' < "${pid_file}" || true)"
-    if [[ -n "${pid}" ]]; then
-      cmd="$(ps -p "${pid}" -o args= 2>/dev/null || true)"
-      case "${cmd}" in
-        *zerodeckd*)
-          printf 'dev: stopping zerodeckd (pid %s)...\n' "${pid}"
-          kill -TERM "${pid}" 2>/dev/null || true
-          local i
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            kill -0 "${pid}" 2>/dev/null || break
-            sleep 0.5
-          done
-          if kill -0 "${pid}" 2>/dev/null; then kill -KILL "${pid}" 2>/dev/null || true; fi
-          ;;
-        "") ;;
-        *) printf 'dev: warning: pid %s is not zerodeckd (%s); not stopping it\n' "${pid}" "${cmd}" >&2 ;;
-      esac
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+      expected_exe="${target}/bin/zerodeckd"
+      if [[ "${exe}" == "${expected_exe}" || "${exe}" == "${expected_exe} (deleted)" \
+        || "${exe}" == "${HOME_DIR}/bin/zerodeckd" || "${exe}" == "${HOME_DIR}/bin/zerodeckd (deleted)" ]]; then
+        printf 'dev: stopping zerodeckd (pid %s)...\n' "${pid}"
+        kill -TERM "${pid}" 2>/dev/null || true
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          kill -0 "${pid}" 2>/dev/null || break
+          sleep 0.5
+        done
+        if kill -0 "${pid}" 2>/dev/null; then kill -KILL "${pid}" 2>/dev/null || true; fi
+      else
+        cmd="$(ps -p "${pid}" -o args= 2>/dev/null || true)"
+        printf 'dev: warning: pid %s is not the dev daemon for %s (%s); not stopping it\n' "${pid}" "${HOME_DIR}" "${cmd:-${exe:-unknown executable}}" >&2
+      fi
     fi
     rm -f "${pid_file}"
   fi
@@ -783,9 +840,6 @@ clean_dev() {
       *) printf 'dev: aborted.\n'; return 0 ;;
     esac
   fi
-  case "${HOME_DIR}" in
-    "/"|"${ROOT}"|"") die "refusing to remove unsafe dev home path: ${HOME_DIR}" "pass --home DIR pointing at the dev home" ;;
-  esac
   rm -rf -- "${HOME_DIR}" || die "failed to remove ${HOME_DIR}" "check permissions"
   printf 'dev: removed %s\n' "${HOME_DIR}"
 }

@@ -46,6 +46,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+bash "${ROOT}/scripts/tests/dev-options.sh"
+
 find_free_port() {
   local port=$((18000 + ($$ % 10000))) attempt=0
   while (( attempt < 200 )); do
@@ -112,6 +114,7 @@ done
 FRONTEND_DIR="$(. "${HOME_DIR}/dev.env"; printf '%s' "${ZERODECK_FRONTEND_DIR:-}")"
 [[ -n "${FRONTEND_DIR}" ]] || fail "dev.env does not export ZERODECK_FRONTEND_DIR"
 [[ -f "${FRONTEND_DIR}/index.js" ]] || fail "missing built frontend bundle at ${FRONTEND_DIR}/index.js"
+[[ ! -e "${HOME_DIR}/frontend-src" ]] || fail "staged frontend-src was not removed after build"
 
 "${ROOT}/scripts/dev.sh" run --home "${HOME_DIR}" --port "${PORT}" --no-cef-check "${DEV_ARGS[@]}" >"${RUN_LOG}" 2>&1 &
 DEV_PID=$!

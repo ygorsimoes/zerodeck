@@ -1,0 +1,888 @@
+/// Pure statistics, Linux procfs parsing/attribution, and validated cgroup v2 CPU helpers for
+/// `zerodeck-bench`.
+///
+/// Honest metrics policy:
+/// - Nearest-rank integer quantiles use exact rational arithmetic (no floating-point rounding).
+/// - PSS reads `/proc/<pid>/smaps_rollup` only when `/proc/<pid>/stat` starttime still matches
+///   the captured `ProcId`; incomplete trees report `complete: false` instead of falling back to
+///   the main PID.
+/// - CPU reads `cpu.stat` `usage_usec` only from a validated dedicated cgroup v2 supplied via
+///   `ZERODECK_BENCH_CGROUP` that does not contain the harness PID or its cgroup. Missing or
+///   invalid cgroups yield `None` with an explicit reason; container-wide `cpu.stat` is never used.
+namespace bench
+
+pub const NO_CGROUP_REASON: str = "no validated dedicated cgroup (set ZERODECK_BENCH_CGROUP to a delegated cgroup v2)"
+
+@derive(Eq)
+pub struct MetricError {
+    pub class: str
+    pub message: str
+}
+
+pub fn MetricError.new(class: str, message: str) -> MetricError {
+    MetricError {
+        class: class.clone(),
+        message: message.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ProcId {
+    pub pid: u64
+    pub starttime: u64
+}
+
+@derive(Copy, Eq)
+pub struct ProcStatFull {
+    pub pid: u64
+    pub state: u8
+    pub ppid: u64
+    pub pgrp: i64
+    pub starttime: u64
+}
+
+@derive(Eq)
+pub struct ProcPssSnapshot {
+    pub pid: u64
+    pub expected_starttime: u64
+    pub stat_text: Option<str>
+    pub smaps_text: Option<str>
+}
+
+@derive(Eq)
+pub struct PssSample {
+    pub total_kib: u64
+    pub complete: bool
+    pub processes: u64
+    pub missing: Vec<u64>
+    pub reason: Option<str>
+}
+
+@derive(Eq)
+pub struct CgroupInfo {
+    pub path: str
+    pub usage_usec: u64
+}
+
+@derive(Copy, Eq)
+pub struct CgroupSample {
+    pub usage_usec: u64
+    pub elapsed_us: i64
+}
+
+@derive(Copy, Eq)
+pub struct QuantileSummary {
+    pub p50: u64
+    pub p95: u64
+    pub p99: u64
+    pub min: u64
+    pub max: u64
+    pub n: u64
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic clock
+// ---------------------------------------------------------------------------
+
+/// Monotonic nanosecond timestamp suitable for elapsed-time measurement (no caps required).
+pub fn monotonic_now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+pub fn ns_to_ms_f64(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+// ---------------------------------------------------------------------------
+// Pure statistics (nearest-rank integer quantiles, no floating-point math)
+// ---------------------------------------------------------------------------
+
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a: u64 = a_in
+    let b: u64 = b_in
+    while b != 0u64 {
+        let t: u64 = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+/// Computes the nearest-rank quantile at rational position `q_num / q_den` over an already-sorted
+/// slice `sorted`.
+///
+/// Uses 0-based index `ceil((q_num / q_den) * n) - 1`, clamped to `n - 1`. Returns `None` when
+/// `sorted` is empty or `q_num / q_den` is outside `(0, 1]` (or `q_den == 0`). No float arithmetic
+/// is performed.
+pub fn quantile_nearest_rank(sorted: Vec<u64>, q_num: u64, q_den: u64) -> Option<u64> {
+    let n: u64 = sorted.len()
+    if n == 0u64 || q_den == 0u64 || q_num == 0u64 || q_num > q_den {
+        return .None
+    }
+    if q_num == q_den {
+        return .Some(sorted[n - 1u64])
+    }
+    let d: u64 = gcd_u64(q_num, q_den)
+    let num: u64 = q_num / d
+    let den: u64 = q_den / d
+    let rank: u64 = if num <= u64.MAX / n {
+        let prod: u64 = num * n
+        let q: u64 = prod / den
+        let r: u64 = prod % den
+        if r == 0u64 { q } else { q + 1u64 }
+    } else {
+        // Overflow-safe fallback: rank = ceil(n * num / den).
+        let whole: u64 = n / den
+        let rem: u64 = n % den
+        let base: u64 = whole * num
+        let extra: u64 = if rem == 0u64 {
+            0u64
+        } else if num <= u64.MAX / rem {
+            let p: u64 = rem * num
+            let eq: u64 = p / den
+            let er: u64 = p % den
+            if er == 0u64 { eq } else { eq + 1u64 }
+        } else {
+            rem
+        }
+        base + extra
+    }
+    let idx: u64 = if rank == 0u64 {
+        0u64
+    } else if rank >= n {
+        n - 1u64
+    } else {
+        rank - 1u64
+    }
+    .Some(sorted[idx])
+}
+
+/// Returns a sorted ascending copy of `values` using bottom-up merge sort.
+pub fn sort_u64(values: Vec<u64>) -> Vec<u64> {
+    let n: u64 = values.len()
+    if n <= 1u64 {
+        return values.clone()
+    }
+    let src: Vec<u64> = values.clone()
+    let width: u64 = 1u64
+    while width < n {
+        let dst: Vec<u64> = Vec.new<u64>()
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if mid + width < n { mid + width } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            while i < mid && j < right {
+                if src[i] <= src[j] {
+                    dst.push(src[i])
+                    i = i + 1u64
+                } else {
+                    dst.push(src[j])
+                    j = j + 1u64
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i = i + 1u64
+            }
+            while j < right {
+                dst.push(src[j])
+                j = j + 1u64
+            }
+            left = right
+        }
+        src = dst
+        width = width * 2u64
+    }
+    src
+}
+
+/// Sorts `samples` and computes nearest-rank `p50`, `p95`, `p99`, `min`, `max`, and `n`.
+pub fn summarize_u64(samples: Vec<u64>) -> Option<QuantileSummary> {
+    if samples.len() == 0u64 {
+        return .None
+    }
+    let sorted: Vec<u64> = sort_u64(samples)
+    let n: u64 = sorted.len()
+    let .Some(p50) = quantile_nearest_rank(sorted.clone(), 50u64, 100u64) else {
+        return .None
+    }
+    let .Some(p95) = quantile_nearest_rank(sorted.clone(), 95u64, 100u64) else {
+        return .None
+    }
+    let .Some(p99) = quantile_nearest_rank(sorted.clone(), 99u64, 100u64) else {
+        return .None
+    }
+    .Some(QuantileSummary {
+        p50,
+        p95,
+        p99,
+        min: sorted[0u64],
+        max: sorted[n - 1u64],
+        n,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure /proc parsers
+// ---------------------------------------------------------------------------
+
+priv fn is_dead_state(state: u8) -> bool {
+    state == 90u8 || state == 88u8 || state == 120u8
+}
+
+/// Extracts `starttime` (clock ticks since boot) from `/proc/<pid>/stat` by reusing
+/// `lifecycle.parse_proc_stat`.
+pub fn parse_proc_stat_starttime(text: str) -> Option<u64> {
+    match parse_proc_stat(text) {
+        .Some(st) => .Some(st.starttime),
+        .None => .None,
+    }
+}
+
+/// Parses `pid`, `state`, `ppid`, `pgrp`, and `starttime` from `/proc/<pid>/stat`.
+/// Reuses `parse_proc_stat` for `state`, `pgrp`, and `starttime`.
+pub fn parse_proc_stat_full(text: str) -> Option<ProcStatFull> {
+    let base: ProcStat = parse_proc_stat(text.clone())?
+    let open_at: u64 = u64.MAX
+    let close_at: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 40u8 && open_at == u64.MAX {
+            open_at = i
+        }
+        if b == 41u8 {
+            close_at = i
+        }
+        i = i + 1u64
+    }
+    if open_at == u64.MAX || close_at == u64.MAX || close_at <= open_at || close_at + 2u64 >= text.len {
+        return .None
+    }
+    let pid_text: str = std.text.trim(text[0u64..open_at].clone())
+    let pid: u64 = std.text.parse_u64(pid_text) ?? return .None
+    let rest: str = text[(close_at + 2u64)..text.len].clone()
+    let parts = std.text.split_whitespace(rest)
+    if parts.len() < 20u64 {
+        return .None
+    }
+    let ppid: u64 = std.text.parse_u64(parts[1u64].clone()) ?? return .None
+    .Some(ProcStatFull {
+        pid,
+        state: base.state,
+        ppid,
+        pgrp: base.pgrp,
+        starttime: base.starttime,
+    })
+}
+
+/// Parses the exact `Pss: <value> kB` line from Linux `/proc/<pid>/smaps_rollup`.
+/// Ignores other lines (`Rss:`, `Pss_Dirty:`, `Pss_Anon:`, etc.) and rejects missing, duplicate,
+/// or malformed `Pss:` lines (including wrong units or non-integer values).
+pub fn parse_smaps_rollup_pss_kib(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for raw in std.text.lines(text) {
+        let trimmed: str = std.text.trim(raw)
+        if !trimmed.starts_with("Pss:") {
+            continue
+        }
+        if found is .Some(_) {
+            return .None
+        }
+        let after: str = trimmed[4u64..trimmed.len].clone()
+        let parts = std.text.split_whitespace(after)
+        if parts.len() != 2u64 {
+            return .None
+        }
+        if parts[1u64] != "kB" {
+            return .None
+        }
+        let value: u64 = std.text.parse_u64(parts[0u64].clone()) ?? return .None
+        found = .Some(value)
+    }
+    found
+}
+
+/// Parses `usage_usec <u64>` strictly from cgroup v2 `cpu.stat`.
+/// Returns `None` if missing, duplicated, negative, or malformed.
+pub fn parse_cpu_stat_usage_usec(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for raw in std.text.lines(text) {
+        let trimmed: str = std.text.trim(raw)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let parts = std.text.split_whitespace(trimmed)
+        if parts.len() == 0u64 || parts[0u64] != "usage_usec" {
+            continue
+        }
+        if found is .Some(_) || parts.len() != 2u64 {
+            return .None
+        }
+        let value: u64 = std.text.parse_u64(parts[1u64].clone()) ?? return .None
+        found = .Some(value)
+    }
+    found
+}
+
+/// Parses PIDs from a cgroup v2 `cgroup.procs` file.
+pub fn parse_cgroup_procs(text: str) -> Result<Vec<u64>, MetricError> {
+    let pids: Vec<u64> = []
+    for raw in std.text.lines(text) {
+        let trimmed: str = std.text.trim(raw)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let pid: u64 = std.text.parse_u64(trimmed.clone()) ?? return .Err(MetricError.new(
+            "invalid_cgroup",
+            "malformed pid '${trimmed}' in cgroup.procs",
+        ))
+        pids.push(pid)
+    }
+    .Ok(pids)
+}
+
+/// Extracts the cgroup v2 unified hierarchy path from `/proc/<pid>/cgroup` (`0::<path>`).
+pub fn parse_proc_cgroup_v2_path(text: str) -> Option<str> {
+    for raw in std.text.lines(text) {
+        let trimmed: str = std.text.trim(raw)
+        if trimmed.starts_with("0::") {
+            let rel: str = trimmed[3u64..trimmed.len].clone()
+            if rel.len() == 0u64 {
+                return .Some("/")
+            }
+            return .Some(rel)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pure tree attribution & PSS evaluation
+// ---------------------------------------------------------------------------
+
+priv fn contains_proc_id(list: Vec<ProcId>, target: ProcId) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].pid == target.pid && list[i].starttime == target.starttime {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Builds the live process tree rooted at `root_pid` from parsed `/proc/*/stat` entries,
+/// validating that `root_pid` still has `expected_root_starttime` (PID-reuse protection).
+pub fn collect_tree_from_entries(
+    root_pid: u64,
+    expected_root_starttime: u64,
+    entries: Vec<ProcStatFull>,
+) -> Result<Vec<ProcId>, MetricError> {
+    let root_found: Option<ProcStatFull> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].pid == root_pid {
+            root_found = .Some(entries[i])
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(root) = root_found else {
+        return .Err(MetricError.new("missing_root", "root pid ${root_pid} not found in /proc"))
+    }
+    if root.starttime != expected_root_starttime {
+        return .Err(MetricError.new(
+            "pid_reuse",
+            "root pid ${root_pid} starttime changed (${root.starttime} != ${expected_root_starttime})",
+        ))
+    }
+    if is_dead_state(root.state) {
+        return .Err(MetricError.new("dead_root", "root pid ${root_pid} is no longer alive"))
+    }
+
+    let result: Vec<ProcId> = [ProcId { pid: root.pid, starttime: root.starttime }]
+    let queue_idx: u64 = 0u64
+    while queue_idx < result.len() {
+        let parent: ProcId = result[queue_idx]
+        let j: u64 = 0u64
+        while j < entries.len() {
+            let entry: ProcStatFull = entries[j]
+            if entry.ppid == parent.pid
+                && entry.pid != parent.pid
+                && !is_dead_state(entry.state)
+                && entry.starttime >= parent.starttime
+            {
+                let child_id = ProcId { pid: entry.pid, starttime: entry.starttime }
+                if !contains_proc_id(result.clone(), child_id) {
+                    result.push(child_id)
+                }
+            }
+            j = j + 1u64
+        }
+        queue_idx = queue_idx + 1u64
+    }
+    .Ok(result)
+}
+
+/// Evaluates PSS snapshots for a target process tree with strict PID-reuse checking.
+/// Never falls back to a partial/main-PID-only total: any missing, dead, reused, or malformed
+/// entry sets `complete = false`, records the PID in `missing`, and records `reason`.
+pub fn evaluate_tree_pss(snapshots: Vec<ProcPssSnapshot>) -> PssSample {
+    let n: u64 = snapshots.len()
+    if n == 0u64 {
+        return PssSample {
+            total_kib: 0u64,
+            complete: false,
+            processes: 0u64,
+            missing: [],
+            reason: .Some("empty target process list"),
+        }
+    }
+    let total_kib: u64 = 0u64
+    let counted: u64 = 0u64
+    let missing: Vec<u64> = []
+    let first_reason: Option<str> = .None
+    let seen: Vec<ProcId> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        let snap: ProcPssSnapshot = snapshots[i].clone()
+        let proc_id = ProcId { pid: snap.pid, starttime: snap.expected_starttime }
+        if contains_proc_id(seen.clone(), proc_id) {
+            i = i + 1u64
+            continue
+        }
+        seen.push(proc_id)
+
+        let .Some(stat_text) = snap.stat_text else {
+            missing.push(snap.pid)
+            if first_reason is .None {
+                first_reason = .Some("pid ${snap.pid} disappeared or /proc/${snap.pid}/stat unreadable")
+            }
+            i = i + 1u64
+            continue
+        }
+        let stat_opt: Option<ProcStat> = parse_proc_stat(stat_text)
+        let .Some(st) = stat_opt else {
+            missing.push(snap.pid)
+            if first_reason is .None {
+                first_reason = .Some("pid ${snap.pid} /proc/${snap.pid}/stat malformed")
+            }
+            i = i + 1u64
+            continue
+        }
+        if st.starttime != snap.expected_starttime {
+            missing.push(snap.pid)
+            if first_reason is .None {
+                first_reason = .Some("pid ${snap.pid} reused (starttime mismatch)")
+            }
+            i = i + 1u64
+            continue
+        }
+        let .Some(smaps_text) = snap.smaps_text else {
+            missing.push(snap.pid)
+            if first_reason is .None {
+                first_reason = .Some("pid ${snap.pid} /proc/${snap.pid}/smaps_rollup unreadable")
+            }
+            i = i + 1u64
+            continue
+        }
+        let pss_opt: Option<u64> = parse_smaps_rollup_pss_kib(smaps_text)
+        let .Some(pss) = pss_opt else {
+            missing.push(snap.pid)
+            if first_reason is .None {
+                first_reason = .Some("pid ${snap.pid} smaps_rollup missing or malformed Pss line")
+            }
+            i = i + 1u64
+            continue
+        }
+        total_kib = total_kib + pss
+        counted = counted + 1u64
+        i = i + 1u64
+    }
+
+    let complete: bool = missing.len() == 0u64 && counted > 0u64
+    PssSample {
+        total_kib,
+        complete,
+        processes: counted,
+        missing,
+        reason: if complete { .None } else { first_reason },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live /proc readers
+// ---------------------------------------------------------------------------
+
+priv fn read_all_proc_stats() -> Result<Vec<ProcStatFull>, MetricError> needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list("/proc")) {
+        .Ok(list) => list,
+        .Err(err) => return .Err(MetricError.new("procfs", "cannot list /proc: ${err.kind}")),
+    }
+    let stats: Vec<ProcStatFull> = []
+    for entry in entries {
+        let pid_opt: Option<u64> = try {
+            .Some(std.text.parse_u64(entry.name.clone())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(pid) = pid_opt else {
+            continue
+        }
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/proc/${pid}/stat")?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(text) = text_opt else {
+            continue
+        }
+        match parse_proc_stat_full(text) {
+            .Some(parsed) => stats.push(parsed),
+            .None => {}
+        }
+    }
+    .Ok(stats)
+}
+
+/// Collects the target process tree rooted at `root_pid`, validating the root's starttime against
+/// `expected_starttime` (from `LaunchedTarget.starttime`).
+pub fn collect_target_pids_verified(
+    root_pid: u64,
+    expected_starttime: u64,
+) -> Result<Vec<ProcId>, MetricError> needs { std.sys.Fs } {
+    let stats: Vec<ProcStatFull> = read_all_proc_stats()?
+    collect_tree_from_entries(root_pid, expected_starttime, stats)
+}
+
+priv fn read_text_metric(path: str, class: str) -> Result<str, MetricError> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let err_class: str = if kind is .Denied || kind is .NotPermitted { "permission" } else { class }
+            return .Err(MetricError.new(err_class, "cannot read ${path}: ${kind}"))
+        }
+        std.Malformed { .. } => return .Err(MetricError.new(class, "${path} is not valid UTF-8")),
+    }
+    .Ok(text)
+}
+
+/// Collects the target process tree rooted at `root_pid`, capturing and cross-checking the root's
+/// `/proc/<root_pid>/stat` starttime before and after scanning `/proc`.
+pub fn collect_target_pids(root_pid: u64) -> Result<Vec<ProcId>, MetricError> needs { std.sys.Fs } {
+    let text: str = read_text_metric("/proc/${root_pid}/stat", "missing_root")?
+    let .Some(expected_starttime) = parse_proc_stat_starttime(text) else {
+        return .Err(MetricError.new("missing_root", "cannot parse starttime from /proc/${root_pid}/stat"))
+    }
+    collect_target_pids_verified(root_pid, expected_starttime)
+}
+
+/// Reads `/proc/<pid>/smaps_rollup` for each `ProcId` only when its current `/proc/<pid>/stat`
+/// starttime still matches. Returns `Err(MetricError)` on permission denial reading `smaps_rollup`.
+pub fn sample_tree_pss_kib_checked(
+    ids: Vec<ProcId>,
+) -> Result<PssSample, MetricError> needs { std.sys.Fs } {
+    let snapshots: Vec<ProcPssSnapshot> = []
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: ProcId = ids[i]
+        let stat_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/proc/${id.pid}/stat")?)
+        } catch {
+            _ => .None,
+        }
+        let smaps_opt: Option<str> = match stat_opt.clone() {
+            .Some(st_text) => match parse_proc_stat_starttime(st_text) {
+                .Some(cur_start) => {
+                    if cur_start != id.starttime {
+                        .None
+                    } else {
+                        match read_text_metric("/proc/${id.pid}/smaps_rollup", "procfs") {
+                            .Ok(s) => .Some(s),
+                            .Err(err) => {
+                                if err.class == "permission" {
+                                    return .Err(err)
+                                }
+                                .None
+                            }
+                        }
+                    }
+                }
+                .None => .None,
+            },
+            .None => .None,
+        }
+        snapshots.push(ProcPssSnapshot {
+            pid: id.pid,
+            expected_starttime: id.starttime,
+            stat_text: stat_opt,
+            smaps_text: smaps_opt,
+        })
+        i = i + 1u64
+    }
+    .Ok(evaluate_tree_pss(snapshots))
+}
+
+/// Samples PSS KiB across a validated list of `ProcId`s, returning an incomplete `PssSample`
+/// (never falling back to the main PID alone) if any process cannot be read or was reused.
+pub fn sample_tree_pss_kib(ids: Vec<ProcId>) -> PssSample needs { std.sys.Fs } {
+    match sample_tree_pss_kib_checked(ids) {
+        .Ok(sample) => sample,
+        .Err(err) => PssSample {
+            total_kib: 0u64,
+            complete: false,
+            processes: 0u64,
+            missing: [],
+            reason: .Some(err.message),
+        },
+    }
+}
+
+/// Counts open file descriptors for `pid` if its starttime still matches `expected_starttime`.
+pub fn count_proc_fds(pid: u64, expected_starttime: u64) -> Option<u64> needs { std.sys.Fs } {
+    let stat_text: str = match read_text_metric("/proc/${pid}/stat", "procfs") {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let .Some(cur_start) = parse_proc_stat_starttime(stat_text) else {
+        return .None
+    }
+    if cur_start != expected_starttime {
+        return .None
+    }
+    match (try std.sys.Fs.list("/proc/${pid}/fd")) {
+        .Ok(entries) => .Some(entries.len()),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cgroup v2 validation and CPU percent computation
+// ---------------------------------------------------------------------------
+
+priv fn normalize_cgroup_rel(raw: str) -> str {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 || trimmed == "/" {
+        return "/"
+    }
+    let s: str = if trimmed.starts_with("/") { trimmed } else { "/${trimmed}" }
+    while s.len() > 1u64 && s.ends_with("/") {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+/// True when `ancestor` equals `descendant` or is a parent directory of `descendant`.
+pub fn cgroup_contains_path(ancestor_in: str, descendant_in: str) -> bool {
+    let ancestor: str = normalize_cgroup_rel(ancestor_in)
+    let descendant: str = normalize_cgroup_rel(descendant_in)
+    if ancestor == "/" {
+        return true
+    }
+    if ancestor == descendant {
+        return true
+    }
+    descendant.starts_with("${ancestor}/")
+}
+
+/// Pure validator for cgroup v2 `cpu.stat`, `cgroup.procs`, and harness isolation.
+pub fn validate_cgroup_contents(
+    path: str,
+    cpu_stat_text: str,
+    cgroup_procs_text: str,
+    harness_pid: u64,
+    harness_cgroup_rel: Option<str>,
+    target_cgroup_rel: Option<str>,
+) -> Result<CgroupInfo, MetricError> {
+    let .Some(usage_usec) = parse_cpu_stat_usage_usec(cpu_stat_text) else {
+        return .Err(MetricError.new("invalid_cgroup", "cpu.stat missing valid usage_usec in ${path}"))
+    }
+    let pids: Vec<u64> = parse_cgroup_procs(cgroup_procs_text)?
+    let i: u64 = 0u64
+    while i < pids.len() {
+        if pids[i] == harness_pid {
+            return .Err(MetricError.new(
+                "invalid_cgroup",
+                "harness pid ${harness_pid} is inside cgroup ${path}",
+            ))
+        }
+        i = i + 1u64
+    }
+    match (harness_cgroup_rel, target_cgroup_rel) {
+        (.Some(h_rel), .Some(t_rel)) => {
+            if cgroup_contains_path(t_rel.clone(), h_rel.clone()) {
+                return .Err(MetricError.new(
+                    "invalid_cgroup",
+                    "cgroup ${t_rel} contains harness cgroup ${h_rel} (not delegated/isolated)",
+                ))
+            }
+        }
+        _ => {}
+    }
+    .Ok(CgroupInfo {
+        path: path.clone(),
+        usage_usec,
+    })
+}
+
+priv fn cgroup_rel_from_fs_path(canon_path: str) -> Option<str> {
+    let prefix: str = "/sys/fs/cgroup"
+    if canon_path == prefix {
+        return .Some("/")
+    }
+    if canon_path.starts_with("${prefix}/") {
+        return .Some(canon_path[prefix.len()..canon_path.len()].clone())
+    }
+    .None
+}
+
+/// Validates a delegated dedicated cgroup v2 directory against `harness_pid`.
+/// Rejects non-cgroup paths (must be under /sys/fs/cgroup), the root cgroup, and malformed dirs.
+pub fn validate_cgroup(path: str, harness_pid: u64) -> Result<CgroupInfo, MetricError> needs { std.sys.Fs } {
+    if path.len() == 0u64 || std.text.trim(path.clone()).len() == 0u64 {
+        return .Err(MetricError.new("invalid_cgroup", "cgroup path is empty"))
+    }
+    if !std.path.is_abs(path.clone()) {
+        return .Err(MetricError.new("invalid_cgroup", "cgroup path must be absolute: ${path}"))
+    }
+    let st: std.sys.Stat = match (try std.sys.Fs.stat(path.clone())) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(MetricError.new("invalid_cgroup", "cgroup path does not exist: ${path} (${err.kind})")),
+    }
+    if !(st.kind is .Dir) {
+        return .Err(MetricError.new("invalid_cgroup", "cgroup path is not a directory: ${path}"))
+    }
+    let canon: str = match (try std.sys.Fs.resolve(path.clone())) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(MetricError.new("invalid_cgroup", "cannot resolve cgroup path ${path}: ${err.kind}")),
+    }
+    if !std.text.starts_with(canon.clone(), "/sys/fs/cgroup/") {
+        return .Err(MetricError.new("invalid_cgroup", "cgroup path must be a delegated cgroup v2 under /sys/fs/cgroup (got ${canon})"))
+    }
+    // Require cgroup.controllers + cpu.stat + cgroup.procs to prove this is a real cgroup v2 dir.
+    let _controllers: str = read_text_metric("${canon}/cgroup.controllers", "invalid_cgroup")?
+    let cpu_stat: str = read_text_metric("${canon}/cpu.stat", "invalid_cgroup")?
+    let cgroup_procs: str = read_text_metric("${canon}/cgroup.procs", "invalid_cgroup")?
+    let harness_cg_rel: Option<str> = match read_text_metric("/proc/${harness_pid}/cgroup", "procfs") {
+        .Ok(t) => parse_proc_cgroup_v2_path(t),
+        .Err(_) => .None,
+    }
+    let target_cg_rel: Option<str> = cgroup_rel_from_fs_path(canon.clone())
+    validate_cgroup_contents(canon, cpu_stat, cgroup_procs, harness_pid, harness_cg_rel, target_cg_rel)
+}
+
+/// Computes CPU usage percent from `usage_delta_us` and `elapsed_us` (`100.0` = 1 full core).
+/// Multi-core workloads may exceed `100.0`. Returns `None` on zero/negative elapsed or regressed
+/// usage counter.
+pub fn cpu_percent_from_deltas(usage_delta_us: i64, elapsed_us: i64) -> Option<f64> {
+    if elapsed_us <= 0i64 || usage_delta_us < 0i64 {
+        return .None
+    }
+    .Some((usage_delta_us.to_f64() * 100.0) / elapsed_us.to_f64())
+}
+
+/// Writes `pid` to `<cgroup_path>/cgroup.procs`. Returns explicit error on failure.
+pub fn attach_pid_to_cgroup(cgroup_path: str, pid: u64) -> Result<(), MetricError> needs { std.sys.Fs } {
+    let path: str = "${cgroup_path}/cgroup.procs"
+    let raw: [u8] = "${pid}\n"
+    let bytes: Vec<u8> = []
+    let j: u64 = 0u64
+    while j < raw.len {
+        bytes.push(raw[j])
+        j = j + 1u64
+    }
+    try {
+        std.sys.Fs.write(path.clone(), bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(MetricError.new("cgroup_attach", "cannot attach pid ${pid} to ${path}: ${kind}")),
+    }
+    .Ok(())
+}
+
+/// Returns true if `pid` is listed in `<cgroup_path>/cgroup.procs`.
+pub fn cgroup_contains_pid(cgroup_path: str, pid: u64) -> Result<bool, MetricError> needs { std.sys.Fs } {
+    let text: str = read_text_metric("${cgroup_path}/cgroup.procs", "invalid_cgroup")?
+    let pids: Vec<u64> = parse_cgroup_procs(text)?
+    let i: u64 = 0u64
+    while i < pids.len() {
+        if pids[i] == pid {
+            return .Ok(true)
+        }
+        i = i + 1u64
+    }
+    .Ok(false)
+}
+
+/// Verifies that root pid and all target tree pids are inside the cgroup.
+pub fn verify_tree_in_cgroup(cgroup_path: str, ids: Vec<ProcId>) -> Result<(), MetricError> needs { std.sys.Fs } {
+    let text: str = read_text_metric("${cgroup_path}/cgroup.procs", "invalid_cgroup")?
+    let cgroup_pids: Vec<u64> = parse_cgroup_procs(text)?
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let pid: u64 = ids[i].pid
+        let found: bool = {
+            let j: u64 = 0u64
+            let ok: bool = false
+            while j < cgroup_pids.len() {
+                if cgroup_pids[j] == pid {
+                    ok = true
+                    break
+                }
+                j = j + 1u64
+            }
+            ok
+        }
+        if !found {
+            return .Err(MetricError.new("cgroup_attach", "pid ${pid} is not in cgroup ${cgroup_path}"))
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Reads the current `usage_usec` from `<path>/cpu.stat`.
+pub fn read_cgroup_usage_usec(path: str) -> Result<u64, MetricError> needs { std.sys.Fs } {
+    let text: str = read_text_metric("${path}/cpu.stat", "invalid_cgroup")?
+    match parse_cpu_stat_usage_usec(text) {
+        .Some(v) => .Ok(v),
+        .None => .Err(MetricError.new("invalid_cgroup", "cpu.stat missing valid usage_usec in ${path}")),
+    }
+}
+
+/// Pure helper converting two `usage_usec` readings and monotonic timestamps (ns) to CPU percent.
+pub fn sample_cgroup_cpu_delta(
+    usage_before_usec: u64,
+    usage_after_usec: u64,
+    clock_ns_before: u64,
+    clock_ns_after: u64,
+) -> Option<f64> {
+    if clock_ns_after <= clock_ns_before || usage_after_usec < usage_before_usec {
+        return .None
+    }
+    let elapsed_us_u64: u64 = (clock_ns_after - clock_ns_before) / 1000u64
+    let delta_us_u64: u64 = usage_after_usec - usage_before_usec
+    if elapsed_us_u64 == 0u64 || elapsed_us_u64 > i64.MAX.to_u64() || delta_us_u64 > i64.MAX.to_u64() {
+        return .None
+    }
+    cpu_percent_from_deltas(delta_us_u64.to_i64(), elapsed_us_u64.to_i64())
+}
+
+/// Resolves and validates `ZERODECK_BENCH_CGROUP` against `harness_pid`.
+/// Returns `(Some(info), None)` when valid, or `(None, Some(reason))` when unset or invalid.
+pub fn resolve_bench_cgroup(
+    harness_pid: u64,
+) -> (Option<CgroupInfo>, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let raw: Option<str> = std.sys.Env.var_non_empty("ZERODECK_BENCH_CGROUP")
+    let .Some(path) = raw else {
+        return (.None, .Some(NO_CGROUP_REASON))
+    }
+    match validate_cgroup(path, harness_pid) {
+        .Ok(info) => (.Some(info), .None),
+        .Err(err) => (.None, .Some("${NO_CGROUP_REASON}: ${err.message}")),
+    }
+}

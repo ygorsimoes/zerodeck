@@ -2,7 +2,7 @@
 ///
 /// Clean-room Blood port of `crates/zerodeck-release/src/versions.rs`, the `bump_version` marker
 /// rules of `crates/zerodeck-release/src/release.rs:1684-1820`, and the `VERSION` single-source-of-
-/// truth check from `tools/check-version.sh`. All manifests (`Cargo.toml`, `pyproject.toml`,
+/// truth check of `zerodeck-release versions check`. All manifests (`Cargo.toml`, `pyproject.toml`,
 /// `package.json`, `Dockerfile`, `Cargo.lock`, `fuzz/Cargo.lock`) are read and updated purely as
 /// text — zero Cargo invocations.
 namespace release

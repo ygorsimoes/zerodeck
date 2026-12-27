@@ -1,0 +1,233 @@
+/// Pure CLI parser and usage renderer for `zerodeck-bench`.
+///
+/// The command contract is explicit: `run` is required for execution, `--help`/`--version` exit 0,
+/// `--list-targets` renders the static registry, and every unknown flag/subcommand/value or empty
+/// output is a usage error (exit 2). Parsing performs no I/O and takes no capabilities.
+namespace bench
+
+@derive(Eq)
+pub enum BenchCommand {
+    Help,
+    Version,
+    ListTargets,
+    Run(Config),
+}
+
+priv fn usage(message: str) -> BenchError {
+    BenchError.new(.Usage, message)
+}
+
+pub fn default_config() -> Config {
+    let targets: Vec<TargetId> = []
+    targets.push(.Zerodeck)
+    Config {
+        profile: .Quick,
+        targets: targets,
+        scenario: .All,
+        output: "bench/results",
+    }
+}
+
+pub fn help_text() -> str {
+    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal."
+}
+
+pub fn version_text() -> str {
+    "zerodeck-bench ${contracts.version.DECLARED_VERSION}"
+}
+
+priv fn split_long_flag(arg: str) -> (str, Option<str>) {
+    try {
+        let eq: u64 = arg.find("=")?
+        (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
+    } catch {
+        NotFound => (arg.clone(), .None),
+    }
+}
+
+priv fn take_value(
+    args: [str],
+    i: u64,
+    flag: str,
+    inline: Option<str>,
+) -> Result<(str, u64), BenchError> {
+    match inline {
+        .Some(value) => {
+            if value.len == 0u64 {
+                return .Err(usage("a non-empty value is required for '${flag}'"))
+            }
+            .Ok((value.clone(), i + 1u64))
+        }
+        .None => {
+            if i + 1u64 >= args.len() {
+                return .Err(usage("a value is required for '${flag}'"))
+            }
+            let value: str = args[i + 1u64]
+            if value.len == 0u64 {
+                return .Err(usage("a non-empty value is required for '${flag}'"))
+            }
+            if value.starts_with("-") && value.len > 1u64 {
+                return .Err(usage("a value is required for '${flag}'"))
+            }
+            .Ok((value.clone(), i + 2u64))
+        }
+    }
+}
+
+priv fn reject_value(flag: str, inline: Option<str>) -> Result<(), BenchError> {
+    match inline {
+        .Some(value) => .Err(usage("unexpected value '${value}' for '${flag}'; no value was expected")),
+        .None => .Ok(()),
+    }
+}
+
+priv fn parse_run(args: [str]) -> Result<BenchCommand, BenchError> {
+    let i: u64 = 1u64
+    let profile: Profile = .Quick
+    let profile_set: bool = false
+    let targets: Vec<TargetId> = []
+    targets.push(.Zerodeck)
+    let targets_set: bool = false
+    let scenario: ScenarioSelection = .All
+    let scenario_set: bool = false
+    let output: str = "bench/results"
+    let output_set: bool = false
+
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        }
+        if arg == "--version" || arg == "-V" {
+            if i + 1u64 < args.len() {
+                return .Err(usage("unexpected argument '${args[i + 1u64]}' after '--version'"))
+            }
+            return .Ok(.Version)
+        }
+        if !arg.starts_with("--") {
+            return .Err(usage("unexpected argument '${arg}' for 'run'"))
+        }
+        let (name, inline): (str, Option<str>) = split_long_flag(arg)
+        if name == "--profile" {
+            if profile_set {
+                return .Err(usage("the argument '--profile' cannot be used multiple times"))
+            }
+            let (value, next) = take_value(args, i, "--profile", inline)?
+            match parse_profile(value) {
+                .Some(parsed) => {
+                    profile = parsed
+                    profile_set = true
+                    i = next
+                }
+                .None => return .Err(usage("invalid value '${value}' for '--profile': expected smoke or quick (full is deferred in v1)")),
+            }
+            continue
+        }
+        if name == "--targets" {
+            if targets_set {
+                return .Err(usage("the argument '--targets' cannot be used multiple times"))
+            }
+            let (value, next) = take_value(args, i, "--targets", inline)?
+            if value.starts_with(",") || value.ends_with(",") || value.contains(",,") {
+                return .Err(usage("invalid empty target id in '--targets'"))
+            }
+            let parts: Vec<str> = value.split(",")
+            let parsed: Vec<TargetId> = []
+            let p: u64 = 0u64
+            while p < parts.len() {
+                let raw: str = parts[p]
+                if raw.len == 0u64 {
+                    return .Err(usage("invalid empty target id in '--targets'"))
+                }
+                match parse_target_id(raw) {
+                    .Some(id) => parsed.push(id),
+                    .None => return .Err(usage("invalid value '${raw}' for '--targets': expected zerodeck, decky or decky-rust")),
+                }
+                p = p + 1u64
+            }
+            if parsed.len() == 0u64 {
+                return .Err(usage("at least one target id is required for '--targets'"))
+            }
+            targets = parsed
+            targets_set = true
+            i = next
+            continue
+        }
+        if name == "--scenario" {
+            if scenario_set {
+                return .Err(usage("the argument '--scenario' cannot be used multiple times"))
+            }
+            let (value, next) = take_value(args, i, "--scenario", inline)?
+            match parse_scenario_selection(value) {
+                .Some(parsed) => {
+                    scenario = parsed
+                    scenario_set = true
+                    i = next
+                }
+                .None => return .Err(usage("invalid value '${value}' for '--scenario': expected startup, idle, rpc or all (scale and soak are deferred in v1)")),
+            }
+            continue
+        }
+        if name == "--output" {
+            if output_set {
+                return .Err(usage("the argument '--output' cannot be used multiple times"))
+            }
+            let (value, next) = take_value(args, i, "--output", inline)?
+            if value.trim().len == 0u64 {
+                return .Err(usage("a non-empty value is required for '--output'"))
+            }
+            output = value
+            output_set = true
+            i = next
+            continue
+        }
+        if name == "--list-targets" {
+            reject_value("--list-targets", inline)?
+            // allow only `run --list-targets` with no other args
+            if args.len() != 2u64 {
+                return .Err(usage("'--list-targets' cannot be combined with other 'run' arguments"))
+            }
+            return .Ok(.ListTargets)
+        }
+        return .Err(usage("unknown flag '${name}'"))
+    }
+
+    .Ok(.Run(Config {
+        profile: profile,
+        targets: targets,
+        scenario: scenario,
+        output: output,
+    }))
+}
+
+/// Parses argv excluding argv[0] into a typed command or a structured usage error.
+pub fn parse_args(args: [str]) -> Result<BenchCommand, BenchError> {
+    if args.len == 0u64 {
+        return .Err(usage("missing subcommand 'run'; try 'zerodeck-bench --help'"))
+    }
+    let first: str = args[0]
+    if first == "--help" || first == "-h" {
+        return .Ok(.Help)
+    }
+    let (name0, inline0): (str, Option<str>) = split_long_flag(first)
+    if name0 == "--version" || first == "-V" {
+        reject_value("--version", inline0)?
+        if args.len() > 1u64 {
+            return .Err(usage("unexpected argument '${args[1]}' for '--version'"))
+        }
+        return .Ok(.Version)
+    }
+    if first == "--list-targets" {
+        if args.len > 1u64 {
+            return .Err(usage("unexpected argument '${args[1]}' after '--list-targets'"))
+        }
+        return .Ok(.ListTargets)
+    }
+    if first == "run" {
+        return parse_run(args)
+    }
+    if first.starts_with("-") {
+        return .Err(usage("unknown flag '${first}'"))
+    }
+    .Err(usage("unknown subcommand '${first}'; expected 'run'"))
+}

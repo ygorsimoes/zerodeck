@@ -49,6 +49,8 @@ jobs:
       - uses: ./.github/actions/blood-image
       - name: Blood check, graph, version, license, tests, 7 shipped app builds (+ apps/policy) and 44 TS parity
         run: just check-blood
+      - name: Benchmark smoke (smoke profile, ZeroDeck, no thresholds)
+        run: just bench-smoke
 
   # Fast infrastructure/policy gate kept under the required `infra` id. It needs no dev image and no
   # Blood toolchain: `just lint-infra` syncs the toolchain pins and glibc-sysroot block and runs

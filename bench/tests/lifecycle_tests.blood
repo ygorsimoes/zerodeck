@@ -1,0 +1,710 @@
+/// Native lifecycle tests: fixture generation, scratch safety, log/proc parsing, launch and stop
+/// behavior against a local fake daemon. No host daemon or real user home is touched.
+namespace bench
+
+priv fn write_text_file(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = text
+    std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    let fd: std.os.Fd = std.sys.Fs.open(path.clone(), .Read)?
+    let _ = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn json_object(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(field) => match field.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn json_i64_field(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(field) => field.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+}
+
+priv fn json_flags_empty(v: std.json.Value) -> bool {
+    match v.get_view("flags") {
+        .Some(field) => match field {
+            .List(items) => items.len() == 0u64,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn fake_daemon_wrapper(
+    root: str,
+    label: str,
+    mode: str,
+) -> Result<str, BenchError> needs { std.sys.Fs } {
+    let script_path: str = "${root}/fake-${label}"
+    let fake_py: str = match (try std.sys.Fs.resolve("bench/tests/fake_daemon.py")) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(BenchError.new(.Lifecycle, "cannot resolve fake_daemon.py: ${err.kind}")),
+    }
+    let script: str = "#!/bin/sh\nexec python3 '${fake_py}' --mode ${mode} \"$@\"\n"
+    let bytes: [u8] = script
+    match (try std.sys.Fs.write_durable(script_path.clone(), bytes, .Stable)) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(BenchError.new(.Lifecycle, "cannot write fake wrapper: ${err.kind}")),
+    }
+    let fd: std.os.Fd = match (try std.sys.Fs.open(script_path.clone(), .Read)) {
+        .Ok(f) => f,
+        .Err(err) => return .Err(BenchError.new(.Lifecycle, "cannot open fake wrapper: ${err.kind}")),
+    }
+    let mode_res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, 0o755u32)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match mode_res {
+        .Ok(()) => .Ok(script_path),
+        .Err(err) => .Err(BenchError.new(.Lifecycle, "cannot chmod fake wrapper: ${err.kind}")),
+    }
+}
+
+priv fn parse_child_pid(log_text: str) -> Option<u32> {
+    let marker: str = "fake-daemon child pid="
+    for line in std.text.lines(log_text) {
+        if !std.text.contains(line, marker) {
+            continue
+        }
+        let at: u64 = try {
+            line.find(marker)?
+        } catch {
+            _ => continue,
+        }
+        let raw: str = std.text.trim(line[(at + marker.len)..line.len].clone())
+        let parsed: u64 = std.text.parse_u64(raw) ?? continue
+        return .Some(parsed.to_u32())
+    }
+    .None
+}
+
+priv fn expect_launch_error(
+    spec: LaunchSpec,
+    timeout_ms: u64,
+    needle: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match launch_daemon(spec, timeout_ms) {
+        .Ok(target) => {
+            let _ = stop_target(move target, 200u64)
+            assert false
+        }
+        .Err(err) => {
+            assert err.code == .Lifecycle
+            assert err.message.contains(needle)
+        }
+    }
+}
+
+priv fn wait_group_gone(pgid: i64, timeout_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = start_ns + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        if !process_group_has_live(pgid) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+test "echo fixture templates are valid manifests compatible with all loaders" {
+    provide { std.sys.SystemFs } {
+        let plugin_text: str = std.sys.Fs.read_text("bench/fixtures/echo/plugin.json")?
+        let package_text: str = std.sys.Fs.read_text("bench/fixtures/echo/package.json")?
+        let main_py: str = std.sys.Fs.read_text("bench/fixtures/echo/main.py")?
+
+        let plugin = json_object(plugin_text)
+        assert plugin is .Object { .. }
+        assert json_str_field(plugin.clone(), "name") == "bench-echo-01"
+        assert json_str_field(plugin.clone(), "author").len() > 0u64
+        assert json_i64_field(plugin.clone(), "api_version") == 1i64
+        assert json_flags_empty(plugin)
+
+        let package = json_object(package_text)
+        assert package is .Object { .. }
+        assert json_str_field(package.clone(), "name") == "bench-echo-01"
+        assert json_str_field(package, "version") == "0.1.0"
+
+        let trimmed: str = std.text.trim(main_py)
+        assert trimmed.starts_with("class Plugin:")
+        assert trimmed.contains("async def echo(self, value):")
+        assert trimmed.contains("{\"plugin\": \"bench-echo-01\", \"value\": value}")
+        assert !trimmed.contains("import ")
+    }
+}
+
+test "install_echo_fixtures handles 0, 1 and 20 copies and refreshes idempotently" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-fixtures")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+
+        let zero: Vec<str> = install_echo_fixtures("${root}/not-created", 0u64)?
+        assert zero.len() == 0u64
+        assert !std.sys.Fs.exists("${root}/not-created")?
+
+        let plugins: str = "${root}/plugins"
+        let one: Vec<str> = install_echo_fixtures(plugins.clone(), 1u64)?
+        assert one.len() == 1u64
+        assert one[0u64] == "${plugins}/bench-echo-01"
+        assert !std.sys.Fs.exists("${plugins}/bench-echo-02")?
+
+        let all: Vec<str> = install_echo_fixtures(plugins.clone(), 20u64)?
+        assert all.len() == 20u64
+        for i in 0u64..20u64 {
+            let index: u64 = i + 1u64
+            let suffix: str = if index < 10u64 { "0${index}" } else { "${index}" }
+            let name: str = "bench-echo-${suffix}"
+            assert all[i] == "${plugins}/${name}"
+            let plugin_path: str = "${plugins}/${name}/plugin.json"
+            let package_path: str = "${plugins}/${name}/package.json"
+            let main_path: str = "${plugins}/${name}/main.py"
+            let plugin = json_object(std.sys.Fs.read_text(plugin_path)?)
+            let package = json_object(std.sys.Fs.read_text(package_path)?)
+            assert json_str_field(plugin.clone(), "name") == name
+            assert json_str_field(plugin.clone(), "author").len() > 0u64
+            assert json_i64_field(plugin.clone(), "api_version") == 1i64
+            assert json_flags_empty(plugin)
+            assert json_str_field(package.clone(), "name") == name
+            assert json_str_field(package, "version") == "0.1.0"
+            let main_py: str = std.sys.Fs.read_text(main_path)?
+            assert main_py.contains("\"plugin\": \"${name}\"")
+            let st: std.sys.Stat = std.sys.Fs.lstat("${plugins}/${name}")?
+            assert st.kind is .Dir
+        }
+
+        // Refresh removes stale files and restores deterministic contents.
+        write_text_file("${plugins}/bench-echo-01/stale.txt", "stale", 0o644u32)?
+        write_text_file("${plugins}/bench-echo-01/main.py", "broken", 0o644u32)?
+        let refreshed: Vec<str> = install_echo_fixtures(plugins.clone(), 20u64)?
+        assert refreshed.len() == 20u64
+        assert !std.sys.Fs.exists("${plugins}/bench-echo-01/stale.txt")?
+        assert std.sys.Fs.read_text("${plugins}/bench-echo-01/main.py")?.contains("\"plugin\": \"bench-echo-01\"")
+
+        match install_echo_fixtures(plugins.clone(), 21u64) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .Lifecycle,
+        }
+    }
+}
+
+test "prepare_scratch creates private layout and cleanup enforces heartbeat safety" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-scratch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = "${root}/scratch"
+
+        prepare_scratch(home.clone())?
+        let subdirs: [str; 6] = ["plugins", "homebrew", "data", "settings", "logs", "update-root"]
+        for name in subdirs {
+            let path: str = "${home}/${name}"
+            let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+            assert st.kind is .Dir
+            assert (st.mode.to_u32() & 0o777u32) == 0o700u32
+        }
+        let home_st: std.sys.Stat = std.sys.Fs.lstat(home.clone())?
+        assert (home_st.mode.to_u32() & 0o777u32) == 0o700u32
+        let hb_path: str = "${home}/${SCRATCH_HEARTBEAT_FILE}"
+        assert std.sys.Fs.read_text(hb_path.clone())?.contains(SCRATCH_HEARTBEAT_MARKER)
+        let hb_st: std.sys.Stat = std.sys.Fs.lstat(hb_path)?
+        assert (hb_st.mode.to_u32() & 0o777u32) == 0o600u32
+
+        // Idempotent prepare keeps the same owned scratch alive.
+        prepare_scratch(home.clone())?
+
+        match cleanup_scratch("") {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .Lifecycle,
+        }
+        match cleanup_scratch("/".clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .Lifecycle,
+        }
+
+        let plain: str = "${root}/plain"
+        std.sys.Fs.make_dir_all(plain.clone())?
+        match cleanup_scratch(plain.clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("bench-heartbeat"),
+        }
+        assert std.sys.Fs.exists(plain)?
+
+        let plain_nonempty: str = "${root}/plain-nonempty"
+        std.sys.Fs.make_dir_all(plain_nonempty.clone())?
+        write_text_file("${plain_nonempty}/keep.txt", "keep", 0o644u32)?
+        match prepare_scratch(plain_nonempty.clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("bench-heartbeat"),
+        }
+        assert std.sys.Fs.exists("${plain_nonempty}/keep.txt")?
+
+        let link_path: str = "${root}/scratch-link"
+        std.sys.Fs.symlink(home.clone(), link_path.clone())?
+        match cleanup_scratch(link_path.clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .Lifecycle,
+        }
+        assert std.sys.Fs.exists(home.clone())?
+        assert std.sys.Fs.exists("${home}/plugins")?
+
+        // Symlink-resolved path escapes are refused as well.
+        let escape: str = "${root}/plain/../scratch"
+        match cleanup_scratch(escape) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .Lifecycle,
+        }
+        assert std.sys.Fs.exists(home.clone())?
+
+        cleanup_scratch(home.clone())?
+        assert !std.sys.Fs.exists(home.clone())?
+        // Absent path is a safe no-op.
+        cleanup_scratch(home)?
+    }
+}
+
+test "listening port, proc net and proc stat parsers handle real and malformed input" {
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1:39211\n") == .Some(39211u16)
+    assert parse_listening_port("noise\nzerodeckd listening on http://[::1]:41234\n") == .Some(41234u16)
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1:1000\nzerodeckd listening on http://127.0.0.1:2000\n") == .Some(2000u16)
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1:0\n") is .None
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1:65536\n") is .None
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1:abc\n") is .None
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1:1234 trailing\n") is .None
+    assert parse_listening_port("zerodeckd listening on http://127.0.0.1\n") is .None
+    assert parse_listening_port("some other listener http://127.0.0.1:1234\n") is .None
+    assert parse_listening_port("") is .None
+
+    let proc_net: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1234\n   1: 0100007F:1F91 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 1235\n"
+    assert proc_net_has_listening(proc_net.clone(), 8080u16)
+    assert !proc_net_has_listening(proc_net.clone(), 8081u16)
+    let proc_net6: str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1236\n"
+    assert proc_net_has_listening(proc_net6.clone(), 8080u16)
+    assert !proc_net_has_listening("garbage\n", 8080u16)
+
+    let stat_line: str = "123 (my daemon) S 1 123 123 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0 0\n"
+    match parse_proc_stat(stat_line) {
+        .Some(ps) => {
+            assert ps.state == 83u8
+            assert ps.pgrp == 123i64
+            assert ps.starttime == 987654u64
+        }
+        .None => assert false,
+    }
+    assert parse_proc_stat("123 (short) S 1") is .None
+    assert parse_proc_stat("") is .None
+}
+
+test "wait_exit observes exited and still-running children" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let cmd = std.sys.command("/bin/sh".clone())
+        std.sys.arg(mut cmd, "-c".clone())
+        std.sys.arg(mut cmd, "exit 7".clone())
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+        match wait_exit(mut child, 1000u64) {
+            .Ok(exit_opt) => {
+                match exit_opt {
+                    .Some(exit) => match exit {
+                        .Code { code } => assert code == 7u8,
+                        _ => assert false,
+                    },
+                    .None => assert false,
+                }
+                std.sys.IoChild.abort(move child)
+            }
+            .Err(_) => {
+                std.sys.IoChild.abort(move child)
+                assert false
+            }
+        }
+
+        let sleep_cmd = std.sys.command("/bin/sleep".clone())
+        std.sys.arg(mut sleep_cmd, "5".clone())
+        let sleep_opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sleeper: std.sys.IoChild = std.sys.spawn_io(sleep_cmd, sleep_opts)?
+        match wait_exit(mut sleeper, 20u64) {
+            .Ok(sleep_exit) => {
+                assert sleep_exit is .None
+                std.sys.IoChild.abort(move sleeper)
+            }
+            .Err(_) => {
+                std.sys.IoChild.abort(move sleeper)
+                assert false
+            }
+        }
+    }
+}
+
+test "launch_daemon rejects missing binary, unprepared scratch and startup timeout" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-launch-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = "${root}/scratch"
+        prepare_scratch(home.clone())?
+        let log_path: str = "${home}/logs/daemon.log"
+
+        expect_launch_error(
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: "${root}/missing-zerodeckd",
+                log_path: log_path.clone(),
+            },
+            1000u64,
+            "daemon binary not found",
+        )
+
+        let unowned: str = "${root}/unowned"
+        std.sys.Fs.make_dir_all(unowned.clone())?
+        let wrapper: str = fake_daemon_wrapper(root.clone(), "graceful", "graceful")?
+        expect_launch_error(
+            LaunchSpec {
+                home: unowned,
+                daemon_bin: wrapper.clone(),
+                log_path: "${root}/unowned.log".clone(),
+            },
+            1000u64,
+            "bench-heartbeat",
+        )
+
+        let slow_wrapper: str = fake_daemon_wrapper(root.clone(), "slow", "no-listen")?
+        expect_launch_error(
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: slow_wrapper,
+                log_path: log_path.clone(),
+            },
+            150u64,
+            "timed out",
+        )
+        let slow_log: str = std.sys.Fs.read_text(log_path.clone())?
+        assert slow_log.contains("no listening line")
+
+        let early_wrapper: str = fake_daemon_wrapper(root.clone(), "early", "exit-early")?
+        expect_launch_error(
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: early_wrapper,
+                log_path: log_path.clone(),
+            },
+            1000u64,
+            "exited before listening",
+        )
+        let early_log: str = std.sys.Fs.read_text(log_path.clone())?
+        assert early_log.contains("exiting early")
+    }
+}
+
+test "launch_daemon isolates scratch, parses bound port and stops gracefully" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-launch-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = "${root}/scratch"
+        prepare_scratch(home.clone())?
+        let fixtures: Vec<str> = install_echo_fixtures("${home}/plugins", 1u64)?
+        assert fixtures.len() == 1u64
+        let wrapper: str = fake_daemon_wrapper(root.clone(), "graceful", "graceful")?
+        let log_path: str = "${home}/logs/daemon.log"
+
+        let target: LaunchedTarget = launch_daemon(
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: wrapper,
+                log_path: log_path.clone(),
+            },
+            5000u64,
+        )?
+        assert target.pid > 0u32
+        assert target.starttime > 0u64
+        assert target.port > 0u16
+        assert target.home == home
+        assert target.log_path == log_path
+        let pid: u32 = target.pid
+        let port: u16 = target.port
+
+        let summary: StopSummary = stop_target(move target, 3000u64)?
+        assert summary.graceful
+        assert !summary.forced
+        wait_group_gone(pid.to_i64(), 1000u64)
+        assert !process_group_has_live(pid.to_i64())
+        let after: str = std.sys.Fs.read_text(log_path)?
+        assert parse_listening_port(after.clone()) == .Some(port)
+        assert after.contains("zerodeckd stopped")
+    }
+}
+
+test "stop_target force-kills a SIGTERM-ignoring daemon process group" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-launch-force")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = "${root}/scratch"
+        prepare_scratch(home.clone())?
+        let wrapper: str = fake_daemon_wrapper(root.clone(), "ignore-term", "ignore-term")?
+        let log_path: str = "${home}/logs/daemon.log"
+
+        let target: LaunchedTarget = launch_daemon(
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: wrapper,
+                log_path: log_path.clone(),
+            },
+            5000u64,
+        )?
+        let pid: u32 = target.pid
+        let summary: StopSummary = stop_target(move target, 200u64)?
+        assert summary.forced
+        assert !summary.graceful
+        wait_group_gone(pid.to_i64(), 1000u64)
+        assert !process_group_has_live(pid.to_i64())
+        let log_text: str = std.sys.Fs.read_text(log_path.clone())?
+        let child_opt: Option<u32> = parse_child_pid(log_text)
+        assert child_opt is .Some(_)
+        if child_opt is .Some(child_pid) {
+            let child_exists: bool = std.sys.Fs.exists("/proc/${child_pid}/stat")?
+            assert !child_exists || !process_group_has_live(pid.to_i64())
+        }
+    }
+}
+
+test "stop_target cleans orphan grandchildren after the leader exits gracefully (F9)" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-launch-orphan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = "${root}/scratch"
+        prepare_scratch(home.clone())?
+        let wrapper: str = fake_daemon_wrapper(root.clone(), "orphan-leader", "orphan-leader")?
+        let log_path: str = "${home}/logs/daemon.log"
+
+        let target: LaunchedTarget = launch_daemon(
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: wrapper,
+                log_path: log_path.clone(),
+            },
+            5000u64,
+        )?
+        let pid: u32 = target.pid
+        assert process_group_has_live(pid.to_i64())
+
+        let summary: StopSummary = stop_target(move target, 2000u64)?
+        assert summary.forced
+        assert !summary.graceful
+        // Leader exited cleanly on SIGTERM; forcing came from orphan group cleanup, not timeout.
+        assert summary.elapsed_ns < 1_000_000_000u64
+        assert !process_group_has_live(pid.to_i64())
+        let log_after: str = std.sys.Fs.read_text(log_path.clone())?
+        let grandchild_opt: Option<u32> = parse_child_pid(log_after)
+        assert grandchild_opt is .Some(_)
+        let grandchild_pid: u32 = match grandchild_opt {
+            .Some(p) => p,
+            .None => assert false,
+        }
+        // Reparented orphan may linger as a zombie until PID 1 reaps it; it must not be live.
+        match read_proc_stat(grandchild_pid) {
+            .Some(st) => assert proc_state_dead(st.state),
+            .None => {}
+        }
+    }
+}
+
+test "stop_target refuses to signal a target whose starttime identity changed" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-identity")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let home: str = "${root}/scratch"
+        prepare_scratch(home.clone())?
+        let wrapper: str = fake_daemon_wrapper(root.clone(), "identity", "graceful")?
+        let log_path: str = "${home}/logs/daemon.log"
+
+        let cmd = std.sys.command(wrapper)
+        std.sys.arg(mut cmd, "--host".clone())
+        std.sys.arg(mut cmd, "127.0.0.1".clone())
+        std.sys.arg(mut cmd, "--port".clone())
+        std.sys.arg(mut cmd, "0".clone())
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: log_path.clone(), append: false },
+            stderr: std.sys.Stream.File { path: log_path.clone(), append: false },
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+        let pid: u32 = std.sys.IoChild.pid(child)
+        if pid == 0u32 {
+            std.sys.IoChild.abort(move child)
+            assert false
+            return
+        }
+        let stat_text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/proc/${pid}/stat")?)
+        } catch {
+            _ => .None,
+        }
+        let stat: ProcStat = match stat_text_opt {
+            .Some(stat_text) => match parse_proc_stat(stat_text) {
+                .Some(s) => s,
+                .None => {
+                    std.sys.IoChild.abort(move child)
+                    assert false
+                    return
+                }
+            },
+            .None => {
+                std.sys.IoChild.abort(move child)
+                assert false
+                return
+            }
+        }
+        // Give the fake daemon a moment to install handlers/listen.
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        let bogus = LaunchedTarget {
+            pid,
+            starttime: stat.starttime + 1u64,
+            port: 0u16,
+            home: home.clone(),
+            log_path: log_path.clone(),
+            child,
+        }
+        match stop_target(move bogus, 1000u64) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .Lifecycle
+                assert err.message.contains("identity changed")
+            }
+        }
+        // The mismatched stop must not have signaled the live fake daemon.
+        let still_text: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/proc/${pid}/stat")?)
+        } catch {
+            _ => .None,
+        }
+        let still_opt: Option<ProcStat> = match still_text {
+            .Some(t) => parse_proc_stat(t),
+            .None => .None,
+        }
+        assert still_opt is .Some(_)
+        if still_opt is .Some(current) {
+            assert current.starttime == stat.starttime
+            assert current.state != 90u8 && current.state != 88u8 && current.state != 120u8
+        }
+        // Best-effort cleanup of the detached test child.
+        let _ = try std.sys.Process.kill(pid.to_u64(), 15i32)
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+}
+
+test "path resolution helpers walk cwd then executable ancestors deterministically (F7)" {
+    assert path_parent_str("/workspace/bench/tests".clone()) == .Some("/workspace/bench")
+    assert path_parent_str("/workspace".clone()) == .Some("/")
+    assert path_parent_str("/".clone()) is .None
+    assert path_parent_str("relative".clone()) is .None
+
+    let cwd_anc: Vec<str> = ancestor_paths("/workspace/bench/tests", 12u64)
+    assert cwd_anc.len() >= 3u64
+    assert cwd_anc[0u64] == "/workspace/bench/tests"
+    assert cwd_anc[1u64] == "/workspace/bench"
+    assert cwd_anc[2u64] == "/workspace"
+
+    let roots: Vec<str> = bench_root_search_roots(
+        "/workspace/bench/tests".clone(),
+        "/workspace/.blood/bin/zerodeck-bench".clone(),
+    )
+    assert roots[0u64] == "/workspace/bench/tests"
+    let has_workspace: bool = false
+    let has_exe_dir: bool = false
+    let i: u64 = 0u64
+    while i < roots.len() {
+        if roots[i] == "/workspace" {
+            has_workspace = true
+        }
+        if roots[i] == "/workspace/.blood/bin" {
+            has_exe_dir = true
+        }
+        i = i + 1u64
+    }
+    assert has_workspace
+    assert has_exe_dir
+
+    // A directory already present from the cwd walk is not duplicated from the exe walk.
+    let roots2: Vec<str> = bench_root_search_roots(
+        "/srv/zd/bench/tests".clone(),
+        "/srv/zd/.blood/bin/zerodeck-bench".clone(),
+    )
+    let matches: u64 = 0u64
+    let j: u64 = 0u64
+    while j < roots2.len() {
+        if roots2[j] == "/srv/zd" {
+            matches = matches + 1u64
+        }
+        j = j + 1u64
+    }
+    assert matches == 1u64
+}
+
+test "explicit ZERODECK_PYTHON_HOST overrides repo discovery (S6)" {
+    let chosen = python_host_env_dir(.Some("/custom/python-host".clone()), .Some("/repo/hosts/python".clone()))
+    assert chosen == .Some("/custom/python-host")
+    let fallback = python_host_env_dir(.None, .Some("/repo/hosts/python".clone()))
+    assert fallback == .Some("/repo/hosts/python")
+    let blank = python_host_env_dir(.Some("   ".clone()), .Some("/repo/hosts/python".clone()))
+    assert blank == .Some("/repo/hosts/python")
+    let none = python_host_env_dir(.None, .None)
+    assert none is .None
+}

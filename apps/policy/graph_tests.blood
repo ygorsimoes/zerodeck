@@ -31,6 +31,10 @@ priv fn gt_app_manifest(name: str) -> str {
     "Package {\n    name: \"${name}\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n"
 }
 
+priv fn gt_bench_manifest(caps: str, test_caps: str, deps: str) -> str {
+    "Package {\n    name: \"bench\"\n    version: \"0.1.7\"\n    caps: ${caps}\n    test_caps: ${test_caps}\n    deps: ${deps}\n}\n"
+}
+
 priv fn gt_contracts_manifest(test_caps: str, verify_caps: str) -> str {
     "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: ${test_caps}\n    test_deps: [Dep { name: \"verify\", source: .Blood, caps: ${verify_caps} }]\n}\n"
 }
@@ -46,7 +50,7 @@ priv fn gt_notify_source(extra_fn: str) -> str {
 }
 
 priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
-    gt_write_file(root, "workspace.blood".clone(), gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\"]".clone(), "".clone()))
+    gt_write_file(root, "workspace.blood".clone(), gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]".clone(), "".clone()))
     gt_write_file(root, "package.lock".clone(), "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n  ]\n}\n")
     gt_write_file(root, "apps/cli/package.blood".clone(), gt_app_manifest("cli".clone()))
     gt_write_file(root, "apps/controller/package.blood".clone(), gt_app_manifest("controller".clone()))
@@ -57,6 +61,15 @@ priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
     gt_write_file(root, "apps/release/package.blood".clone(), gt_app_manifest("release".clone()))
     gt_write_file(root, "apps/signer/package.blood".clone(), gt_app_manifest("signer".clone()))
     gt_write_file(root, "tools/dto-gen/package.blood".clone(), gt_app_manifest("dto_gen".clone()))
+    gt_write_file(
+        root,
+        "bench/package.blood".clone(),
+        gt_bench_manifest(
+            "[.Stdio, .Process, .Env, .Fs, .Clock]".clone(),
+            "[.Env, .Fs, .Process, .Clock]".clone(),
+            "[Dep { name: \"contracts\", caps: [] }]".clone(),
+        ),
+    )
     gt_write_file(root, "packages/contracts/package.blood".clone(), gt_contracts_manifest("[]".clone(), "[]".clone()))
     gt_write_file(root, "packages/platform/notify/package.blood".clone(), "Package {\n    name: \"notify\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    ffi: Ffi {\n        symbols: [\"getenv\"]\n    }\n}\n")
     gt_write_file(root, "packages/platform/notify/notify.blood".clone(), gt_notify_source("".clone()))
@@ -80,11 +93,11 @@ test "graph clean synthetic workspace passes with exact success line and json" {
         gt_setup(root.clone())
         let report: GraphReport = check_graph_files(root)
         assert report.is_ok()
-        assert report.packages == 12u64
-        assert format_graph_human_ok(report.packages) == "check-graph: ok (12 packages)"
+        assert report.packages == 13u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (13 packages)"
         let js: str = format_graph_json(report)
         assert std.text.contains(js, "\"ok\":true")
-        assert std.text.contains(js, "\"packages\":12")
+        assert std.text.contains(js, "\"packages\":13")
         assert std.text.contains(js, "\"errors\":[]")
     }
 }
@@ -178,7 +191,7 @@ test "graph rejects unauthorized workspace grant" {
         gt_write_file(
             root.clone(),
             "workspace.blood".clone(),
-            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\"]".clone(), "        Grant { via: [\"evil\", \"pkg\"], caps: [.Process] }\n".clone()),
+            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]".clone(), "        Grant { via: [\"evil\", \"pkg\"], caps: [.Process] }\n".clone()),
         )
         let report: GraphReport = check_graph_files(root)
         assert !report.is_ok()
@@ -288,11 +301,156 @@ test "graph cli parses flags, help and rejects invalid usage" {
     assert std.text.contains(help_text(), "graph")
 }
 
+test "graph rejects bench dep, caps and test_caps outside bench ceilings" {
+    provide { std.sys.SystemFs } {
+        let td_dep = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-dep")?
+        defer std.r#test.TempDir.close_quiet(move td_dep)
+        let dep_root: str = td_dep.path().clone()
+        gt_setup(dep_root.clone())
+        gt_write_file(
+            dep_root.clone(),
+            "bench/package.blood".clone(),
+            gt_bench_manifest(
+                "[.Stdio, .Process, .Env, .Fs, .Clock]".clone(),
+                "[.Env, .Fs, .Process, .Clock]".clone(),
+                "[Dep { name: \"contracts\", caps: [] }, Dep { name: \"http\", caps: [] }]".clone(),
+            ),
+        )
+        let dep_report: GraphReport = check_graph_files(dep_root)
+        assert !dep_report.is_ok()
+        assert gt_errors_contain(dep_report.errors.view_of(), "bench (bench) depends on 'http' outside the AGENTS.md §2/§4 allowed dependencies".clone())
+
+        let td_caps = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-caps")?
+        defer std.r#test.TempDir.close_quiet(move td_caps)
+        let caps_root: str = td_caps.path().clone()
+        gt_setup(caps_root.clone())
+        gt_write_file(
+            caps_root.clone(),
+            "bench/package.blood".clone(),
+            gt_bench_manifest(
+                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net]".clone(),
+                "[.Env, .Fs, .Process, .Clock]".clone(),
+                "[Dep { name: \"contracts\", caps: [] }]".clone(),
+            ),
+        )
+        let caps_report: GraphReport = check_graph_files(caps_root)
+        assert !caps_report.is_ok()
+        assert gt_errors_contain(caps_report.errors.view_of(), "bench (bench) caps".clone())
+        assert gt_errors_contain(caps_report.errors.view_of(), "exceed the ceiling".clone())
+
+        let td_test_caps = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-test")?
+        defer std.r#test.TempDir.close_quiet(move td_test_caps)
+        let test_root: str = td_test_caps.path().clone()
+        gt_setup(test_root.clone())
+        gt_write_file(
+            test_root.clone(),
+            "bench/package.blood".clone(),
+            gt_bench_manifest(
+                "[.Stdio, .Process, .Env, .Fs, .Clock]".clone(),
+                "[.Env, .Fs, .Process, .Clock, .Net]".clone(),
+                "[Dep { name: \"contracts\", caps: [] }]".clone(),
+            ),
+        )
+        let test_report: GraphReport = check_graph_files(test_root)
+        assert !test_report.is_ok()
+        assert gt_errors_contain(test_report.errors.view_of(), "test_caps".clone())
+    }
+}
+
+test "graph scans bench sources for banned crypto, TLS, C shims and extern symbols" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-src")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        let crypto_token: str = std.text.concat("std.", "crypto")
+        let tls_token: str = std.text.concat("http.", "Tls")
+        gt_write_file(
+            root.clone(),
+            "bench/bad.blood".clone(),
+            "// comment\nlet a = ${crypto_token}.hash()\nlet b = ${tls_token}\n".clone(),
+        )
+        gt_write_file(
+            root.clone(),
+            "bench/evil.c".clone(),
+            "int evil(void) { return 0; }\n".clone(),
+        )
+        let extern_header: str = std.text.concat("extern", " service BenchEvil {\n")
+        gt_write_file(
+            root.clone(),
+            "bench/externs.blood".clone(),
+            "${extern_header}    fn sneaky() -> i32 = \"zc_bench_sym\";\n}\n".clone(),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "bench/bad.blood:2".clone())
+        assert gt_errors_contain(report.errors.view_of(), "references ${crypto_token}".clone())
+        assert gt_errors_contain(report.errors.view_of(), "bench/bad.blood:3".clone())
+        assert gt_errors_contain(report.errors.view_of(), "unaudited TLS".clone())
+        assert gt_errors_contain(report.errors.view_of(), "bench/evil.c: C file on disk outside ALLOWED_C_SHIMS".clone())
+        assert gt_errors_contain(report.errors.view_of(), "bench/externs.blood declares extern service outside packages/platform/* or trust_crypto".clone())
+        assert gt_errors_contain(report.errors.view_of(), "bench/externs.blood declares extern symbol 'zc_bench_sym' not listed in bench/package.blood ffi.symbols".clone())
+    }
+}
+
+test "graph requires bench manifest and exact workspace membership" {
+    provide { std.sys.SystemFs } {
+        let td_missing = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-missing")?
+        defer std.r#test.TempDir.close_quiet(move td_missing)
+        let missing_root: str = td_missing.path().clone()
+        gt_setup(missing_root.clone())
+        std.sys.Fs.remove("${missing_root}/bench/package.blood")?
+        let missing_report: GraphReport = check_graph_files(missing_root)
+        assert !missing_report.is_ok()
+        assert gt_errors_contain(missing_report.errors.view_of(), "bench/package.blood is missing".clone())
+
+        let td_member = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-member")?
+        defer std.r#test.TempDir.close_quiet(move td_member)
+        let member_root: str = td_member.path().clone()
+        gt_setup(member_root.clone())
+        gt_write_file(
+            member_root.clone(),
+            "workspace.blood".clone(),
+            gt_workspace(
+                "[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\", \"bench-extra\"]".clone(),
+                "".clone(),
+            ),
+        )
+        let member_report: GraphReport = check_graph_files(member_root)
+        assert !member_report.is_ok()
+        assert gt_errors_contain(member_report.errors.view_of(), "diverge from expected".clone())
+    }
+}
+
+test "graph does not admit unlisted sibling directories of bench" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-sibling")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        let crypto_token: str = std.text.concat("std.", "crypto")
+        let tls_token: str = std.text.concat("http.", "Tls")
+        gt_write_file(
+            root.clone(),
+            "bench-extra/package.blood".clone(),
+            "Package {\n    name: \"evil\"\n    version: \"0.1.7\"\n    caps: [.Net]\n}\n".clone(),
+        )
+        gt_write_file(
+            root.clone(),
+            "bench-extra/evil.blood".clone(),
+            "namespace evil\nfn bad() -> str { \"${crypto_token} ${tls_token}\" }\n".clone(),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert report.is_ok()
+        assert report.packages == 13u64
+    }
+}
+
 test "real repository package graph passes" {
     provide { std.sys.SystemFs } {
         let report: GraphReport = check_graph_files(".".clone())
         assert report.is_ok()
-        assert report.packages == 44u64
-        assert format_graph_human_ok(report.packages) == "check-graph: ok (44 packages)"
+        assert report.packages == 45u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (45 packages)"
     }
 }

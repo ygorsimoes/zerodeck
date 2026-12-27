@@ -1,0 +1,184 @@
+/// Shared data model for the ZeroDeck benchmark suite v1 (`bench`).
+///
+/// The scaffold defines the profile/scenario vocabulary, the static profile numbers for `smoke`
+/// and `quick`, the structured error type with public exit-code mapping, and result status labels.
+/// Execution, lifecycle and report modules plug into these types.
+namespace bench
+
+/// Benchmark profiles implemented in v1. `full` is intentionally deferred.
+@derive(Copy, Eq)
+pub enum Profile {
+    Smoke,
+    Quick,
+}
+
+pub fn Profile.as_str(profile: Profile) -> str {
+    match profile {
+        .Smoke => "smoke",
+        .Quick => "quick",
+    }
+}
+
+pub fn parse_profile(raw: str) -> Option<Profile> {
+    match raw {
+        "smoke" => .Some(.Smoke),
+        "quick" => .Some(.Quick),
+        _ => .None,
+    }
+}
+
+/// Benchmark scenarios implemented in v1. `scale` and `soak` are deferred.
+@derive(Copy, Eq)
+pub enum Scenario {
+    Startup,
+    Idle,
+    Rpc,
+}
+
+pub fn Scenario.as_str(scenario: Scenario) -> str {
+    match scenario {
+        .Startup => "startup",
+        .Idle => "idle",
+        .Rpc => "rpc",
+    }
+}
+
+pub fn parse_scenario(raw: str) -> Option<Scenario> {
+    match raw {
+        "startup" => .Some(.Startup),
+        "idle" => .Some(.Idle),
+        "rpc" => .Some(.Rpc),
+        _ => .None,
+    }
+}
+
+/// Scenario selector accepted by the CLI (`--scenario`): one v1 scenario or all of them.
+@derive(Copy, Eq)
+pub enum ScenarioSelection {
+    All,
+    Only(Scenario),
+}
+
+pub fn ScenarioSelection.as_str(selection: ScenarioSelection) -> str {
+    match selection {
+        .All => "all",
+        .Only(scenario) => Scenario.as_str(scenario),
+    }
+}
+
+pub fn parse_scenario_selection(raw: str) -> Option<ScenarioSelection> {
+    match raw {
+        "all" => .Some(.All),
+        _ => match parse_scenario(raw) {
+            .Some(scenario) => .Some(.Only(scenario)),
+            .None => .None,
+        },
+    }
+}
+
+/// Fixed per-profile numbers for v1. Durations are milliseconds, counts are dimensionless.
+/// `stop_timeout_ms` exceeds the daemon's 12 s graceful drain budget.
+@derive(Copy, Eq)
+pub struct ProfileSpec {
+    pub profile: Profile
+    pub startup_reps: u64
+    pub idle_settle_ms: u64
+    pub idle_duration_ms: u64
+    pub idle_sessions: u64
+    pub rpc_warmup: u64
+    pub rpc_calls_per_op: u64
+    pub rpc_sessions: u64
+    pub rpc_in_flight: u64
+    pub startup_timeout_ms: u64
+    pub call_timeout_ms: u64
+    pub stop_timeout_ms: u64
+}
+
+pub fn profile_spec(profile: Profile) -> ProfileSpec {
+    match profile {
+        .Smoke => ProfileSpec {
+            profile: .Smoke,
+            startup_reps: 2u64,
+            idle_settle_ms: 1000u64,
+            idle_duration_ms: 3000u64,
+            idle_sessions: 1u64,
+            rpc_warmup: 5u64,
+            rpc_calls_per_op: 10u64,
+            rpc_sessions: 1u64,
+            rpc_in_flight: 2u64,
+            startup_timeout_ms: 30000u64,
+            call_timeout_ms: 5000u64,
+            stop_timeout_ms: 15000u64,
+        },
+        .Quick => ProfileSpec {
+            profile: .Quick,
+            startup_reps: 5u64,
+            idle_settle_ms: 5000u64,
+            idle_duration_ms: 15000u64,
+            idle_sessions: 1u64,
+            rpc_warmup: 50u64,
+            rpc_calls_per_op: 500u64,
+            rpc_sessions: 1u64,
+            rpc_in_flight: 8u64,
+            startup_timeout_ms: 30000u64,
+            call_timeout_ms: 5000u64,
+            stop_timeout_ms: 15000u64,
+        },
+    }
+}
+
+/// Validated benchmark configuration produced by `parse_args`.
+@derive(Eq)
+pub struct Config {
+    pub profile: Profile
+    pub targets: Vec<TargetId>
+    pub scenario: ScenarioSelection
+    pub output: str
+}
+
+/// Stable error categories. Exit codes: 2 for CLI usage and preflight refusals, 1 for execution.
+@derive(Copy, Eq)
+pub enum BenchErrorCode {
+    Usage,
+    TargetNotQualified,
+    NotImplemented,
+    Lifecycle,
+}
+
+@derive(Eq)
+pub struct BenchError {
+    pub code: BenchErrorCode
+    pub message: str
+}
+
+pub fn BenchError.new(code: BenchErrorCode, message: str) -> BenchError {
+    BenchError {
+        code,
+        message: message.clone(),
+    }
+}
+
+pub fn BenchError.exit_code(err: BenchError) -> u8 {
+    match err.code {
+        .Usage | .TargetNotQualified => 2u8,
+        .NotImplemented | .Lifecycle => 1u8,
+    }
+}
+
+/// Result status values recorded per metric in the v1 results JSON.
+@derive(Copy, Eq)
+pub enum ResultStatus {
+    Ok,
+    Error,
+    Unsupported,
+    NotComparable,
+}
+
+pub fn ResultStatus.as_str(status: ResultStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Error => "error",
+        .Unsupported => "unsupported",
+        .NotComparable => "not_comparable",
+    }
+}

@@ -254,6 +254,7 @@ priv fn g_rules() -> GraphRuleSet {
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
         g_set("tools/dto-gen", []),
+        g_set("bench", gp_str_list(["contracts"])),
         g_set("packages/contracts", []),
         g_set("packages/lifecycle/activation", gp_str_list([
             "state", "contracts", "journal", "selection", "trust",
@@ -323,6 +324,7 @@ priv fn g_rules() -> GraphRuleSet {
         ])),
         g_set("apps/signer", gp_str_list(["Stdio", "Fs", "Env", "Process", "Random"])),
         g_set("tools/dto-gen", gp_str_list(["Fs"])),
+        g_set("bench", gp_str_list(["Stdio", "Process", "Env", "Fs", "Clock"])),
         g_set("packages/lifecycle/boot_fs", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/journal_fs", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/host_fs", gp_str_list(["Fs", "Process", "Clock", "Env"])),
@@ -340,6 +342,7 @@ priv fn g_rules() -> GraphRuleSet {
     ]
 
     let test_cap_ceiling: Vec<GraphSet> = [
+        g_set("bench", gp_str_list(["Env", "Fs", "Process", "Clock"])),
         g_set("packages/lifecycle/journal", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/recover_reader", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/state", gp_str_list(["Fs"])),
@@ -387,7 +390,7 @@ priv fn g_rules() -> GraphRuleSet {
             "apps/cli", "apps/controller", "apps/daemon", "apps/installer",
             "apps/policy", "apps/recover", "apps/release", "apps/signer",
         ]),
-        workspace_members: gp_str_list(["apps/*", "packages/**", "tools/dto-gen"]),
+        workspace_members: gp_str_list(["apps/*", "packages/**", "tools/dto-gen", "bench"]),
     }
 }
 
@@ -942,6 +945,11 @@ priv fn g_check_sources(
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
+    let res_b = g_collect_files(root.clone(), "bench".clone(), ".blood".clone(), false, mut source_rels)
+    match res_b {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
     let source_rels = g_sort_paths(source_rels)
     let crypto_token: str = std.text.concat("std.", "crypto")
     let tls_desc: str = "${std.text.concat("http", std.text.concat(".", "Tls"))}, ${std.text.concat("tls", ".")}, or ${std.text.concat("Tls", "Transport")}"
@@ -1007,6 +1015,11 @@ priv fn g_check_sources(
     }
     let res_ct = g_collect_files(root.clone(), "tools/dto-gen".clone(), ".c".clone(), false, mut c_rels)
     match res_ct {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_cb = g_collect_files(root.clone(), "bench".clone(), ".c".clone(), false, mut c_rels)
+    match res_cb {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
@@ -1230,6 +1243,19 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
         }
         .Err(e) => errors.push(e),
     }
+    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood".clone())
+    let bench_exists: bool = false
+    let bench_probe_error: bool = false
+    match g_is_regular_file(bench_manifest) {
+        .Ok(v) => bench_exists = v,
+        .Err(e) => {
+            errors.push(e)
+            bench_probe_error = true
+        }
+    }
+    if bench_exists {
+        manifest_rels.push("bench/package.blood".clone())
+    }
     let manifest_rels = g_sort_paths(manifest_rels)
     if manifest_rels.len() == 0u64 {
         return GraphReport {
@@ -1237,6 +1263,9 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
             errors,
             no_manifests: true,
         }
+    }
+    if !bench_exists && !bench_probe_error {
+        errors.push("bench/package.blood is missing".clone())
     }
 
     let packages: Vec<GraphPackage> = []

@@ -1,0 +1,311 @@
+/// Tests for `bench/metrics.blood`: nearest-rank quantiles, procfs parsers, PID-reuse guards,
+/// tree attribution, PSS completeness, and cgroup v2 validation/CPU percentage math.
+namespace bench
+
+priv fn make_stat_line(pid: u64, comm: str, state: str, ppid: u64, pgrp: i64, starttime: u64) -> str {
+    // Fields after `(comm) `: 0=state, 1=ppid, 2=pgrp, ..., 19=starttime.
+    "${pid} (${comm}) ${state} ${ppid} ${pgrp} 1 0 -1 4194304 10 0 0 0 5 3 0 0 20 0 1 0 ${starttime} 1000 50"
+}
+
+test "quantile_nearest_rank handles classic examples, edge cases and rejects invalid inputs" {
+    let five: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 5u64]
+    assert quantile_nearest_rank(five.clone(), 50u64, 100u64) == .Some(3u64)
+    assert quantile_nearest_rank(five.clone(), 95u64, 100u64) == .Some(5u64)
+    assert quantile_nearest_rank(five.clone(), 99u64, 100u64) == .Some(5u64)
+    assert quantile_nearest_rank(five.clone(), 100u64, 100u64) == .Some(5u64)
+
+    let single: Vec<u64> = [42u64]
+    assert quantile_nearest_rank(single.clone(), 50u64, 100u64) == .Some(42u64)
+    assert quantile_nearest_rank(single.clone(), 95u64, 100u64) == .Some(42u64)
+    assert quantile_nearest_rank(single.clone(), 99u64, 100u64) == .Some(42u64)
+
+    let ten: Vec<u64> = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64, 80u64, 90u64, 100u64]
+    assert quantile_nearest_rank(ten.clone(), 50u64, 100u64) == .Some(50u64)
+    assert quantile_nearest_rank(ten.clone(), 95u64, 100u64) == .Some(100u64)
+    assert quantile_nearest_rank(ten.clone(), 99u64, 100u64) == .Some(100u64)
+
+    let dups: Vec<u64> = [5u64, 5u64, 5u64, 10u64, 10u64]
+    assert quantile_nearest_rank(dups.clone(), 50u64, 100u64) == .Some(5u64)
+    assert quantile_nearest_rank(dups.clone(), 95u64, 100u64) == .Some(10u64)
+
+    let empty: Vec<u64> = []
+    assert quantile_nearest_rank(empty, 50u64, 100u64) is .None
+    assert quantile_nearest_rank(five.clone(), 0u64, 100u64) is .None
+    assert quantile_nearest_rank(five.clone(), 50u64, 0u64) is .None
+    assert quantile_nearest_rank(five, 101u64, 100u64) is .None
+}
+
+test "sort_u64 and summarize_u64 compute unsorted nearest-rank summaries" {
+    let unsorted: Vec<u64> = [50u64, 10u64, 40u64, 20u64, 30u64]
+    let sorted: Vec<u64> = sort_u64(unsorted.clone())
+    assert sorted[0u64] == 10u64
+    assert sorted[1u64] == 20u64
+    assert sorted[2u64] == 30u64
+    assert sorted[3u64] == 40u64
+    assert sorted[4u64] == 50u64
+
+    match summarize_u64(unsorted) {
+        .Some(s) => {
+            assert s.n == 5u64
+            assert s.min == 10u64
+            assert s.max == 50u64
+            assert s.p50 == 30u64
+            assert s.p95 == 50u64
+            assert s.p99 == 50u64
+        }
+        .None => assert false,
+    }
+    assert summarize_u64([]) is .None
+}
+
+test "parse_smaps_rollup_pss_kib parses exact Pss line and rejects malformed or duplicate lines" {
+    let sample: str = "55f00000-7ff00000 ---p 00000000 00:00 0          [rollup]\nRss:                7472 kB\nPss:                6726 kB\nPss_Dirty:          1408 kB\nPss_Anon:           1408 kB\nPss_File:           5318 kB\nSwapPss:               0 kB\n"
+    assert parse_smaps_rollup_pss_kib(sample) == .Some(6726u64)
+
+    assert parse_smaps_rollup_pss_kib("Rss: 7472 kB\nPss_Dirty: 100 kB\n") is .None
+    assert parse_smaps_rollup_pss_kib("Pss: 123 MB\n") is .None
+    assert parse_smaps_rollup_pss_kib("Pss: abc kB\n") is .None
+    assert parse_smaps_rollup_pss_kib("Pss: 123\n") is .None
+    assert parse_smaps_rollup_pss_kib("Pss: 100 kB\nPss: 200 kB\n") is .None
+}
+
+test "parse_proc_stat_starttime and parse_proc_stat_full handle tricky comm names" {
+    let line: str = make_stat_line(1234u64, "zero (deck) worker", "S", 100u64, 1234i64, 987654u64)
+    assert parse_proc_stat_starttime(line.clone()) == .Some(987654u64)
+    match parse_proc_stat_full(line) {
+        .Some(st) => {
+            assert st.pid == 1234u64
+            assert st.ppid == 100u64
+            assert st.pgrp == 1234i64
+            assert st.starttime == 987654u64
+        }
+        .None => assert false,
+    }
+    assert parse_proc_stat_starttime("malformed") is .None
+    assert parse_proc_stat_full("not a stat line") is .None
+}
+
+test "collect_tree_from_entries walks descendants, skips zombies and guards root starttime" {
+    let entries: Vec<ProcStatFull> = [
+        ProcStatFull { pid: 10u64, state: 83u8, ppid: 1u64, pgrp: 10i64, starttime: 100u64 },
+        ProcStatFull { pid: 20u64, state: 83u8, ppid: 10u64, pgrp: 10i64, starttime: 105u64 },
+        ProcStatFull { pid: 30u64, state: 83u8, ppid: 20u64, pgrp: 10i64, starttime: 110u64 },
+        ProcStatFull { pid: 40u64, state: 90u8, ppid: 10u64, pgrp: 10i64, starttime: 108u64 },
+        ProcStatFull { pid: 50u64, state: 83u8, ppid: 999u64, pgrp: 50i64, starttime: 120u64 },
+        // Child with earlier starttime than parent (reused PID race) must not be attributed.
+        ProcStatFull { pid: 60u64, state: 83u8, ppid: 10u64, pgrp: 60i64, starttime: 50u64 },
+    ]
+    match collect_tree_from_entries(10u64, 100u64, entries.clone()) {
+        .Ok(ids) => {
+            assert ids.len() == 3u64
+            assert ids[0u64].pid == 10u64
+            assert ids[1u64].pid == 20u64
+            assert ids[2u64].pid == 30u64
+        }
+        .Err(_) => assert false,
+    }
+    assert collect_tree_from_entries(10u64, 999u64, entries.clone()) is .Err { .. }
+    assert collect_tree_from_entries(9999u64, 100u64, entries) is .Err { .. }
+}
+
+test "evaluate_tree_pss sums valid tree and marks incomplete on missing or reused PIDs" {
+    let ok_snaps: Vec<ProcPssSnapshot> = [
+        ProcPssSnapshot {
+            pid: 10u64,
+            expected_starttime: 100u64,
+            stat_text: .Some(make_stat_line(10u64, "zerodeckd", "S", 1u64, 10i64, 100u64)),
+            smaps_text: .Some("Rss: 5000 kB\nPss: 4000 kB\n"),
+        },
+        ProcPssSnapshot {
+            pid: 20u64,
+            expected_starttime: 200u64,
+            stat_text: .Some(make_stat_line(20u64, "python3", "S", 10u64, 10i64, 200u64)),
+            smaps_text: .Some("Rss: 8000 kB\nPss: 6500 kB\n"),
+        },
+    ]
+    let ok_res: PssSample = evaluate_tree_pss(ok_snaps)
+    assert ok_res.complete
+    assert ok_res.total_kib == 10500u64
+    assert ok_res.processes == 2u64
+    assert ok_res.missing.len() == 0u64
+    assert ok_res.reason is .None
+
+    // PID reuse on child must set complete=false and exclude reused PID PSS.
+    let reused_snaps: Vec<ProcPssSnapshot> = [
+        ProcPssSnapshot {
+            pid: 10u64,
+            expected_starttime: 100u64,
+            stat_text: .Some(make_stat_line(10u64, "zerodeckd", "S", 1u64, 10i64, 100u64)),
+            smaps_text: .Some("Pss: 4000 kB\n"),
+        },
+        ProcPssSnapshot {
+            pid: 20u64,
+            expected_starttime: 200u64,
+            stat_text: .Some(make_stat_line(20u64, "other", "S", 1u64, 20i64, 999u64)),
+            smaps_text: .Some("Pss: 99999 kB\n"),
+        },
+    ]
+    let reused_res: PssSample = evaluate_tree_pss(reused_snaps)
+    assert !reused_res.complete
+    assert reused_res.missing.len() == 1u64
+    assert reused_res.missing[0u64] == 20u64
+    assert reused_res.total_kib == 4000u64
+    assert reused_res.reason is .Some(_)
+
+    // Missing smaps_rollup must set complete=false (never fall back to main PID only).
+    let missing_snaps: Vec<ProcPssSnapshot> = [
+        ProcPssSnapshot {
+            pid: 10u64,
+            expected_starttime: 100u64,
+            stat_text: .Some(make_stat_line(10u64, "zerodeckd", "S", 1u64, 10i64, 100u64)),
+            smaps_text: .Some("Pss: 4000 kB\n"),
+        },
+        ProcPssSnapshot {
+            pid: 20u64,
+            expected_starttime: 200u64,
+            stat_text: .Some(make_stat_line(20u64, "python3", "S", 10u64, 10i64, 200u64)),
+            smaps_text: .None,
+        },
+    ]
+    let missing_res: PssSample = evaluate_tree_pss(missing_snaps)
+    assert !missing_res.complete
+    assert missing_res.missing.len() == 1u64
+    assert missing_res.missing[0u64] == 20u64
+
+    let empty_res: PssSample = evaluate_tree_pss([])
+    assert !empty_res.complete
+    assert empty_res.processes == 0u64
+}
+
+test "cgroup parsers, isolation checks and cpu_percent_from_deltas work strictly" {
+    assert parse_cpu_stat_usage_usec("usage_usec 86755\nuser_usec 41817\nsystem_usec 44937\n") == .Some(86755u64)
+    assert parse_cpu_stat_usage_usec("user_usec 10\n") is .None
+    assert parse_cpu_stat_usage_usec("usage_usec -1\n") is .None
+    assert parse_cpu_stat_usage_usec("usage_usec 1\nusage_usec 2\n") is .None
+
+    assert parse_proc_cgroup_v2_path("0::/user.slice/bench-target\n") == .Some("/user.slice/bench-target")
+    assert parse_proc_cgroup_v2_path("0::/\n") == .Some("/")
+    assert parse_proc_cgroup_v2_path("1:cpu:/old\n") is .None
+
+    assert cgroup_contains_path("/", "/user.slice/a")
+    assert cgroup_contains_path("/user.slice", "/user.slice/bench")
+    assert cgroup_contains_path("/user.slice/bench", "/user.slice/bench")
+    assert !cgroup_contains_path("/user.slice/target", "/user.slice/harness")
+
+    match validate_cgroup_contents(
+        "/sys/fs/cgroup/bench-target",
+        "usage_usec 5000\n",
+        "100\n101\n",
+        42u64,
+        .Some("/bench-harness"),
+        .Some("/bench-target"),
+    ) {
+        .Ok(info) => assert info.usage_usec == 5000u64,
+        .Err(_) => assert false,
+    }
+    // Reject harness PID inside cgroup.procs.
+    assert validate_cgroup_contents(
+        "/sys/fs/cgroup/bench-target",
+        "usage_usec 5000\n",
+        "100\n42\n",
+        42u64,
+        .Some("/bench-harness"),
+        .Some("/bench-target"),
+    ) is .Err { .. }
+    // Reject parent cgroup containing harness cgroup.
+    assert validate_cgroup_contents(
+        "/sys/fs/cgroup/user.slice",
+        "usage_usec 5000\n",
+        "100\n",
+        42u64,
+        .Some("/user.slice/bench-harness"),
+        .Some("/user.slice"),
+    ) is .Err { .. }
+
+    // CPU percent math: 100% = 1 core; multi-core > 100%; invalid inputs -> None.
+    match cpu_percent_from_deltas(500_000i64, 1_000_000i64) {
+        .Some(pct) => assert pct > 49.9 && pct < 50.1,
+        .None => assert false,
+    }
+    match cpu_percent_from_deltas(2_500_000i64, 1_000_000i64) {
+        .Some(pct) => assert pct > 249.9 && pct < 250.1,
+        .None => assert false,
+    }
+    assert cpu_percent_from_deltas(-1i64, 1_000_000i64) is .None
+    assert cpu_percent_from_deltas(100i64, 0i64) is .None
+    assert cpu_percent_from_deltas(100i64, -5i64) is .None
+
+    assert sample_cgroup_cpu_delta(1000u64, 900u64, 0u64, 1_000_000_000u64) is .None
+    assert sample_cgroup_cpu_delta(1000u64, 2000u64, 500u64, 500u64) is .None
+    match sample_cgroup_cpu_delta(1000u64, 101_000u64, 0u64, 1_000_000_000u64) {
+        .Some(pct) => assert pct > 9.9 && pct < 10.1,
+        .None => assert false,
+    }
+}
+
+test "validate_cgroup rejects /tmp fake cgroups and non-cgroup dirs (F1)" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-cg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+
+        // Empty /tmp directory is not a cgroup.
+        assert validate_cgroup(root.clone(), 42u64) is .Err { .. }
+        let procs: [u8] = "123\n"
+        let cpu: [u8] = "usage_usec 12345\n"
+        let controllers: [u8] = "cpu memory\n"
+        std.sys.Fs.write_durable("${root}/cgroup.procs", procs, .Stable)?
+        std.sys.Fs.write_durable("${root}/cpu.stat", cpu, .Stable)?
+        std.sys.Fs.write_durable("${root}/cgroup.controllers", controllers, .Stable)?
+        // Even with plausible files, /tmp is outside /sys/fs/cgroup -> rejected.
+        assert validate_cgroup(root.clone(), 42u64) is .Err { .. }
+        assert validate_cgroup("/sys/fs/cgroup", 42u64) is .Err { .. }
+        assert validate_cgroup("", 42u64) is .Err { .. }
+        assert validate_cgroup("relative/path", 42u64) is .Err { .. }
+
+        // Pure content validator: missing cpu.stat, harness PID inside, and valid case.
+        assert validate_cgroup_contents("${root}", "", "123\n", 42u64, .None, .None) is .Err { .. }
+        assert validate_cgroup_contents("${root}", "usage_usec 12345\n", "123\n42\n", 42u64, .None, .None) is .Err { .. }
+        assert validate_cgroup_contents("${root}", "usage_usec 12345\n", "123\n", 42u64, .Some("bench.slice/target".clone()), .Some("bench.slice".clone())) is .Err { .. }
+        match validate_cgroup_contents("${root}", "usage_usec 12345\n", "123\n", 42u64, .Some("bench.slice/target".clone()), .Some("other.slice".clone())) {
+            .Ok(info) => assert info.usage_usec == 12345u64,
+            .Err(_) => assert false,
+        }
+
+        // cgroup_contains_pid / attach_pid_to_cgroup on a writable fake cgroup.
+        match cgroup_contains_pid(root.clone(), 123u64) {
+            .Ok(yes) => assert yes,
+            .Err(_) => assert false,
+        }
+        match cgroup_contains_pid(root.clone(), 999u64) {
+            .Ok(yes) => assert !yes,
+            .Err(_) => assert false,
+        }
+        // Tree membership verification requires every sampled PID to be inside the cgroup.
+        let tree_ok: Vec<ProcId> = [ProcId { pid: 123u64, starttime: 1u64 }]
+        assert verify_tree_in_cgroup(root.clone(), tree_ok) is .Ok { .. }
+        let tree_missing: Vec<ProcId> = [ProcId { pid: 999u64, starttime: 1u64 }]
+        assert verify_tree_in_cgroup(root.clone(), tree_missing) is .Err { .. }
+
+        // Attaching a fake pid to the writable fake cgroup succeeds and is visible.
+        let _ignored: Result<(), MetricError> = attach_pid_to_cgroup(root.clone(), 4242u64)
+        match cgroup_contains_pid(root.clone(), 4242u64) {
+            .Ok(yes) => assert yes,
+            .Err(_) => assert false,
+        }
+        let tree_attached: Vec<ProcId> = [ProcId { pid: 4242u64, starttime: 2u64 }]
+        assert verify_tree_in_cgroup(root.clone(), tree_attached) is .Ok { .. }
+
+        // A regular file is not a cgroup directory.
+        let not_dir: str = "${root}/not-a-dir"
+        let bytes: [u8] = "x"
+        std.sys.Fs.write_durable(not_dir.clone(), bytes, .Stable)?
+        assert validate_cgroup(not_dir, 42u64) is .Err { .. }
+    }
+}
+
+test "monotonic_now_ns is non-decreasing" {
+    let t0: u64 = monotonic_now_ns()
+    let t1: u64 = monotonic_now_ns()
+    assert t1 >= t0
+}

@@ -1,0 +1,7 @@
+{
+  "name": "bench-echo-01",
+  "author": "ZeroDeck Bench",
+  "description": "Deterministic echo plugin fixture for benchmark sessions.",
+  "api_version": 1,
+  "flags": []
+}

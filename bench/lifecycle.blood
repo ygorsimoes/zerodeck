@@ -1,0 +1,1280 @@
+/// Isolated process lifecycle and deterministic fixture generation for `zerodeck-bench`.
+///
+/// Everything here operates on an explicit per-run scratch directory; no host `~/.zerodeck` or
+/// Decky installation path is ever read or written. Commands are spawned with isolated environment
+/// state and reaped through `std.sys.IoChild` (never through a Python process helper).
+namespace bench
+
+/// Template directory name for the cross-loader echo fixture (resolved via resolve_bench_root).
+pub const ECHO_TEMPLATE_REL: str = "bench/fixtures/echo"
+
+/// Deterministic fixture name placeholder embedded in the template files.
+pub const ECHO_NAME_TOKEN: str = "bench-echo-01"
+
+/// Maximum fixture copies defined for v1 (`bench-echo-01` .. `bench-echo-20`).
+pub const ECHO_MAX_COUNT: u64 = 20u64
+
+/// Heartbeat file written by `prepare_scratch`; `cleanup_scratch` refuses to remove any directory
+/// that does not contain this file.
+pub const SCRATCH_HEARTBEAT_FILE: str = "bench-heartbeat"
+
+/// Marker text inside the heartbeat file.
+pub const SCRATCH_HEARTBEAT_MARKER: str = "bench-scratch-v1"
+
+priv fn lifecycle_error(message: str) -> BenchError {
+    BenchError.new(.Lifecycle, message)
+}
+
+/// Strips the final path component from an absolute POSIX path (pure helper).
+pub fn path_parent_str(path: str) -> Option<str> {
+    if path.len() == 0u64 {
+        return .None
+    }
+    let end: u64 = if path.len() > 1u64 && std.text.ends_with(path.clone(), "/") {
+        path.len() - 1u64
+    } else {
+        path.len()
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let prefix: str = path[0u64..end].clone()
+    if prefix == "/" {
+        return .None
+    }
+    let i: u64 = prefix.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if prefix.byte(i) == 47u8 {
+            if i == 0u64 {
+                return .Some("/".clone())
+            }
+            return .Some(prefix[0u64..i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns `path` and its ancestors up to `max_depth` levels (pure helper).
+pub fn ancestor_paths(path: str, max_depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = path.clone()
+    let i: u64 = 0u64
+    while i < max_depth && cur.len() > 0u64 {
+        out.push(cur.clone())
+        let parent_opt: Option<str> = path_parent_str(cur.clone())
+        let .Some(parent) = parent_opt else {
+            break
+        }
+        cur = parent
+        i = i + 1u64
+    }
+    out
+}
+
+/// Ordered, deduplicated candidate repo roots: cwd ancestors, then executable-path ancestors.
+pub fn bench_root_search_roots(cwd: str, exe_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cwd_anc: Vec<str> = ancestor_paths(cwd, 12u64)
+    let i: u64 = 0u64
+    while i < cwd_anc.len() {
+        out.push(cwd_anc[i].clone())
+        i = i + 1u64
+    }
+    let exe_dir: str = match path_parent_str(exe_path.clone()) {
+        .Some(d) => d,
+        .None => exe_path.clone(),
+    }
+    let exe_anc: Vec<str> = ancestor_paths(exe_dir, 12u64)
+    let j: u64 = 0u64
+    while j < exe_anc.len() {
+        let cand: str = exe_anc[j].clone()
+        let dup: bool = false
+        let k: u64 = 0u64
+        while k < cwd_anc.len() {
+            if cwd_anc[k] == cand {
+                dup = true
+                break
+            }
+            k = k + 1u64
+        }
+        if !dup {
+            out.push(cand)
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+/// Resolves the repository/workspace root for internal bench resources deterministically.
+/// Order: ZERODECK_BENCH_ROOT env, then walk up from the real cwd, then walk up from the
+/// executable path (/proc/self/exe, fallback argv[0]). Fails with an explicit message if not found.
+pub fn resolve_bench_root() -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.Env.var_non_empty("ZERODECK_BENCH_ROOT") {
+        .Some(v) => {
+            let p: str = std.text.trim(v)
+            if p.len() == 0u64 { return .Err(lifecycle_error("ZERODECK_BENCH_ROOT is empty")) }
+            let cand: str = "${p}/${ECHO_TEMPLATE_REL}/main.py"
+            let exists: bool = try { std.sys.Fs.exists(cand.clone())? } catch { _ => false }
+            if exists { return .Ok(p) }
+            return .Err(lifecycle_error("ZERODECK_BENCH_ROOT='${p}' does not contain ${ECHO_TEMPLATE_REL}"))
+        }
+        .None => {}
+    }
+    let cwd: str = match (try std.sys.Fs.resolve(".".clone())) {
+        .Ok(p) => p,
+        .Err(_) => ".".clone(),
+    }
+    let args_for_exe: Vec<str> = std.os.args()
+    let argv0: str = if args_for_exe.len() > 0u64 {
+        args_for_exe[0u64].clone()
+    } else {
+        "".clone()
+    }
+    let exe: str = match (try std.sys.Fs.read_link("/proc/self/exe".clone())) {
+        .Ok(p) => p,
+        .Err(_) => argv0,
+    }
+    let candidates: Vec<str> = bench_root_search_roots(cwd, exe)
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let cand: str = candidates[i].clone()
+        let marker: str = "${cand}/${ECHO_TEMPLATE_REL}/main.py"
+        let exists: bool = try {
+            std.sys.Fs.exists(marker.clone())?
+        } catch {
+            _ => false,
+        }
+        if exists {
+            return .Ok(cand)
+        }
+        i = i + 1u64
+    }
+    .Err(lifecycle_error("cannot locate bench resources (${ECHO_TEMPLATE_REL}); set ZERODECK_BENCH_ROOT or run via bench/run.sh"))
+}
+
+pub fn resolve_echo_template_dir() -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root: str = resolve_bench_root()?
+    .Ok("${root}/${ECHO_TEMPLATE_REL}")
+}
+
+priv fn read_text_checked(path: str) -> Result<str, BenchError> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(lifecycle_error("cannot read ${path}: ${kind}")),
+        std.Malformed { .. } => return .Err(lifecycle_error("${path} is not valid UTF-8")),
+    }
+    .Ok(text)
+}
+
+priv fn chmod_path(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        err => return .Err(lifecycle_error("cannot open ${path} for chmod: ${err.kind}")),
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, mode)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(lifecycle_error("cannot chmod ${path}: ${err.kind}")),
+    }
+}
+
+priv fn write_text_mode(path: str, text: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err(lifecycle_error("cannot write ${path}: ${err.kind}")),
+    }
+    chmod_path(path, mode)
+}
+
+/// Installs `count` deterministic echo plugin fixtures under `plugins_dir`.
+///
+/// Each copy lives at `<plugins_dir>/bench-echo-NN` (`NN` zero-padded two digits, 01..20) and has a
+/// unique manifest `name` matching its directory. Existing fixture copies are removed and rewritten
+/// deterministically, so repeated calls refresh the same tree. `count == 0` returns an empty list
+/// without creating any fixture directory.
+pub fn install_echo_fixtures(
+    plugins_dir: str,
+    count: u64,
+) -> Result<Vec<str>, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if plugins_dir.len() == 0u64 {
+        return .Err(lifecycle_error("plugins_dir must be non-empty"))
+    }
+    if count > ECHO_MAX_COUNT {
+        return .Err(lifecycle_error("fixture count ${count} exceeds maximum ${ECHO_MAX_COUNT}"))
+    }
+    let installed = Vec.new<str>()
+    if count == 0u64 {
+        return .Ok(installed)
+    }
+
+    let template_dir: str = resolve_echo_template_dir()?
+    let template_main: str = read_text_checked("${template_dir}/main.py")?
+    let template_plugin: str = read_text_checked("${template_dir}/plugin.json")?
+    let template_package: str = read_text_checked("${template_dir}/package.json")?
+
+    try {
+        std.sys.Fs.make_dir_all(plugins_dir.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot create plugins_dir ${plugins_dir}: ${err.kind}")),
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        let index: u64 = i + 1u64
+        let suffix: str = if index < 10u64 { "0${index}" } else { "${index}" }
+        let name: str = "bench-echo-${suffix}"
+        let dir: str = "${plugins_dir}/${name}"
+        let exists: bool = try {
+            std.sys.Fs.exists(dir.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot inspect ${dir}: ${err.kind}")),
+        }
+        if exists {
+            let st: std.sys.Stat = try {
+                std.sys.Fs.lstat(dir.clone())?
+            } catch {
+                err => return .Err(lifecycle_error("cannot inspect ${dir}: ${err.kind}")),
+            }
+            if !(st.kind is .Dir) {
+                return .Err(lifecycle_error("refusing to replace non-directory fixture path ${dir}"))
+            }
+            try {
+                std.sys.Fs.remove_tree(dir.clone())?
+            } catch {
+                err => return .Err(lifecycle_error("cannot refresh ${dir}: ${err.kind}")),
+            }
+        }
+        try {
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o755u32)?
+        } catch {
+            err => return .Err(lifecycle_error("cannot create ${dir}: ${err.kind}")),
+        }
+        write_text_mode(
+            "${dir}/main.py",
+            std.text.replace(template_main.clone(), ECHO_NAME_TOKEN, name.clone()),
+            0o644u32,
+        )?
+        write_text_mode(
+            "${dir}/plugin.json",
+            std.text.replace(template_plugin.clone(), ECHO_NAME_TOKEN, name.clone()),
+            0o644u32,
+        )?
+        write_text_mode(
+            "${dir}/package.json",
+            std.text.replace(template_package.clone(), ECHO_NAME_TOKEN, name.clone()),
+            0o644u32,
+        )?
+        installed.push(dir)
+        i = i + 1u64
+    }
+    .Ok(installed)
+}
+
+// ---------------------------------------------------------------------------
+// Scratch directories
+// ---------------------------------------------------------------------------
+
+fn chmod_dir(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow)?
+    } catch {
+        err => return .Err(lifecycle_error("cannot open directory ${path}: ${err.kind}")),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            return .Err(lifecycle_error("cannot stat directory ${path}: ${err.kind}"))
+        }
+    }
+    if !(st.kind is .Dir) {
+        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        return .Err(lifecycle_error("${path} is not a directory"))
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, mode & 0o777u32)?)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(lifecycle_error("cannot chmod directory ${path}: ${err.kind}")),
+    }
+}
+
+priv fn ensure_dir_mode(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect ${path}: ${err.kind}")),
+    }
+    if exists {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.lstat(path.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot inspect ${path}: ${err.kind}")),
+        }
+        if !(st.kind is .Dir) {
+            return .Err(lifecycle_error("refusing non-directory scratch entry ${path}"))
+        }
+        let canon: str = try {
+            std.sys.Fs.resolve(path.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot resolve ${path}: ${err.kind}")),
+        }
+        if canon != path {
+            return .Err(lifecycle_error("scratch entry ${path} resolves outside itself to ${canon}"))
+        }
+        return chmod_dir(path, mode)
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path.clone(), mode)?
+    } catch {
+        err => return .Err(lifecycle_error("cannot create directory ${path}: ${err.kind}")),
+    }
+    chmod_dir(path, mode)
+}
+
+/// Creates the isolated per-run scratch tree `<home>/{plugins,homebrew,data,settings,logs,update-root}`
+/// with private directory modes and writes the `bench-heartbeat` ownership marker.
+///
+/// The path must be absolute, non-root and canonical (no symlink components in the final path).
+/// An existing directory is only adopted when it is empty or already carries the bench heartbeat;
+/// an arbitrary non-empty directory is refused. Existing scratch trees are refreshed idempotently.
+pub fn prepare_scratch(home: str) -> Result<(), BenchError> needs { std.sys.Fs } {
+    if home.len == 0u64 || std.text.trim(home.clone()).len == 0u64 {
+        return .Err(lifecycle_error("scratch home must be non-empty"))
+    }
+    if !std.path.is_abs(home.clone()) {
+        return .Err(lifecycle_error("scratch home must be absolute: ${home}"))
+    }
+    if std.path.is_root(home.clone()) {
+        return .Err(lifecycle_error("refusing filesystem root as scratch home"))
+    }
+    let parent: str = match (try std.path.parent(home.clone())) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(lifecycle_error("scratch home has no parent: ${home}")),
+    }
+    if parent != "/" && parent.len > 0u64 {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot create scratch parent ${parent}: ${err.kind}")),
+        }
+    }
+    let home_exists: bool = try {
+        std.sys.Fs.exists(home.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect scratch home ${home}: ${err.kind}")),
+    }
+    if home_exists {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.lstat(home.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot inspect scratch home ${home}: ${err.kind}")),
+        }
+        if !(st.kind is .Dir) {
+            return .Err(lifecycle_error("scratch home is not a directory: ${home}"))
+        }
+        let canon: str = try {
+            std.sys.Fs.resolve(home.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot resolve scratch home ${home}: ${err.kind}")),
+        }
+        if canon != home {
+            return .Err(lifecycle_error("scratch home ${home} resolves to ${canon}"))
+        }
+        let hb_path: str = "${home}/${SCRATCH_HEARTBEAT_FILE}"
+        let hb_exists: bool = try {
+            std.sys.Fs.exists(hb_path.clone())?
+        } catch {
+            err => return .Err(lifecycle_error("cannot inspect scratch heartbeat: ${err.kind}")),
+        }
+        if !hb_exists {
+            let entries = try {
+                std.sys.Fs.list(home.clone())?
+            } catch {
+                err => return .Err(lifecycle_error("cannot list scratch home ${home}: ${err.kind}")),
+            }
+            if entries.len() != 0u64 {
+                return .Err(lifecycle_error("refusing to adopt non-empty directory without ${SCRATCH_HEARTBEAT_FILE}: ${home}"))
+            }
+        }
+        chmod_dir(home.clone(), 0o700u32)?
+    } else {
+        try {
+            std.sys.Fs.create_dir_mode(home.clone(), 0o700u32)?
+        } catch {
+            err => return .Err(lifecycle_error("cannot create scratch home ${home}: ${err.kind}")),
+        }
+        chmod_dir(home.clone(), 0o700u32)?
+    }
+
+    let subdirs: [str; 6] = ["plugins", "homebrew", "data", "settings", "logs", "update-root"]
+    for name in subdirs {
+        ensure_dir_mode("${home}/${name}", 0o700u32)?
+    }
+    write_text_mode(
+        "${home}/${SCRATCH_HEARTBEAT_FILE}",
+        "${SCRATCH_HEARTBEAT_MARKER}\n",
+        0o600u32,
+    )?
+    .Ok(())
+}
+
+priv fn validate_scratch(home: str) -> Result<str, BenchError> needs { std.sys.Fs } {
+    if home.len == 0u64 || std.text.trim(home.clone()).len == 0u64 {
+        return .Err(lifecycle_error("scratch home must be non-empty"))
+    }
+    if !std.path.is_abs(home.clone()) {
+        return .Err(lifecycle_error("scratch home must be absolute: ${home}"))
+    }
+    if std.path.is_root(home.clone()) {
+        return .Err(lifecycle_error("refusing filesystem root as scratch home"))
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(home.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect scratch home ${home}: ${err.kind}")),
+    }
+    if !exists {
+        return .Err(lifecycle_error("scratch home does not exist: ${home}"))
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(home.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect scratch home ${home}: ${err.kind}")),
+    }
+    if !(st.kind is .Dir) {
+        return .Err(lifecycle_error("scratch home is not a real directory: ${home}"))
+    }
+    let canon: str = try {
+        std.sys.Fs.resolve(home.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot resolve scratch home ${home}: ${err.kind}")),
+    }
+    if canon != home {
+        return .Err(lifecycle_error("scratch home ${home} escapes to ${canon}"))
+    }
+    let hb_path: str = "${home}/${SCRATCH_HEARTBEAT_FILE}"
+    let hb_exists: bool = try {
+        std.sys.Fs.exists(hb_path.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect scratch heartbeat: ${err.kind}")),
+    }
+    if !hb_exists {
+        return .Err(lifecycle_error("refusing scratch without ${SCRATCH_HEARTBEAT_FILE}: ${home}"))
+    }
+    let hb_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(hb_path.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect scratch heartbeat: ${err.kind}")),
+    }
+    if !(hb_st.kind is .File) {
+        return .Err(lifecycle_error("scratch heartbeat is not a regular file: ${hb_path}"))
+    }
+    let hb_text: str = read_text_checked(hb_path)?
+    if !std.text.contains(hb_text, SCRATCH_HEARTBEAT_MARKER) {
+        return .Err(lifecycle_error("scratch heartbeat is not a bench marker: ${home}"))
+    }
+    .Ok(canon)
+}
+
+/// Removes a validated bench scratch directory tree and nothing else.
+///
+/// Refuses empty/relative/root paths, symlinks, paths whose canonical resolution differs from the
+/// supplied path, and any directory without the bench heartbeat file written by `prepare_scratch`.
+/// A path that no longer exists is a no-op.
+pub fn cleanup_scratch(home: str) -> Result<(), BenchError> needs { std.sys.Fs } {
+    cleanup_scratch_keeping_log(home, .None)
+}
+
+/// Same safety rules as `cleanup_scratch`; when `keep_log_dest` is provided, copies the scratch
+/// daemon log (`<home>/logs/daemon.log`, if present) to that external destination before removing
+/// the scratch tree.
+pub fn cleanup_scratch_keeping_log(
+    home: str,
+    keep_log_dest: Option<str>,
+) -> Result<(), BenchError> needs { std.sys.Fs } {
+    if home.len == 0u64 || std.text.trim(home.clone()).len == 0u64 {
+        return .Err(lifecycle_error("scratch home must be non-empty"))
+    }
+    if !std.path.is_abs(home.clone()) || std.path.is_root(home.clone()) {
+        return .Err(lifecycle_error("refusing unsafe scratch path: ${home}"))
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(home.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot inspect scratch home ${home}: ${err.kind}")),
+    }
+    if !exists {
+        return .Ok(())
+    }
+    let canon: str = validate_scratch(home.clone())?
+    match keep_log_dest {
+        .Some(dest) => {
+            if dest.len == 0u64 {
+                return .Err(lifecycle_error("keep_log_dest must be non-empty"))
+            }
+            let src: str = "${canon}/logs/daemon.log"
+            let src_exists: bool = try {
+                std.sys.Fs.exists(src.clone())?
+            } catch {
+                err => return .Err(lifecycle_error("cannot inspect scratch log ${src}: ${err.kind}")),
+            }
+            if src_exists {
+                let text: str = read_text_checked(src)?
+                let bytes: [u8] = text
+                try {
+                    std.sys.Fs.write_durable(dest.clone(), bytes, .Stable)?
+                } catch {
+                    err => return .Err(lifecycle_error("cannot preserve log at ${dest}: ${err.kind}")),
+                }
+            }
+        }
+        .None => {}
+    }
+    try {
+        std.sys.Fs.remove_tree(canon)?
+    } catch {
+        err => return .Err(lifecycle_error("cannot remove scratch ${home}: ${err.kind}")),
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Daemon resolution, launch, identity validation and stop
+// ---------------------------------------------------------------------------
+
+/// Resolved daemon binary override for `zerodeck-bench`.
+/// Resolves the daemon binary: explicit `ZERODECK_BENCH_DAEMON`, then the built copy under the
+/// resolved repo root (`.blood/bin/zerodeckd`, cwd-independent), then `zerodeckd` on PATH.
+pub fn resolve_daemon_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.Env.var("ZERODECK_BENCH_DAEMON") {
+        .Some(v) => if v.len() > 0u64 {
+            return v.clone()
+        },
+        .None => {}
+    }
+    let root_opt: Option<str> = match resolve_bench_root() {
+        .Ok(root) => .Some(root),
+        .Err(_) => .None,
+    }
+    match root_opt {
+        .Some(root) => {
+            let built: str = "${root}/.blood/bin/zerodeckd"
+            let exists: bool = try {
+                std.sys.Fs.exists(built.clone())?
+            } catch {
+                _ => false,
+            }
+            if exists {
+                return built
+            }
+        }
+        .None => {}
+    }
+    "zerodeckd".clone()
+}
+
+priv fn check_executable_file(path: str) -> Result<str, BenchError> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path.clone())?
+    } catch {
+        err => return .Err(lifecycle_error("daemon binary not found: ${path} (${err.kind})")),
+    }
+    if !(st.kind is .File) {
+        return .Err(lifecycle_error("daemon binary is not a regular file: ${path}"))
+    }
+    if (st.mode.to_u32() & 0o111u32) == 0u32 {
+        return .Err(lifecycle_error("daemon binary is not executable: ${path}"))
+    }
+    .Ok(path.clone())
+}
+
+priv fn resolve_executable(daemon_bin: str) -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs } {
+    if daemon_bin.len == 0u64 {
+        return .Err(lifecycle_error("daemon binary path is empty"))
+    }
+    if std.text.contains(daemon_bin.clone(), "/") {
+        return check_executable_file(daemon_bin)
+    }
+    let path_value: str = match std.sys.Env.var("PATH") {
+        .Some(v) => if v.len() > 0u64 { v.clone() } else { "/usr/local/bin:/usr/bin:/bin".clone() },
+        .None => "/usr/local/bin:/usr/bin:/bin".clone(),
+    }
+    for dir in std.text.split(path_value, ":") {
+        if dir.len == 0u64 {
+            continue
+        }
+        let candidate: str = "${dir}/${daemon_bin}"
+        let exists: bool = try {
+            std.sys.Fs.exists(candidate.clone())?
+        } catch {
+            _ => false,
+        }
+        if exists {
+            match check_executable_file(candidate) {
+                .Ok(found) => return .Ok(found),
+                .Err(_) => continue,
+            }
+        }
+    }
+    .Err(lifecycle_error("daemon binary '${daemon_bin}' not found or not executable on PATH"))
+}
+
+priv fn repo_python_host_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = []
+    match resolve_bench_root() {
+        .Ok(root) => candidates.push("${root}/hosts/python"),
+        .Err(_) => {}
+    }
+    candidates.push("/workspace/hosts/python".clone())
+    candidates.push("/opt/zerodeck/python".clone())
+    let c: u64 = 0u64
+    while c < candidates.len() {
+        let init_path: str = "${candidates[c]}/zerodeck_py_host/__init__.py"
+        let exists: bool = try {
+            std.sys.Fs.exists(init_path)?
+        } catch {
+            _ => false,
+        }
+        if exists {
+            match (try std.sys.Fs.resolve(candidates[c].clone())) {
+                .Ok(resolved) => return .Some(resolved),
+                .Err(_) => return .Some(candidates[c].clone()),
+            }
+        }
+        c = c + 1u64
+    }
+    .None
+}
+
+/// Picks the python host directory: an explicit `ZERODECK_PYTHON_HOST` wins over repo discovery.
+pub fn python_host_env_dir(explicit: Option<str>, repo_dir: Option<str>) -> Option<str> {
+    let repo: Option<str> = match repo_dir {
+        .Some(r) => .Some(r.clone()),
+        .None => .None,
+    }
+    match explicit {
+        .Some(v) => {
+            if std.text.trim(v.clone()).len() > 0u64 {
+                .Some(v.clone())
+            } else {
+                repo
+            }
+        }
+        .None => repo,
+    }
+}
+
+priv fn build_isolated_env(home: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let entries = Vec.new<str>()
+    let path_value: str = match std.sys.Env.var("PATH") {
+        .Some(v) => if v.len() > 0u64 { v.clone() } else { "/usr/local/bin:/usr/bin:/bin".clone() },
+        .None => "/usr/local/bin:/usr/bin:/bin".clone(),
+    }
+    entries.push("PATH=${path_value}")
+    entries.push("HOME=${home}")
+    entries.push("DECKY_USER_HOME=${home}")
+    // The daemon derives plugins/settings/data/logs as <UNPRIVILEGED_PATH>/{plugins,settings,data,logs}.
+    // Pointing UNPRIVILEGED_PATH at the scratch home keeps those under <home>/{plugins,settings,...}.
+    entries.push("UNPRIVILEGED_PATH=${home}")
+    entries.push("PRIVILEGED_PATH=${home}/homebrew")
+    entries.push("ZERODECK_UPDATE_ROOT=${home}/update-root")
+    entries.push("ZERODECK_DISABLE_CEF=1")
+    entries.push("LANG=C.UTF-8")
+    entries.push("PYTHONDONTWRITEBYTECODE=1")
+    match std.sys.Env.var("DECKY_USER") {
+        .Some(v) => if v.len() > 0u64 {
+            entries.push("DECKY_USER=${v}")
+        },
+        .None => {}
+    }
+    match python_host_env_dir(
+        std.sys.Env.var_non_empty("ZERODECK_PYTHON_HOST"),
+        repo_python_host_dir(),
+    ) {
+        .Some(dir) => {
+            entries.push("PYTHONPATH=${dir}")
+            entries.push("ZERODECK_PYTHON_HOST=${dir}")
+        }
+        .None => {}
+    }
+    entries
+}
+
+/// Launch parameters for one isolated `zerodeckd --host 127.0.0.1 --port 0` target.
+pub struct LaunchSpec {
+    pub home: str,
+    pub daemon_bin: str,
+    pub log_path: str,
+}
+
+/// Hard target identity captured at spawn time for later safe signaling and cleanup.
+pub struct LaunchedTarget {
+    pub pid: u32,
+    pub starttime: u64,
+    pub port: u16,
+    pub home: str,
+    pub log_path: str,
+    pub child: std.sys.IoChild,
+}
+
+@derive(Eq)
+pub struct StopSummary {
+    pub graceful: bool,
+    pub elapsed_ns: u64,
+    pub forced: bool,
+}
+
+/// Parsed `/proc/<pid>/stat` fields needed for identity and process-group checks.
+@derive(Eq)
+pub struct ProcStat {
+    pub state: u8,
+    pub pgrp: i64,
+    pub starttime: u64,
+}
+
+pub fn proc_state_dead(state: u8) -> bool {
+    state == 90u8 || state == 88u8 || state == 120u8
+}
+
+/// Parses `state`, `pgrp` and `starttime` from Linux `/proc/<pid>/stat` text.
+pub fn parse_proc_stat(text: str) -> Option<ProcStat> {
+    let close_at: u64 = u64.MAX
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == 41u8 {
+            close_at = i
+        }
+        i = i + 1u64
+    }
+    if close_at == u64.MAX || close_at + 2u64 >= text.len {
+        return .None
+    }
+    let state: u8 = text.byte(close_at + 2u64)
+    let rest: str = text[(close_at + 2u64)..text.len].clone()
+    let parts = std.text.split_whitespace(rest)
+    if parts.len() < 20u64 {
+        return .None
+    }
+    let pgrp_opt: Option<i64> = try {
+        .Some(std.text.parse_i64(parts[2u64].clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(pgrp) = pgrp_opt else {
+        return .None
+    }
+    let start_opt: Option<u64> = try {
+        .Some(std.text.parse_u64(parts[19u64].clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(starttime) = start_opt else {
+        return .None
+    }
+    .Some(ProcStat { state, pgrp, starttime })
+}
+
+priv fn read_proc_stat(pid: u32) -> Option<ProcStat> needs { std.sys.Fs } {
+    let path: str = "/proc/${pid}/stat"
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    parse_proc_stat(text)
+}
+
+pub fn proc_is_alive(pid: u32, starttime: u64) -> bool needs { std.sys.Fs } {
+    match read_proc_stat(pid) {
+        .Some(st) => st.starttime == starttime && !proc_state_dead(st.state),
+        .None => false,
+    }
+}
+
+/// True while any non-zombie process belongs to process group `pgid`.
+pub fn process_group_has_live(pgid: i64) -> bool needs { std.sys.Fs } {
+    if pgid <= 0i64 {
+        return false
+    }
+    let entries = match (try std.sys.Fs.list("/proc")) {
+        .Ok(list) => list,
+        .Err(_) => return false,
+    }
+    for entry in entries {
+        let pid_opt: Option<u64> = try {
+            .Some(std.text.parse_u64(entry.name.clone())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(pid_u64) = pid_opt else {
+            continue
+        }
+        if pid_u64 == 0u64 || pid_u64 > u32.MAX.to_u64() {
+            continue
+        }
+        match read_proc_stat(pid_u64.to_u32()) {
+            .Some(st) => {
+                if st.pgrp == pgid && !proc_state_dead(st.state) {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Parses a bound port from `zerodeckd listening on http://<host>:<port>` log lines.
+/// Malformed lines, port 0 and values above 65535 are ignored.
+pub fn parse_listening_port(text: str) -> Option<u16> {
+    let marker: str = "zerodeckd listening on http://"
+    let found: Option<u16> = .None
+    for line in std.text.lines(text) {
+        if !std.text.contains(line, marker) {
+            continue
+        }
+        let at: u64 = try {
+            line.find(marker)?
+        } catch {
+            _ => continue,
+        }
+        let after: str = line[(at + marker.len)..line.len].clone()
+        let last_colon: u64 = u64.MAX
+        let j: u64 = 0u64
+        while j < after.len {
+            if after.byte(j) == 58u8 {
+                last_colon = j
+            }
+            j = j + 1u64
+        }
+        if last_colon == u64.MAX || last_colon + 1u64 >= after.len {
+            continue
+        }
+        let port_text: str = std.text.trim(after[(last_colon + 1u64)..after.len].clone())
+        let parsed: u64 = std.text.parse_u64(port_text) ?? continue
+        if parsed >= 1u64 && parsed <= 65535u64 {
+            found = .Some(parsed.to_u16())
+        }
+    }
+    found
+}
+
+priv fn parse_hex_u16(raw: str) -> Option<u16> {
+    if raw.len == 0u64 || raw.len > 4u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = acc * 16u64 + d
+        i = i + 1u64
+    }
+    .Some(acc.to_u16())
+}
+
+/// Pure parser for `/proc/net/tcp{,6}`: true when `port` has a LISTEN (`0A`) socket entry.
+pub fn proc_net_has_listening(text: str, port: u16) -> bool {
+    for raw in std.text.lines(text) {
+        let fields = std.text.split_whitespace(raw)
+        if fields.len() < 4u64 {
+            continue
+        }
+        if fields[3u64] != "0A" {
+            continue
+        }
+        let local: str = fields[1u64]
+        let last_colon: u64 = u64.MAX
+        let j: u64 = 0u64
+        while j < local.len {
+            if local.byte(j) == 58u8 {
+                last_colon = j
+            }
+            j = j + 1u64
+        }
+        if last_colon == u64.MAX || last_colon + 1u64 >= local.len {
+            continue
+        }
+        match parse_hex_u16(local[(last_colon + 1u64)..local.len].clone()) {
+            .Some(p) => if p == port {
+                return true
+            },
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn port_is_listening(port: u16) -> bool needs { std.sys.Fs } {
+    let v4: str = try {
+        std.sys.Fs.read_text("/proc/net/tcp")?
+    } catch {
+        _ => "",
+    }
+    if proc_net_has_listening(v4, port) {
+        return true
+    }
+    let v6: str = try {
+        std.sys.Fs.read_text("/proc/net/tcp6")?
+    } catch {
+        _ => "",
+    }
+    proc_net_has_listening(v6, port)
+}
+
+priv fn read_log_tail(path: str) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = text_opt else {
+        return ""
+    }
+    let lines = std.text.lines(text)
+    let n: u64 = lines.len()
+    let start: u64 = if n > 20u64 { n - 20u64 } else { 0u64 }
+    let out = Vec.new<str>()
+    let i: u64 = start
+    while i < n {
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 {
+    if ms > u64.MAX / 1_000_000u64 {
+        u64.MAX
+    } else {
+        ms * 1_000_000u64
+    }
+}
+
+/// Spawns `daemon_bin --host 127.0.0.1 --port 0` with an isolated environment and waits until the
+/// daemon prints its listening line and the bound port is listening in `/proc/net/tcp{,6}`.
+pub fn launch_daemon(
+    spec: LaunchSpec,
+    startup_timeout_ms: u64,
+) -> Result<LaunchedTarget, BenchError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    if spec.log_path.len == 0u64 {
+        return .Err(lifecycle_error("log_path must be non-empty"))
+    }
+    let home: str = validate_scratch(spec.home.clone())?
+    let daemon_path: str = resolve_executable(spec.daemon_bin.clone())?
+    let log_parent: str = match (try std.path.parent(spec.log_path.clone())) {
+        .Ok(p) => p,
+        .Err(_) => "".clone(),
+    }
+    if log_parent.len > 0u64 && log_parent != "." {
+        let parent_ok: bool = match (try std.sys.Fs.stat(log_parent.clone())) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+        if !parent_ok {
+            return .Err(lifecycle_error("log directory does not exist: ${log_parent}"))
+        }
+    }
+    let log_exists: bool = match (try std.sys.Fs.exists(spec.log_path.clone())) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if log_exists {
+        let log_st: std.sys.Stat = match (try std.sys.Fs.lstat(spec.log_path.clone())) {
+            .Ok(st) => st,
+            .Err(err) => return .Err(lifecycle_error("cannot inspect log path ${spec.log_path}: ${err.kind}")),
+        }
+        if !(log_st.kind is .File) {
+            return .Err(lifecycle_error("log path is not a regular file: ${spec.log_path}"))
+        }
+    }
+    try {
+        std.sys.Fs.write(spec.log_path.clone(), Vec.new<u8>())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot prepare log ${spec.log_path}: ${err.kind}")),
+    }
+
+    let cmd = std.sys.command(daemon_path.clone())
+    std.sys.arg(mut cmd, "--host".clone())
+    std.sys.arg(mut cmd, "127.0.0.1".clone())
+    std.sys.arg(mut cmd, "--port".clone())
+    std.sys.arg(mut cmd, "0".clone())
+    cmd.env = std.Option.Some(build_isolated_env(home.clone()))
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: spec.log_path.clone(), append: true },
+        stderr: std.sys.Stream.File { path: spec.log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(lifecycle_error("cannot spawn daemon ${daemon_path}: ${err.kind}")),
+    }
+    let pid: u32 = std.sys.IoChild.pid(child)
+    if pid == 0u32 {
+        std.sys.IoChild.abort(move child)
+        return .Err(lifecycle_error("daemon spawn returned no pid"))
+    }
+    let stat_opt: Option<ProcStat> = read_proc_stat(pid)
+    let .Some(initial_stat) = stat_opt else {
+        let tail: str = read_log_tail(spec.log_path.clone())
+        std.sys.IoChild.abort(move child)
+        return .Err(lifecycle_error("cannot read /proc/${pid}/stat after spawn; log tail:\n${tail}"))
+    }
+    let starttime: u64 = initial_stat.starttime
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if ms_to_ns(startup_timeout_ms) > u64.MAX - start_ns {
+        u64.MAX
+    } else {
+        start_ns + ms_to_ns(startup_timeout_ms)
+    }
+    loop {
+        let exited: Option<std.sys.Exit> = match (try std.sys.IoChild.try_wait(mut child)) {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                return .Err(lifecycle_error("cannot poll daemon pid ${pid}: ${err.kind}"))
+            }
+        }
+        if exited is .Some(_) {
+            let tail: str = read_log_tail(spec.log_path.clone())
+            std.sys.IoChild.abort(move child)
+            return .Err(lifecycle_error("daemon exited before listening; log tail:\n${tail}"))
+        }
+        let log_text: str = try {
+            std.sys.Fs.read_text(spec.log_path.clone())?
+        } catch {
+            _ => "",
+        }
+        match parse_listening_port(log_text) {
+            .Some(port) => {
+                if port_is_listening(port) && proc_is_alive(pid, starttime) {
+                    return .Ok(LaunchedTarget {
+                        pid,
+                        starttime,
+                        port,
+                        home: home.clone(),
+                        log_path: spec.log_path.clone(),
+                        child,
+                    })
+                }
+            }
+            .None => {}
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            let tail: str = read_log_tail(spec.log_path.clone())
+            std.sys.IoChild.abort(move child)
+            return .Err(lifecycle_error("daemon startup timed out after ${startup_timeout_ms}ms; log tail:\n${tail}"))
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}
+
+priv fn release_without_signal(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: failed, error: _ }) => {
+            // On Windows a failed detach returns the untouched child; abort consumes the handle.
+            std.sys.IoChild.abort(move failed)
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for `child` to exit without consuming its handle.
+pub fn wait_exit(
+    mut child: std.sys.IoChild,
+    timeout_ms: u64,
+) -> Result<Option<std.sys.Exit>, BenchError> {
+    match (try std.sys.IoChild.wait_within(mut child, ms_to_ns(timeout_ms))) {
+        .Ok(exit_opt) => .Ok(exit_opt),
+        .Err(err) => .Err(lifecycle_error("wait_exit failed: ${err.kind}")),
+    }
+}
+
+/// Enumerates `/proc` and sends SIGKILL to every live member of process group `pgid`,
+/// then verifies no live members remain. Never relies on `IoChild.abort` alone, which may
+/// be a no-op once the group leader has already been reaped.
+pub fn kill_group_members(pgid: i64) -> Result<(), BenchError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if pgid <= 0i64 {
+        return .Ok(())
+    }
+    let deadline_ns: u64 = std.sys.Clock.now() + 500_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        let found: bool = false
+        let entries = match (try std.sys.Fs.list("/proc")) {
+            .Ok(list) => list,
+            .Err(err) => return .Err(lifecycle_error("cannot enumerate /proc to clean group ${pgid}: ${err.kind}")),
+        }
+        for entry in entries {
+            let pid_opt: Option<u64> = try {
+                .Some(std.text.parse_u64(entry.name.clone())?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(pid_u64) = pid_opt else {
+                continue
+            }
+            if pid_u64 == 0u64 || pid_u64 > u32.MAX.to_u64() {
+                continue
+            }
+            match read_proc_stat(pid_u64.to_u32()) {
+                .Some(st) => {
+                    if st.pgrp == pgid && !proc_state_dead(st.state) {
+                        found = true
+                        let _ = try std.sys.Process.kill(pid_u64, 9i32)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !found || !process_group_has_live(pgid) {
+            return .Ok(())
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    if process_group_has_live(pgid) {
+        return .Err(lifecycle_error("cannot clean live members of process group ${pgid}"))
+    }
+    .Ok(())
+}
+
+priv fn finish_stop_without_live_leader(
+    move child: std.sys.IoChild,
+    pgid: i64,
+    started_ns: u64,
+    forced: bool,
+) -> Result<StopSummary, BenchError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try { std.sys.IoChild.close_exit(move child)?; () } catch { _ => () }
+    kill_group_members(pgid)?
+    let now_ns: u64 = std.sys.Clock.now()
+    let elapsed: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
+    .Ok(StopSummary { graceful: !forced, elapsed_ns: elapsed, forced })
+}
+
+/// Gracefully stops a launched target: verifies PID+starttime identity, sends SIGTERM to the
+/// group leader, waits up to `timeout_ms`, then force-kills only that process group and reaps.
+///
+/// Note: `std.sys.Process.kill` accepts only positive PIDs, so the polite TERM is sent to the
+/// verified leader (the daemon drains its own workers on SIGTERM); the forced fallback uses
+/// `IoChild.abort`, which signals `-pgid` (`SIGKILL`) for the `own_group` spawn and reaps it.
+pub fn stop_target(
+    move target: LaunchedTarget,
+    timeout_ms: u64,
+) -> Result<StopSummary, BenchError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let LaunchedTarget { pid, starttime, port: _, home: _, log_path: _, child } = move target
+    let started_ns: u64 = std.sys.Clock.now()
+    let stat_opt: Option<ProcStat> = read_proc_stat(pid)
+    match stat_opt {
+        .Some(st) => {
+            if st.starttime != starttime {
+                release_without_signal(move child)
+                return .Err(lifecycle_error("refusing to signal pid ${pid}: identity changed (starttime ${st.starttime} != ${starttime})"))
+            }
+            if proc_state_dead(st.state) {
+                return finish_stop_without_live_leader(move child, pid.to_i64(), started_ns, false)
+            }
+        }
+        .None => {
+            return finish_stop_without_live_leader(move child, pid.to_i64(), started_ns, false)
+        }
+    }
+
+    let term_result: Result<(), std.os.Errno> = try {
+        .Ok(std.sys.Process.kill(pid.to_u64(), 15i32)?)
+    } catch {
+        err => .Err(err),
+    }
+    match term_result {
+        .Ok(()) => {}
+        .Err(err) => {
+            if err.code != std.os.ESRCH {
+                std.sys.IoChild.abort(move child)
+                kill_group_members(pid.to_i64())?
+                return .Err(lifecycle_error("cannot send SIGTERM to daemon pid ${pid}: errno ${err.code}"))
+            }
+        }
+    }
+
+    let wait_result: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(std.sys.IoChild.wait_within(mut child, ms_to_ns(timeout_ms))?)
+    } catch {
+        err => .Err(err),
+    }
+    match wait_result {
+        .Ok(.Some(_exit)) => {
+            let group_live: bool = process_group_has_live(pid.to_i64())
+            if group_live {
+                // F9: leader was reaped; explicitly enumerate and kill orphan group members.
+                let _ = try { std.sys.IoChild.close_exit(move child)?; () } catch { _ => () }
+                kill_group_members(pid.to_i64())?
+                let now_ns: u64 = std.sys.Clock.now()
+                let elapsed: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
+                .Ok(StopSummary { graceful: false, elapsed_ns: elapsed, forced: true })
+            } else {
+                finish_stop_without_live_leader(move child, pid.to_i64(), started_ns, false)
+            }
+        }
+        .Ok(.None) => {
+            let now_stat: Option<ProcStat> = read_proc_stat(pid)
+            match now_stat {
+                .Some(st) => {
+                    if st.starttime != starttime {
+                        release_without_signal(move child)
+                        return .Err(lifecycle_error("refusing to force-kill pid ${pid}: identity changed after timeout"))
+                    }
+                    if proc_state_dead(st.state) {
+                        return finish_stop_without_live_leader(move child, pid.to_i64(), started_ns, false)
+                    }
+                    std.sys.IoChild.abort(move child)
+                    kill_group_members(pid.to_i64())?
+                    let now_ns: u64 = std.sys.Clock.now()
+                    let elapsed: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
+                    .Ok(StopSummary { graceful: false, elapsed_ns: elapsed, forced: true })
+                }
+                .None => {
+                    finish_stop_without_live_leader(move child, pid.to_i64(), started_ns, false)
+                }
+            }
+        }
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            kill_group_members(pid.to_i64())?
+            .Err(lifecycle_error("wait_exit failed while stopping pid ${pid}: ${err.kind}"))
+        }
+    }
+}

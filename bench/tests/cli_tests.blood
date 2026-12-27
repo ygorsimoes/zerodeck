@@ -1,0 +1,217 @@
+/// Pure contract tests for `zerodeck-bench` CLI parsing, help/version text, profile numbers and
+/// exit-code mapping. No host I/O, no capabilities.
+namespace bench
+
+priv fn parse_ok(args: [str]) -> BenchCommand {
+    match parse_args(args) {
+        .Ok(cmd) => cmd,
+        .Err(err) => {
+            assert false
+            .Help
+        }
+    }
+}
+
+priv fn parse_err(args: [str]) -> BenchError {
+    match parse_args(args) {
+        .Ok(_) => {
+            assert false
+            BenchError.new(.Usage, "unexpected ok")
+        }
+        .Err(err) => err,
+    }
+}
+
+priv fn expect_usage(args: [str]) {
+    let err: BenchError = parse_err(args)
+    assert err.code == .Usage
+    assert BenchError.exit_code(err) == 2u8
+}
+
+test "run with defaults yields quick profile, zerodeck target, all scenarios and default output" {
+    let cmd = parse_ok(["run"])
+    match cmd {
+        .Run(config) => {
+            assert config.profile == .Quick
+            assert config.targets.len() == 1u64
+            assert config.targets[0u64] == .Zerodeck
+            assert config.scenario == .All
+            assert config.output == "bench/results"
+        }
+        _ => assert false,
+    }
+}
+
+test "explicit flags parse into typed config and inline equals values are accepted" {
+    let explicit = parse_ok([
+        "run",
+        "--profile",
+        "smoke",
+        "--targets",
+        "zerodeck,decky",
+        "--scenario",
+        "rpc",
+        "--output",
+        "/tmp/bench-out",
+    ])
+    match explicit {
+        .Run(config) => {
+            assert config.profile == .Smoke
+            assert config.targets.len() == 2u64
+            assert config.targets[0u64] == .Zerodeck
+            assert config.targets[1u64] == .Decky
+            assert config.scenario == .Only(.Rpc)
+            assert config.output == "/tmp/bench-out"
+        }
+        _ => assert false,
+    }
+
+    let inline = parse_ok([
+        "run",
+        "--profile=quick",
+        "--targets=decky-rust,zerodeck",
+        "--scenario=idle",
+        "--output=out/dir",
+    ])
+    match inline {
+        .Run(config) => {
+            assert config.profile == .Quick
+            assert config.targets.len() == 2u64
+            assert config.targets[0u64] == .DeckyRust
+            assert config.targets[1u64] == .Zerodeck
+            assert config.scenario == .Only(.Idle)
+            assert config.output == "out/dir"
+        }
+        _ => assert false,
+    }
+}
+
+test "startup and all scenario selections parse" {
+    match parse_ok(["run", "--scenario", "startup"]) {
+        .Run(config) => assert config.scenario == .Only(.Startup),
+        _ => assert false,
+    }
+    match parse_ok(["run", "--scenario=all"]) {
+        .Run(config) => assert config.scenario == .All,
+        _ => assert false,
+    }
+}
+
+test "missing subcommand, unknown command and extra arguments are usage errors with exit 2" {
+    expect_usage([])
+    expect_usage(["bench"])
+    expect_usage(["status"])
+    expect_usage(["run", "extra"])
+    expect_usage(["run", "--bogus"])
+    expect_usage(["--bogus"])
+    expect_usage(["--list-targets", "extra"])
+    expect_usage(["--version", "extra"])
+    expect_usage(["-V", "extra"])
+    expect_usage(["--version=extra"])
+    expect_usage(["run", "--version", "extra"])
+    expect_usage(["run", "--profile", "quick", "--list-targets"])
+    expect_usage(["run", "--list-targets", "--profile", "quick"])
+    expect_usage(["run", "--list-targets=yes"])
+}
+
+test "invalid profile, target and scenario values are rejected as usage errors" {
+    expect_usage(["run", "--profile", "full"])
+    expect_usage(["run", "--profile", "slow"])
+    expect_usage(["run", "--profile="])
+    expect_usage(["run", "--profile"])
+    expect_usage(["run", "--targets", "zerodeck,unknown"])
+    expect_usage(["run", "--targets", "zerodeck,"])
+    expect_usage(["run", "--targets", ",zerodeck"])
+    expect_usage(["run", "--targets", "zerodeck,,decky"])
+    expect_usage(["run", "--targets="])
+    expect_usage(["run", "--targets"])
+    expect_usage(["run", "--scenario", "scale"])
+    expect_usage(["run", "--scenario", "soak"])
+    expect_usage(["run", "--scenario", "full"])
+    expect_usage(["run", "--scenario", "bogus"])
+    expect_usage(["run", "--scenario="])
+}
+
+test "empty output and duplicate flags are usage errors" {
+    expect_usage(["run", "--output", ""])
+    expect_usage(["run", "--output="])
+    expect_usage(["run", "--output", "   "])
+    expect_usage(["run", "--output"])
+    expect_usage(["run", "--profile", "smoke", "--profile", "quick"])
+    expect_usage(["run", "--scenario", "idle", "--scenario", "rpc"])
+    expect_usage(["run", "--output", "a", "--output", "b"])
+    expect_usage(["run", "--targets", "zerodeck", "--targets", "decky"])
+}
+
+test "help and version commands classify without I/O and carry contract text" {
+    assert parse_ok(["--help"]) is .Help
+    assert parse_ok(["-h"]) is .Help
+    assert parse_ok(["run", "--help"]) is .Help
+    assert parse_ok(["run", "-h"]) is .Help
+    assert parse_ok(["--version"]) is .Version
+    assert parse_ok(["-V"]) is .Version
+    assert parse_ok(["run", "--version"]) is .Version
+    assert parse_ok(["--list-targets"]) is .ListTargets
+    assert parse_ok(["run", "--list-targets"]) is .ListTargets
+
+    let help: str = help_text()
+    assert help.contains("Usage: zerodeck-bench run [OPTIONS]")
+    assert help.contains("--profile <PROFILE>")
+    assert help.contains("--targets <LIST>")
+    assert help.contains("--scenario <SCENARIO>")
+    assert help.contains("--output <DIR>")
+    assert help.contains("--list-targets")
+    assert help.contains("smoke or quick")
+
+    let version: str = version_text()
+    assert version == "zerodeck-bench ${contracts.version.DECLARED_VERSION}"
+    assert version.contains(contracts.version.DECLARED_VERSION)
+}
+
+test "error exit codes map usage/refusal to 2 and runtime/not-implemented to 1" {
+    let usage_err = BenchError.new(.Usage, "bad args")
+    assert BenchError.exit_code(usage_err) == 2u8
+    let refusal = BenchError.new(.TargetNotQualified, "refused")
+    assert BenchError.exit_code(refusal) == 2u8
+    let not_impl = BenchError.new(.NotImplemented, "not implemented")
+    assert BenchError.exit_code(not_impl) == 1u8
+    let lifecycle_err = BenchError.new(.Lifecycle, "failed")
+    assert BenchError.exit_code(lifecycle_err) == 1u8
+}
+
+test "v1 profile specs match documented smoke and quick numbers" {
+    let smoke = profile_spec(.Smoke)
+    assert smoke.profile == .Smoke
+    assert smoke.startup_reps == 2u64
+    assert smoke.idle_settle_ms == 1000u64
+    assert smoke.idle_duration_ms == 3000u64
+    assert smoke.idle_sessions == 1u64
+    assert smoke.rpc_warmup == 5u64
+    assert smoke.rpc_calls_per_op == 10u64
+    assert smoke.rpc_sessions == 1u64
+    assert smoke.rpc_in_flight == 2u64
+    assert smoke.startup_timeout_ms == 30000u64
+    assert smoke.call_timeout_ms == 5000u64
+    assert smoke.stop_timeout_ms == 15000u64
+
+    let quick = profile_spec(.Quick)
+    assert quick.profile == .Quick
+    assert quick.startup_reps == 5u64
+    assert quick.idle_settle_ms == 5000u64
+    assert quick.idle_duration_ms == 15000u64
+    assert quick.idle_sessions == 1u64
+    assert quick.rpc_warmup == 50u64
+    assert quick.rpc_calls_per_op == 500u64
+    assert quick.rpc_sessions == 1u64
+    assert quick.rpc_in_flight == 8u64
+    assert quick.startup_timeout_ms == 30000u64
+    assert quick.call_timeout_ms == 5000u64
+    assert quick.stop_timeout_ms == 15000u64
+}
+
+test "result status labels encode the v1 honest-metric vocabulary" {
+    assert ResultStatus.as_str(.Ok) == "ok"
+    assert ResultStatus.as_str(.Error) == "error"
+    assert ResultStatus.as_str(.Unsupported) == "unsupported"
+    assert ResultStatus.as_str(.NotComparable) == "not_comparable"
+}

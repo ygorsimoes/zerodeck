@@ -10,7 +10,7 @@ This file defines mandatory rules, architectural invariants, and verification wo
 
 ## 2. Repository Architecture & Package Boundaries
 
-Maintain the acyclic Blood workspace graph in `workspace.blood` (members: `apps/*`, `packages/**`, `tools/dto-gen`):
+Maintain the acyclic Blood workspace graph in `workspace.blood` (members: `apps/*`, `packages/**`, `tools/dto-gen`, `bench`):
 
 ```text
 apps/daemon (zerodeckd) ── packages/contracts, packages/lifecycle/*, packages/platform/*, packages/runtime/*
@@ -23,8 +23,10 @@ packages/lifecycle/* ── pure decisions (caps: []); host_fs/journal_fs/boot_f
 packages/platform/* ── storage, archives, network policy, notify, processes, hash, native TLS/DNS
 packages/runtime/* ── replay, ws_session, steam, steam_bundle, cef_cdp, plugins, inventory, gateway_*, http_policy
 tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.ts
+bench ── non-shipped benchmark suite (contracts version dep only; never linked into daemon/release)
 ```
 
+- `bench` is a non-shipped root workspace package for development benchmarking; it depends only on `contracts`, is admitted by `zerodeck-policy graph` with minimal `caps`/`test_caps` ceilings, and must never enter the runtime image or release archives.
 - `packages/contracts` MUST have **zero** internal dependencies and `caps: []`.
 - Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages including `lifecycle/state`, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `http_policy`, `packages/platform/storage/pure`, `platform/network/policy`, `platform/hash`, and `packages/terminal`) declare `caps: []` and no service `needs`.
 - `apps/recover` MUST depend only on `packages/lifecycle/recover_reader` (never the controller, `journal_fs`, or `contracts`) so controller regressions cannot break recovery.

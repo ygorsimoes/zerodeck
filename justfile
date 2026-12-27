@@ -123,7 +123,7 @@ test-qualification:
 test-recovery:
     {{ dev }} just _test-recovery
 
-# Blood: workspace check, policy tools, DTO parity, native/VM tests, 7 app builds and release security check
+# Blood: workspace check, policy tools, DTO parity, native/VM tests, 7 shipped app builds (+ apps/policy in _policy-check) and release security check
 [group('ci')]
 check-blood:
     just _blood-lint
@@ -870,7 +870,6 @@ _py-lint:
 
 [private]
 _policy-check: _blood-build-release
-    {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
     {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
     {{ blood }} ./.blood/bin/zerodeck-policy graph

@@ -47,7 +47,7 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
-      - name: Blood check, graph, version, license, tests, 7 app builds and 44 TS parity
+      - name: Blood check, graph, version, license, tests, 7 shipped app builds (+ apps/policy) and 44 TS parity
         run: just check-blood
 
   # Fast infrastructure/policy gate kept under the required `infra` id. It needs no dev image and no

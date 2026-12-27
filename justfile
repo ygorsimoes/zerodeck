@@ -124,6 +124,7 @@ check-blood:
     just _blood-test
     just _dto-check
     just _blood-build
+    just _release-security-check
 
 # Protocol DTO bindings: regenerate 44 TS files and compare byte-for-byte with the committed goldens
 [group('checks')]
@@ -691,7 +692,7 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _blood-lint _blood-test _dto-check _blood-build _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
+_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
 
 [private]
 _fmt: _deps
@@ -828,6 +829,9 @@ _test-privileged:
         exit 1
     fi
     blood pkg fetch
+    mkdir -p .blood/bin
+    blood build daemon.main -o .blood/bin/zerodeckd
+    bash deploy/update/tests/security_w4_p0_02_cwd_probe.sh
     blood test --engine native
 
 [private]
@@ -836,10 +840,15 @@ _release-scripts: _release-script-checks
     {{ blood }} blood test --engine native apps/release
 
 [private]
+_release-security-check:
+    {{ blood }} bash deploy/update/tests/security_w4_install_manifest_binding.sh
+
+[private]
 _release-script-checks:
     bash deploy/update/tests/entrypoints.sh
     bash deploy/update/tests/install-local-e2e.sh
     bash deploy/update/tests/git_cliff_baseline.sh
+    bash deploy/update/tests/release.sh --self-test
 
 [private]
 _docs-links: _blood-build-release
@@ -883,6 +892,7 @@ _policy-check: _blood-build-release
     {{ blood }} ./.blood/bin/zerodeck-policy graph
     {{ blood }} ./.blood/bin/zerodeck-policy license
     {{ blood }} ./.blood/bin/zerodeck-release versions check
+    {{ blood }} python3 tools/test-check-symbol-floor.py
 
 [private]
 _check-policy: _policy-check

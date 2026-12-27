@@ -20,9 +20,53 @@ release_tool() {
 }
 
 usage() {
-    echo "usage: $0 [--validate-only] <archive>" >&2
+    echo "usage: $0 [--validate-only|--self-test] <archive>" >&2
     exit 2
 }
+
+# A regular file listing avoids a SIGPIPE race under `pipefail`: `grep -q` exits on the first
+# match, which can kill a large `tar -tzf` producer and turn the condition false.
+archive_has_current_docs() {
+    local archive="$1" listing="$2"
+    tar -tzf "${archive}" > "${listing}"
+    grep -q '/docs/README\.md$' "${listing}"
+}
+
+if [[ "${1:-}" == "--self-test" ]]; then
+    [[ $# -eq 1 ]] || usage
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/zerodeck-release-self-test.XXXXXX")"
+    trap 'rm -rf "${tmp}"' EXIT
+    "${python}" - "${tmp}/large.tar.gz" "${tmp}/nodocs.tar.gz" <<'PY'
+import io
+import sys
+import tarfile
+
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    for name in ["wrapper/docs/README.md"] + [f"wrapper/filler/file{i:05d}.txt" for i in range(20000)]:
+        data = b"x"
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+with tarfile.open(sys.argv[2], "w:gz") as tf:
+    for i in range(200):
+        data = b"x"
+        info = tarfile.TarInfo(f"wrapper/filler/file{i:05d}.txt")
+        info.size = len(data)
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+PY
+    if ! archive_has_current_docs "${tmp}/large.tar.gz" "${tmp}/large.entries"; then
+        echo "error: current-doc detection missed docs/README.md in a large archive" >&2
+        exit 1
+    fi
+    if archive_has_current_docs "${tmp}/nodocs.tar.gz" "${tmp}/nodocs.entries"; then
+        echo "error: current-doc detection matched an archive without docs/README.md" >&2
+        exit 1
+    fi
+    echo "release archive current-docs detection self-test passed"
+    exit 0
+fi
 
 validate_only=0
 if [[ "${1:-}" == "--validate-only" ]]; then
@@ -75,7 +119,7 @@ export ZERODECK_EXPECTED_BUILD_ID="${expected_build_id}"
 # New manual archives carry the user guide and documentation map; a historical archive that predates
 # them remains valid and is reported as legacy instead of silently passing the current checks.
 current_docs=0
-if [[ "${mode}" == "manual" ]] && tar -tzf "${archive}" | grep -q '/docs/README\.md$'; then
+if [[ "${mode}" == "manual" ]] && archive_has_current_docs "${archive}" "${tmp}/entries.txt"; then
     current_docs=1
     validate "${archive}" "${mode}" --current
 else

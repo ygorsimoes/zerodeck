@@ -55,13 +55,23 @@ def _values_equal(left: Any, right: Any) -> bool:
     if type(left) is not type(right):
         return False
     if isinstance(left, dict):
-        if not isinstance(right, dict) or left.keys() != right.keys():
+        if not isinstance(right, dict):
             return False
-        return all(_values_equal(left[key], right[key]) for key in left)
+        left_dict = cast(dict[Any, Any], left)
+        right_dict = cast(dict[Any, Any], right)
+        if left_dict.keys() != right_dict.keys():
+            return False
+        return all(_values_equal(left_dict[key], right_dict[key]) for key in left_dict)
     if isinstance(left, list):
-        if not isinstance(right, list) or len(left) != len(right):
+        if not isinstance(right, list):
             return False
-        return all(_values_equal(left[index], right[index]) for index in range(len(left)))
+        left_list = cast(list[Any], left)
+        right_list = cast(list[Any], right)
+        if len(left_list) != len(right_list):
+            return False
+        return all(
+            _values_equal(left_list[index], right_list[index]) for index in range(len(left_list))
+        )
     return bool(left == right)
 
 

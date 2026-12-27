@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 from zerodeck_py_host.settings import SettingsManager
@@ -329,10 +329,10 @@ class SettingsDeltaTests(unittest.TestCase):
             manager.setSetting("nested", {"count": True, "items": [False, 1]})
             on_disk = json.loads(path.read_text(encoding="utf-8"))
             self.assertIs(on_disk["nested"]["count"], True)
-            self.assertIs(type(on_disk["nested"]["count"]), bool)
+            self.assertIs(cast(type[Any], type(on_disk["nested"]["count"])), bool)
             self.assertIs(on_disk["nested"]["items"][0], False)
-            self.assertIs(type(on_disk["nested"]["items"][0]), bool)
-            self.assertIs(type(on_disk["nested"]["items"][1]), int)
+            self.assertIs(cast(type[Any], type(on_disk["nested"]["items"][0])), bool)
+            self.assertIs(cast(type[Any], type(on_disk["nested"]["items"][1])), int)
 
 
 class SettingsSymlinkAliasTests(unittest.TestCase):
@@ -394,7 +394,9 @@ class SettingsCorruptBackupDedupeTests(unittest.TestCase):
             manager = SettingsManager("settings", settings_directory=settings_dir)
             real_replace = os.replace
 
-            def fail_main_replace(src: object, dst: object) -> None:
+            def fail_main_replace(
+                src: str | os.PathLike[str], dst: str | os.PathLike[str]
+            ) -> None:
                 if Path(str(dst)) == path:
                     raise OSError("disk full")
                 real_replace(src, dst)

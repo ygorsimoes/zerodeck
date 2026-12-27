@@ -8,6 +8,9 @@ const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 export const defaultSources = [
   ['docs/README.md', 'index.md'],
   ['docs/meta.json', 'meta.json'],
+  ['docs/guides/quickstart.md', 'guides/quickstart.md'],
+  ['docs/guides/development.md', 'guides/development.md'],
+  ['docs/guides/troubleshooting.md', 'guides/troubleshooting.md'],
   ['docs/guides/steamdeck.md', 'guides/steamdeck.md'],
   ['docs/guides/meta.json', 'guides/meta.json'],
   ['docs/architecture', 'architecture'],

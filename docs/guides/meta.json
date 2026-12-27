@@ -2,5 +2,5 @@
   "title": "Guides",
   "icon": "book-open",
   "defaultOpen": true,
-  "pages": ["steamdeck", "..."]
+  "pages": ["quickstart", "development", "troubleshooting", "steamdeck", "..."]
 }

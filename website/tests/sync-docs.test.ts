@@ -19,11 +19,14 @@ async function createFixtureRepo() {
     'docs/meta.json',
     `${JSON.stringify({ title: 'Documentation', pages: ['index', 'guides'] }, null, 2)}\n`,
   );
+  await write(root, 'docs/guides/quickstart.md', '# Quickstart\n\nStart here.\n');
+  await write(root, 'docs/guides/development.md', '# Development\n\nContributor guide.\n');
+  await write(root, 'docs/guides/troubleshooting.md', '# Troubleshooting\n\nCommon fixes.\n');
   await write(root, 'docs/guides/steamdeck.md', '# Steam Deck\n\nOriginal body.\n');
   await write(
     root,
     'docs/guides/meta.json',
-    `${JSON.stringify({ title: 'Guides', pages: ['steamdeck', '...'] }, null, 2)}\n`,
+    `${JSON.stringify({ title: 'Guides', pages: ['quickstart', 'development', 'troubleshooting', 'steamdeck', '...'] }, null, 2)}\n`,
   );
   await write(root, 'docs/architecture/wire-protocol.md', '# Wire protocol\n\nBody.\n');
   await write(
@@ -81,6 +84,18 @@ test('sync-docs cleans output, maps the ADR index and copies assets deterministi
     assert.deepEqual(first.manifest['deploy/update/RELEASE.md'], {
       generated: 'release.md',
       slug: 'release',
+    });
+    assert.deepEqual(first.manifest['docs/guides/quickstart.md'], {
+      generated: 'guides/quickstart.md',
+      slug: 'guides/quickstart',
+    });
+    assert.deepEqual(first.manifest['docs/guides/development.md'], {
+      generated: 'guides/development.md',
+      slug: 'guides/development',
+    });
+    assert.deepEqual(first.manifest['docs/guides/troubleshooting.md'], {
+      generated: 'guides/troubleshooting.md',
+      slug: 'guides/troubleshooting',
     });
     assert.equal(first.manifest['docs/meta.json'], undefined);
     assert.equal(

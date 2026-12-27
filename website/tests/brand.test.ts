@@ -58,9 +58,10 @@ test('badge-blood.svg matches the Blood toolchain and emblem palette', () => {
   assert.ok(badge.includes(`aria-label="blood ${version}"`));
   assert.ok(badge.includes(`<title>blood ${version}</title>`));
   assert.ok(badge.includes(`>${version}</text>`));
+  assert.ok(badge.includes('fill="#0a0507"'));
   assert.ok(badge.includes('fill="#c1121f"'));
-  assert.ok(badge.includes('fill="#1a0a0d"'));
   assert.ok(badge.includes('fill="#f4e9ea"'));
+  assert.equal(badge.includes('#1a0a0d'), false);
   assert.equal(badge.includes('#9f1239'), false);
   assert.equal(badge.includes('#fff1f2'), false);
 });
@@ -113,7 +114,7 @@ const PALETTE = {
     '#e7d3d6',
     '#fdf7f7',
   ],
-  badge: ['#1a0a0d', '#c1121f', '#f4e9ea'],
+  badge: ['#0a0507', '#c1121f', '#f4e9ea'],
 };
 
 const hexColors = (svg: string): string[] =>

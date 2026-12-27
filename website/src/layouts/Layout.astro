@@ -1,11 +1,32 @@
 ---
 import { ClientRouter } from 'astro:transitions';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import spaceGroteskUrl from '@/assets/fonts/space-grotesk-latin.woff2?url';
 import jetbrainsMonoUrl from '@/assets/fonts/jetbrains-mono-latin.woff2?url';
 import SiteHeader from '@/components/SiteHeader.astro';
 import { revision } from '@/lib/revision';
 import { BASE_PATH } from '@/lib/urls';
 import '@/styles/global.css';
+
+function contentHash(fileName: string): string {
+  const roots = [
+    path.resolve(process.cwd(), 'public/docs/assets'),
+    path.resolve(process.cwd(), 'website/public/docs/assets'),
+    path.resolve(process.cwd(), 'docs/assets'),
+    path.resolve(process.cwd(), '../docs/assets'),
+  ];
+  const source = roots.map((root) => path.resolve(root, fileName)).find(existsSync);
+  if (!source) {
+    throw new Error(`Missing asset ${fileName}; looked in ${roots.join(', ')}`);
+  }
+  return createHash('sha256').update(readFileSync(source)).digest('hex').slice(0, 8);
+}
+
+function versionedAsset(fileName: string): string {
+  return `${BASE_PATH}/docs/assets/${fileName}?v=${contentHash(fileName)}`;
+}
 
 interface Props {
   title: string;
@@ -25,7 +46,11 @@ const {
   chrome = true,
 } = Astro.props;
 const canonical = noindex ? undefined : new URL(Astro.url.pathname, Astro.site).href;
-const image = new URL(imagePath ?? `${BASE_PATH}/docs/assets/og-image.png`, Astro.site).href;
+const logoHref = versionedAsset('logo.svg');
+const faviconPngHref = versionedAsset('favicon-32x32.png');
+const appleTouchIconHref = versionedAsset('apple-touch-icon.png');
+const ogImageHref = versionedAsset('og-image.png');
+const image = new URL(imagePath ?? ogImageHref, Astro.site).href;
 const imageAlt =
   'ZeroDeck — Native. Fast. Built in Blood. The next-generation plugin loader for Steam Deck.';
 const docsHome = `${BASE_PATH}/docs/`;
@@ -43,14 +68,9 @@ const changelogPage = `${BASE_PATH}/changelog/`;
     {canonical && <link rel="canonical" href={canonical} />}
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fdf7f7" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0507" />
-    <link rel="icon" href={`${BASE_PATH}/docs/assets/logo.svg`} type="image/svg+xml" />
-    <link
-      rel="icon"
-      href={`${BASE_PATH}/docs/assets/favicon-32x32.png`}
-      type="image/png"
-      sizes="32x32"
-    />
-    <link rel="apple-touch-icon" href={`${BASE_PATH}/docs/assets/apple-touch-icon.png`} />
+    <link rel="icon" href={logoHref} type="image/svg+xml" />
+    <link rel="icon" href={faviconPngHref} type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href={appleTouchIconHref} />
     <link rel="preload" href={spaceGroteskUrl} as="font" type="font/woff2" crossorigin />
     <link rel="preload" href={jetbrainsMonoUrl} as="font" type="font/woff2" crossorigin />
     <meta property="og:site_name" content="ZeroDeck" />

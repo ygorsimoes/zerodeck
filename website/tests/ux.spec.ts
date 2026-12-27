@@ -586,18 +586,18 @@ test('SEO metadata, social cards, robots.txt and 404 indexing are complete', asy
   expect(landingMeta.description.length).toBeGreaterThan(10);
   expect(landingMeta.ogDescription.length).toBeGreaterThan(10);
   expect(landingMeta.ogType).toBe('website');
-  expect(landingMeta.ogImage).toMatch(/\.png$/);
+  expect(landingMeta.ogImage).toMatch(/\.png\?v=[0-9a-f]{8}$/);
   expect(landingMeta.ogWidth).toBe('1200');
   expect(landingMeta.ogHeight).toBe('630');
   expect(landingMeta.ogAlt.length).toBeGreaterThan(10);
   expect(landingMeta.twitterTitle.length).toBeGreaterThan(0);
   expect(landingMeta.twitterDescription.length).toBeGreaterThan(10);
   expect(landingMeta.twitterImage).toBe(landingMeta.ogImage);
-  expect(landingMeta.appleTouch).toMatch(/\.png$/);
-  expect(landingMeta.pngIcon).toMatch(/\.png$/);
+  expect(landingMeta.appleTouch).toMatch(/\.png\?v=[0-9a-f]{8}$/);
+  expect(landingMeta.pngIcon).toMatch(/\.png\?v=[0-9a-f]{8}$/);
 
-  const imagePath = new URL(landingMeta.ogImage).pathname;
-  const imageResponse = await request.get(imagePath);
+  const imagePath = new URL(landingMeta.ogImage);
+  const imageResponse = await request.get(`${imagePath.pathname}${imagePath.search}`);
   expect(imageResponse.ok()).toBeTruthy();
   expect(imageResponse.headers()['content-type']).toBe('image/png');
   const imageBytes = await imageResponse.body();

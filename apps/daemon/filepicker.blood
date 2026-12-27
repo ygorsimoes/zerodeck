@@ -1,10 +1,6 @@
 /// Path-jailed `utilities/filepicker` execution using `inventory` pure filtering/sorting.
 namespace daemon
 
-/// F37 slice: stable event codes for the filepicker admission/budget path (no new route).
-pub const EVENT_FILEPICKER_LISTING_TRUNCATED: str = "filepicker_listing_truncated"
-pub const EVENT_FILEPICKER_REPLAY_SKIPPED: str = "filepicker_replay_listing_skipped"
-
 priv fn u64_from_ns(ns: i64) -> u64 {
     if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
 }
@@ -60,7 +56,6 @@ pub fn list_filepicker_for_args(
     }
     let facts = Vec.new<inventory.EntryFact>()
     let realpaths = Vec.new<(str, str)>()
-    let accepted_count = 0u64
     for entry in entries {
         let name = entry.name.clone()
         if !query.show_hidden && name.len() > 0u64 && name.byte(0u64) == 46u8 {
@@ -95,13 +90,11 @@ pub fn list_filepicker_for_args(
         }
         let accepted = inventory.accepts_entry(normalized.clone(), fact.clone())
         facts.push(fact)
-        if accepted {
-            accepted_count = accepted_count + 1u64
-            // Stop once the sorted output would be truncated (`accepted_count > max_entries`):
-            // the `truncated` flag is then already provably true without stat'ing every entry.
-            if accepted_count > normalized.max_entries {
-                break
-            }
+        // A zero budget lists nothing and one accepted entry already proves truncation; larger
+        // budgets must scan the full directory so sorting selects the true top entry set instead
+        // of a subset of arbitrary `readdir` order.
+        if accepted && normalized.max_entries == 0u64 {
+            break
         }
     }
     let selected = inventory.select_and_sort_entries(normalized, facts)

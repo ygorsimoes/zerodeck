@@ -6,6 +6,7 @@ namespace daemon
 priv struct ProbeState {
     stat_calls: u64,
     read_calls: u64,
+    descending_list: bool,
 }
 
 pub struct ProbeHandle {
@@ -15,7 +16,11 @@ pub struct ProbeHandle {
 pub fn ProbeHandle.new() -> ProbeHandle {
     ProbeHandle {
         inner: std.sync.Shared.new<std.sync.Mutex<ProbeState>>(
-            std.sync.Mutex.new<ProbeState>(ProbeState { stat_calls: 0u64, read_calls: 0u64 }),
+            std.sync.Mutex.new<ProbeState>(ProbeState {
+                stat_calls: 0u64,
+                read_calls: 0u64,
+                descending_list: false,
+            }),
         ),
     }
 }
@@ -64,6 +69,26 @@ pub fn ProbeHandle.read_calls(p: ProbeHandle) -> u64 {
     )
 }
 
+pub fn ProbeHandle.set_descending_list(p: ProbeHandle, enabled: bool) {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, ()>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| {
+            std.sync.Mutex.with<ProbeState, ()>(m, |mut st: ProbeState| {
+                st.descending_list = enabled
+            })
+        },
+    )
+}
+
+pub fn ProbeHandle.descending_list(p: ProbeHandle) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, bool>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| -> bool {
+            std.sync.Mutex.with<ProbeState, bool>(m, |mut st: ProbeState| -> bool { st.descending_list })
+        },
+    )
+}
+
 pub fn ProbeHandle.release(move p: ProbeHandle) {
     let ProbeHandle { inner } = move p
     std.sync.Shared.release_with<std.sync.Mutex<ProbeState>>(
@@ -89,7 +114,13 @@ priv layer ProbeFs(st: ProbeHandle): std.sys.Fs needs { std.sys.Fs } {
         std.sys.Fs.write(path, bytes)?
     }
     fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-        std.sys.Fs.list(dir)?
+        let entries = std.sys.Fs.list(dir)?
+        if st.descending_list() {
+            entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+                std.text.cmp(b.name, a.name)
+            })
+        }
+        entries
     }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         st.on_stat()
@@ -198,6 +229,50 @@ priv fn count_substring(text: str, needle: str) -> u64 {
     count
 }
 
+priv fn json_field_str(value: std.json.Value, field: str) -> str {
+    match value {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == field && values[i] is .Str(s) {
+                    return s.clone()
+                }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+priv fn filepicker_names(json: str, mut out: Vec<str>) {
+    let parsed = match (try std.json.Value.parse(json)) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let files = match parsed {
+        .Object { keys, values } => {
+            let found = std.json.Value.Null
+            for i in 0u64..keys.len() {
+                if keys[i] == "files" {
+                    found = values[i].clone()
+                }
+            }
+            found
+        }
+        _ => std.json.Value.Null,
+    }
+    match files {
+        .List(items) => {
+            for i in 0u64..items.len() {
+                let name = json_field_str(items[i].clone(), "name".clone())
+                if name.len() > 0u64 {
+                    out.push(name)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 test "filepicker early cutoff preserves small-dir output and stops statting at budget" {
     let probe = ProbeHandle.new()
     let probe_layer = probe.share()
@@ -248,9 +323,9 @@ test "filepicker early cutoff preserves small-dir output and stops statting at b
         }
         assert big_res.contains("\"truncated\":true")
         assert count_substring(big_res, "\"isdir\":") == 5u64
-        // 3 fixed stats + (max_entries + 1) processed entries * 2 stats; remaining entries are
-        // never resolved/statted.
-        assert probe.stat_calls() - before_big == 15u64
+        // 3 fixed stats + every entry (40) * 2 stats: sorting needs the full directory scan so the
+        // returned top entries do not depend on `readdir` order.
+        assert probe.stat_calls() - before_big == 83u64
 
         let zero_args = "[{\"path\":${std.json.encode(big.clone())},\"max_entries\":0}]"
         let before_zero = probe.stat_calls()
@@ -265,6 +340,49 @@ test "filepicker early cutoff preserves small-dir output and stops statting at b
         assert count_substring(zero_res, "\"name\":") == 0u64
         // 3 fixed stats + 1 processed entry * 2 stats: one accepted entry proves truncation.
         assert probe.stat_calls() - before_zero == 5u64
+    }
+}
+
+test "filepicker truncation returns sorted top entries regardless of readdir order" {
+    let probe = ProbeHandle.new()
+    let probe_layer = probe.share()
+    defer probe.release()
+    defer probe_layer.release()
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-fp-sorted")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dir = "${root}/sorted"
+        std.sys.Fs.create_dir(dir.clone())?
+        // Early-sorting names are inserted first while the filesystem layer lists entries in
+        // descending name order, so a cutoff in raw listing order would only see `z*` files.
+        std.sys.Fs.create_dir("${dir}/adir")?
+        std.sys.Fs.create_dir("${dir}/bdir")?
+        std.sys.Fs.write("${dir}/a.txt", std.bytes.of_str("a"))?
+        std.sys.Fs.write("${dir}/b.txt", std.bytes.of_str("b"))?
+        std.sys.Fs.write("${dir}/c.txt", std.bytes.of_str("c"))?
+        let i = 0u64
+        while i < 8u64 {
+            std.sys.Fs.write("${dir}/z${i}.txt", std.bytes.of_str("z"))?
+            i = i + 1u64
+        }
+        probe.set_descending_list(true)
+        let args = "[{\"path\":${std.json.encode(dir.clone())},\"max_entries\":3}]"
+        let res = match list_filepicker_for_args(args, [root.clone()], root.clone()) {
+            .Ok(json) => json,
+            .Err(_) => {
+                std.test.fail_msg("sorted truncation listing failed")
+                return
+            }
+        }
+        let names = Vec.new<str>()
+        filepicker_names(res, mut names)
+        assert res.contains("\"truncated\":true")
+        assert names.len() == 3u64
+        // Dirs sort before files, then case-insensitive name.
+        assert names[0u64] == "adir"
+        assert names[1u64] == "bdir"
+        assert names[2u64] == "a.txt"
     }
 }
 
@@ -348,11 +466,4 @@ test "asset metadata validation does not read payload bytes and keeps the SafePa
         assert body is .Some(_)
         assert probe.read_calls() > before_reads
     }
-}
-
-test "F37 stable event codes for asset 304 shortcut and filepicker admission are exposed" {
-    assert gateway_http.EVENT_ASSET_NOT_MODIFIED_BODY_SKIPPED == "asset_not_modified_body_skipped"
-    assert gateway_http.CODE_ASSET_METADATA_UNAVAILABLE == "asset_metadata_unavailable"
-    assert EVENT_FILEPICKER_LISTING_TRUNCATED == "filepicker_listing_truncated"
-    assert EVENT_FILEPICKER_REPLAY_SKIPPED == "filepicker_replay_listing_skipped"
 }

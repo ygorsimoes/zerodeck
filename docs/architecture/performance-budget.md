@@ -4,13 +4,13 @@ These are engineering budgets for the release candidate, not Steam Deck measurem
 numbers observed on a physical device are optional context for a pull request or release note; they
 never gate a merge or a channel.
 
-> **Pre-Blood baseline measurements (macOS arm64):** `zerodeckd` release binary **9.5 MiB**,
-> startup to first `/healthz` **62 ms p95**, idle RSS **9.4 MiB**, measured on macOS arm64 with
-> `ZERODECK_NATIVE=1 just perf`. Treat these as historical development reference measurements, not
-> a device guarantee or a current-runtime result; re-run `just perf` on the target host to refresh
-> them.
+> **Historical pre-Blood baseline measurements (macOS arm64, not current runtime):** `zerodeckd`
+> release binary **9.5 MiB**, startup to first `/healthz` **62 ms p95**, idle RSS **9.4 MiB**,
+> measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf` before the Blood rewrite. Treat these
+> as historical development reference measurements only, not a device guarantee or a current-runtime
+> result; re-run `just perf` on the target host to refresh them.
 
-## Pre-Blood baseline measurements (macOS arm64)
+## Historical pre-Blood baseline measurements (macOS arm64, not current runtime)
 
 | Metric | Measured | Context |
 |---|---:|---|
@@ -80,15 +80,20 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
 
 ## Method
 
-- Build the daemon natively with `blood build daemon.main -o /tmp/zd-daemon` and run
-  `deploy/perf/measure.sh /tmp/zd-daemon`; running in Docker measures the container, not the host.
-- `just perf-workload` runs the controlled fixture with a Python worker under 200 RPC calls and
-  reports RPC latency percentiles, idle/peak RSS and file-descriptor counts. It does not fabricate a
-  CEF panel: CEF bookkeeping is covered by the supervisor soak test, and panel rendering is only
-  observable in Steam.
+- `just perf` builds the release daemon (`blood build --release daemon.main -o .blood/bin/zerodeckd`)
+  and runs `deploy/perf/measure.sh`; for a manual native build run
+  `blood build --release daemon.main -o /tmp/zd-daemon` and then
+  `deploy/perf/measure.sh /tmp/zd-daemon`. Always pass `--release`; a debug binary is not comparable.
+  Running in Docker measures the container, not the host.
+- `just perf` and `just perf-workload` are budget smoke checks only; their output is not a published
+  benchmark comparison. `just perf-workload` runs the controlled fixture with a Python worker under
+  200 RPC calls and reports RPC latency percentiles, idle/peak RSS and file-descriptor counts. It
+  does not fabricate a CEF panel: CEF bookkeeping is covered by the supervisor soak test, and panel
+  rendering is only observable in Steam.
 - The script starts the daemon with `ZERODECK_DISABLE_CEF=1`, a temporary home and an empty plugin
-  directory. It reports startup p95 over 20 runs, idle RSS, idle CPU and binary size. Cold macOS
-  process starts are visible in the samples; 20 runs keep one outlier from becoming the headline.
+  directory. It reports startup p95 over 20 runs, idle RSS, idle CPU and binary size. Cold host
+  process starts (for example on macOS) are visible in the samples; 20 runs keep one outlier from
+  becoming the headline.
 - Budget breaches warn by default. Set `ZERODECK_PERF_STRICT=1` to fail the run.
 - CEF bookkeeping is covered by `packages/runtime/steam/machine_tests.blood` (`patch slot prevents
   duplicate wrapper and restores only owned reference`, `mount slot prevents duplicate root and

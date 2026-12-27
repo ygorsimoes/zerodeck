@@ -17,31 +17,49 @@ the daemon.
 
 ## Usage
 
-From the repository root, inside the dev container:
+From the repository root, the default `just` recipe runs in the `dev` container and accepts the
+probe flags directly (do not add a literal `--`):
 
 ```bash
-just qam-probe -- --mode passive
-just qam-probe -- --mode active --out /tmp/qam-report.json
+just qam-probe --mode passive
+just qam-probe --mode active --out /workspace/qam-report.json
 ```
 
-Natively:
+The container has its own loopback namespace, so it cannot reach Steam's CEF debugger running on the
+host. To probe host Steam on a Steam Deck or desktop, run outside the container (host `pnpm` and
+Node >= 26):
 
 ```bash
+pnpm install --frozen-lockfile
 pnpm --dir frontend exec node scripts/qam-probe.ts --host 127.0.0.1 --port 8080 --mode passive
 ```
 
-The Steam Deck uses port `8081` in some client builds; pass `--port 8081` when needed.
+You can also run the recipe natively with `ZERODECK_NATIVE=1 just qam-probe --mode passive`. The
+Steam Deck uses port `8081` in some client builds; pass `--port 8081` when needed. The probe prints
+the sanitized report to stdout, or writes it with mode `0600` when `--out <PATH>` is given. A path
+written inside the container must live under `/workspace/...` to survive the ephemeral container
+(`/tmp` is discarded); native runs can write anywhere writable.
 
-## What to capture
+## What the report contains
 
-1. `SharedJSContext` and `Steam Big Picture Mode` target descriptors.
-2. `QuickAccess_uidN` and `MainMenu_uidN` targets and their dimensions.
-3. Whether the shared document is 1×1 and which document is visible.
-4. The QAM structural ids (`#QuickAccess-Menu`, `#QuickAccess-NA`) and tab keys.
-5. React roots and the QAM renderer candidate.
-6. Webpack or ESM registry evidence and the effective `window.__zerodeckQamMode`.
-7. The effective authorization capability (`polkit`, `cli-only`, `unavailable`) from
-   `scripts/qam-auth-probe.sh` and `zerodeck qam status`.
+The report uses `schema: 1` and includes:
+
+1. Target descriptors (`title`, query-stripped `url`, `kind`) for `SharedJSContext`, Steam Big
+   Picture, `QuickAccess_uidN` and `MainMenu_uidN` targets.
+2. Allowlisted global booleans, script metadata, React roots and the QAM structure the page exposes
+   (`#QuickAccess-Menu` ids/classes, tab keys, document path/title and viewport size).
+3. In `active` mode, the Webpack module cache's module count and candidate export descriptors.
+   `modules.registry` is `webpack` or `unknown`; the probe does not distinguish native ES modules
+   and does not read `window.__zerodeckQamMode`.
+4. `redactions` and `truncated` markers when the allowlist or output limits were applied.
+
+Related facts are collected outside the CDP probe: `zerodeck qam status` reports the effective native
+QAM mode and authorization capability. On a source checkout, `scripts/qam-auth-probe.sh` prints one
+of `polkit`, `cli-only` or `unavailable`: `unavailable` means `pkexec` is missing or not runnable;
+`cli-only` means `pkexec` exists but there is no D-Bus session bus or the installed
+`/home/.zerodeck/bin/zerodeck-authorize` wrapper / Polkit policy is missing; `polkit` means those
+prerequisites are present, not that the prompt was exercised or that
+`ZERODECK_POLKIT_CONFIRMED=1` is set. The daemon default remains `cli-only`.
 
 The production bridge consumes the same observations through `detectRuntime`, the Webpack/ESM
 registry and `discoverNativeQamRenderer`; it never calls a component during discovery. The probe

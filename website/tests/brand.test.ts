@@ -99,3 +99,53 @@ test('landing derives the Blood version from workspace.blood instead of hardcodi
   assert.match(source, /Blood \$\{readBloodToolchain\(\)\}/);
   assert.equal(/Blood\s+\d+\.\d+\.\d+/.test(source), false);
 });
+
+const PALETTE = {
+  logo: ['#0a0507', '#c1121f', '#f4e9ea'],
+  bannerDark: ['#0a0507', '#2a1418', '#9f1239', '#a58d92', '#c1121f', '#f4e9ea', '#ff3b58'],
+  bannerLight: [
+    '#0a0507',
+    '#1a0c0e',
+    '#6b4f54',
+    '#8f0d1e',
+    '#9f1239',
+    '#c1121f',
+    '#e7d3d6',
+    '#fdf7f7',
+  ],
+  badge: ['#1a0a0d', '#c1121f', '#f4e9ea'],
+};
+
+const hexColors = (svg: string): string[] =>
+  [...new Set(svg.match(/#[0-9a-f]{3,8}\b/gi) ?? [])].sort();
+
+const emblemPaths = (svg: string): { d: string; fill: string }[] =>
+  [...svg.matchAll(/<path d="([^"]+)" fill="([^"]+)"/g)].map(([, d, fill]) => ({
+    d: d ?? '',
+    fill: fill ?? '',
+  }));
+
+test('banners embed the exact emblem paths from logo.svg and stay on the approved palette', () => {
+  const logo = readAsset('logo.svg');
+  const paths = emblemPaths(logo);
+  assert.equal(paths.length, 2, 'logo.svg must contain exactly the hexagon and Z paths');
+  const [hexagon, z] = paths;
+  assert.ok(hexagon);
+  assert.ok(z);
+  assert.equal(hexagon.d, HEX_PATH);
+  assert.equal(hexagon.fill, '#f4e9ea');
+  assert.equal(z.d, Z_PATH);
+  assert.equal(z.fill, '#c1121f');
+
+  const dark = readAsset('banner-dark.svg');
+  const light = readAsset('banner-light.svg');
+  assert.ok(dark.includes(`<path d="${hexagon.d}" fill="#f4e9ea"/>`));
+  assert.ok(dark.includes(`<path d="${z.d}" fill="#c1121f"/>`));
+  assert.ok(light.includes(`<path d="${hexagon.d}" fill="#c1121f"/>`));
+  assert.ok(light.includes(`<path d="${z.d}" fill="#0a0507"/>`));
+
+  assert.deepEqual(hexColors(logo), PALETTE.logo);
+  assert.deepEqual(hexColors(dark), PALETTE.bannerDark);
+  assert.deepEqual(hexColors(light), PALETTE.bannerLight);
+  assert.deepEqual(hexColors(readAsset('badge-blood.svg')), PALETTE.badge);
+});

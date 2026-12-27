@@ -199,9 +199,10 @@ export function renderMarkdown(markdown: string, options: MarkdownOptions = {}):
         continue;
       }
       const renderedLevel = level === 1 ? 2 : level;
-      const id = uniqueId(content);
+      const headingText = content.replace(/^\[([^\]]+)\]$/, '$1');
+      const id = uniqueId(headingText);
       blocks.push(
-        `<h${renderedLevel} id="${id}">${renderInline(content, options)}</h${renderedLevel}>`,
+        `<h${renderedLevel} id="${id}">${renderInline(headingText, options)}</h${renderedLevel}>`,
       );
       continue;
     }

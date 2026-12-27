@@ -70,3 +70,18 @@ test('renderMarkdown drops links with unsafe URL schemes', () => {
   assert.match(html, /href="\/zerodeck\/docs\/"/);
   assert.match(html, /href="docs\/guide\.md"/);
 });
+
+test('renderMarkdown drops the brackets around the Unreleased heading', () => {
+  const html = renderMarkdown('## [Unreleased]\n\n- item');
+  assert.match(html, /<h2 id="unreleased">Unreleased<\/h2>/);
+  assert.equal(html.includes('[Unreleased]'), false);
+});
+
+test('renderMarkdown keeps linked release headings as links', () => {
+  const html = renderMarkdown('## [0.1.7](https://example.com/compare/v0.1.6...v0.1.7)');
+  assert.match(html, /<h2 id="017">/);
+  assert.match(
+    html,
+    /<a href="https:\/\/example\.com\/compare\/v0\.1\.6\.\.\.v0\.1\.7" rel="noopener noreferrer">0\.1\.7<\/a>/,
+  );
+});

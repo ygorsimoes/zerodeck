@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { COPY_FEEDBACK_MS, copyText } from '@/lib/clipboard';
 
-type HeadingTag = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
+type HeadingTag = 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
 type AnchorHeadingProps = ComponentPropsWithoutRef<'h2'> & { as: HeadingTag };
 type CopyState = 'idle' | 'copied' | 'error';
 
@@ -134,7 +134,6 @@ const heading = (as: HeadingTag) => (props: ComponentPropsWithoutRef<'h2'>) => (
 export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
-    h1: heading('h1'),
     h2: heading('h2'),
     h3: heading('h3'),
     h4: heading('h4'),

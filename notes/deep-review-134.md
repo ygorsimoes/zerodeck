@@ -90,6 +90,24 @@ Nota: todos os pares de **texto** e o anel de foco passam AA nos dois temas. Os 
 | Fontes `.woff2` (2 arquivos) | — | 52,5 KB (sem duplicação) | Ok |
 | PNGs (3 arquivos) | — | 82,6 KB (`og-image.png` 79.943 B, `apple-touch-icon.png` 3.780 B, `favicon-32x32.png` 905 B) | Ok |
 
+### JS inline por rota (P1-07 — remedição no `website/dist` atual)
+
+Os totais de "JS externo" acima/na tabela do PR contam apenas `<script src>`/`.js` externos; os
+`<script>` inline entregues em cada HTML não entram nesses números. A medição do `website/dist`
+atual (41 páginas HTML, somando o conteúdo textual de todo `<script>` sem `src`, excluindo apenas
+`application/json`/`ld+json`, em bytes UTF-8 crus) dá:
+
+| Rotas | `<script>` inline por rota | Composição |
+|---|---:|---|
+| `/`, `/download/`, `/changelog/`, `/404.html` (4) | 909 B (511 B gz) | bootstrap de tema do `Layout.astro` |
+| 37 rotas `/docs/**` | 5.612 B (2.276 B gz) | 135 B `Astro.load` + 4.917 B runtime `astro-island` injetado por `client:load` + 560 B script de tema do Fumadocs (o tema do `Layout.astro` é omitido com `chrome={false}`) |
+| Total das 41 páginas | 211.280 B (~206,3 KiB) | 4 × 909 + 37 × 5.612 |
+
+Observação: os valores antigos do review (2.251 B do tema + 1.515–2.736 B de script da página em
+`/`/`/download/`) eram do build anterior aos fixes do merge (`#134`); no `bd8f4a4` o tema inline
+foi minificado (909 B) e os scripts de módulo das páginas passaram a ser externos. Ao comparar JS
+"antes/depois", somar os inline medidos acima aos externos da rota.
+
 ## Verificações que passaram
 
 - **`just docs-links`**: `documentation links ok: /workspace` (exit 0).

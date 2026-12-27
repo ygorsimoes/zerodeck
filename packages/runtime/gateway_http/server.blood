@@ -709,6 +709,10 @@ pub fn handle_daemon_stream_request(
         let .Some((session_opt, accept)) = validate_ws_upgrade_request(cfg, req, date, mode, mut tx) else {
             return .Respond
         }
+        if !queue.try_admit_upgrade(cfg) {
+            http.write_response(mut tx, http.Response.text(WS_REFUSE_HTTP_STATUS, "WebSocket capacity exceeded"), date, true, mode)
+            return .Respond
+        }
         queue.record_session(conn_id, session_opt)
         write_ws_101_response(mut tx, accept)
         return .UpgradeDetach
@@ -738,6 +742,10 @@ priv fn handle_daemon_stream_request_live(
     let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
     if req.route_id == ROUTE_WS {
         let .Some((session_opt, accept)) = validate_ws_upgrade_request(cfg, req, date, mode, mut tx) else {
+            return .Respond
+        }
+        if !queue.try_admit_upgrade(cfg) {
+            http.write_response(mut tx, http.Response.text(WS_REFUSE_HTTP_STATUS, "WebSocket capacity exceeded"), date, true, mode)
             return .Respond
         }
         queue.record_session(conn_id, session_opt)
@@ -778,7 +786,7 @@ pub layer GatewayDaemonStreamApp(cfg: GatewayConfig, queue: WsDetachQueue): http
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
-        queue.push(move detached)
+        queue.push_with_config(move detached, cfg)
     }
 }
 
@@ -810,7 +818,7 @@ priv layer GatewayDaemonStreamAppLive(
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
-        queue.push(move detached)
+        queue.push_with_config(move detached, cfg)
     }
 }
 

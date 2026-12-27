@@ -217,6 +217,11 @@ priv fn dispatch_sat_add(a: u64, b: u64) -> u64 {
     if b > DISPATCH_U64_MAX - a { DISPATCH_U64_MAX } else { a + b }
 }
 
+/// Live client-facing executing calls for `plugin_name` (distinct from physical wire frames).
+pub fn CallCoordinator.live_client_calls(coord: CallCoordinator, plugin_name: str) -> u64 {
+    coord.pending_active_by_plugin.get_cloned(plugin_name) ?? 0u64
+}
+
 /// Server-side call deadline budget for `route` (60 s for plugin RPC, 30 min for install/uninstall).
 pub fn call_timeout_ns_for_route(route: str) -> u64 {
     if route == "loader/install_plugin"
@@ -357,6 +362,107 @@ pub struct PluginInvocation {
     pub legacy: bool = false,
 }
 
+/// Canonical plugin identity and target directory reserved for the whole async install swap
+/// window. A second install or admin operation touching the same name/directory is refused
+/// with `OperationConflictError` until the owning job commits, rolls back or times out.
+pub struct PluginInstallReservation {
+    pub plugin_name: str,
+    pub directory: str,
+    pub owner_ipc_id: str,
+}
+
+/// Stable structured log event and schema for the daemon counters snapshot (F37).
+pub const EVENT_COUNTERS_SNAPSHOT: str = "counters.snapshot"
+pub const COUNTERS_SNAPSHOT_SCHEMA: u64 = 1u64
+
+/// Minimal daemon failure/saturation counters for paths changed in this review pass.
+///
+/// Held by `CallCoordinator` and emitted as a bounded structured log line at shutdown. Only
+/// numeric counters are serialized, so paths, plugin payloads and secrets cannot leak.
+@derive(Eq)
+pub struct DaemonCounters {
+    pub uninstall_partial_purge: u64,
+    pub settings_persist_failed: u64,
+    pub settings_persist_indeterminate: u64,
+    pub reactor_fatal_http: u64,
+    pub reactor_fatal_ws: u64,
+    pub ws_connection_rejected: u64,
+    pub ws_detach_item_rejected: u64,
+    pub ws_rejected_bytes: u64,
+    pub ws_frame_rejected: u64,
+    pub worker_call_timeouts: u64,
+    pub worker_degraded_transitions: u64,
+    pub worker_degraded_current: u64,
+    pub worker_orphaned_calls: u64,
+}
+
+pub fn DaemonCounters.new() -> DaemonCounters {
+    DaemonCounters {
+        uninstall_partial_purge: 0u64,
+        settings_persist_failed: 0u64,
+        settings_persist_indeterminate: 0u64,
+        reactor_fatal_http: 0u64,
+        reactor_fatal_ws: 0u64,
+        ws_connection_rejected: 0u64,
+        ws_detach_item_rejected: 0u64,
+        ws_rejected_bytes: 0u64,
+        ws_frame_rejected: 0u64,
+        worker_call_timeouts: 0u64,
+        worker_degraded_transitions: 0u64,
+        worker_degraded_current: 0u64,
+        worker_orphaned_calls: 0u64,
+    }
+}
+
+/// Records a settings persistence failure (failed write vs indeterminate post-rename commit).
+pub fn DaemonCounters.record_settings_persist_failure(mut c: DaemonCounters, detail: str) {
+    if detail.contains(CODE_SETTINGS_PERSIST_INDETERMINATE) {
+        c.settings_persist_indeterminate = c.settings_persist_indeterminate + 1u64
+    } else {
+        c.settings_persist_failed = c.settings_persist_failed + 1u64
+    }
+}
+
+/// Records a mutating route failure carrying the stable uninstall/settings telemetry codes.
+pub fn DaemonCounters.record_route_error(mut c: DaemonCounters, route: str, message: str) {
+    if route == "loader/uninstall_plugin" && message.contains(CODE_UNINSTALL_PARTIAL_PURGE) {
+        c.uninstall_partial_purge = c.uninstall_partial_purge + 1u64
+    }
+    if message.contains(CODE_SETTINGS_PERSIST_FAILED)
+        || message.contains(CODE_SETTINGS_PERSIST_INDETERMINATE)
+    {
+        c.record_settings_persist_failure(message)
+    }
+}
+
+/// Records the WebSocket connection/detach/frame rejection counters captured at shutdown.
+pub fn DaemonCounters.record_ws_rejections(
+    mut c: DaemonCounters,
+    connection_rejected: u64,
+    detach_item_rejected: u64,
+    rejected_bytes: u64,
+    frame_rejected: u64,
+) {
+    c.ws_connection_rejected = connection_rejected
+    c.ws_detach_item_rejected = detach_item_rejected
+    c.ws_rejected_bytes = rejected_bytes
+    c.ws_frame_rejected = frame_rejected
+}
+
+/// Records a fatal HTTP or WebSocket reactor exit.
+pub fn DaemonCounters.record_reactor_fatal(mut c: DaemonCounters, component: str) {
+    if component == "http" {
+        c.reactor_fatal_http = c.reactor_fatal_http + 1u64
+    } else if component == "ws" {
+        c.reactor_fatal_ws = c.reactor_fatal_ws + 1u64
+    }
+}
+
+/// Pure formatter for the shutdown counters snapshot (stable keys, bounded numeric values only).
+pub fn format_counters_snapshot(c: DaemonCounters) -> str {
+    "zerodeckd event=${EVENT_COUNTERS_SNAPSHOT} schema=${COUNTERS_SNAPSHOT_SCHEMA} uninstall_partial_purge=${c.uninstall_partial_purge} settings_persist_failed=${c.settings_persist_failed} settings_persist_indeterminate=${c.settings_persist_indeterminate} reactor_fatal_http=${c.reactor_fatal_http} reactor_fatal_ws=${c.reactor_fatal_ws} ws_connection_rejected=${c.ws_connection_rejected} ws_detach_item_rejected=${c.ws_detach_item_rejected} ws_rejected_bytes=${c.ws_rejected_bytes} ws_frame_rejected=${c.ws_frame_rejected} worker_call_timeouts=${c.worker_call_timeouts} worker_degraded_transitions=${c.worker_degraded_transitions} worker_degraded_current=${c.worker_degraded_current} worker_orphaned_calls=${c.worker_orphaned_calls}"
+}
+
 /// Daemon-side replay cache + pending IPC call table.
 pub struct CallCoordinator {
     pub cache: replay.ReplayCache,
@@ -404,6 +510,8 @@ pub struct CallCoordinator {
     /// Per-plugin crash backoff and circuit-breaker state.
     pub plugin_restarts: Vec<PluginRestartState>,
     pub plugin_generation: u64,
+    /// In-flight install identity/directory reservations keyed by owning job ipc id.
+    pub plugin_install_reservations: Vec<PluginInstallReservation>,
     /// Resolved non-root worker identity (populated by `main.blood` when running as root).
     pub host_uid: Option<u32>,
     pub host_gid: Option<u32>,
@@ -451,6 +559,8 @@ pub struct CallCoordinator {
     pub pending_bytes_by_plugin: std.Map<str, u64>,
     pub pending_ipc_index: std.Map<str, u64>,
     pub pending_waiting_count: u64,
+    /// Minimal failure/saturation counters snapshot holder (F37).
+    pub counters: DaemonCounters,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -490,6 +600,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         plugin_failures: Vec.new<(str, str)>(),
         plugin_restarts: Vec.new<PluginRestartState>(),
         plugin_generation: 0u64,
+        plugin_install_reservations: Vec.new<PluginInstallReservation>(),
         host_uid: Option<u32>.None,
         host_gid: Option<u32>.None,
         host_groups: Vec.new<u32>(),
@@ -520,6 +631,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         pending_bytes_by_plugin: std.Map.new<str, u64>(),
         pending_ipc_index: std.Map.new<str, u64>(),
         pending_waiting_count: 0u64,
+        counters: DaemonCounters.new(),
     }
 }
 
@@ -566,6 +678,7 @@ pub fn CallCoordinator.with_limits(
         plugin_failures: Vec.new<(str, str)>(),
         plugin_restarts: Vec.new<PluginRestartState>(),
         plugin_generation: 0u64,
+        plugin_install_reservations: Vec.new<PluginInstallReservation>(),
         host_uid: Option<u32>.None,
         host_gid: Option<u32>.None,
         host_groups: Vec.new<u32>(),
@@ -596,6 +709,7 @@ pub fn CallCoordinator.with_limits(
         pending_bytes_by_plugin: std.Map.new<str, u64>(),
         pending_ipc_index: std.Map.new<str, u64>(),
         pending_waiting_count: 0u64,
+        counters: DaemonCounters.new(),
     }
 }
 
@@ -1045,6 +1159,7 @@ pub fn CallCoordinator.handle_call_with(
                     }
                 }
             }
+            let route_name = call.route.clone()
             let route_result = dispatch_route(
                 mut coord,
                 call.route,
@@ -1057,7 +1172,10 @@ pub fn CallCoordinator.handle_call_with(
             )
             let frame = match route_result {
                 .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json }
-                .Err((ename, emsg)) => replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg },
+                .Err((ename, emsg)) => {
+                    coord.counters.record_route_error(route_name, emsg.clone())
+                    replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
+                }
             }
             let _ = coord.cache.complete(now_ns, key, frame)
             .SendNow { frame }
@@ -1117,6 +1235,7 @@ pub fn CallCoordinator.expire_pending_calls(
     for entry in move old {
         if entry.deadline_ns > 0u64 && now_ns >= entry.deadline_ns {
             expired_any = true
+            coord.counters.worker_call_timeouts = coord.counters.worker_call_timeouts + 1u64
             let frame = replay.ReplyFrame.Error {
                 id: entry.key.id,
                 name: "CallTimeoutError",

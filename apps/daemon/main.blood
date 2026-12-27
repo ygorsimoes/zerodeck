@@ -63,6 +63,19 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
 priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 priv const MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES: u64 = 1_048_576u64
 
+pub const EVENT_REACTOR_FATAL: str = "reactor.fatal"
+
+/// Why the daemon's HTTP/WS reactor loop exited.
+///
+/// A clean shutdown signal (`SIGTERM`/`SIGINT` drain completion) is `Requested` and exits `0`.
+/// I/O failures from either reactor step are fatal: the loop fails fast without retry and
+/// exits non-zero after logging the failing component. There is no silent retry loop.
+pub enum ExitReason {
+    Requested,
+    HttpReactorFatal { detail: str },
+    WsLoopFatal { detail: str },
+}
+
 priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
     match move raw {
         .Some(value) => {
@@ -172,8 +185,12 @@ priv fn process_ws_message_impl(
             } else {
                 "[]"
             }
-            let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
-            match coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json, fp_json, fp_err) {
+            let action = if call.route == "utilities/filepicker" {
+                handle_filepicker_call(mut coord, now_ns, token.raw, scope.clone(), replay.WS_CODE_CALL, call)
+            } else {
+                coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_CALL, call, plugins_json, health_json, .None, .None)
+            }
+            match action {
                 .SendNow { frame } => {
                     flush_deferred_ws_outputs(mut coord, mut ws_loop)
                     enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
@@ -215,8 +232,12 @@ priv fn process_ws_message_impl(
                 } else {
                     "[]"
                 }
-                let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
-                match coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, fp_json, fp_err) {
+                let action = if call.route == "utilities/filepicker" {
+                    handle_filepicker_call(mut coord, now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call)
+                } else {
+                    coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, .None, .None)
+                }
+                match action {
                     .SendNow { frame } => {
                         flush_deferred_ws_outputs(mut coord, mut ws_loop)
                         enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
@@ -366,6 +387,7 @@ priv fn poll_workers(
         }
     }
     dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+    update_worker_degradation(mut coord, mut workers, now_ns)
 }
 
 priv fn poll_workers_with_jobs(
@@ -410,6 +432,8 @@ priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64)
             crash_recorded: _,
             pending_events: _,
             in_flight_calls: _,
+            saturated_since_ns: _,
+            degraded: _,
             out_log_buf: _,
             err_log_buf: _,
             socket_path,
@@ -501,6 +525,50 @@ priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, bud
         return
     }
     let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers_within(move workers, budget_ms)
+}
+
+/// Stops leftover workers and emits the bounded counters snapshot once at shutdown (F37).
+priv fn stop_runtime_leftover_within_logged(
+    move taken: Option<DaemonRuntimeState>,
+    budget_ms: u64,
+    fatal_http: bool,
+    fatal_ws: bool,
+    ws_connection_rejected: u64,
+    ws_detach_item_rejected: u64,
+    ws_rejected_bytes: u64,
+    ws_frame_rejected: u64,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    if fatal_http {
+        coord.counters.record_reactor_fatal("http".clone())
+    }
+    if fatal_ws {
+        coord.counters.record_reactor_fatal("ws".clone())
+    }
+    coord.counters.record_ws_rejections(
+        ws_connection_rejected,
+        ws_detach_item_rejected,
+        ws_rejected_bytes,
+        ws_frame_rejected,
+    )
+    let degraded_current = 0u64
+    let orphaned_total = 0u64
+    let worker_count = workers.len_linear()
+    for i in 0u64..worker_count {
+        if workers.items[i].degraded {
+            degraded_current = degraded_current + 1u64
+        }
+        let live = coord.live_client_calls(workers.items[i].info.name.clone())
+        orphaned_total = orphaned_total + workers.items[i].timed_out_outstanding_calls(live)
+    }
+    coord.counters.worker_degraded_current = degraded_current
+    coord.counters.worker_orphaned_calls = orphaned_total
+    std.sys.Stdio.eprintln(format_counters_snapshot(coord.counters.clone()))
     admin_shutdown_jobs(mut coord)
     stop_all_workers_within(move workers, budget_ms)
 }
@@ -645,18 +713,57 @@ priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str) needs { std.sys.Fs } {
+priv fn persist_settings_if_dirty(
+    mut coord: CallCoordinator,
+    settings_dir: str,
+    mut retry: SettingsPersistRetry,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
     if !coord.settings_dirty {
+        retry.attempts = 0u64
+        retry.next_attempt_at_ns = 0u64
+        retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        retry.abandoned_logged = false
         return
     }
-    let _ = try std.sys.Fs.make_dir_all(settings_dir)
-    let path = "${settings_dir}/loader.json"
-    let res = try std.sys.Fs.write_durable(path, coord.settings_json, .Stable)
-    match res {
+    if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+        if !retry.abandoned_logged {
+            retry.abandoned_logged = true
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${retry.attempts}")
+        }
+        return
+    }
+    if retry.next_attempt_at_ns != 0u64 && now_ns < retry.next_attempt_at_ns {
+        return
+    }
+    retry.attempts = retry.attempts + 1u64
+    match write_loader_settings_json(settings_dir, coord.settings_json.clone()) {
         .Ok(()) => {
             coord.settings_dirty = false
+            retry.attempts = 0u64
+            retry.next_attempt_at_ns = 0u64
+            retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+            retry.abandoned_logged = false
         }
-        .Err(_) => {}
+        .Err(err) => {
+            coord.counters.record_settings_persist_failure(err.1.clone())
+            if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+                retry.abandoned_logged = true
+                retry.next_attempt_at_ns = 0u64
+                std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${retry.attempts} error=${err.1}")
+            } else {
+                let backoff = retry.backoff_ns
+                let next = if now_ns > u64.MAX - backoff { u64.MAX } else { now_ns + backoff }
+                retry.next_attempt_at_ns = next
+                let doubled = if backoff > SETTINGS_PERSIST_BACKOFF_MAX_NS / 2u64 {
+                    SETTINGS_PERSIST_BACKOFF_MAX_NS
+                } else {
+                    backoff * 2u64
+                }
+                retry.backoff_ns = if doubled > SETTINGS_PERSIST_BACKOFF_MAX_NS { SETTINGS_PERSIST_BACKOFF_MAX_NS } else { doubled }
+                std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_RETRY} code=${CODE_SETTINGS_PERSIST_FAILED} attempt=${retry.attempts} next_retry_ms=${backoff / 1_000_000u64} error=${err.1}")
+            }
+        }
     }
 }
 
@@ -960,7 +1067,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
         auth_token,
-        now_secs: .Some(std.sys.Clock.now() / 1_000_000_000u64),
+        now_secs: .None,
     }
     let srv_cfg = gateway_http.GatewayServerConfig {
         host: cfg.host.clone(),
@@ -1027,11 +1134,16 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let shutdown_deadline_ns: u64 = 0u64
     runtime.put_pair(rt_state, move plugin_jobs)
 
+    let exit_reason = ExitReason.Requested
     provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
+        let settings_persist_retry = SettingsPersistRetry.new()
         loop {
             let keep_http = match (try server.step()) {
                 .Ok(k) => k,
-                .Err(_) => false,
+                .Err(err) => {
+                    exit_reason = .HttpReactorFatal { detail: storage.io_error_detail(err) }
+                    break
+                }
             }
             let (taken_state, plugin_jobs) = runtime.take_pair()
             let .Some(rt_state) = taken_state else {
@@ -1051,8 +1163,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
 
             // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
-            // global retained-byte budget across all WS sessions).
-            if ws_loop.total_retained_bytes() < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
+            // global retained-byte budget across active sessions and queued detached buffers).
+            let retained_ws_bytes = ws_loop.total_retained_bytes() + queue.queued_bytes()
+            if retained_ws_bytes < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
                 let _ = queue.drain_into(mut ws_loop, now_ns)
             }
 
@@ -1062,14 +1175,21 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             } else {
                 .Some(0u64)
             }
-            if (try ws_loop.step_at(now_ns, ws_wait_ns)) is .Ok(report) {
-                for closed in report.closed {
-                    rt_state.coord.on_disconnect(closed.token.raw)
-                }
-                for ev in report.events {
-                    if ev.event is .Message { text } {
-                        process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+            match (try ws_loop.step_at(now_ns, ws_wait_ns)) {
+                .Ok(report) => {
+                    for closed in report.closed {
+                        rt_state.coord.on_disconnect(closed.token.raw)
                     }
+                    for ev in report.events {
+                        if ev.event is .Message { text } {
+                            process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+                        }
+                    }
+                }
+                .Err(err) => {
+                    runtime.put_pair(rt_state, move plugin_jobs)
+                    exit_reason = .WsLoopFatal { detail: storage.io_error_detail(err) }
+                    break
                 }
             }
 
@@ -1079,7 +1199,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
             flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
             dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
-            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir)
+            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir, mut settings_persist_retry, now_ns)
             refresh_update_status_at(mut rt_state.coord, now_ns, false)
             let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
             flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
@@ -1117,6 +1237,12 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         }
     }
 
+    let ws_connection_rejected = queue.rejected_connections()
+    let ws_detach_item_rejected = queue.rejected_detach_items()
+    let ws_rejected_bytes = queue.rejected_bytes()
+    let ws_frame_rejected = ws_loop.total_rejected_frames()
+    let fatal_http = exit_reason is .HttpReactorFatal { .. }
+    let fatal_ws = exit_reason is .WsLoopFatal { .. }
     ws_loop.close()
     server.close()
     plugin_cache.release()
@@ -1130,13 +1256,43 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         2000u64
     }
     if stop_budget_ms == 0u64 {
-        stop_runtime_leftover_within(runtime.take(), 200u64)
+        stop_runtime_leftover_within_logged(
+            runtime.take(),
+            200u64,
+            fatal_http,
+            fatal_ws,
+            ws_connection_rejected,
+            ws_detach_item_rejected,
+            ws_rejected_bytes,
+            ws_frame_rejected,
+        )
     } else {
-        stop_runtime_leftover_within(runtime.take(), stop_budget_ms)
+        stop_runtime_leftover_within_logged(
+            runtime.take(),
+            stop_budget_ms,
+            fatal_http,
+            fatal_ws,
+            ws_connection_rejected,
+            ws_detach_item_rejected,
+            ws_rejected_bytes,
+            ws_frame_rejected,
+        )
     }
     runtime.release()
-    std.sys.Stdio.eprintln("zerodeckd stopped")
-    0i32
+    match exit_reason {
+        .Requested => {
+            std.sys.Stdio.eprintln("zerodeckd stopped")
+            0i32
+        }
+        .HttpReactorFatal { detail } => {
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_REACTOR_FATAL} component=http error=${detail}")
+            1i32
+        }
+        .WsLoopFatal { detail } => {
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_REACTOR_FATAL} component=ws error=${detail}")
+            1i32
+        }
+    }
 }
 
 pub fn main() needs {

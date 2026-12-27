@@ -182,6 +182,40 @@ the required `blood` CI job running `just check-blood`). The tools build to `.bl
 and `.blood/bin/zerodeck-release`; `tools/check-symbol-floor.sh` and
 `tools/check-sysroot-sync.sh` remain shell CI gates.
 
+## Pre-1.0 Upgrade Discipline & Empirical Notes
+
+Blood `0.0.24` is pre-1.0. Keep compiler upgrades isolated from functional pull requests, and
+never loosen `toolchain` in `workspace.blood`, `BLOOD_VERSION`, `BLOOD_SHA256_AMD64`, digest-pinned
+base images, `just lint-infra`, or `zerodeck-release versions check`.
+
+Empirical Blood `0.0.24` behavior observed in this repository:
+
+- **`--fuzz` and `--seeds` are not combinable:** `blood test` rejects combining
+  `--seeds START:COUNT` and `--fuzz <sec>s` in one invocation. Seed-only `(seed: u64)` tests run
+  with `--seeds` (and are skipped with `no matching tests` / exit `2` under `--fuzz`). Tests with
+  `(seed: u64, word: u64)` or `(seed: u64, mut t: std.Tape)` run in the VM `--fuzz` lane.
+  `just fuzz-all` runs the lanes independently through `tools/fuzz-check.py`, failing closed on
+  `executed=0`, `failed>0`, or `refused>0`.
+- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.24` style advisories and is
+  not part of CI gates.
+- **`BLOOD_OFFLINE=1` requires a warm cache:** run `blood pkg fetch` online once before offline
+  `blood pkg fetch`, `blood check`, or `blood test`.
+- **Recursive test discovery:** `blood test` discovers `test` blocks in any subdirectory of the
+  target package. Plain `blood test` has no runtime skip state, so use `tools/test-harness.py` to
+  surface and classify `BLOOD_TEST_SKIP_V1` runtime skips.
+
+### Workaround Register
+
+| Workaround | Reason (Blood `0.0.24`) | Removal criterion |
+|---|---|---|
+| `tools/test-harness.py` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
+| Split `--seeds` / `--fuzz` lanes + `tools/fuzz-check.py` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
+| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.24` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
+| `BLOOD_TEST_VM=1` filtering in `tools/test-harness.py` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
+| Minimal ANSI canvas in `packages/terminal` | `pkg/tui` is not available offline in the pinned package cache | `pkg/tui` is pinned, license-reviewed, and available offline |
+| Bookworm glibc sysroot (`BLOOD_CC`, `BLOOD_DIRECT_LD=0`) | Host Ubuntu 26.04 glibc/OpenSSL exceeds the `debian:bookworm-slim` runtime ABI floor | Runtime base image meets or exceeds builder ABI floor, or Blood ships portable target linking |
+| Separate cache directories / `flock` serialization | Concurrent `blood` runs sharing one cache hit `source was superseded by a newer owner` or missing `k2/journal` | Blood adds safe concurrent cache locking |
+
 ## Re-pinning the Toolchain
 
 When bumping `toolchain` in `workspace.blood`:

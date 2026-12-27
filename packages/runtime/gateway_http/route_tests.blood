@@ -33,6 +33,24 @@ fn route_body(resp: http.Response) -> str {
     }
 }
 
+fn route_test_plugin_metadata(name: str, scope: PluginScope, rel_path: str) -> Option<AssetMetadata> {
+    if name == "missing" || rel_path == "missing.js" {
+        return .None
+    }
+    let body_text = match scope {
+        .FrontendBundle => "bundle:${name}",
+        .Dist => "dist:${rel_path}",
+        .Assets => "asset:${rel_path}",
+        .Data => "data:${rel_path}",
+        .Relative => "relative:${rel_path}",
+    }
+    .Some(AssetMetadata {
+        content_type: "text/javascript; charset=utf-8",
+        size: body_text.len(),
+        modified_ns: .Some(1_700_000_000_000_000_000i64),
+    })
+}
+
 fn route_test_plugin_asset(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
     if name == "missing" || rel_path == "missing.js" {
         return .None
@@ -51,28 +69,143 @@ fn route_test_plugin_asset(name: str, scope: PluginScope, rel_path: str) -> Opti
     })
 }
 
+fn route_test_static_metadata(root: StaticRoot, rel_path: str) -> Option<AssetMetadata> {
+    if rel_path == "missing.js" {
+        return .None
+    }
+    let ct = match root {
+        .Frontend => "application/javascript",
+        .Static => "text/css",
+        .Locales => "application/json",
+    }
+    let body_text = "asset:${rel_path}"
+    .Some(AssetMetadata {
+        content_type: ct,
+        size: body_text.len(),
+        modified_ns: .Some(1_700_000_000_000_000_000i64),
+    })
+}
+
+fn route_test_static_asset(root: StaticRoot, rel_path: str) -> Option<AssetBody> {
+    if rel_path == "missing.js" {
+        return .None
+    }
+    let ct = match root {
+        .Frontend => "application/javascript",
+        .Static => "text/css",
+        .Locales => "application/json",
+    }
+    .Some(AssetBody {
+        content_type: ct,
+        body: std.bytes.of_str("asset:${rel_path}"),
+        modified_ns: .Some(1_700_000_000_000_000_000i64),
+    })
+}
+
 layer TestRouteAssets: PluginAssetLoader {
+    fn metadata(name: str, rel_path: str) -> Option<AssetMetadata> {
+        route_test_plugin_metadata(name, .Relative, rel_path)
+    }
+
+    fn metadata_static(root: StaticRoot, rel_path: str) -> Option<AssetMetadata> {
+        route_test_static_metadata(root, rel_path)
+    }
+
+    fn metadata_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetMetadata> {
+        route_test_plugin_metadata(name, scope, rel_path)
+    }
+
     fn load(name: str, rel_path: str) -> Option<AssetBody> {
         route_test_plugin_asset(name, .Relative, rel_path)
     }
 
     fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody> {
-        if rel_path == "missing.js" {
-            return .None
-        }
-        let ct = match root {
-            .Frontend => "application/javascript",
-            .Static => "text/css",
-            .Locales => "application/json",
-        }
-        .Some(AssetBody {
-            content_type: ct,
-            body: std.bytes.of_str("asset:${rel_path}"),
-            modified_ns: .Some(1_700_000_000_000_000_000i64),
-        })
+        route_test_static_asset(root, rel_path)
     }
 
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
+        route_test_plugin_asset(name, scope, rel_path)
+    }
+
+    fn plugin_names() -> Vec<str> {
+        let v = Vec.new<str>()
+        v.push("ci-echo")
+        v.push("demo")
+        v
+    }
+}
+
+struct RouteAssetLoadCount {
+    inner: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+fn RouteAssetLoadCount.new() -> RouteAssetLoadCount {
+    RouteAssetLoadCount {
+        inner: std.sync.Shared.new<std.sync.Mutex<u64>>(std.sync.Mutex.new<u64>(0u64)),
+    }
+}
+
+fn RouteAssetLoadCount.share(c: RouteAssetLoadCount) -> RouteAssetLoadCount {
+    RouteAssetLoadCount {
+        inner: std.sync.Shared.share<std.sync.Mutex<u64>>(c.inner),
+    }
+}
+
+fn RouteAssetLoadCount.bump(c: RouteAssetLoadCount) {
+    std.sync.Shared.with<std.sync.Mutex<u64>, ()>(
+        c.inner,
+        |m: std.sync.Mutex<u64>| {
+            std.sync.Mutex.with<u64, ()>(m, |mut n: u64| {
+                n = n + 1u64
+            })
+        },
+    )
+}
+
+fn RouteAssetLoadCount.count(c: RouteAssetLoadCount) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<u64>, u64>(
+        c.inner,
+        |m: std.sync.Mutex<u64>| -> u64 {
+            std.sync.Mutex.with<u64, u64>(m, |mut n: u64| -> u64 { n })
+        },
+    )
+}
+
+fn RouteAssetLoadCount.release(move c: RouteAssetLoadCount) {
+    let RouteAssetLoadCount { inner } = move c
+    std.sync.Shared.release_with<std.sync.Mutex<u64>>(
+        move inner,
+        |move m: std.sync.Mutex<u64>| {
+            let _n = std.sync.Mutex.into_inner<u64>(move m)
+        },
+    )
+}
+
+layer CountingBodyRouteAssets(counter: RouteAssetLoadCount): PluginAssetLoader {
+    fn metadata(name: str, rel_path: str) -> Option<AssetMetadata> {
+        route_test_plugin_metadata(name, .Relative, rel_path)
+    }
+
+    fn metadata_static(root: StaticRoot, rel_path: str) -> Option<AssetMetadata> {
+        route_test_static_metadata(root, rel_path)
+    }
+
+    fn metadata_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetMetadata> {
+        route_test_plugin_metadata(name, scope, rel_path)
+    }
+
+    fn load(name: str, rel_path: str) -> Option<AssetBody> {
+        counter.bump()
+        route_test_plugin_asset(name, .Relative, rel_path)
+    }
+
+    fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody> {
+        counter.bump()
+        route_test_static_asset(root, rel_path)
+    }
+
+    fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
+        counter.bump()
         route_test_plugin_asset(name, scope, rel_path)
     }
 
@@ -307,6 +440,100 @@ test "static file routes serve assets with validators and block traversal" {
         assert old.status == 304u16
         let post = http.call(.Post, "/frontend/app.js")
         assert post.status == 403u16
+    }
+}
+
+test "conditional GET returns 304 without loading the asset body" {
+    let counter = RouteAssetLoadCount.new()
+    let counter_layer = counter.share()
+    defer counter.release()
+    defer counter_layer.release()
+    let cfg = route_cfg()
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, CountingBodyRouteAssets(counter_layer), NoGatewayBackend, GatewayFullApp(cfg) } {
+        let first = http.call(.Get, "/frontend/app.js")
+        assert first.status == 200u16
+        assert route_body(first) == "asset:app.js"
+        let etag = first.header("ETag") ?? ""
+        assert etag.len() > 0u64
+        assert counter.count() == 1u64
+
+        // Matching If-None-Match must answer 304 from metadata only.
+        let not_mod = http.call(.Get, "/frontend/app.js", "If-None-Match: ${etag}")
+        assert not_mod.status == 304u16
+        assert not_mod.header("ETag") == .Some(etag)
+        assert counter.count() == 1u64
+
+        // Matching If-Modified-Since must also answer 304 without touching the body loader.
+        let ims = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT")
+        assert ims.status == 304u16
+        assert counter.count() == 1u64
+
+        // A future IMS is a miss and loads the body once.
+        let future = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Sun, 01 Jan 2100 00:00:00 GMT")
+        assert future.status == 200u16
+        assert route_body(future) == "asset:app.js"
+        assert counter.count() == 2u64
+
+        // no-store plugin bundle/main routes never take the 304 shortcut even with a matching ETag.
+        let main = http.call(.Get, "/plugins/load_main/ci-echo")
+        assert main.status == 200u16
+        let m_etag = main.header("ETag") ?? ""
+        let before_main_cond = counter.count()
+        let main_cond = http.call(.Get, "/plugins/load_main/ci-echo", "If-None-Match: ${m_etag}")
+        assert main_cond.status == 200u16
+        assert main_cond.header("Cache-Control") == .Some("no-store")
+        assert counter.count() == before_main_cond + 1u64
+    }
+}
+
+test "conditional GET uses the live wall clock when no test override is set" {
+    let cfg = GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-live-clock",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-live-clock",
+        auth_token: "route-secret-token",
+    }
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
+        // TestRouteAssets mtime is 1_700_000_000 s (Tue, 14 Nov 2023 22:13:20 GMT). The live wall
+        // clock is later than that, so a valid IMS returns 304 while a future IMS returns 200.
+        let not_modified = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT")
+        assert not_modified.status == 304u16
+        let future = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Sun, 01 Jan 2100 00:00:00 GMT")
+        assert future.status == 200u16
+    }
+}
+
+test "conditional GET honors an injected wall clock that advances between requests" {
+    // File mtime is 1_700_000_000 s; the request date is one second later. At the earlier clock
+    // it is in the future (200), and once the injected clock advances past it the request is
+    // not modified (304), without any real sleep.
+    let earlier = GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-clock-earlier",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-clock-earlier",
+        auth_token: "route-secret-token",
+        now_secs: .Some(1_700_000_000u64),
+    }
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(earlier) } {
+        let future = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:21 GMT")
+        assert future.status == 200u16
+    }
+    let advanced = GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-clock-advanced",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-clock-advanced",
+        auth_token: "route-secret-token",
+        now_secs: .Some(1_700_000_001u64),
+    }
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(advanced) } {
+        let not_modified = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:21 GMT")
+        assert not_modified.status == 304u16
     }
 }
 

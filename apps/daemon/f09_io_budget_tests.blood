@@ -1,0 +1,469 @@
+/// F09 regression tests: filepicker stat budget, replay admission skip, and metadata-only asset
+/// conditional-GET reads. Uses a thin wrapping `std.sys.Fs` that counts file metadata/payload
+/// operations without adding production failpoint hooks.
+namespace daemon
+
+priv struct ProbeState {
+    stat_calls: u64,
+    read_calls: u64,
+    descending_list: bool,
+}
+
+pub struct ProbeHandle {
+    inner: std.sync.Shared<std.sync.Mutex<ProbeState>>,
+}
+
+pub fn ProbeHandle.new() -> ProbeHandle {
+    ProbeHandle {
+        inner: std.sync.Shared.new<std.sync.Mutex<ProbeState>>(
+            std.sync.Mutex.new<ProbeState>(ProbeState {
+                stat_calls: 0u64,
+                read_calls: 0u64,
+                descending_list: false,
+            }),
+        ),
+    }
+}
+
+pub fn ProbeHandle.share(p: ProbeHandle) -> ProbeHandle {
+    ProbeHandle { inner: std.sync.Shared.share<std.sync.Mutex<ProbeState>>(p.inner) }
+}
+
+pub fn ProbeHandle.on_stat(p: ProbeHandle) {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, ()>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| {
+            std.sync.Mutex.with<ProbeState, ()>(m, |mut st: ProbeState| {
+                st.stat_calls = st.stat_calls + 1u64
+            })
+        },
+    )
+}
+
+pub fn ProbeHandle.on_read(p: ProbeHandle) {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, ()>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| {
+            std.sync.Mutex.with<ProbeState, ()>(m, |mut st: ProbeState| {
+                st.read_calls = st.read_calls + 1u64
+            })
+        },
+    )
+}
+
+pub fn ProbeHandle.stat_calls(p: ProbeHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, u64>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| -> u64 {
+            std.sync.Mutex.with<ProbeState, u64>(m, |mut st: ProbeState| -> u64 { st.stat_calls })
+        },
+    )
+}
+
+pub fn ProbeHandle.read_calls(p: ProbeHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, u64>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| -> u64 {
+            std.sync.Mutex.with<ProbeState, u64>(m, |mut st: ProbeState| -> u64 { st.read_calls })
+        },
+    )
+}
+
+pub fn ProbeHandle.set_descending_list(p: ProbeHandle, enabled: bool) {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, ()>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| {
+            std.sync.Mutex.with<ProbeState, ()>(m, |mut st: ProbeState| {
+                st.descending_list = enabled
+            })
+        },
+    )
+}
+
+pub fn ProbeHandle.descending_list(p: ProbeHandle) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<ProbeState>, bool>(
+        p.inner,
+        |m: std.sync.Mutex<ProbeState>| -> bool {
+            std.sync.Mutex.with<ProbeState, bool>(m, |mut st: ProbeState| -> bool { st.descending_list })
+        },
+    )
+}
+
+pub fn ProbeHandle.release(move p: ProbeHandle) {
+    let ProbeHandle { inner } = move p
+    std.sync.Shared.release_with<std.sync.Mutex<ProbeState>>(
+        move inner,
+        |move m: std.sync.Mutex<ProbeState>| {
+            let _st = std.sync.Mutex.into_inner<ProbeState>(move m)
+        },
+    )
+}
+
+priv layer ProbeFs(st: ProbeHandle): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        st.on_read()
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sys.Fs.read_text(path)?
+    }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(dir)?
+        if st.descending_list() {
+            entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+                std.text.cmp(b.name, a.name)
+            })
+        }
+        entries
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        st.on_stat()
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists(path)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        st.on_read()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.remove_os(path)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(dir)? }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some_max(fd, mut into, max_bytes)? }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.exchange(from, to)? }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times(path, atime, mtime)? }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_nofollow(path, atime, mtime)? }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_fd(fd, atime, mtime)? }
+}
+priv fn count_substring(text: str, needle: str) -> u64 {
+    let count = 0u64
+    let start = 0u64
+    while start <= text.len() {
+        let idx = std.text.find_byte_in(text, start, text.len(), needle.byte(0u64))
+        if idx >= text.len() {
+            break
+        }
+        if idx + needle.len() <= text.len() {
+            let matched = true
+            for j in 0u64..needle.len() {
+                if text.byte(idx + j) != needle.byte(j) {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                count = count + 1u64
+                start = idx + needle.len()
+                continue
+            }
+        }
+        start = idx + 1u64
+    }
+    count
+}
+
+priv fn json_field_str(value: std.json.Value, field: str) -> str {
+    match value {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == field && values[i] is .Str(s) {
+                    return s.clone()
+                }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+priv fn filepicker_names(json: str, mut out: Vec<str>) {
+    let parsed = match (try std.json.Value.parse(json)) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let files = match parsed {
+        .Object { keys, values } => {
+            let found = std.json.Value.Null
+            for i in 0u64..keys.len() {
+                if keys[i] == "files" {
+                    found = values[i].clone()
+                }
+            }
+            found
+        }
+        _ => std.json.Value.Null,
+    }
+    match files {
+        .List(items) => {
+            for i in 0u64..items.len() {
+                let name = json_field_str(items[i].clone(), "name".clone())
+                if name.len() > 0u64 {
+                    out.push(name)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+test "filepicker only early-cuts on max_entries 0 and scans full dir for positive budgets" {
+    let probe = ProbeHandle.new()
+    let probe_layer = probe.share()
+    defer probe.release()
+    defer probe_layer.release()
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-fp-budget")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let small = "${root}/small"
+        let big = "${root}/big"
+        std.sys.Fs.create_dir(small)?
+        std.sys.Fs.create_dir(big)?
+        std.sys.Fs.create_dir("${small}/alpha")?
+        std.sys.Fs.write("${small}/notes.txt", std.bytes.of_str("hello"))?
+        let small_args = "[{\"path\":${std.json.encode(small.clone())}}]"
+        let before_small = probe.stat_calls()
+        let small_res = match list_filepicker_for_args(small_args, [root.clone()], root.clone()) {
+            .Ok(json) => json,
+            .Err(_) => {
+                std.test.fail_msg("small dir listing failed")
+                return
+            }
+        }
+        assert small_res.contains("\"name\":\"alpha\"")
+        assert small_res.contains("\"name\":\"notes.txt\"")
+        assert small_res.contains("\"truncated\":false")
+        assert count_substring(small_res, "\"isdir\":") == 2u64
+        // 3 fixed root/dir stats + 2 per processed entry (SafePathSet.resolve lstat + entry
+        // stat); small dirs still scan every entry.
+        assert probe.stat_calls() - before_small == 7u64
+
+        let n = 40u64
+        let i = 0u64
+        while i < n {
+            let name = if i < 10u64 { "f0${i}" } else { "f${i}" }
+            std.sys.Fs.write("${big}/${name}", std.bytes.of_str("x"))?
+            i = i + 1u64
+        }
+        let big_args = "[{\"path\":${std.json.encode(big.clone())},\"max_entries\":5}]"
+        let before_big = probe.stat_calls()
+        let big_res = match list_filepicker_for_args(big_args, [root.clone()], root.clone()) {
+            .Ok(json) => json,
+            .Err(_) => {
+                std.test.fail_msg("big dir listing failed")
+                return
+            }
+        }
+        assert big_res.contains("\"truncated\":true")
+        assert count_substring(big_res, "\"isdir\":") == 5u64
+        // 3 fixed stats + every entry (40) * 2 stats: sorting needs the full directory scan so the
+        // returned top entries do not depend on `readdir` order.
+        assert probe.stat_calls() - before_big == 83u64
+
+        let zero_args = "[{\"path\":${std.json.encode(big.clone())},\"max_entries\":0}]"
+        let before_zero = probe.stat_calls()
+        let zero_res = match list_filepicker_for_args(zero_args, [root.clone()], root.clone()) {
+            .Ok(json) => json,
+            .Err(_) => {
+                std.test.fail_msg("zero-budget dir listing failed")
+                return
+            }
+        }
+        assert zero_res.contains("\"truncated\":true")
+        assert count_substring(zero_res, "\"name\":") == 0u64
+        // 3 fixed stats + 1 processed entry * 2 stats: one accepted entry proves truncation.
+        assert probe.stat_calls() - before_zero == 5u64
+    }
+}
+
+test "filepicker truncation returns sorted top entries regardless of readdir order" {
+    let probe = ProbeHandle.new()
+    let probe_layer = probe.share()
+    defer probe.release()
+    defer probe_layer.release()
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-fp-sorted")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dir = "${root}/sorted"
+        std.sys.Fs.create_dir(dir.clone())?
+        // Early-sorting names are inserted first while the filesystem layer lists entries in
+        // descending name order, so a cutoff in raw listing order would only see `z*` files.
+        std.sys.Fs.create_dir("${dir}/adir")?
+        std.sys.Fs.create_dir("${dir}/bdir")?
+        std.sys.Fs.write("${dir}/a.txt", std.bytes.of_str("a"))?
+        std.sys.Fs.write("${dir}/b.txt", std.bytes.of_str("b"))?
+        std.sys.Fs.write("${dir}/c.txt", std.bytes.of_str("c"))?
+        let i = 0u64
+        while i < 8u64 {
+            std.sys.Fs.write("${dir}/z${i}.txt", std.bytes.of_str("z"))?
+            i = i + 1u64
+        }
+        probe.set_descending_list(true)
+        let args = "[{\"path\":${std.json.encode(dir.clone())},\"max_entries\":3}]"
+        let res = match list_filepicker_for_args(args, [root.clone()], root.clone()) {
+            .Ok(json) => json,
+            .Err(_) => {
+                std.test.fail_msg("sorted truncation listing failed")
+                return
+            }
+        }
+        let names = Vec.new<str>()
+        filepicker_names(res, mut names)
+        assert res.contains("\"truncated\":true")
+        assert names.len() == 3u64
+        // Dirs sort before files, then case-insensitive name.
+        assert names[0u64] == "adir"
+        assert names[1u64] == "bdir"
+        assert names[2u64] == "a.txt"
+    }
+}
+
+test "filepicker replay and rejection skip the directory listing" {
+    let probe = ProbeHandle.new()
+    let probe_layer = probe.share()
+    defer probe.release()
+    defer probe_layer.release()
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-fp-replay")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        std.sys.Fs.write("${root}/a.txt", std.bytes.of_str("a"))?
+        std.sys.Fs.write("${root}/b.txt", std.bytes.of_str("b"))?
+        let coord = CallCoordinator.new()
+        coord.filepicker_home = root.clone()
+        coord.filepicker_roots = [root.clone()]
+        let scope = replay.SyncScope.Session("fp-replay")
+        let args = "[{\"path\":${std.json.encode(root.clone())}}]"
+        let before = probe.stat_calls()
+        let first = handle_filepicker_call(mut coord, 1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+            ParsedCall { id: 1u64, route: "utilities/filepicker", args_json: args.clone() })
+        let first_json = match first {
+            .SendNow { frame: .Reply { result_json, .. } } => result_json,
+            _ => {
+                assert false
+                return
+            }
+        }
+        let after_first = probe.stat_calls()
+        assert after_first - before == 7u64
+        assert first_json.contains("\"name\":\"a.txt\"")
+        let second = handle_filepicker_call(mut coord, 1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
+            ParsedCall { id: 1u64, route: "utilities/filepicker", args_json: args.clone() })
+        match second {
+            .SendNow { frame: .Reply { result_json, .. } } => assert result_json == first_json,
+            _ => assert false,
+        }
+        assert probe.stat_calls() == after_first
+        // Rejected admission (shutting down) also performs no listing work.
+        coord.shutting_down = true
+        let third = handle_filepicker_call(mut coord, 1000u64, 1u64, scope, replay.WS_CODE_CALL,
+            ParsedCall { id: 2u64, route: "utilities/filepicker", args_json: args })
+        assert third is .SendNow { frame: .Error { name: "WorkerStopped", .. } }
+        assert probe.stat_calls() == after_first
+    }
+}
+
+test "asset metadata validation does not read payload bytes and keeps the SafePath jail" {
+    let probe = ProbeHandle.new()
+    let probe_layer = probe.share()
+    defer probe.release()
+    defer probe_layer.release()
+    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-asset-meta")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let plugins_dir = td.path()
+        let plugin_dir = "${plugins_dir}/ci-echo"
+        std.sys.Fs.create_dir(plugin_dir.clone())?
+        std.sys.Fs.create_dir("${plugin_dir}/subdir")?
+        std.sys.Fs.write("${plugin_dir}/index.js", std.bytes.of_str("console.log('ok')"))?
+        std.sys.Fs.write("${plugins_dir}/secret.txt", std.bytes.of_str("nope"))?
+        std.sys.Fs.symlink("${plugins_dir}/secret.txt", "${plugin_dir}/link.js")?
+
+        let before_reads = probe.read_calls()
+        let meta = load_plugin_asset_metadata(plugins_dir, "ci-echo", "index.js")
+        let .Some(m) = meta else {
+            std.test.fail_msg("asset metadata missing for jailed regular file")
+            return
+        }
+        assert m.content_type == "text/javascript; charset=utf-8"
+        assert m.size == 17u64
+        assert m.modified_ns is .Some(_)
+        assert probe.read_calls() == before_reads
+        assert load_plugin_asset_metadata(plugins_dir, "ci-echo", "link.js") is .None
+        assert load_plugin_asset_metadata(plugins_dir, "ci-echo", "subdir") is .None
+        assert load_plugin_asset_metadata(plugins_dir, "ci-echo", "../secret.txt") is .None
+        assert load_plugin_asset_metadata(plugins_dir, "ci-echo", "missing.js") is .None
+
+        let body = load_plugin_asset(plugins_dir, "ci-echo", "index.js")
+        assert body is .Some(_)
+        assert probe.read_calls() > before_reads
+    }
+}

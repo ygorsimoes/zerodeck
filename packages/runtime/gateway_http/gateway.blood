@@ -68,6 +68,15 @@ pub enum PluginScope {
     Relative,
 }
 
+/// Metadata-only view of an asset used for conditional GET validation before any payload read.
+pub struct AssetMetadata {
+    pub content_type: str,
+    /// File size in bytes, used for the `ETag` validator.
+    pub size: u64,
+    /// File modification time in nanoseconds since the Unix epoch, when available.
+    pub modified_ns: Option<i64> = Option<i64>.None,
+}
+
 /// Static asset payload returned by `PluginAssetLoader`.
 pub struct AssetBody {
     pub content_type: str,
@@ -78,7 +87,14 @@ pub struct AssetBody {
 
 /// Port implemented by the daemon (using `storage.SafePath`) to serve static and plugin files
 /// without granting `Fs` authority inside `gateway_http`.
+///
+/// `metadata*` methods validate the jail and return `stat` metadata without reading the payload
+/// so a conditional GET can answer `304` without loading the body. `load*` methods are only
+/// called for responses that must carry the payload (200).
 pub service PluginAssetLoader {
+    fn metadata(name: str, rel_path: str) -> Option<AssetMetadata>;
+    fn metadata_static(root: StaticRoot, rel_path: str) -> Option<AssetMetadata>;
+    fn metadata_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetMetadata>;
     fn load(name: str, rel_path: str) -> Option<AssetBody>;
     fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody>;
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody>;
@@ -87,6 +103,9 @@ pub service PluginAssetLoader {
 
 /// Default no-op asset loader for tests and servers that do not serve files.
 pub layer NoPluginAssets: PluginAssetLoader {
+    fn metadata(_name: str, _rel_path: str) -> Option<AssetMetadata> { .None }
+    fn metadata_static(_root: StaticRoot, _rel_path: str) -> Option<AssetMetadata> { .None }
+    fn metadata_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetMetadata> { .None }
     fn load(_name: str, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_static(_root: StaticRoot, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetBody> { .None }
@@ -191,8 +210,15 @@ pub struct GatewayConfig {
     pub fetch_config: Option<gateway_fetch.FetchConfig> = Option<gateway_fetch.FetchConfig>.None,
     /// Deterministic extra hostname mappings for `/fetch` resolution (inherits ambient `HostResolver` when empty).
     pub fetch_resolver_entries: Vec<gateway_fetch.DnsEntry> = []
-    /// Optional wall-clock seconds used to ignore future `If-Modified-Since` dates.
+    /// Optional deterministic wall-clock seconds override for `If-Modified-Since` checks (tests).
+    /// When `None`, conditional requests read the live `std.time.wall_ns()` wall clock.
     pub now_secs: Option<u64> = Option<u64>.None,
+    /// Maximum active + detached WebSocket connections (0 uses `DEFAULT_WS_MAX_CONNECTIONS`).
+    pub ws_max_connections: u64 = DEFAULT_WS_MAX_CONNECTIONS,
+    /// Maximum detached WebSocket connections queued for `WsLoop` adoption.
+    pub ws_detach_queue_max_items: u64 = DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS,
+    /// Maximum buffered bytes retained by queued detached WebSocket connections.
+    pub ws_detach_queue_max_bytes: u64 = DEFAULT_WS_DETACH_QUEUE_MAX_BYTES,
 }
 
 /// JSON payload returned by `GET /healthz`.
@@ -373,7 +399,19 @@ priv fn etag_matches(header: str, etag: str) -> bool {
     false
 }
 
-priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: Option<i64>, body_len: u64, no_store: bool) -> bool {
+priv fn conditional_now_secs(cfg: GatewayConfig, live_wall_secs: u64) -> u64 {
+    match cfg.now_secs {
+        .Some(now_s) => now_s,
+        .None => live_wall_secs,
+    }
+}
+
+priv fn live_wall_secs() -> u64 needs { std.sys.Clock } {
+    let wall_ns = std.time.wall_ns()
+    if wall_ns > 0i64 { (wall_ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: Option<i64>, body_len: u64, no_store: bool, live_wall_secs: u64) -> bool {
     if no_store {
         return false
     }
@@ -387,7 +425,8 @@ priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: 
     }
     if req.header("If-Modified-Since") is .Some(ims) {
         if http.parse_date(ims) is .Some(since) {
-            if cfg.now_secs is .Some(now_s) && since.ns > now_s.to_i64() * 1_000_000_000i64 {
+            let now_s = conditional_now_secs(cfg, live_wall_secs)
+            if since.ns > now_s.to_i64() * 1_000_000_000i64 {
                 return false
             }
             let mtime_s = modified_ns / 1_000_000_000i64
@@ -398,23 +437,19 @@ priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: 
     false
 }
 
-priv fn serve_asset(cfg: GatewayConfig, mut req: http.Request, move asset: AssetBody, no_store: bool) -> http.Response {
+@derive(Eq)
+priv enum AssetRouteTarget {
+    Static { root: StaticRoot, rel: str }
+    Bundle { name: str }
+    Scoped { name: str, scope: PluginScope, rel: str }
+}
+
+priv fn serve_asset_body(move asset: AssetBody, no_store: bool) -> http.Response {
     let modified_ns = asset.modified_ns
     let body_len = asset.body.len()
     let modified_opt: Option<std.time.Timestamp> = match modified_ns {
         .Some(ns) => .Some(std.time.Timestamp { ns }),
         .None => .None,
-    }
-    if is_not_modified(cfg, mut req, modified_ns, body_len, no_store) {
-        let .Some(ts) = modified_opt else {
-            return http.Response.empty(304u16)
-        }
-        let etag = http.file_etag(body_len, ts)
-        let out = http.Response.empty(304u16)
-            .with_added_header("X-Content-Type-Options", "nosniff")
-            .with_added_header("Last-Modified", http.format_date(ts))
-            .with_added_header("ETag", etag)
-        return out
     }
     let AssetBody { content_type, body, modified_ns: _ } = move asset
     let out = http.Response.bytes(200u16, move body)
@@ -436,9 +471,21 @@ priv fn serve_asset(cfg: GatewayConfig, mut req: http.Request, move asset: Asset
     }
 }
 
-priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: u32) -> http.Response needs { PluginAssetLoader } {
+priv fn not_modified_response(meta: AssetMetadata) -> http.Response {
+    let .Some(modified_ns) = meta.modified_ns else {
+        return http.Response.empty(304u16)
+    }
+    let ts = std.time.Timestamp { ns: modified_ns }
+    let etag = http.file_etag(meta.size, ts)
+    http.Response.empty(304u16)
+        .with_added_header("X-Content-Type-Options", "nosniff")
+        .with_added_header("Last-Modified", http.format_date(ts))
+        .with_added_header("ETag", etag)
+}
+
+priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: u32, live_wall_secs: u64) -> http.Response needs { PluginAssetLoader } {
     let no_store = route_id == ROUTE_PLUGIN_LOAD_MAIN || route_id == ROUTE_PLUGIN_FRONTEND_BUNDLE
-    let asset_opt: Option<AssetBody> = if route_id == ROUTE_FRONTEND
+    let target: AssetRouteTarget = if route_id == ROUTE_FRONTEND
         || route_id == ROUTE_STATIC
         || route_id == ROUTE_LOCALES
     {
@@ -454,7 +501,7 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         } else {
             .Locales
         }
-        PluginAssetLoader.load_static(root, rel)
+        .Static { root, rel }
     } else if route_id == ROUTE_PLUGIN_LOAD_MAIN || route_id == ROUTE_PLUGIN_FRONTEND_BUNDLE {
         let raw_name = req.param(0u64) ?? ""
         let name = match decode_safe_segment(raw_name) {
@@ -464,7 +511,7 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         if cfg.safe_mode {
             return err_response(403u16, "Forbidden")
         }
-        PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js")
+        .Bundle { name }
     } else {
         let raw_name = req.param(0u64) ?? ""
         let raw_rel = req.param(1u64) ?? ""
@@ -488,10 +535,27 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         if cfg.safe_mode && scope != .Data {
             return err_response(403u16, "Forbidden")
         }
-        PluginAssetLoader.load_plugin_scope(name, scope, rel)
+        .Scoped { name, scope, rel }
+    }
+    let meta_opt: Option<AssetMetadata> = match target.clone() {
+        .Static { root, rel } => PluginAssetLoader.metadata_static(root, rel),
+        .Bundle { name } => PluginAssetLoader.metadata_plugin_scope(name, .FrontendBundle, "index.js"),
+        .Scoped { name, scope, rel } => PluginAssetLoader.metadata_plugin_scope(name, scope, rel),
+    }
+    let meta = match meta_opt {
+        .Some(m) => m,
+        .None => return err_response(404u16, "Not Found"),
+    }
+    if is_not_modified(cfg, mut req, meta.modified_ns, meta.size, no_store, live_wall_secs) {
+        return not_modified_response(meta)
+    }
+    let asset_opt: Option<AssetBody> = match target {
+        .Static { root, rel } => PluginAssetLoader.load_static(root, rel),
+        .Bundle { name } => PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js"),
+        .Scoped { name, scope, rel } => PluginAssetLoader.load_plugin_scope(name, scope, rel),
     }
     match asset_opt {
-        .Some(asset) => serve_asset(cfg, mut req, move asset, no_store),
+        .Some(asset) => serve_asset_body(move asset, no_store),
         .None => err_response(404u16, "Not Found"),
     }
 }
@@ -652,7 +716,11 @@ priv fn handle_legacy_method(mut req: http.Request) -> http.Response needs { Plu
 
 /// Handles one routed HTTP request against the ZeroDeck route table, serving
 /// static/plugin files via the ambient `PluginAssetLoader`.
-pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
+pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend, std.sys.Clock } {
+    handle_http_request_at(cfg, mut req, live_wall_secs())
+}
+
+priv fn handle_http_request_at(cfg: GatewayConfig, mut req: http.Request, live_wall_secs: u64) -> http.Response needs { PluginAssetLoader, GatewayBackend } {
     let cors = steam_cors_config()
     let allow_q = is_query_auth_path(req.path())
     if authorize_request(req, cfg.auth_token, allow_q) != .Allow {
@@ -705,7 +773,7 @@ pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request
         | ROUTE_PLUGIN_ASSET
         | ROUTE_PLUGIN_DATA => {
             let rid = req.route_id
-            handle_asset_route(cfg, mut req, rid)
+            handle_asset_route(cfg, mut req, rid, live_wall_secs)
         }
         _ => http.Response.status(404u16),
     }
@@ -739,7 +807,8 @@ pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader
 /// Handles one routed HTTP request against the minimal ZeroDeck route table.
 pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
     provide { NoPluginAssets, NoGatewayBackend } {
-        handle_http_request_with_assets(cfg, mut req)
+        // The minimal route table has no asset routes; conditional GET passes 0 and never uses it.
+        handle_http_request_at(cfg, mut req, 0u64)
     }
 }
 

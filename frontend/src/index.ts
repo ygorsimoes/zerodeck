@@ -235,6 +235,9 @@ function start(): void {
 
     // Assigned after the loader exists; `onOpen` only runs after `router.start()`.
     let inventorySync: InventorySync | undefined;
+    let refreshEpoch = 0;
+    let refreshQueued = false;
+    let refreshPending = false;
 
     // `start()` retries with backoff until zerodeckd is reachable, so the UI recovers even when Steam
     // loads before the daemon is listening.
@@ -243,6 +246,11 @@ function start(): void {
       refreshAuthToken: fetchAuthToken,
       onOpen: () => {
         // A reconnect may follow a daemon restart, whose inventory revision starts over at 0.
+        // Bump the refresh epoch immediately so an in-flight read on the dropped socket cannot
+        // suppress the new connection's initial refresh.
+        refreshEpoch += 1;
+        refreshQueued = false;
+        refreshPending = false;
         inventorySync?.reset();
         void confirmCef(router);
         // Reconnect may follow daemon restarts, installs or a debug reload: reconcile once per open.
@@ -391,9 +399,10 @@ function start(): void {
     }, 10_000);
     cleanups.push(() => clearInterval(heartbeat));
 
-    // Events and refreshes share one serialised chain so an older snapshot can never overwrite a
-    // newer event. The chain awaits the read only: applying a snapshot and initialising plugins
-    // happen without blocking the next event.
+    // Events and refreshes share one serialised chain per connection epoch so an older snapshot
+    // can never overwrite a newer event, while an unresolved read from a dropped connection cannot
+    // block the next epoch. The chain awaits the read only: applying a snapshot and initialising
+    // plugins happen without blocking the next event.
     const inventory = new InventorySync({
       apply: (plugins) => {
         void loader.applyInventory(plugins);
@@ -404,8 +413,6 @@ function start(): void {
     });
     inventorySync = inventory;
     cleanups.push(() => inventory.stop());
-    let refreshQueued = false;
-    let refreshPending = false;
 
     function requestInventoryRefresh(): void {
       if (refreshQueued) {
@@ -414,6 +421,7 @@ function start(): void {
         refreshPending = true;
         return;
       }
+      const epoch = refreshEpoch;
       refreshQueued = true;
       void inventory
         .apply(() =>
@@ -422,6 +430,7 @@ function start(): void {
           }),
         )
         .finally(() => {
+          if (epoch !== refreshEpoch) return;
           refreshQueued = false;
           if (refreshPending && !stopped) {
             refreshPending = false;

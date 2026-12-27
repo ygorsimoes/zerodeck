@@ -110,25 +110,26 @@ pub fn stop_worker_by_name(
 /// On failure, the `published` journal MUST remain on disk for startup reconciliation.
 pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
     let target_removed = match lstat_optional(pending.target_path.clone()) {
-        .Some(_) => match (try std.sys.Fs.remove_tree(pending.target_path.clone())) {
+        .Ok(.None) => true,
+        .Ok(.Some(_)) => match (try std.sys.Fs.remove_tree(pending.target_path.clone())) {
             .Ok(()) => true,
             .Err(_) => false,
         },
-        .None => true,
+        .Err(_) => false,
     }
     if !target_removed {
         return false
     }
     if pending.replaced {
         match lstat_optional(pending.backup_path.clone()) {
-            .Some(_) => match (try std.sys.Fs.rename_os(
+            .Ok(.Some(_)) => match (try std.sys.Fs.rename_os(
                 std.path.OsPath.from_str(pending.backup_path.clone()),
                 std.path.OsPath.from_str(pending.target_path.clone()),
             )) {
                 .Ok(()) => true,
                 .Err(_) => false,
             },
-            .None => false,
+            _ => false,
         }
     } else {
         true
@@ -391,9 +392,9 @@ test "W3-2.5 failed confirmation journal write rolls back candidate and restores
         rollback_replacement(mut coord, mut workers, eff_cfg, pending, .Some("TxPlug"), false, false, 1000u64)
         let pkg = std.sys.Fs.read_text("${target}/package.json")?
         assert pkg.contains("1.0.0")
-        assert lstat_optional(backup) is .None
-        assert lstat_optional(journal_path) is .None
-        assert lstat_optional(staging_root) is .None
+        assert lstat_optional(backup) is .Ok(.None)
+        assert lstat_optional(journal_path) is .Ok(.None)
+        assert lstat_optional(staging_root) is .Ok(.None)
         let restored = find_known_plugin(coord, "TxPlug")
         assert restored is .Some(_)
     }

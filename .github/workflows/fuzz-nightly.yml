@@ -1,8 +1,10 @@
 name: Fuzz (nightly)
 
-# Runs every seeded Blood fuzz target (`packages/platform/archives`, `packages/runtime/ws_session`)
-# for 5 minutes each via `blood test --fuzz`, once a night. Crashes fail the job and upload the log
-# (including `--replay` tokens).
+# Runs `just fuzz-all 300` once a night: the `--seeds 1:8` lane for `packages/platform/archives`
+# and the 5-minute VM `--fuzz` lane for both `packages/platform/archives` and
+# `packages/runtime/ws_session`. Every lane runs independently, fails closed on zero executed /
+# refused / failed tests, writes a per-target summary, and uploads logs (including `--replay`
+# tokens) whether the run passes or fails.
 
 on:
   schedule:
@@ -36,13 +38,28 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
-      - name: Fuzz each target for 5 minutes (Blood VM fuzz)
+      - name: Run fuzz and seed lanes (5 minutes per VM fuzz target)
         run: |
           set -euo pipefail
           mkdir -p .blood/fuzz-logs
           just fuzz-all 300 2>&1 | tee .blood/fuzz-logs/fuzz-nightly.log
-      - name: Upload crash logs and replay tokens
-        if: failure()
+      - name: Write per-target fuzz summary
+        if: always()
+        run: |
+          set -euo pipefail
+          log=".blood/fuzz-logs/fuzz-nightly.log"
+          {
+            echo "### Nightly fuzz summary"
+            if [[ -f "${log}" ]]; then
+              echo '```text'
+              grep -E '^(fuzz-check |fuzz-all summary:|  (passed|failed):)' "${log}" || echo "(no fuzz-check summary lines recorded)"
+              echo '```'
+            else
+              echo "No fuzz log was produced."
+            fi
+          } >>"${GITHUB_STEP_SUMMARY}"
+      - name: Upload fuzz logs and replay tokens
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts

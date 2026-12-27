@@ -79,7 +79,7 @@ pub fn list_filepicker_for_args(
             continue
         }
         realpaths.push((name.clone(), canonical_entry.clone()))
-        facts.push(inventory.EntryFact {
+        let fact = inventory.EntryFact {
             name: name.clone(),
             within_roots: true,
             exists: true,
@@ -87,7 +87,15 @@ pub fn list_filepicker_for_args(
             is_regular_file: is_regular,
             size: if is_dir { 0u64 } else { st.len },
             modified_ms: u64_from_ns(st.modified.ns),
-        })
+        }
+        let accepted = inventory.accepts_entry(normalized.clone(), fact.clone())
+        facts.push(fact)
+        // A zero budget lists nothing and one accepted entry already proves truncation; larger
+        // budgets must scan the full directory so sorting selects the true top entry set instead
+        // of a subset of arbitrary `readdir` order.
+        if accepted && normalized.max_entries == 0u64 {
+            break
+        }
     }
     let selected = inventory.select_and_sort_entries(normalized, facts)
     let kept = selected.0
@@ -113,24 +121,79 @@ pub fn list_filepicker_for_args(
     .Ok(text)
 }
 
-/// Precomputes the filepicker listing when `route` is `utilities/filepicker`.
-pub fn precompute_filepicker(
-    coord: CallCoordinator,
-    route: str,
-    args_json: str,
-) -> (Option<str>, Option<(str, str)>) needs { std.sys.Fs } {
-    if route != "utilities/filepicker" {
-        return (.None, .None)
+/// Admits one `utilities/filepicker` call through the replay cache and computes the jailed
+/// listing only when this call is a newly admitted leader. Replayed, joined, acked, refused
+/// (`shutting_down`/queue/indeterminate) calls never touch the filesystem.
+pub fn handle_filepicker_call(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    scope: replay.SyncScope,
+    code: i16,
+    call: ParsedCall,
+) -> DispatchAction needs { std.sys.Fs } {
+    if coord.shutting_down {
+        return .SendNow {
+            frame: .Error {
+                id: call.id,
+                name: "WorkerStopped",
+                message: "daemon is shutting down",
+            },
+        }
     }
-    let home = if coord.filepicker_home.len() > 0u64 {
-        coord.filepicker_home.clone()
-    } else if coord.filepicker_roots.len() > 0u64 {
-        coord.filepicker_roots[0u64].clone()
-    } else {
-        ""
-    }
-    match list_filepicker_for_args(args_json, coord.filepicker_roots.clone(), home) {
-        .Ok(json) => (.Some(json), .None),
-        .Err(err) => (.None, .Some((err.0.clone(), err.1.clone()))),
+    let outcome = replay.admit(
+        mut coord.cache,
+        now_ns,
+        scope,
+        code,
+        call.id,
+        call.route.clone(),
+        call.args_json.clone(),
+    )
+    match outcome {
+        .Replay { reply } => .SendNow { frame: reply },
+        .Join { key } => {
+            let n = coord.pending.len()
+            let i = 0u64
+            while i < n {
+                if coord.pending[i].key == key {
+                    let exists = false
+                    for s in coord.pending[i].subscribers.clone() {
+                        if s == token_raw {
+                            exists = true
+                        }
+                    }
+                    if !exists {
+                        coord.pending[i].subscribers.push(token_raw)
+                    }
+                    break
+                }
+                i = i + 1u64
+            }
+            .Joined
+        }
+        .Acked { .. } => .Joined,
+        .Indeterminate { reason } => .SendNow {
+            frame: .Error {
+                id: call.id,
+                name: reason.error_name(),
+                message: "call cannot be replayed safely: ${reason.error_name()}",
+            },
+        },
+        .Leader { key, replay_safe: _ } => {
+            let home = if coord.filepicker_home.len() > 0u64 {
+                coord.filepicker_home.clone()
+            } else if coord.filepicker_roots.len() > 0u64 {
+                coord.filepicker_roots[0u64].clone()
+            } else {
+                ""
+            }
+            let frame = match list_filepicker_for_args(call.args_json.clone(), coord.filepicker_roots.clone(), home) {
+                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json },
+                .Err((ename, emsg)) => replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg },
+            }
+            let _ = coord.cache.complete(now_ns, key, frame.clone())
+            .SendNow { frame }
+        }
     }
 }

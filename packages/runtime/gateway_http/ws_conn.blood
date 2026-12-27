@@ -187,7 +187,19 @@ priv fn drive_conn_turn(
                     report.bytes_in = report.bytes_in + n
                     let outcome = session.feed(now_ns, rx_buf.view_of())
                     for ev in move outcome.events {
-                        report.events.push(WsConnEvent { token, conn_id, event: move ev })
+                        match move ev {
+                            .ProtocolError { kind, close_code } => {
+                                report.rejected_frames = report.rejected_frames + 1u64
+                                report.events.push(WsConnEvent {
+                                    token,
+                                    conn_id,
+                                    event: .ProtocolError { kind, close_code },
+                                })
+                            }
+                            other => {
+                                report.events.push(WsConnEvent { token, conn_id, event: move other })
+                            }
+                        }
                     }
                     append_frames(mut tx_buf, outcome.outbound)
                     if session.state() == .Closed {

@@ -285,6 +285,7 @@ priv fn w_pump(
     storage.SafeFs,
     tls_native.TlsClient,
 } {
+    let settings_persist_retry = SettingsPersistRetry.new()
     let t = 0u64
     while t < turns {
         let _ = match (try server.step()) {
@@ -314,7 +315,7 @@ priv fn w_pump(
         }
         poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
         reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
-        persist_settings_if_dirty(mut coord, cfg.settings_dir.clone())
+        persist_settings_if_dirty(mut coord, cfg.settings_dir.clone(), mut settings_persist_retry, now_ns)
         t = t + 1u64
     }
 }

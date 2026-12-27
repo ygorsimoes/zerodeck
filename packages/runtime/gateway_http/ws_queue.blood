@@ -1,6 +1,24 @@
 /// Detach hand-off queue bridging `http.StreamApp` upgrades into the multiplexed WebSocket loop.
 namespace gateway_http
 
+/// Default global ceiling for WebSocket connections (active + detached).
+/// Matches the existing reactor-side `max_conns=256` so current behavior is unchanged.
+pub const DEFAULT_WS_MAX_CONNECTIONS: u64 = 256u64
+
+/// Default maximum number of detached connections waiting for `WsLoop` adoption.
+pub const DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS: u64 = 256u64
+
+/// Default maximum buffered bytes retained by queued detached connections.
+/// Matches the 16 MiB WebSocket message cap (`contracts.limits.WS_MAX_MESSAGE_BYTES`).
+pub const DEFAULT_WS_DETACH_QUEUE_MAX_BYTES: u64 = 16777216u64
+
+/// Stable HTTP status returned when a `/ws` upgrade is refused before the 101 handshake.
+pub const WS_REFUSE_HTTP_STATUS: u16 = 503u16
+
+/// Stable RFC 6455 close code sent when a detached connection is refused after the 101 handshake.
+pub const WS_REFUSE_CLOSE_CODE: u16 = 1013u16
+pub const WS_REFUSE_CLOSE_REASON: str = "capacity exceeded"
+
 /// Why a multiplexed WebSocket connection ended.
 @derive(Copy, Eq)
 pub enum WsCloseReason {
@@ -54,6 +72,33 @@ priv struct PendingSession {
 priv struct DetachState {
     priv items: Vec<QueuedDetach>,
     priv sessions: Vec<PendingSession>,
+    priv queued_bytes: u64,
+    priv peak_items: u64,
+    priv peak_bytes: u64,
+    priv active_connections: u64,
+    priv peak_connections: u64,
+    priv rejected_connections: u64,
+    priv rejected_detach_items: u64,
+    priv rejected_bytes: u64,
+}
+
+priv fn empty_detach_state() -> DetachState {
+    DetachState {
+        items: Vec.new<QueuedDetach>(),
+        sessions: Vec.new<PendingSession>(),
+        queued_bytes: 0u64,
+        peak_items: 0u64,
+        peak_bytes: 0u64,
+        active_connections: 0u64,
+        peak_connections: 0u64,
+        rejected_connections: 0u64,
+        rejected_detach_items: 0u64,
+        rejected_bytes: 0u64,
+    }
+}
+
+priv fn effective_limit(value: u64, default_value: u64) -> u64 {
+    if value == 0u64 { default_value } else { value }
 }
 
 /// Shareable queue bridging `http.StreamApp.on_upgrade_detach` to `WsLoop`.
@@ -61,16 +106,30 @@ pub struct WsDetachQueue {
     priv inner: std.sync.Shared<std.sync.Mutex<DetachState>>,
 }
 
+/// Shared accounting handle held by `WsLoop` while bound to a `WsDetachQueue`.
+priv struct WsQuota {
+    priv inner: std.sync.Shared<std.sync.Mutex<DetachState>>,
+}
+
 /// Creates a new empty `WsDetachQueue`.
 pub fn WsDetachQueue.new() -> WsDetachQueue {
     WsDetachQueue {
         inner: std.sync.Shared.new<std.sync.Mutex<DetachState>>(
-            std.sync.Mutex.new<DetachState>(DetachState {
-                items: Vec.new<QueuedDetach>(),
-                sessions: Vec.new<PendingSession>(),
-            }),
+            std.sync.Mutex.new<DetachState>(empty_detach_state()),
         ),
     }
+}
+
+priv fn ws_quota_new() -> WsQuota {
+    WsQuota {
+        inner: std.sync.Shared.new<std.sync.Mutex<DetachState>>(
+            std.sync.Mutex.new<DetachState>(empty_detach_state()),
+        ),
+    }
+}
+
+priv fn ws_quota_from_queue(q: WsDetachQueue) -> WsQuota {
+    WsQuota { inner: std.sync.Shared.share<std.sync.Mutex<DetachState>>(q.inner) }
 }
 
 /// Returns a shared reference to the same queue; release every reference with `.release()`.
@@ -105,13 +164,65 @@ priv fn mutex_record_session(m: std.sync.Mutex<DetachState>, id: http.ConnId, se
     })
 }
 
-priv fn mutex_push_detach(m: std.sync.Mutex<DetachState>, mut pending: Option<QueuedDetach>) {
-    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
-        let taken = std.mem.replace<Option<QueuedDetach>>(mut pending, .None)
-        if move taken is .Some(item) {
-            let QueuedDetach { id, fd, buffered, session: _ } = move item
-            let session = take_pending_session(mut st.sessions, id)
-            st.items.push(QueuedDetach { id, fd, buffered, session })
+priv fn would_exceed_bytes(current: u64, add: u64, limit: u64) -> bool {
+    current >= limit || add > limit - current
+}
+
+priv fn mutex_push_detach(
+    m: std.sync.Mutex<DetachState>,
+    mut pending: Option<QueuedDetach>,
+    max_connections: u64,
+    max_items: u64,
+    max_bytes: u64,
+) -> Option<QueuedDetach> {
+    std.sync.Mutex.with<DetachState, Option<QueuedDetach>>(
+        m,
+        |mut st: DetachState| -> Option<QueuedDetach> {
+            let taken = std.mem.replace<Option<QueuedDetach>>(mut pending, .None)
+            if move taken is .Some(item) {
+                let QueuedDetach { id, fd, buffered, session: _ } = move item
+                let item_bytes = buffered.len()
+                let session = take_pending_session(mut st.sessions, id)
+                let total_connections = st.active_connections + st.items.len()
+                let refused = total_connections >= max_connections
+                    || st.items.len() >= max_items
+                    || would_exceed_bytes(st.queued_bytes, item_bytes, max_bytes)
+                if refused {
+                    let _ = session
+                    st.rejected_connections = st.rejected_connections + 1u64
+                    st.rejected_detach_items = st.rejected_detach_items + 1u64
+                    st.rejected_bytes = st.rejected_bytes + item_bytes
+                    .Some(QueuedDetach { id, fd, buffered, session: .None })
+                } else {
+                    st.items.push(QueuedDetach { id, fd, buffered, session })
+                    st.queued_bytes = st.queued_bytes + item_bytes
+                    if st.items.len() > st.peak_items {
+                        st.peak_items = st.items.len()
+                    }
+                    if st.queued_bytes > st.peak_bytes {
+                        st.peak_bytes = st.queued_bytes
+                    }
+                    let now_connections = st.active_connections + st.items.len()
+                    if now_connections > st.peak_connections {
+                        st.peak_connections = now_connections
+                    }
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    )
+}
+
+priv fn mutex_admit(m: std.sync.Mutex<DetachState>, max_connections: u64, max_items: u64) -> bool {
+    std.sync.Mutex.with<DetachState, bool>(m, |mut st: DetachState| -> bool {
+        let total_connections = st.active_connections + st.items.len()
+        if total_connections >= max_connections || st.items.len() >= max_items {
+            st.rejected_connections = st.rejected_connections + 1u64
+            false
+        } else {
+            true
         }
     })
 }
@@ -122,10 +233,96 @@ priv fn mutex_detach_len(m: std.sync.Mutex<DetachState>) -> u64 {
     })
 }
 
+priv fn mutex_queued_bytes(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 {
+        st.queued_bytes
+    })
+}
+
 priv fn mutex_take_all_detach(m: std.sync.Mutex<DetachState>) -> Vec<QueuedDetach> {
     std.sync.Mutex.with<DetachState, Vec<QueuedDetach>>(m, |mut st: DetachState| -> Vec<QueuedDetach> {
+        st.queued_bytes = 0u64
         std.mem.replace<Vec<QueuedDetach>>(mut st.items, Vec.new<QueuedDetach>())
     })
+}
+
+priv fn mutex_conn_opened(m: std.sync.Mutex<DetachState>) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        st.active_connections = st.active_connections + 1u64
+        let now_connections = st.active_connections + st.items.len()
+        if now_connections > st.peak_connections {
+            st.peak_connections = now_connections
+        }
+    })
+}
+
+priv fn mutex_conn_closed(m: std.sync.Mutex<DetachState>) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        if st.active_connections > 0u64 {
+            st.active_connections = st.active_connections - 1u64
+        }
+    })
+}
+
+priv fn mutex_remove_active(m: std.sync.Mutex<DetachState>, count: u64) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        if count >= st.active_connections {
+            st.active_connections = 0u64
+        } else {
+            st.active_connections = st.active_connections - count
+        }
+    })
+}
+
+priv fn mutex_add_active(m: std.sync.Mutex<DetachState>, count: u64) {
+    std.sync.Mutex.with<DetachState, ()>(m, |mut st: DetachState| {
+        st.active_connections = st.active_connections + count
+        let now_connections = st.active_connections + st.items.len()
+        if now_connections > st.peak_connections {
+            st.peak_connections = now_connections
+        }
+    })
+}
+
+priv fn mutex_read_peak_items(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.peak_items })
+}
+
+priv fn mutex_read_peak_bytes(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.peak_bytes })
+}
+
+priv fn mutex_read_active_connections(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.active_connections })
+}
+
+priv fn mutex_read_peak_connections(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.peak_connections })
+}
+
+priv fn mutex_read_rejected_connections(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.rejected_connections })
+}
+
+priv fn mutex_read_rejected_detach_items(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.rejected_detach_items })
+}
+
+priv fn mutex_read_rejected_bytes(m: std.sync.Mutex<DetachState>) -> u64 {
+    std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.rejected_bytes })
+}
+
+priv fn release_detach_state(move inner: std.sync.Shared<std.sync.Mutex<DetachState>>) needs { std.sys.Net } {
+    std.sync.Shared.release_with<std.sync.Mutex<DetachState>>(
+        move inner,
+        |move m: std.sync.Mutex<DetachState>| {
+            let st = std.sync.Mutex.into_inner<DetachState>(move m)
+            for item in move st.items {
+                let QueuedDetach { id: _, fd, buffered: _, session: _ } = move item
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+            }
+        },
+    )
 }
 
 /// Records the validated `?session=` parameter for an upgrading WebSocket connection.
@@ -138,16 +335,69 @@ pub fn WsDetachQueue.record_session(q: WsDetachQueue, id: http.ConnId, session: 
     )
 }
 
-/// Enqueues a detached connection without blocking the reactor thread.
-pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) {
-    let (id, fd, buffered) = http.DetachedConn.into_raw(move detached)
-    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered, session: .None })
-    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+/// Checks the active + detached connection ceiling and detach queue item cap before writing a
+/// `101 Switching Protocols` response. Refusals are counted as rejected connections.
+pub fn WsDetachQueue.try_admit_upgrade(q: WsDetachQueue, cfg: GatewayConfig) -> bool {
+    let max_connections = effective_limit(cfg.ws_max_connections, DEFAULT_WS_MAX_CONNECTIONS)
+    let max_items = effective_limit(cfg.ws_detach_queue_max_items, DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS)
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, bool>(
         q.inner,
-        |m: std.sync.Mutex<DetachState>| {
-            mutex_push_detach(m, mut pending)
+        |m: std.sync.Mutex<DetachState>| -> bool {
+            mutex_admit(m, max_connections, max_items)
         },
     )
+}
+
+priv fn push_limited(
+    q: WsDetachQueue,
+    move detached: http.DetachedConn,
+    max_connections: u64,
+    max_items: u64,
+    max_bytes: u64,
+) needs { std.sys.Net } {
+    let (id, fd, buffered) = http.DetachedConn.into_raw(move detached)
+    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered, session: .None })
+    let refused_opt: Option<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<DetachState>, Option<QueuedDetach>>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> Option<QueuedDetach> {
+            mutex_push_detach(m, mut pending, max_connections, max_items, max_bytes)
+        },
+    )
+    match refused_opt {
+        .Some(item) => {
+            let QueuedDetach { id: _, fd: refused_fd, buffered: _, session: _ } = move item
+            let sock = std.os.from_raw(refused_fd)
+            let frame = ws_session.encode_close_lossy(WS_REFUSE_CLOSE_CODE, WS_REFUSE_CLOSE_REASON)
+            let _ = try { std.sys.Net.send_vectored2(sock, frame.view_of(), b"")?; () } catch { _ => () }
+            std.sys.Net.close_quiet(move sock)
+        }
+        .None => ()
+    }
+}
+
+/// Enqueues a detached connection without blocking the reactor thread, using the default
+/// connection and detach-queue bounds.
+pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) needs { std.sys.Net } {
+    push_limited(
+        q,
+        move detached,
+        DEFAULT_WS_MAX_CONNECTIONS,
+        DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS,
+        DEFAULT_WS_DETACH_QUEUE_MAX_BYTES,
+    )
+}
+
+/// Enqueues a detached connection, applying the configured connection ceiling and detach-queue
+/// item/byte bounds. A refused connection is closed with `WS_REFUSE_CLOSE_CODE`.
+pub fn WsDetachQueue.push_with_config(
+    q: WsDetachQueue,
+    move detached: http.DetachedConn,
+    cfg: GatewayConfig,
+) needs { std.sys.Net } {
+    let max_connections = effective_limit(cfg.ws_max_connections, DEFAULT_WS_MAX_CONNECTIONS)
+    let max_items = effective_limit(cfg.ws_detach_queue_max_items, DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS)
+    let max_bytes = effective_limit(cfg.ws_detach_queue_max_bytes, DEFAULT_WS_DETACH_QUEUE_MAX_BYTES)
+    push_limited(q, move detached, max_connections, max_items, max_bytes)
 }
 
 /// Number of detached connections currently waiting to be adopted.
@@ -160,10 +410,108 @@ pub fn WsDetachQueue.len(q: WsDetachQueue) -> u64 {
     )
 }
 
+/// Buffered bytes currently retained by detached connections waiting to be adopted.
+pub fn WsDetachQueue.queued_bytes(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_queued_bytes(m)
+        },
+    )
+}
+
+/// Peak number of detached connections observed in this queue.
+pub fn WsDetachQueue.peak_queue_items(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_peak_items(m)
+        },
+    )
+}
+
+/// Peak buffered bytes observed in this queue.
+pub fn WsDetachQueue.peak_queue_bytes(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_peak_bytes(m)
+        },
+    )
+}
+
+/// Connections currently adopted and active in the bound `WsLoop`.
+pub fn WsDetachQueue.active_connections(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_active_connections(m)
+        },
+    )
+}
+
+/// Active plus queued detached WebSocket connections currently accounted against the ceiling.
+pub fn WsDetachQueue.current_connections(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_active_connections(m) + mutex_detach_len(m)
+        },
+    )
+}
+
+/// Peak active + queued detached WebSocket connections observed against the ceiling.
+pub fn WsDetachQueue.peak_connections(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_peak_connections(m)
+        },
+    )
+}
+
+/// Connections refused by the global ceiling or detach queue bounds.
+pub fn WsDetachQueue.rejected_connections(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_rejected_connections(m)
+        },
+    )
+}
+
+/// Detached connections refused by the detach queue item/byte bounds.
+pub fn WsDetachQueue.rejected_detach_items(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_rejected_detach_items(m)
+        },
+    )
+}
+
+/// Buffered bytes dropped when a detached connection was refused by the queue byte bound.
+pub fn WsDetachQueue.rejected_bytes(q: WsDetachQueue) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 {
+            mutex_read_rejected_bytes(m)
+        },
+    )
+}
+
+/// Detach-queued buffered bytes included in retained-memory accounting alongside active sessions.
+pub fn WsDetachQueue.total_retained_bytes(q: WsDetachQueue) -> u64 {
+    WsDetachQueue.queued_bytes(q)
+}
+
 /// Drains all queued detached connections into `ws_loop`, registering them on its poller.
 ///
 /// Returns how many connections were adopted. Failed registrations are closed cleanly.
 pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    if !ws_loop_has_bound_quota(ws_loop) {
+        ws_loop_bind_quota(mut ws_loop, move ws_quota_from_queue(q))
+    }
     let batch: Vec<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<DetachState>, Vec<QueuedDetach>>(
         q.inner,
         |m: std.sync.Mutex<DetachState>| -> Vec<QueuedDetach> {
@@ -185,21 +533,52 @@ pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u
 /// reference is dropped.
 pub fn WsDetachQueue.release(move q: WsDetachQueue) needs { std.sys.Net } {
     let WsDetachQueue { inner } = move q
-    std.sync.Shared.release_with<std.sync.Mutex<DetachState>>(
-        move inner,
-        |move m: std.sync.Mutex<DetachState>| {
-            let st = std.sync.Mutex.into_inner<DetachState>(move m)
-            for item in move st.items {
-                let QueuedDetach { id: _, fd, buffered: _, session: _ } = move item
-                std.sys.Net.close_quiet(move std.os.from_raw(fd))
-            }
-        },
+    release_detach_state(move inner)
+}
+
+priv fn ws_quota_conn_opened(q: WsQuota) {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| { mutex_conn_opened(m) },
     )
+}
+
+priv fn ws_quota_conn_closed(q: WsQuota) {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| { mutex_conn_closed(m) },
+    )
+}
+
+priv fn ws_quota_add_active(q: WsQuota, count: u64) {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| { mutex_add_active(m, count) },
+    )
+}
+
+priv fn ws_quota_remove_active(q: WsQuota, count: u64) {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, ()>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| { mutex_remove_active(m, count) },
+    )
+}
+
+priv fn ws_quota_active_count(q: WsQuota) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<DetachState>, u64>(
+        q.inner,
+        |m: std.sync.Mutex<DetachState>| -> u64 { mutex_read_active_connections(m) },
+    )
+}
+
+priv fn ws_quota_release(move q: WsQuota) needs { std.sys.Net } {
+    let WsQuota { inner } = move q
+    release_detach_state(move inner)
 }
 
 /// `http.StreamApp` layer that shares `handle_stream_request` with `GatewayStreamApp` and
 /// hands off detached `/ws` connections into `queue` without blocking the reactor thread.
-pub layer GatewayStreamAppWithQueue(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp {
+pub layer GatewayStreamAppWithQueue(cfg: GatewayConfig, queue: WsDetachQueue): http.StreamApp needs { std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_stream_routes(mut b)?
     }
@@ -221,6 +600,6 @@ pub layer GatewayStreamAppWithQueue(cfg: GatewayConfig, queue: WsDetachQueue): h
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
-        queue.push(move detached)
+        queue.push_with_config(move detached, cfg)
     }
 }

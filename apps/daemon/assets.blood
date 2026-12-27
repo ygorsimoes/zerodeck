@@ -117,6 +117,47 @@ priv fn load_jailed_file(root: str, rel_path: str) -> Option<gateway_http.AssetB
     })
 }
 
+/// Metadata-only sibling of `load_jailed_file`: validates the same `storage.SafePath` jail and
+/// 16 MiB bound via `openat(O_NOFOLLOW)` + `fstat` but never reads the payload.
+priv fn load_jailed_metadata(root: str, rel_path: str) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+    if root.len() == 0u64 || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    let root_jail = match storage.SafePath.new(root) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    let opened = match root_jail.open(clean_rel.clone()) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let metadata: Option<gateway_http.AssetMetadata> = if opened.stat.len > MAX_ASSET_BYTES {
+        .None
+    } else {
+        .Some(gateway_http.AssetMetadata {
+            content_type: content_type_for_path(clean_rel),
+            size: opened.stat.len,
+            modified_ns: .Some(opened.stat.modified.ns),
+        })
+    }
+    opened.close()
+    metadata
+}
+
+/// Metadata-only view of `plugins_dir/<name>/<rel_path>` for conditional GET validation.
+pub fn load_plugin_asset_metadata(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    load_jailed_metadata(plugins_dir, "${name}/${clean_rel}")
+}
+
 /// Loads `plugins_dir/<name>/<rel_path>` through `storage.SafePath`, rejecting traversal,
 /// symlinks, and non-regular files.
 pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
@@ -469,6 +510,27 @@ pub fn load_static_file(
     }
 }
 
+pub fn load_static_file_metadata(
+    frontend_dir: Option<str>,
+    root: gateway_http.StaticRoot,
+    rel_path: str,
+) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(base) = frontend_dir else {
+        return .None
+    }
+    if base.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    match root {
+        .Frontend => load_jailed_metadata(base, clean_rel),
+        .Static => load_jailed_metadata(base, "static/${clean_rel}"),
+        .Locales => load_jailed_metadata(base, "locales/${clean_rel}"),
+    }
+}
+
 priv fn load_plugin_scope_with_dir(
     plugins_dir: str,
     data_dir: str,
@@ -508,6 +570,76 @@ priv fn load_plugin_scope_with_dir(
             }
         }
     }
+}
+
+priv fn load_plugin_scope_with_dir_metadata(
+    plugins_dir: str,
+    data_dir: str,
+    dir_name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(dir_name) {
+        return .None
+    }
+    match scope {
+        .FrontendBundle => load_jailed_metadata(plugins_dir, "${dir_name}/dist/index.js"),
+        .Dist => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_metadata(plugins_dir, "${dir_name}/dist/${clean_rel}")
+        }
+        .Assets => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_metadata(plugins_dir, "${dir_name}/assets/${clean_rel}")
+        }
+        .Data => {
+            if data_dir.len() == 0u64 {
+                return .None
+            }
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            load_jailed_metadata(data_dir, "${dir_name}/${clean_rel}")
+        }
+        .Relative => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            let dist_opt = load_jailed_metadata(plugins_dir, "${dir_name}/dist/${clean_rel}")
+            match dist_opt {
+                .Some(meta) => .Some(meta),
+                .None => load_jailed_metadata(plugins_dir, "${dir_name}/assets/${clean_rel}"),
+            }
+        }
+    }
+}
+
+pub fn load_plugin_scope_file_metadata(
+    plugins_dir: str,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some((dir_name, _plugin_path)) = find_plugin_dir(plugins_dir, name) else {
+        return .None
+    }
+    load_plugin_scope_with_dir_metadata(plugins_dir, data_dir, dir_name, scope, rel_path)
+}
+
+pub fn load_plugin_scope_file_cached_metadata(
+    cache: PluginDirCache,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some(dir_name) = cache.resolve_dir(name) else {
+        return .None
+    }
+    load_plugin_scope_with_dir_metadata(cache.plugins_dir.clone(), data_dir, dir_name, scope, rel_path)
 }
 
 pub fn load_plugin_scope_file(
@@ -575,6 +707,18 @@ pub layer FsGatewayAssetsCached(
     frontend_dir: Option<str>,
     data_dir: str,
 ): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn metadata(name: str, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_plugin_scope_file_cached_metadata(cache, data_dir, name, .Relative, rel_path)
+    }
+
+    fn metadata_static(root: gateway_http.StaticRoot, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_static_file_metadata(frontend_dir, root, rel_path)
+    }
+
+    fn metadata_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_plugin_scope_file_cached_metadata(cache, data_dir, name, scope, rel_path)
+    }
+
     fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
         load_plugin_scope_file_cached(cache, data_dir, name, .Relative, rel_path)
     }
@@ -598,6 +742,18 @@ pub layer FsGatewayAssets(
     frontend_dir: Option<str>,
     data_dir: str,
 ): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn metadata(name: str, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_plugin_scope_file_metadata(plugins_dir, data_dir, name, .Relative, rel_path)
+    }
+
+    fn metadata_static(root: gateway_http.StaticRoot, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_static_file_metadata(frontend_dir, root, rel_path)
+    }
+
+    fn metadata_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_plugin_scope_file_metadata(plugins_dir, data_dir, name, scope, rel_path)
+    }
+
     fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
         load_plugin_scope_file(plugins_dir, data_dir, name, .Relative, rel_path)
     }
@@ -617,6 +773,30 @@ pub layer FsGatewayAssets(
 
 /// Backward-compatible plugin-only loader (`frontend_dir = None`, no plugin data root).
 pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader needs { std.sys.Fs, storage.SafeFs } {
+    fn metadata(name: str, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        load_plugin_asset_metadata(plugins_dir, name, rel_path)
+    }
+
+    fn metadata_static(_root: gateway_http.StaticRoot, _rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        .None
+    }
+
+    fn metadata_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetMetadata> {
+        match scope {
+            .Dist => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                load_plugin_asset_metadata(plugins_dir, name, "dist/${clean_rel}")
+            }
+            .Assets => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                load_plugin_asset_metadata(plugins_dir, name, "assets/${clean_rel}")
+            }
+            .FrontendBundle => load_plugin_asset_metadata(plugins_dir, name, "dist/index.js"),
+            .Relative => load_plugin_asset_metadata(plugins_dir, name, rel_path),
+            .Data => .None,
+        }
+    }
+
     fn load(name: str, rel_path: str) -> Option<gateway_http.AssetBody> {
         load_plugin_asset(plugins_dir, name, rel_path)
     }

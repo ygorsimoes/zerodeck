@@ -1,0 +1,229 @@
+/// F08 reactor exit-reason regression tests: a fatal HTTP/WS reactor poll error logs a
+/// structured `reactor.fatal` event and exits non-zero, while clean shutdown still exits 0.
+namespace daemon
+
+priv struct ReactorPollState {
+    waits: u64,
+    fail_at: u64,
+}
+
+priv struct ReactorPollHandle {
+    inner: std.sync.Shared<std.sync.Mutex<ReactorPollState>>,
+}
+
+priv fn ReactorPollHandle.new(fail_at: u64) -> ReactorPollHandle {
+    ReactorPollHandle {
+        inner: std.sync.Shared.new<std.sync.Mutex<ReactorPollState>>(
+            std.sync.Mutex.new<ReactorPollState>(ReactorPollState { waits: 0u64, fail_at }),
+        ),
+    }
+}
+
+priv fn ReactorPollHandle.share(h: ReactorPollHandle) -> ReactorPollHandle {
+    ReactorPollHandle { inner: std.sync.Shared.share<std.sync.Mutex<ReactorPollState>>(h.inner) }
+}
+
+priv fn ReactorPollHandle.release(move h: ReactorPollHandle) {
+    let ReactorPollHandle { inner } = move h
+    std.sync.Shared.release_with<std.sync.Mutex<ReactorPollState>>(
+        move inner,
+        |move m: std.sync.Mutex<ReactorPollState>| {
+            let _st = std.sync.Mutex.into_inner<ReactorPollState>(move m)
+        },
+    )
+}
+
+priv fn ReactorPollHandle.waits(h: ReactorPollHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<ReactorPollState>, u64>(
+        h.inner,
+        |m: std.sync.Mutex<ReactorPollState>| -> u64 {
+            std.sync.Mutex.with<ReactorPollState, u64>(m, |mut st: ReactorPollState| -> u64 { st.waits })
+        },
+    )
+}
+
+priv fn ReactorPollHandle.next_wait_fails(h: ReactorPollHandle) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<ReactorPollState>, bool>(
+        h.inner,
+        |m: std.sync.Mutex<ReactorPollState>| -> bool {
+            std.sync.Mutex.with<ReactorPollState, bool>(m, |mut st: ReactorPollState| -> bool {
+                st.waits = st.waits + 1u64
+                st.fail_at != 0u64 && st.waits == st.fail_at
+            })
+        },
+    )
+}
+
+priv layer ReactorFailPoll(h: ReactorPollHandle): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if h.next_wait_fails() {
+            fail std.sys.io_of(std.os.EIO, "injected reactor poll failure")
+        }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+priv fn rx_is_root() -> bool {
+    match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+}
+
+priv fn rx_prepare_root(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: [str; 5] = [
+        "${root}/plugins",
+        "${root}/settings",
+        "${root}/data",
+        "${root}/logs",
+        "${root}/state",
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d)?
+    }
+}
+
+priv fn rx_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
+    let is_root = rx_is_root()
+    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir: "${root}/plugins",
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: "reactor-exit-test",
+        invocation_id: "reactor-exit-invocation",
+        safe_mode: true,
+        check_config: false,
+        healthcheck: false,
+        frontend_dir: .None,
+        update_status_path: .None,
+        host_user: .None,
+        host_uid,
+        host_gid,
+        host_groups: Vec.new<u32>(),
+        update_root: root.clone(),
+        controller_path: "${root}/bin/zerodeckctl",
+        cef_debugger_base_url: "http://127.0.0.1:18080",
+        cef_frontend_base_url: "http://127.0.0.1:1337",
+        disable_cef: true,
+    }
+}
+
+priv fn rx_run_with_ending_poll(fail_at: u64, root: str) -> (i32, u64) needs {
+    storage.SafeFs,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} {
+    let handle = ReactorPollHandle.new(fail_at)
+    let layer_handle = handle.share()
+    defer handle.release()
+    defer layer_handle.release()
+    let cfg = rx_config(root)
+    let code = provide { ReactorFailPoll(layer_handle) } {
+        run_daemon_with_ready(cfg, -1i32)
+    }
+    (code, handle.waits())
+}
+
+priv fn rx_run_case(fail_at: u64, label: str) needs {
+    storage.SafeFs,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} fails { std.sys.IoError, std.Malformed } {
+    let td = std.r#test.TempDir.new_in("/var/tmp", "zc-reactor-exit")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root = td.path()
+    rx_prepare_root(root)?
+    let (exit_code, waits) = rx_run_with_ending_poll(fail_at, root)
+    std.sys.Stdio.eprintln("F08 reactor exit case=${label} fail_at=${fail_at} waits=${waits} exit_code=${exit_code}")
+    assert exit_code == 1i32
+    let err = std.sys.Stdio.Capture.stderr_text()?
+    assert err.contains("event=${EVENT_REACTOR_FATAL}")
+    assert err.contains("component=${label}")
+}
+
+test "F08 fatal HTTP reactor step error logs reactor.fatal and exits non-zero" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        rx_run_case(1u64, "http")?
+    }
+}
+
+test "F08 fatal WS loop step error logs reactor.fatal and exits non-zero" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        rx_run_case(2u64, "ws")?
+    }
+}

@@ -1,0 +1,253 @@
+/// F04 transactional settings mutation and bounded tick retry tests.
+namespace daemon
+
+priv fn lt_seed(mut coord: CallCoordinator, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = "/plugins".clone()
+    coord.settings_dir = "/settings".clone()
+    coord.data_dir = "/data".clone()
+    coord.plugins.push(pu_plugin(name.clone(), name.clone()))
+    coord.settings_json = "{}".clone()
+    coord.disabled_plugins = Vec.new<str>()
+    coord.plugin_order = Vec.new<str>()
+    coord.settings_dirty = false
+    std.sys.Fs.make_dir_all("/settings")?
+    std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
+}
+
+priv fn lt_pending_call(mut coord: CallCoordinator, name: str) {
+    let subs = Vec.new<u64>()
+    subs.push(7u64)
+    coord.pending.push(PendingCall {
+        ipc_id: "ipc-1".clone(),
+        plugin_name: name.clone(),
+        method_name: "ping".clone(),
+        args_json: "[]".clone(),
+        key: replay.DedupKey {
+            scope: replay.SyncScope.Session("settings-tx".clone()),
+            id: 42u64,
+            route: "loader/call_plugin_method".clone(),
+            args_key: "[]".clone(),
+        },
+        subscribers: subs,
+    })
+}
+
+test "F04 disable persist failure leaves state, revision and events unchanged; retry emits once" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        lt_seed(mut coord, "Demo".clone())?
+        lt_pending_call(mut coord, "Demo".clone())
+        let rev0 = coord.inventory_revision
+        let settings_before = coord.settings_json.clone()
+        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+
+        match set_plugin_disabled(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("disable reported success `${value}` despite loader.json persist failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_SETTINGS_PERSIST_FAILED)
+            }
+        }
+        assert fs.failures() == 1u64
+        assert coord.disabled_plugins.len() == 0u64
+        assert coord.settings_json == settings_before
+        assert !coord.settings_dirty
+        assert coord.inventory_revision == rev0
+        assert !coord.plugin_mutation_dirty
+        assert coord.deferred_ws_outputs.len() == 0u64
+        assert coord.pending.len() == 1u64
+        let before = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert before == "{}"
+
+        assert set_plugin_disabled(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert coord.disabled_plugins.len() == 1u64
+        assert coord.disabled_plugins[0u64] == "Demo"
+        assert coord.settings_json.contains("\"disabledPlugins\":[\"Demo\"]")
+        assert !coord.settings_dirty
+        assert coord.inventory_revision == rev0 + 1u64
+        assert coord.plugin_mutation_dirty
+        assert coord.pending.len() == 0u64
+        assert coord.deferred_ws_outputs.len() == 1u64
+        assert coord.deferred_ws_outputs[0u64].text.contains("\"type\":2")
+        let after = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert after.contains("\"disabledPlugins\":[\"Demo\"]")
+        assert fs.failures() == 1u64
+    }
+}
+
+test "F04 order persist failure leaves order, revision and events unchanged; retry commits once" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        lt_seed(mut coord, "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        let settings_before = coord.settings_json.clone()
+        let order = Vec.new<str>()
+        order.push("Demo".clone())
+        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+
+        match set_plugin_order_managed(mut coord, order.clone()) {
+            .Ok(value) => {
+                std.test.fail_msg("order reported success `${value}` despite loader.json persist failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_SETTINGS_PERSIST_FAILED)
+            }
+        }
+        assert fs.failures() == 1u64
+        assert coord.plugin_order.len() == 0u64
+        assert coord.settings_json == settings_before
+        assert !coord.settings_dirty
+        assert coord.inventory_revision == rev0
+        assert !coord.plugin_mutation_dirty
+        let before = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert before == "{}"
+
+        assert set_plugin_order_managed(mut coord, order.clone()) is .Ok("true")
+        assert coord.plugin_order.len() == 1u64
+        assert coord.plugin_order[0u64] == "Demo"
+        assert coord.settings_json.contains("\"pluginOrder\":[\"Demo\"]")
+        assert !coord.settings_dirty
+        assert coord.inventory_revision == rev0 + 1u64
+        assert coord.plugin_mutation_dirty
+        let after = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert after.contains("\"pluginOrder\":[\"Demo\"]")
+        assert fs.failures() == 1u64
+    }
+}
+
+test "F04 post-rename durability failure reports indeterminate commit without mutating memory" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        lt_seed(mut coord, "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        let settings_before = coord.settings_json.clone()
+        fs.add_rule("sync_dir_os", "/settings".clone(), 1u64, std.os.EIO)
+
+        match set_plugin_disabled(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("disable reported success `${value}` despite directory durability failure")
+                return
+            }
+            .Err((_, emsg)) => {
+                assert emsg.contains(CODE_SETTINGS_PERSIST_INDETERMINATE)
+            }
+        }
+        assert fs.failures() == 1u64
+        assert coord.disabled_plugins.len() == 0u64
+        assert coord.settings_json == settings_before
+        assert coord.inventory_revision == rev0
+        assert !coord.plugin_mutation_dirty
+        assert coord.deferred_ws_outputs.len() == 0u64
+        let published = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert published.contains("\"disabledPlugins\":[\"Demo\"]")
+
+        assert set_plugin_disabled(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert coord.disabled_plugins.len() == 1u64
+        assert coord.inventory_revision == rev0 + 1u64
+    }
+}
+
+test "F04 dirty settings tick retries with backoff, logs stable codes, and bounds attempts" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dirty = true
+        std.sys.Fs.make_dir_all("/settings")?
+        std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
+        fs.add_rule("rename_os", "loader.json".clone(), SETTINGS_PERSIST_MAX_ATTEMPTS + 5u64, std.os.EIO)
+
+        let retry = SettingsPersistRetry.new()
+        let t0: u64 = 1_000_000_000u64
+        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t0)
+        assert retry.attempts == 1u64
+        assert retry.next_attempt_at_ns == t0 + SETTINGS_PERSIST_BACKOFF_BASE_NS
+        assert coord.settings_dirty
+        assert fs.failures() == 1u64
+
+        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, retry.next_attempt_at_ns - 1u64)
+        assert retry.attempts == 1u64
+        assert fs.failures() == 1u64
+
+        let now = retry.next_attempt_at_ns
+        let guard = 0u64
+        while retry.attempts < SETTINGS_PERSIST_MAX_ATTEMPTS && guard < 16u64 {
+            persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, now)
+            if retry.next_attempt_at_ns > now {
+                now = retry.next_attempt_at_ns
+            } else {
+                now = now + 1_000_000_000u64
+            }
+            guard = guard + 1u64
+        }
+        assert retry.attempts == SETTINGS_PERSIST_MAX_ATTEMPTS
+        assert fs.failures() == SETTINGS_PERSIST_MAX_ATTEMPTS
+        assert coord.settings_dirty
+        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, now + 10_000_000_000u64)
+        assert retry.attempts == SETTINGS_PERSIST_MAX_ATTEMPTS
+        assert fs.failures() == SETTINGS_PERSIST_MAX_ATTEMPTS
+
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains(EVENT_SETTINGS_PERSIST_RETRY)
+        assert err.contains(EVENT_SETTINGS_PERSIST_ABANDONED)
+        assert err.contains(CODE_SETTINGS_PERSIST_FAILED)
+        assert err.contains("attempt=1")
+    }
+}
+
+test "F04 dirty settings tick retry persists durable state after transient failure" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dirty = true
+        std.sys.Fs.make_dir_all("/settings")?
+        std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
+        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+
+        let retry = SettingsPersistRetry.new()
+        let t0: u64 = 1_000_000_000u64
+        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t0)
+        assert coord.settings_dirty
+        assert retry.attempts == 1u64
+        let before = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert before == "{}"
+
+        let t1 = retry.next_attempt_at_ns
+        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t1)
+        assert !coord.settings_dirty
+        assert retry.attempts == 0u64
+        assert retry.next_attempt_at_ns == 0u64
+        assert fs.failures() == 1u64
+        let after = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert after.contains("\"demo\"")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains(EVENT_SETTINGS_PERSIST_RETRY)
+    }
+}

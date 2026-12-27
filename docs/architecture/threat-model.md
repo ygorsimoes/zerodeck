@@ -86,8 +86,8 @@ The important consequences:
 | 7 | Plugin backend escalates to root | `uid`/`gid` drop unless `plugin.json` declares `"root"`; root plugins start only from a root-owned, non-symlinked tree checked on every launch (including restarts); the authenticated UI cannot install, replace or remove `"root"` code | A `"root"` plugin is root. Only adopt reviewed archives |
 | 8 | A compromised update host substitutes an archive or replays an old channel | Ed25519-signed channels; pinned trusted root outside the generation; size and digest in the signed document; immutable releases; build-provenance attestations; `min_updater`; channel and descriptor metadata is authenticated with the pinned root before renewal, including a monotonic authenticated `sequence`, so a writer without the key cannot get tampered data re-signed; qualification evidence is bound to the source SHA/ref, release id and release asset digests; release planning ignores preview tags and mutable releases; channel signing runs only from protected `main`; preview uploads are bound to the signed descriptor; symlinked metadata paths are rejected; the installer verifies the pinned helper, signed manifest and both archives before mutation, preflights disk space, and records an authenticated generation inventory that upgrades/previews verify before activation; Python workers disable bytecode writes so normal runtime cannot invalidate the inventory; offline rollback uses a retained generation | Whoever can sign, or modify `main` and read signing secrets, can ship root code |
 | 9 | `/fetch` or a plugin install is used for SSRF | `OutboundHttpPolicy`: loopback and link-local/metadata ranges blocked, DNS-rebinding pinning, redirect limits, sensitive-header stripping, per-hop checks | Upstream servers still see the request; the policy is not a general-purpose egress firewall |
-| 10 | A plugin call hangs and wedges the daemon | End-to-end deadline starts at call admission (`contracts.limits.RPC_TIMEOUT_NS`, 60 s) and covers local and global slot waits, worker readiness, the per-plugin slot, IPC byte reservation, queueing and the reply; expired waiters are removed by an RAII guard | The method may keep running inside Python; timeouts bound the loader, not plugin work |
-| 11 | A plugin floods the daemon or exhausts memory | Per-connection 64 in-flight + 1024 queued calls, 256 calls globally, 16 calls per plugin, 8 MiB queued caller IPC bytes per plugin, 4 MiB IPC lines, 16 MiB WebSocket messages, 32 concurrent Python dispatches; bounded request bodies, download caps and log lines | No global rate limit; a local process can still create many connections, though concurrent calls and bytes are capped |
+| 10 | A plugin call hangs and wedges the daemon | End-to-end deadline starts at call admission (`contracts.limits.RPC_TIMEOUT_NS`, 60 s) and covers local and global slot waits, worker readiness, the per-plugin slot, IPC byte reservation, queueing and the reply; expired waiters are removed by an RAII guard. `update_worker_degradation` tracks timed-out physical wire calls above `WORKER_SATURATION_HEADROOM` (`0`) and logs `worker.degraded` / `worker_hung_saturation` once after `WORKER_DEGRADED_AFTER_NS` (`5 s`) | Observability only (ADR-0002 unchanged): the method may keep running inside Python, timeouts bound the loader rather than plugin work, and no call is replayed or worker restarted automatically |
+| 11 | A plugin floods the daemon or exhausts memory | Per-connection 64 in-flight + 1024 queued calls, 256 calls globally, 16 calls per plugin, 8 MiB queued caller IPC bytes per plugin, 4 MiB IPC lines, 16 MiB WebSocket messages, 32 concurrent Python dispatches; bounded WS active+detached ceiling (`DEFAULT_WS_MAX_CONNECTIONS=256`) and detach queue caps (`DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS=256`, `DEFAULT_WS_DETACH_QUEUE_MAX_BYTES=16 MiB`) with `503` pre-101 / `1013 capacity exceeded` post-101 refusal and queued bytes counted in retained-byte accounting; bounded request bodies, download caps and log lines | Bounded hardening only: no global rate limit or cross-category byte reservation yet; a local process can still create many connections or cause local DoS |
 | 12 | CEF injection is redirected to another debugger or page | Loopback-only debugger and WebSocket validation on the same host/port; `Runtime.evaluate` allowlist; confirmations bound to instance, target and attempt; heartbeat expiry; safe mode that does not gate `/healthz` or `/readyz` | A compromised Steam process is out of scope |
 | 13 | The token leaks through logs | Request spans redact the `auth` query value; tokens are never logged | Log files are readable by the service owner |
 | 14 | An update fails or is interrupted, leaving the plugin store broken | Durable `.zerodeck-install-<dir>.json` journal written before the swap with `prepared`, `published` and `confirmed` states; startup trusts the journal rather than target existence, rolls an unconfirmed candidate back to the parked tree or removes a first install, cleans up only a confirmed journal, preserves an unjournaled parked tree beside a target, and fails closed on ambiguity; reconciliation failure stops startup unless `--check-config` | Data migrations run by the new version are not rolled back with the code; an ambiguous store needs operator action |
@@ -98,8 +98,12 @@ The important consequences:
 
 - **Daemon API:** every mutating route requires the ephemeral token; browser origins other than
   Steam's are rejected; non-loopback `Host` values are rejected. The server binds `127.0.0.1` by
-  default; a non-loopback `SERVER_HOST`/`--host` is an explicit operator decision that exposes
-  `/auth/token` to that network because a remote client can spoof a loopback `Host` header. A CEF
+  default; `load_config` rejects non-loopback `SERVER_HOST`/`--host` (anything other than
+  `localhost`, `127.0.0.0/8`, or `::1`/`[::1]`) unless `ZERODECK_ALLOW_NON_LOOPBACK` is explicitly
+  set to `1` or `true` (there is no separate managed-mode flag; the runtime container sets
+  `ZERODECK_ALLOW_NON_LOOPBACK=1` behind its loopback-only `127.0.0.1:1337:1337` port mapping).
+  Enabling a non-loopback bind is an explicit operator decision that exposes `/auth/token` to that
+  network because a remote client can spoof a loopback `Host` header. A CEF
   bootstrap report is accepted only for the daemon instance, target and attempt the supervisor
   created, and its text is capped at 200 characters, so a page cannot overwrite another attempt's
   diagnosis.
@@ -119,8 +123,9 @@ The important consequences:
   treated as a separate security principal.
 - Steam serves its UI from `steamloopback.host` and the page content is not attacker-controlled.
 - Root is controlled by the operator; only root can write systemd drop-ins and `/etc/zerodeck`.
-- The daemon is deployed with its default loopback bind; publishing the container port on a
-  non-loopback interface or setting a non-loopback `SERVER_HOST` exposes the token.
+- The daemon is deployed with its default loopback bind; setting `ZERODECK_ALLOW_NON_LOOPBACK=1`
+  with a non-loopback `SERVER_HOST` or publishing the container port on a non-loopback interface
+  exposes the token.
 - Plugin directories are writable only by the intended user, and privileged store directories only
   by root.
 
@@ -152,7 +157,8 @@ waits for and queues, not what plugin code does after the caller gives up.
 4. **Local token access is by design.** Do not describe the token as authentication against the
    local user.
 5. **Timeouts do not cancel work.** The Python worker still runs a timed-out call and may still
-   have side effects; the loader never retries it automatically.
+   have side effects; the loader never retries it automatically. `worker.degraded` logs sustained
+   orphaned wire calls (`> 5 s`), but does not reject new calls or restart the worker.
 6. **Root plugins are root.** The ownership check protects the launch path, not the code's behavior.
 
 ## Review triggers

@@ -833,6 +833,72 @@ test "GatewayStreamAppWithQueue records validated query session into WsLoop.sess
     }
 }
 
+test "unauthenticated /ws is rejected with 403 before capacity admission" {
+    let gw_cfg = GatewayConfig {
+        version: "0.1.7",
+        build_id: "test",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "inv-unauth",
+        auth_token: "super-secret-token-xyz",
+        ws_max_connections: 1u64,
+    }
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    provide { std.sys.Host } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lraw = listener.borrow().raw_fd()
+
+        let queue = WsDetachQueue.new()
+        let queue_for_app = queue.share()
+        defer queue.release()
+        defer queue_for_app.release()
+
+        let reactor = http.Reactor.open(http.Config {}, lraw, 8u64)?
+        let transport = http.SocketTransport { listener: lraw }
+        defer reactor.close_sockets(transport)
+
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+
+        let authed = make_ws_upgrade_bytes("/ws?auth=super-secret-token-xyz", key)
+        assert send_all_nb(c1, authed.view_of())
+
+        provide { GatewayStreamAppWithQueue(gw_cfg, queue_for_app) } {
+            let router = http.compile_stream_app()?
+            let fill_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while queue.len() < 1u64 && std.sys.Clock.now() < fill_deadline {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                let _ = reactor.wait_capped(now_ms, 20u64)?
+                reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
+            }
+            assert queue.len() == 1u64
+
+            let unauth = make_ws_upgrade_bytes("/ws", key)
+            assert send_all_nb(c2, unauth.view_of())
+            let rx = std.bytes.Bytes.new()
+            let reject_deadline = std.sys.Clock.now() + TEST_WAIT_BUDGET_NS
+            while find_header_end(rx.view_of()) is .None && std.sys.Clock.now() < reject_deadline {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                let _ = reactor.wait_capped(now_ms, 20u64)?
+                reactor.dispatch_stream_service_sockets(transport, router, test_now(now_ms))?
+                let _ = recv_available(c2, mut rx, 4096u64)
+            }
+            let .Some(head_end) = find_header_end(rx.view_of()) else { assert false; return }
+            let head = std.bytes.to_str(rx.view_range(0u64, head_end)) ?? ""
+            assert head.starts_with("HTTP/1.1 403 ")
+            assert queue.rejected_connections() == 0u64
+            assert queue.len() == 1u64
+        }
+    }
+}
+
 priv fn decode_chunked_total_bytes(wire: [u8]) -> Option<u64> {
     let decoder = http.ChunkedDecoder.new()
     let scratch = std.bytes.Bytes.new()

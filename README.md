@@ -8,6 +8,8 @@
 
 **A stupidly fast plugin loader for Steam Deck.**
 
+**NATIVE · SIGNED UPDATES · MIT**
+
 [![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=f4e9ea&label=CI&labelColor=0a0507)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
 [![Blood](docs/assets/badge-blood.svg)](workspace.blood)
 [![SteamOS: Steam Deck](https://img.shields.io/badge/SteamOS-Steam_Deck-c1121f?style=for-the-badge&logo=steamdeck&logoColor=f4e9ea&labelColor=0a0507)](docs/guides/steamdeck.md)
@@ -52,7 +54,7 @@ cd zerodeck
 
 - Uses host Blood `0.0.24` or the pinned `zerodeck-blood-dev:0.0.24` Docker image; no root required.
 - Keeps plugins, settings, data, logs and binaries in `./.dev-home`; stop with `Ctrl-C`.
-- Flags: `--check`, `--build-only`, `--port`, `--docker`, `--native`.
+- Flags: `--home`, `--root`, `--check`, `--build-only`, `--port`, `--docker`, `--native`.
 
 More: [developer quickstart](docs/guides/developer-quickstart.md) · [Steam Deck install](docs/guides/steamdeck.md#install).
 
@@ -67,7 +69,8 @@ More: [developer quickstart](docs/guides/developer-quickstart.md) · [Steam Deck
 
 ## 🎮 Commands
 
-Managed installs provide `zerodeck` on `PATH`; a `main` build runs `./.dev-home/bin/zerodeck <command>`.
+Managed installs place `zerodeck` at `/home/.zerodeck/bin/zerodeck`; add that directory to `PATH`
+if you want the short command. A `main` build runs `./.dev-home/bin/zerodeck <command>`.
 
 ```bash
 zerodeck status          # state

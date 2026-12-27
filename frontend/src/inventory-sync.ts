@@ -91,15 +91,41 @@ export class InventoryRevisionGate {
   }
 }
 
+const EPOCH_ABANDONED = Symbol('epoch-abandoned');
+
+interface EpochChain {
+  readonly epoch: number;
+  chain: Promise<void>;
+  readonly abandoned: Promise<void>;
+  abandon: () => void;
+}
+
+function createEpochChain(epoch: number): EpochChain {
+  let abandon: () => void = () => {};
+  const abandoned = new Promise<void>((resolve) => {
+    abandon = resolve;
+  });
+  return {
+    epoch,
+    chain: Promise.resolve(),
+    abandoned,
+    abandon,
+  };
+}
+
 /**
- * Serialises inventory reads and applies them only when they belong to the current connection
- * epoch and are not older than the last applied revision.
+ * Serialises inventory reads within a connection epoch and applies them only when they belong to
+ * the current epoch and are not older than the last applied revision.
+ *
+ * Each `reset()` or `stop()` abandons the previous epoch's promise chain so an unresolved read
+ * from a dropped connection cannot head-of-line block the next epoch, and swallows late rejections
+ * from abandoned reads.
  */
 export class InventorySync {
-  private chain: Promise<void> = Promise.resolve();
   private readonly gate = new InventoryRevisionGate();
   private readonly hooks: InventorySyncHooks;
   private epoch = 0;
+  private currentEpoch: EpochChain = createEpochChain(0);
   private stopped = false;
 
   constructor(hooks: InventorySyncHooks) {
@@ -107,31 +133,50 @@ export class InventorySync {
   }
 
   /**
-   * Resets the revision gate for a new WebSocket connection and invalidates snapshots queued by
-   * the previous connection, including reads that were still in flight during reconnect.
+   * Resets the revision gate for a new WebSocket connection and abandons the previous epoch's
+   * chain, including reads that were still in flight during reconnect.
    */
   reset(): void {
+    this.currentEpoch.abandon();
     this.gate.reset();
     this.epoch += 1;
+    this.currentEpoch = createEpochChain(this.epoch);
   }
 
   stop(): void {
     this.stopped = true;
     this.epoch += 1;
+    this.currentEpoch.abandon();
   }
 
   apply(
     read: () => Promise<unknown> | unknown,
     options: InventoryApplyOptions = {},
   ): Promise<void> {
-    const epoch = this.epoch;
+    if (this.stopped) return Promise.resolve();
+    const epochState = this.currentEpoch;
+    const epoch = epochState.epoch;
     const explicitRevision = options.revision;
     const force = options.force ?? false;
-    this.chain = this.chain
+    const next = epochState.chain
       .then(async () => {
         if (this.stopped || epoch !== this.epoch) return;
         if (!this.gate.accepts(explicitRevision, force)) return;
-        const snapshot = parseInventoryValue(await read());
+        const readPromise = new Promise<unknown>((resolve, reject) => {
+          try {
+            resolve(read());
+          } catch (error: unknown) {
+            reject(error);
+          }
+        });
+        // Prevent unhandled rejections if the abandoned read fails after reset/stop.
+        readPromise.catch(() => {});
+        const raw = await Promise.race([
+          readPromise,
+          epochState.abandoned.then(() => EPOCH_ABANDONED),
+        ]);
+        if (raw === EPOCH_ABANDONED || this.stopped || epoch !== this.epoch) return;
+        const snapshot = parseInventoryValue(raw);
         if (this.stopped || epoch !== this.epoch) return;
         const revision = explicitRevision ?? snapshot.revision;
         if (!this.gate.accepts(revision, force)) return;
@@ -139,8 +184,10 @@ export class InventorySync {
         this.hooks.apply(snapshot.plugins);
       })
       .catch((error: unknown) => {
+        if (this.stopped || epoch !== this.epoch) return;
         this.hooks.onError?.(error);
       });
-    return this.chain;
+    epochState.chain = next;
+    return next;
   }
 }

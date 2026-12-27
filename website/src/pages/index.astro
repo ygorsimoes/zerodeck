@@ -1,7 +1,7 @@
 ---
 import Layout from '@/layouts/Layout.astro';
 import { readBloodToolchain } from '@/lib/blood-version';
-import { BUILD_FROM_MAIN_COMMAND, DEV_RUN_URL } from '@/lib/install';
+import { BUILD_FROM_MAIN_COMMAND, DEV_SCRIPT_URL } from '@/lib/install';
 import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const docsHome = docsRoute('');
@@ -89,7 +89,7 @@ const steps = [
     number: '01',
     title: 'Build from main',
     description:
-      'The checked-in dev-run script builds the daemon and CLI with the pinned Blood toolchain or Docker, and starts zerodeckd on loopback.',
+      'The checked-in dev script builds the daemon, CLI, controller and frontend with the pinned Blood toolchain or Docker, and starts zerodeckd on loopback.',
   },
   {
     number: '02',
@@ -101,7 +101,7 @@ const steps = [
     number: '03',
     title: 'Update or roll back offline',
     description:
-      'Signed channels keep the previous generation selectable and restore it without needing the network.',
+      'Once Blood-era releases are published, signed channels will keep the previous generation selectable and restore it without needing the network.',
   },
 ];
 ---
@@ -203,9 +203,9 @@ const steps = [
             Build from main (pre-release)
           </h2>
           <p class="mt-3 text-pretty text-base leading-7 text-fd-muted-foreground">
-            <strong class="font-medium text-fd-foreground">No ZeroDeck version has been published yet.</strong>
+            <strong class="font-medium text-fd-foreground">No Blood-era ZeroDeck release has been published yet; legacy pre-Blood v0.1.x builds are historical only.</strong>
             Open <strong class="font-medium text-fd-foreground">Konsole</strong> in Desktop Mode as your
-            normal desktop user and run the checked-in build script to clone main, build and start
+            normal desktop user and run the checked-in dev script to clone main, build and start
             ZeroDeck. Stop Decky Loader first — both use
             <code class="font-mono text-fd-foreground">127.0.0.1:1337</code>.
           </p>
@@ -223,7 +223,7 @@ const steps = [
               >
                 <path d="m4 10.5 4 4 8-9"></path>
               </svg>
-              <span>Builds the daemon and CLI with host Blood or the pinned Docker image.</span>
+              <span>Builds the daemon, CLI, controller and frontend with host Blood or the pinned Docker image.</span>
             </li>
             <li class="flex gap-2.5">
               <svg
@@ -238,7 +238,7 @@ const steps = [
               >
                 <path d="m4 10.5 4 4 8-9"></path>
               </svg>
-              <span>Needs no root and keeps plugins, settings, data and binaries in ./.dev-home.</span>
+              <span>Needs no root and keeps plugins, settings, data, logs and binaries in ./.dev-home.</span>
             </li>
             <li class="flex gap-2.5">
               <svg
@@ -275,10 +275,10 @@ const steps = [
               <span class="font-mono uppercase tracking-[0.14em]">Konsole · Desktop Mode</span>
             </span>
             <a
-              href={DEV_RUN_URL}
+              href={DEV_SCRIPT_URL}
               class="font-mono text-xs text-fd-muted-foreground underline underline-offset-2 hover:text-fd-foreground"
             >
-              dev-run.sh
+              dev.sh
             </a>
           </div>
           <div class="p-4 sm:p-5">
@@ -310,7 +310,7 @@ const steps = [
               </button>
               <span class="text-xs leading-5 text-fd-muted-foreground" data-copy-fallback>
                 Select the command to copy it, or open the
-                <a href={DEV_RUN_URL} class="zd-fallback-link underline underline-offset-2 hover:text-fd-foreground"
+                <a href={DEV_SCRIPT_URL} class="zd-fallback-link underline underline-offset-2 hover:text-fd-foreground"
                   >checked-in build script</a
                 >.
               </span>

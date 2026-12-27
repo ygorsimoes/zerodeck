@@ -276,7 +276,7 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
 test('download command shows keyboard focus and 44px touch targets', async ({ page }) => {
   await page.goto(`${BASE}/download/`);
   const command = page.getByTestId('install-command');
-  await expect(command).toContainText('./scripts/dev-run.sh');
+  await expect(command).toContainText('./scripts/dev.sh');
   await expect(command).toHaveAttribute('tabindex', '0');
 
   await tabTo(page, '[data-install-copy]');

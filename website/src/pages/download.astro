@@ -1,10 +1,11 @@
 ---
 import Layout from '@/layouts/Layout.astro';
 import InstallSelector from '@/components/InstallSelector.astro';
-import { DEV_RUN_URL } from '@/lib/install';
+import { DEV_SCRIPT_URL } from '@/lib/install';
 import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const steamDeckGuide = docsRoute('guides/steamdeck');
+const quickstartGuide = docsRoute('guides/quickstart');
 const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
 const uninstallScript =
   'https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/uninstall.sh';
@@ -20,15 +21,18 @@ const uninstallScript =
     </p>
     <h1 class="mt-4 text-4xl font-bold">Build ZeroDeck from main</h1>
     <p class="mt-3 text-base leading-7 text-fd-muted-foreground">
-      <strong class="font-semibold text-fd-foreground">Pre-release:</strong> No ZeroDeck version has
-      been published yet, so there are no release downloads or signed installer scripts. Build the
-      current <code>main</code> branch in Konsole on Desktop Mode as your normal desktop user.
+      <strong class="font-semibold text-fd-foreground">Pre-release:</strong> No Blood-era ZeroDeck
+      release has been published yet; legacy pre-Blood <code>v0.1.x</code> builds are historical
+      only. There are no Blood-era release downloads or signed installer scripts. Build the current
+      <code>main</code> branch in Konsole on Desktop Mode as your normal desktop user.
     </p>
     <p class="mt-3 rounded-lg border border-fd-border bg-fd-muted/40 px-4 py-3 text-base leading-7 text-fd-muted-foreground">
-      The checked-in build script requires Docker or Blood <code>0.0.24</code> plus
-      <code>git</code>. It builds <code>daemon.main</code> and <code>zerodeck_cli.main</code>, keeps
-      its state in <code>./.dev-home</code> and runs <code>zerodeckd</code> on
-      <code>http://127.0.0.1:1337</code> without root.
+      The checked-in <code>scripts/dev.sh</code> requires Docker or Blood <code>0.0.24</code>,
+      <code>git</code>, <code>curl</code> or <code>wget</code>, and Python <code>3.10+</code>; the
+      frontend uses host <code>pnpm@12.29.0</code> (Node <code>26+</code>) or the pinned Docker dev
+      image. It builds <code>zerodeckd</code>, <code>zerodeck</code>, <code>zerodeckctl</code> and
+      <code>frontend/dist</code>, keeps its state in <code>./.dev-home</code> and runs
+      <code>zerodeckd</code> on <code>http://127.0.0.1:1337</code> without root.
     </p>
 
     <div class="mt-8">
@@ -38,18 +42,20 @@ const uninstallScript =
     <section class="mt-10 rounded-2xl border border-fd-border p-6">
       <h2 class="text-xl font-semibold">Release artifacts</h2>
       <p class="mt-2 text-base leading-7 text-fd-muted-foreground">
-        No release has been published yet. The release train's <code>install.sh</code>,
+        No Blood-era ZeroDeck release has been published yet; legacy pre-Blood
+        <code>v0.1.x</code> builds are historical only. The release train's <code>install.sh</code>,
         <code>uninstall.sh</code>, <code>ZeroDeck-Install.desktop</code> and signed channel archives
-        are produced only by release packaging, so there is no graphical installer or one-line
-        install download today.
+        are produced only by release packaging, so there is no Blood-era graphical installer or
+        one-line install download today.
       </p>
-      <a class="zd-outline-action mt-4" href={DEV_RUN_URL}>View scripts/dev-run.sh</a>
+      <a class="zd-outline-action mt-4" href={DEV_SCRIPT_URL}>View scripts/dev.sh</a>
     </section>
 
     <section class="mt-8 space-y-3 text-base leading-7 text-fd-muted-foreground">
       <p>
         Requirements: stock SteamOS on a Steam Deck, Desktop Mode access and a supported x86_64
-        build host. ZeroDeck is pre-alpha; read the
+        build host; see the <a class="underline" href={quickstartGuide}>quickstart</a> for the full
+        Docker or native Blood <code>0.0.24</code> prerequisites. ZeroDeck is pre-alpha; read the
         <a class="underline" href={steamDeckGuide}>Steam Deck guide</a>
         before building, and check the
         <a class="underline" href={compatibilityMatrix}>compatibility matrix</a>.
@@ -59,8 +65,9 @@ const uninstallScript =
         port and cannot operate simultaneously. Keep at most one loader active at a time: disable or
         uninstall Decky Loader before starting ZeroDeck, and review the
         <a class="underline" href={steamDeckGuide}>compatibility notes</a>
-        and recovery instructions first. A main build from <code>scripts/dev-run.sh</code> is not
-        installed system-wide; stop it with <code>Ctrl-C</code>. The managed
+        and recovery instructions first. A main build from <code>scripts/dev.sh</code> is not
+        installed system-wide; stop it with <code>Ctrl-C</code> or remove local state with
+        <code>./scripts/dev.sh clean</code>. The managed
         <a class="underline break-words" href={uninstallScript}>deploy/update/uninstall.sh</a>
         helper applies only once a packaged installation exists.
       </p>

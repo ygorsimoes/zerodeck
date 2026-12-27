@@ -43,6 +43,93 @@ test "load_config handles help/version meta flags and rejects unknown flags" {
     }
 }
 
+test "is_loopback_bind_host classifies only loopback bind targets" {
+    for host in ["localhost", "127.0.0.1", "127.0.0.2", "127.255.255.254", "::1", "[::1]"] {
+        assert is_loopback_bind_host(host.clone())
+    }
+    for host in ["0.0.0.0", "192.168.1.20", "::", "[::]", "10.0.0.1", "example.com", "", "not-a-host"] {
+        assert !is_loopback_bind_host(host.clone())
+    }
+}
+
+test "load_config rejects non-loopback binds unless ZERODECK_ALLOW_NON_LOOPBACK is explicitly set" {
+    let env_unset = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("SERVER_HOST", "0.0.0.0"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_unset) } {
+        match load_config([]) {
+            .Err(msg) => {
+                assert std.text.contains(msg, "ZERODECK_ALLOW_NON_LOOPBACK")
+                assert std.text.contains(msg, "0.0.0.0")
+            }
+            .Ok(_) => std.test.fail_msg("expected SERVER_HOST=0.0.0.0 to be refused without opt-in"),
+        }
+        match load_config(["--host=192.168.1.20"]) {
+            .Err(msg) => {
+                assert std.text.contains(msg, "ZERODECK_ALLOW_NON_LOOPBACK")
+                assert std.text.contains(msg, "192.168.1.20")
+            }
+            .Ok(_) => std.test.fail_msg("expected --host=192.168.1.20 to be refused without opt-in"),
+        }
+    }
+    let env_false = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("SERVER_HOST", "0.0.0.0"),
+        ("ZERODECK_ALLOW_NON_LOOPBACK", "0"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_false) } {
+        match load_config([]) {
+            .Err(msg) => assert std.text.contains(msg, "ZERODECK_ALLOW_NON_LOOPBACK"),
+            .Ok(_) => std.test.fail_msg("expected ZERODECK_ALLOW_NON_LOOPBACK=0 to remain refused"),
+        }
+    }
+    let env_true = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("SERVER_HOST", "0.0.0.0"),
+        ("ZERODECK_ALLOW_NON_LOOPBACK", "true"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_true) } {
+        match load_config([]) {
+            .Ok(cfg) => assert cfg.host == "0.0.0.0",
+            .Err(_) => std.test.fail_msg("expected ZERODECK_ALLOW_NON_LOOPBACK=true to allow 0.0.0.0"),
+        }
+    }
+    let env_one = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("ZERODECK_ALLOW_NON_LOOPBACK", "1"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_one) } {
+        match load_config(["--host", "192.168.1.20"]) {
+            .Ok(cfg) => assert cfg.host == "192.168.1.20",
+            .Err(_) => std.test.fail_msg("expected ZERODECK_ALLOW_NON_LOOPBACK=1 to allow --host"),
+        }
+    }
+}
+
+test "load_config accepts loopback binds without opt-in" {
+    let env_localhost = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("SERVER_HOST", "localhost"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_localhost) } {
+        match load_config([]) {
+            .Ok(cfg) => assert cfg.host == "localhost",
+            .Err(_) => std.test.fail_msg("expected loopback host localhost to be accepted"),
+        }
+    }
+    let env_v6 = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"),
+        ("SERVER_HOST", "::1"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_v6) } {
+        match load_config([]) {
+            .Ok(cfg) => assert cfg.host == "::1",
+            .Err(_) => std.test.fail_msg("expected loopback host ::1 to be accepted"),
+        }
+    }
+}
+
 test "preflight_bind rejects invalid hosts and non-address-in-use failures accurately" {
     provide { std.sys.Host } {
         match preflight_bind("not-a-host".clone(), 1337u16) {

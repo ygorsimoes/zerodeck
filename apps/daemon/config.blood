@@ -48,6 +48,31 @@ pub struct DaemonConfig {
     pub show_version: bool = false,
 }
 
+/// True when `host` is a loopback bind target (`localhost`, `127.0.0.0/8`, `::1`/`[::1]`).
+///
+/// The daemon has no separate managed-mode flag, so non-loopback binds are gated by the
+/// explicit `ZERODECK_ALLOW_NON_LOOPBACK=1|true` opt-in in `load_config`.
+pub fn is_loopback_bind_host(host: str) -> bool {
+    if host == "localhost" {
+        return true
+    }
+    let candidate = if host.len() >= 2u64 && host.byte(0u64) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        host[1u64..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    let parsed: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(candidate)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(.V4(v4)) => (v4.bits() >> 24u32) == 127u32,
+        .Some(.V6(v6)) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+        .None => false,
+    }
+}
+
 /// Parses a decimal `u16` port (`0`..=`65535`).
 pub fn parse_port(raw: str) -> Option<u16> {
     if raw.len() == 0u64 {
@@ -247,6 +272,14 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
         } else {
             return .Err("unknown argument: ${arg}")
         }
+    }
+
+    let allow_non_loopback = match env_nonempty("ZERODECK_ALLOW_NON_LOOPBACK") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+    if !allow_non_loopback && !is_loopback_bind_host(host.clone()) {
+        return .Err("refusing non-loopback bind host `${host}`: ZeroDeck binds loopback by default; set ZERODECK_ALLOW_NON_LOOPBACK=1 to explicitly allow a non-loopback SERVER_HOST/--host")
     }
 
     let plugins_dir = join_path(unpriv, "plugins")

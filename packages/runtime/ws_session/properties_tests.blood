@@ -166,6 +166,79 @@ test "begin_call never retains queued bytes past max_queued_bytes" {
     }
 }
 
+priv fn frame_roundtrip_case(mut t: std.Tape) -> bool {
+    let opcode = pick_opcode(mut t)
+    let fin = if opcode.is_control() { true } else { t.bool() }
+    let limit: u64 = if opcode.is_control() { MAX_CONTROL_PAYLOAD } else { 384u64 }
+    let payload = t.bytes(limit)
+    let mask: [u8; 4] = [
+        std.Draw.draw<u8>(mut t),
+        std.Draw.draw<u8>(mut t),
+        std.Draw.draw<u8>(mut t),
+        std.Draw.draw<u8>(mut t),
+    ]
+    let encoded = encode_masked_frame(opcode, fin, mask, payload.view_of())
+    let .Ok(wire) = encoded else {
+        return false
+    }
+    let decoder = FrameDecoder.new(MAX_CONTROL_PAYLOAD + 512u64, true)
+    let offset: u64 = 0u64
+    let frame_done: bool = false
+    let saw_header: bool = false
+    let guard: u64 = 0u64
+    while !frame_done {
+        if guard >= wire.len() + 8u64 {
+            return false
+        }
+        let remaining = wire.len() - offset
+        if remaining == 0u64 && !saw_header {
+            return false
+        }
+        let take = if remaining == 0u64 {
+            0u64
+        } else {
+            std.num.min(t.uint_span(1u64, 19u64), remaining)
+        }
+        let step = decoder.step(wire[offset..offset + take])
+        match step {
+            .NeedMore { consumed } => {
+                if consumed > take {
+                    return false
+                }
+                offset = offset + consumed
+            },
+            .HeaderReady { consumed, header } => {
+                if consumed > take || consumed == 0u64 || saw_header || header.fin != fin
+                    || header.opcode != opcode || header.masked != true
+                    || header.payload_len != payload.len()
+                {
+                    return false
+                }
+                offset = offset + consumed
+                saw_header = true
+            },
+            .FrameReady { consumed, frame } => {
+                if consumed > take || !saw_header || frame.fin != fin
+                    || frame.opcode != opcode
+                    || !same_bytes(frame.payload.view_of(), payload.view_of())
+                {
+                    return false
+                }
+                offset = offset + consumed
+                frame_done = true
+            },
+            .Error { .. } => return false,
+        }
+        guard += 1u64
+    }
+    offset == wire.len() && decoder.in_header() && decoder.bytes_retained() == 0u64
+}
+
+test "tape-generated frames round-trip through arbitrary decoder read splits" (seed: u64, word: u64) {
+    let t: std.Tape = std.tape.fresh(seed ^ word)
+    assert frame_roundtrip_case(mut t)
+}
+
 test "arbitrary bytes fed to a session never trap and keep retention bounded" (seed: u64, word: u64) {
     let t = std.tape.fresh(seed ^ word)
     let max_message = 2048u64

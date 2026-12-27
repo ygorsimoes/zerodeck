@@ -310,6 +310,57 @@ test "static file routes serve assets with validators and block traversal" {
     }
 }
 
+test "conditional GET uses the live wall clock when no test override is set" {
+    let cfg = GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-live-clock",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-live-clock",
+        auth_token: "route-secret-token",
+    }
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {
+        // TestRouteAssets mtime is 1_700_000_000 s (Tue, 14 Nov 2023 22:13:20 GMT). The live wall
+        // clock is later than that, so a valid IMS returns 304 while a future IMS returns 200.
+        let not_modified = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT")
+        assert not_modified.status == 304u16
+        let future = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Sun, 01 Jan 2100 00:00:00 GMT")
+        assert future.status == 200u16
+    }
+}
+
+test "conditional GET honors an injected wall clock that advances between requests" {
+    // File mtime is 1_700_000_000 s; the request date is one second later. At the earlier clock
+    // it is in the future (200), and once the injected clock advances past it the request is
+    // not modified (304), without any real sleep.
+    let earlier = GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-clock-earlier",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-clock-earlier",
+        auth_token: "route-secret-token",
+        now_secs: .Some(1_700_000_000u64),
+    }
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(earlier) } {
+        let future = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:21 GMT")
+        assert future.status == 200u16
+    }
+    let advanced = GatewayConfig {
+        version: "0.1.7",
+        build_id: "route-clock-advanced",
+        python_host_ready: true,
+        safe_mode: false,
+        invocation_id: "route-clock-advanced",
+        auth_token: "route-secret-token",
+        now_secs: .Some(1_700_000_001u64),
+    }
+    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(advanced) } {
+        let not_modified = http.call(.Get, "/frontend/app.js", "If-Modified-Since: Tue, 14 Nov 2023 22:13:21 GMT")
+        assert not_modified.status == 304u16
+    }
+}
+
 test "plugin asset scope routes serve bundles dist assets data relative and reject traversal" {
     let cfg = route_cfg()
     provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, TestRouteAssets, NoGatewayBackend, GatewayFullApp(cfg) } {

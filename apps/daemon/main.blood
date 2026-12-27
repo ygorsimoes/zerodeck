@@ -998,7 +998,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
         auth_token,
-        now_secs: .Some(std.sys.Clock.now() / 1_000_000_000u64),
+        now_secs: .None,
     }
     let srv_cfg = gateway_http.GatewayServerConfig {
         host: cfg.host.clone(),

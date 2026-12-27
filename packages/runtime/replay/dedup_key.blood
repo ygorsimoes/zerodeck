@@ -23,7 +23,7 @@
 /// - Object dedupe uses `std.Map` (O(1) average upsert) and key ordering uses the standard
 ///   `Vec.sort` (O(n log n)), avoiding quadratic work on attacker-controlled large objects.
 ///
-/// Observed behavior of Blood 0.0.22 `std.json.Value.parse` (probed directly):
+/// Observed behavior of Blood 0.0.24 `std.json.Value.parse` (probed directly):
 /// - Preserves raw number text inside `Value.Number` (`"1.0"`, `"1e0"`, `"-0"` stay distinct
 ///   if encoded directly without normalizing through `as_u64`/`as_i64`/`as_f64`).
 /// - Preserves object insertion order and keeps duplicate keys (`len=3` for `{"b":1,"a":2,"b":3}`).

@@ -1,6 +1,6 @@
 /// Durable atomic file writes, exclusive creation, and directory syncing over `std.sys.Fs`.
 ///
-/// ## Guarantees of each `std.sys.Fs` primitive used (Blood 0.0.22)
+/// ## Guarantees of each `std.sys.Fs` primitive used (Blood 0.0.24)
 ///
 /// - `std.sys.Fs.write_durable(path, bytes, sync_mode)`:
 ///   Creates an exclusive sibling temp file (`OpenHow.CreateNew` / `O_EXCL`) named via
@@ -46,7 +46,7 @@
 /// ## Mode fidelity vs Rust `crates/zerodeck-platform/src/fs.rs:58-63`
 ///
 /// Rust's `atomic_write_mode` calls `fchmod` on the open descriptor so a requested `0644` survives
-/// `umask 077`, and mode-less `atomic_write` preserves an existing target's mode. Blood 0.0.22
+/// `umask 077`, and mode-less `atomic_write` preserves an existing target's mode. Blood 0.0.24
 /// provides `std.sys.set_file_mode(fd, mode)` under `.Fs`; this file uses it on native
 /// descriptors (virtual layers have no POSIX mode bits and are left to `open_mode_os`). Explicit
 /// modes are applied before the first write, and a mode-less `write_durable` recomputes the

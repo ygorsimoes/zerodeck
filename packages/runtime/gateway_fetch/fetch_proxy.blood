@@ -1,6 +1,6 @@
 /// Streaming `/fetch?fetch_url=<url>` HTTP/1.1 proxy server adapter.
 ///
-/// `pkg/http` 0.0.22 streaming limitation (documented for review):
+/// `pkg/http` 0.0.24 streaming limitation (documented for review):
 /// - `http.App` returns a single buffered `http.Response`.
 /// - `http.Handler` writes into one request `tx` buffer flushed after `handle` returns.
 /// - `http.StreamApp` / `http.StreamHandler` expose `StartSse` (`push_sse_raw`, SSE-only with no

@@ -171,8 +171,8 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just test-recovery` | Native Blood suites for `apps/recover`, `recover_reader`, `journal`, `journal_fs` |
 | `just test-privileged` | Root-only Docker tests (privilege drop, `security_w4_p0_02_cwd_probe.sh`, full native suite) |
 | `just test-qualification` | Packaged archive qualification (requires root + archive env vars; `linux/x86_64`) |
-| `just fuzz [target] [sec]` | Seeded Blood fuzz campaign (default `packages/runtime/ws_session` `60`) |
-| `just fuzz-all [sec]` | Fuzz `packages/platform/archives` and `packages/runtime/ws_session` |
+| `just fuzz [target] [sec]` | Run a Blood VM `--fuzz` campaign on one target (default `packages/runtime/ws_session` `60`) via `tools/fuzz-check.py` (fails on `executed=0`, `failed>0`, or `refused>0`) |
+| `just fuzz-all [sec]` | Independently run `packages/platform/archives` (`--seeds 1:8` and `--fuzz <sec>s`) and `packages/runtime/ws_session` (`--fuzz <sec>s`), failing if any lane executes 0 tests, refuses, or fails |
 | `just perf` / `perf-workload` | Build `--release` daemon and run `deploy/perf/measure.sh` / `workload.py` |
 | `just docs-links` | Check Markdown relative links, local fragments, and required pages |
 | `just clean` | Stop dev daemon, remove `.dev-home/`, compose services/volumes, `.blood/`, and `.dev-homebrew/` |
@@ -183,6 +183,13 @@ See [Troubleshooting](troubleshooting.md#just-check-runtime-asks-for-zerodeck_ex
 
 Note that `blood lint` is advisory only on Blood `0.0.24` (exits non-zero on style advisories) and
 is not part of any gate.
+
+In Blood `0.0.24`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined in a single
+`blood test` invocation: `(seed: u64)` tests are seed-only (`--seeds`), while `(seed: u64, word: u64)`
+/ `(seed: u64, mut t: std.Tape)` tests run under VM `--fuzz` (and `--seeds` for fixed seeds).
+`just fuzz-all` therefore runs both lanes for `packages/platform/archives` and the `--fuzz` lane
+for `packages/runtime/ws_session` independently, using `tools/fuzz-check.py` to fail closed if any
+lane exits non-zero or reports `executed=0`, `failed>0`, or `refused>0`.
 
 ## Policy and version tools (Blood binaries)
 

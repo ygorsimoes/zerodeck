@@ -1,6 +1,6 @@
 # Architecture overview
 
-ZeroDeck is a clean-room, MIT-licensed Decky plugin loader built as one Blood `0.0.22` workspace.
+ZeroDeck is a clean-room, MIT-licensed Decky plugin loader built as one Blood `0.0.24` workspace.
 Pure domain packages make decisions (`caps: []`) and adapters composed in `main` perform I/O. The
 workspace graph is enforced by [`tools/check-graph.sh`](../../tools/check-graph.sh) and mapped in the
 [repository layout](../migration/layout.md).

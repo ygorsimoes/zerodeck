@@ -44,7 +44,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Fuzz each target for 5 minutes (Blood VM fuzz)
         run: |
           set -euo pipefail

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verifica a politica de licenca e origem do package.lock (falha fechado).
 #
-# O `package.lock` do Blood 0.0.22 nao possui campo de licenca (o parser recusa campos
+# O `package.lock` do Blood nao possui campo de licenca (o parser recusa campos
 # desconhecidos em `LockedDep`). A fonte revisada da licenca fica em `package-licenses.json`
 # (metadata dos pacotes upstream no commit fixado), e este script exige que cada entrada do
 # lock tenha licenca SPDX da allowlist do AGENTS §1, URL/conexao conhecida, commit de 40 hex,

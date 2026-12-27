@@ -54,8 +54,8 @@ cd zerodeck
 ./scripts/dev-run.sh
 ```
 
-The script requires either Docker or Blood `0.0.22` on `PATH` plus `git`. It detects the host, uses
-host Blood or the pinned `zerodeck-blood-dev:0.0.22` Docker image, builds `daemon.main` and
+The script requires either Docker or Blood `0.0.24` on `PATH` plus `git`. It detects the host, uses
+host Blood or the pinned `zerodeck-blood-dev:0.0.24` Docker image, builds `daemon.main` and
 `zerodeck_cli.main`, and runs `zerodeckd` in the foreground on `http://127.0.0.1:1337` (`/healthz` is
 polled before the ready line). Plugins, settings, data, logs and binaries live in `./.dev-home`
 inside the checkout; no root is required and nothing is installed system-wide. Press `Ctrl-C` to

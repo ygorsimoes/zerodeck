@@ -13,7 +13,7 @@ PORT="${SERVER_PORT:-1337}"
 BUILD_ONLY=0
 CHECK_ONLY=0
 MODE="auto" # auto | native | docker
-BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:0.0.22}"
+BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:0.0.24}"
 DAEMON_PID=""
 
 usage() {
@@ -100,17 +100,17 @@ if [[ "${MODE}" == "auto" ]]; then
   elif command -v docker >/dev/null 2>&1; then
     MODE="docker"
   else
-    die "no Blood toolchain or Docker found" "install Blood 0.0.22 or Docker (see tools/blood/README.md), then rerun"
+    die "no Blood toolchain or Docker found" "install Blood 0.0.24 or Docker (see tools/blood/README.md), then rerun"
   fi
 fi
 
 if [[ "${MODE}" == "native" ]]; then
-  command -v blood >/dev/null 2>&1 || die "--native requires blood in PATH" "install Blood 0.0.22 or drop --native to use Docker"
+  command -v blood >/dev/null 2>&1 || die "--native requires blood in PATH" "install Blood 0.0.24 or drop --native to use Docker"
   BIN_DIR="${HOME_DIR}/bin"
   run_blood() { (cd "${ROOT}" && blood "$@"); }
 else
   command -v docker >/dev/null 2>&1 || die "--docker requires Docker" "install Docker or pass --native with Blood on PATH"
-  docker info >/dev/null 2>&1 || die "cannot reach the Docker daemon" "start Docker, or install Blood 0.0.22 and pass --native"
+  docker info >/dev/null 2>&1 || die "cannot reach the Docker daemon" "start Docker, or install Blood 0.0.24 and pass --native"
   if ! docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
     printf 'dev-run: building pinned Blood image %s from tools/blood/Dockerfile...\n' "${BLOOD_IMAGE}" >&2
     docker build -t "${BLOOD_IMAGE}" -f "${ROOT}/tools/blood/Dockerfile" "${ROOT}/tools/blood" \

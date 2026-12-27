@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run `blood test` while surfacing runtime environmental skips.
 
-Blood 0.0.22 only supports compile-time `@skip` metadata; tests that detect a missing
+Blood only supports compile-time `@skip` metadata; tests that detect a missing
 environment (non-root uid, absent kernel file or lifecycle env vars) used to return silently
 and count as passes. They now call a local `test_skip(reason)` helper that emits the structured
 `BLOOD_TEST_SKIP_V1 <reason>` marker through `dbg`. This harness adds `--show-output` so the

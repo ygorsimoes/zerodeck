@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Stages:
-#   blood             pinned Blood 0.0.22 + Clang/lld 21 toolchain (Ubuntu 26.04)
+#   blood             pinned Blood 0.0.24 + Clang/lld 21 toolchain (Ubuntu 26.04)
 #   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
 #   fuzz              dev image for seeded Blood fuzz campaigns
 #   frontend-builder, browser-harness-builder, blood-builder
@@ -20,8 +20,8 @@ FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS blood
-ARG BLOOD_VERSION=0.0.22
-ARG BLOOD_SHA256_AMD64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+ARG BLOOD_VERSION=0.0.24
+ARG BLOOD_SHA256_AMD64=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         lld \
     && rm -rf /var/lib/apt/lists/*
 
-# Download and install Blood 0.0.22 with fail-closed SHA-256 verification.
+# Download and install Blood 0.0.24 with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
 RUN arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
         amd64) blood_arch="x86_64"; blood_sha="${BLOOD_SHA256_AMD64}" ;; \
@@ -57,6 +57,10 @@ RUN arch="$(dpkg --print-architecture)" \
     && install -m 0755 "${blood_bin}" /opt/blood/bin/blood \
     && test -d "${src_root}/std-store" \
     && cp -a "${src_root}/std-store" /opt/blood/std-store \
+    && if [ -d "${src_root}/share/migrations" ]; then \
+        mkdir -p /opt/blood/share/blood \
+        && cp -a "${src_root}/share/migrations" /opt/blood/share/blood/migrations; \
+    fi \
     && if [ -f "${src_root}/LICENSE" ]; then install -m 0644 "${src_root}/LICENSE" /opt/blood/LICENSE; fi \
     && if [ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" /opt/blood/THIRD-PARTY-NOTICES.md; fi \
     && chmod -R a+rX /opt/blood \

@@ -34,7 +34,7 @@ Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. The
 ## Development environment
 
 Docker is the default way to develop ZeroDeck. The pinned Blood image is built from
-[`tools/blood/Dockerfile`](tools/blood/Dockerfile) (`zerodeck-blood-dev:0.0.22`): Blood 0.0.22 with
+[`tools/blood/Dockerfile`](tools/blood/Dockerfile) (`zerodeck-blood-dev:0.0.24`): Blood 0.0.24 with
 Clang/lld 21.1.8, Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, and `just`. CI runs
 the same recipes in the same image, so a green `just check` locally means a green required check in
 CI.
@@ -51,15 +51,15 @@ That is all. Run `just` to list every recipe.
 Build the pinned image and run the workspace checks directly:
 
 ```bash
-docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
+docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood check'
 
 docker run --rm --user 0:0 -v "$PWD":/workspace -v "$HOME/.cache/blood:/root/.cache/blood" \
-  -w /workspace zerodeck-blood-dev:0.0.22 sh -lc 'blood test --engine native'
+  -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood test --engine native'
 
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
+docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood build daemon.main -o /tmp/zd-daemon'
 ```
 
@@ -108,7 +108,7 @@ just lint-infra                               # version pins, compose config, ac
 blood test --fuzz 10s packages/runtime/ws_session  # seeded fuzz campaign
 ```
 
-Blood 0.0.22 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
+Blood 0.0.24 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
 the per-package test inventory and `pkg/verify` property/model tests instead.
 
 The shipped runtime image and release archive:
@@ -175,7 +175,7 @@ archives. The online `install.sh` channel/exact/preview selection is active and 
 metadata and bounded downloads before the host transaction.
 
 The `deny` job runs `tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`.
-Because `package.lock` (Blood 0.0.22) has no license field, `package-licenses.json` is the reviewed
+Because `package.lock` (Blood 0.0.24) has no license field, `package-licenses.json` is the reviewed
 metadata snapshot for each locked dependency; `tools/check-license.sh` fails closed if a locked
 entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,
 `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`), an unknown
@@ -186,7 +186,7 @@ that disagrees with the lock.
 
 - **Dependabot** opens weekly PRs (after a 7-day cooldown) for npm, pip, GitHub Actions and Docker
   base images. It does not bump the Blood toolchain, `just` or the pinned tools.
-- **Tools pinned in `tools/blood/Dockerfile`** (Blood 0.0.22, just, ruff, pyright) are bumped by
+- **Tools pinned in `tools/blood/Dockerfile`** (Blood 0.0.24, just, ruff, pyright) are bumped by
   hand: change the `ARG …_VERSION` and, for downloaded binaries, the matching `ARG …_SHA256_*`
   digest. The build fails closed on a mismatch.
 - **Blood:** change `toolchain` in [`workspace.blood`](workspace.blood) and `BLOOD_VERSION` /
@@ -204,7 +204,7 @@ Set `ZERODECK_NATIVE=1` to run the same recipes on your own toolchain:
 ZERODECK_NATIVE=1 just check
 ```
 
-You then need Blood 0.0.22 (see [`tools/blood/README.md`](tools/blood/README.md)), Clang >= 16, Node
+You then need Blood 0.0.24 (see [`tools/blood/README.md`](tools/blood/README.md)), Clang >= 16, Node
 26+ with `pnpm@12.29.0` (never `npm` or `yarn`), and Python >=3.10. Run `blood pkg fetch` once to
 populate `$HOME/.cache/blood`. Recipes that are Docker by nature (`lint-infra`, `py-test-on`,
 `py-matrix`, `smoke`, `up`, `dist`) still need Docker.

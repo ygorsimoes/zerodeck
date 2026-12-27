@@ -76,7 +76,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Inspect the draft or published candidate
         id: candidate
         env:
@@ -179,7 +179,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Verify the checked-out commit
         env:
           EXPECTED_SHA: ${{ github.sha }}
@@ -390,7 +390,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Confirm the immutable-release policy with the narrow admin token
         env:
           GH_TOKEN: ${{ secrets.PAT_ADM_READ }}
@@ -515,7 +515,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -557,7 +557,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Enforce the requested operation's postconditions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

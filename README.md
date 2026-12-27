@@ -9,7 +9,7 @@
 **A native, Blood-powered Decky plugin loader for Steam Deck.**
 
 [![CI](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml/badge.svg)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
-[![Blood 0.0.22](docs/assets/badge-blood.svg)](workspace.blood)
+[![Blood 0.0.24](docs/assets/badge-blood.svg)](workspace.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-c1121f?style=flat-square&labelColor=0a0507)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-website-c1121f?style=flat-square&labelColor=0a0507)](https://ygorsimoes.github.io/zerodeck/)
 
@@ -23,7 +23,7 @@
 
 ## 🌟 Why ZeroDeck
 
-- **Native core:** one Blood `0.0.22` daemon on `std` and `pkg/http`, with no bundled interpreter.
+- **Native core:** one Blood `0.0.24` daemon on `std` and `pkg/http`, with no bundled interpreter.
 - **Decky compatibility:** existing manifests, ESM/legacy bundles and Python `decky` backends.
 - **Hardened by default:** path jails, atomic writes, verified archives, privilege drop and signed updates.
 - **Fast and small:** millisecond startup, single-digit MiB idle memory and a compact binary.
@@ -48,7 +48,7 @@ Release status and install details: [Steam Deck guide](docs/guides/steamdeck.md#
 | Area | Highlights | Details |
 |---|---|---|
 | Plugins | Decky manifests, ESM/legacy bundles, Python `decky` backends | [Compatibility](docs/architecture/compatibility-matrix.md) |
-| Core | Blood `0.0.22` daemon; 9.5 MiB binary, 62 ms p95 launch, 9.4 MiB idle RSS | [Performance](docs/architecture/performance-budget.md) |
+| Core | Blood `0.0.24` daemon; 9.5 MiB binary, 62 ms p95 launch, 9.4 MiB idle RSS | [Performance](docs/architecture/performance-budget.md) |
 | Steam UI | CEF panel with overlay fallback; native QAM awaits physical verification | [Steam guide](docs/guides/steamdeck.md#open-it-in-gaming-mode) |
 | Safety | Path jails, atomic writes, verified archives, signed updates, privilege drop | [Threat model](docs/architecture/threat-model.md) |
 

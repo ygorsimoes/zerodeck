@@ -1,6 +1,6 @@
 # ZeroDeck Blood Development Image
 
-This directory defines the pinned Blood `0.0.22` development image (`zerodeck-blood-dev:0.0.22`)
+This directory defines the pinned Blood `0.0.24` development image (`zerodeck-blood-dev:0.0.24`)
 used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's Blood workspace.
 
 ## Base & Toolchain
@@ -13,7 +13,7 @@ used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's
     (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`)
   - **Python 3.14** (`>= 3.10` for Python host integration tests)
   - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
-- **Blood compiler:** `0.0.22` (`blood-0.0.22-linux-x86_64.tar.gz`, SHA-256 verified fail-closed
+- **Blood compiler:** `0.0.24` (`blood-0.0.24-linux-x86_64.tar.gz`, SHA-256 verified fail-closed
   before extraction)
   - Installed at `/opt/blood/bin/blood`
   - Standard store at `/opt/blood/std-store`
@@ -24,7 +24,7 @@ used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's
 ## Build
 
 ```sh
-docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
+docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 ```
 
 ## Usage
@@ -32,16 +32,16 @@ docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
 Standard workspace check:
 
 ```sh
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 sh -lc 'blood check'
+docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood check'
 ```
 
 Build a binary and run native tests:
 
 ```sh
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
+docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood --version && blood check && blood build daemon.main -o /tmp/zd-daemon'
 
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
+docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood test --engine native packages/runtime/ws_session'
 ```
 
@@ -51,22 +51,29 @@ The image runs as `dev` (`1000:1000`) by default. Pass `--user 0:0` for privileg
 when running inside a root-owned worktree where `dev` cannot create `.blood/`):
 
 ```sh
-docker run --rm --user 0:0 -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
+docker run --rm --user 0:0 -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood test --engine native'
 ```
 
 If your host user has a different UID/GID than `1000:1000`, pass `--user "$(id -u):$(id -g)"`.
 
-## Build Cache (`.blood/`)
+## Build Cache (`$HOME/.cache/blood`)
 
-Blood stores its incremental store and build cache in `.blood/` inside the mounted worktree
-(`/workspace/.blood`). This directory is ignored by `.gitignore` and stays on the host between
-`docker run --rm` invocations so repeated checks, tests, and builds reuse cached artifacts.
+Blood `0.0.24` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
+in `v1/ws/<key>/f37/`, and fetched packages with their provenance receipts in `v1/pkgs/` (the old
+in-checkout `.blood/` cache was removed in `0.0.23`; `just` still uses `.blood/bin/` for built
+scratch binaries). Mount the cache volume — for example
+`-v "$HOME/.cache/blood:/root/.cache/blood"` with `--user 0:0`, or
+`-v "$HOME/.cache/blood:/home/dev/.cache/blood"` as the default `dev` user — so repeated checks,
+tests, builds and offline `blood check`/`blood map` reuse cached artifacts.
 
-Fetched Blood packages (e.g. `pkg/http` from `package.lock`) live under `$HOME/.cache/blood`.
-Run `blood pkg fetch` once inside the container or mount your host cache (e.g.
-`-v "$HOME/.cache/blood:/home/dev/.cache/blood"`, or `/root/.cache/blood` with `--user 0:0`) so
-`blood check` and `blood map` can verify `package.lock` offline.
+Run `blood pkg fetch` once inside the container (online) to populate `v1/pkgs/` for the locked
+packages; afterwards `BLOOD_OFFLINE=1 blood pkg fetch`, `blood check` and the native suite work from
+the mounted cache.
+
+For parity with older verification workflows, tag the same image as
+`zerodeck-blood-dev:0.0.24-verify` (`docker tag zerodeck-blood-dev:0.0.24 zerodeck-blood-dev:0.0.24-verify`);
+the image already carries `git` and the bundled `share/migrations` needed by `blood rewrite --to`.
 
 ## Re-pinning the Toolchain
 

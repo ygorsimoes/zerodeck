@@ -70,8 +70,10 @@ just release -- --repo owner/repo verify --channel stable \
 ## Qualification (`release-qualification/v2`)
 
 The retired VM/QEMU/KVM gate is gone. Repository branch protection must require the CI job ids
-`blood` (running the Blood verification), `infra`, `python`, `frontend`, `website`, `docker`
-**and** `lifecycle` (the packaged host/recovery run) for `main`.
+`blood` (running the Blood verification), `infra`, `python`, `frontend` and `docker` for `main`.
+The preview publisher additionally requires the `lifecycle` job (the packaged host/recovery run)
+from the same CI run; that is an extra preview requirement, not a branch-protection check on
+`main`.
 `.github/workflows/qualify-release.yml`:
 
 - checks out protected `main` and records its commit as `harnessSha`; the workflow run itself must

@@ -5,8 +5,9 @@ name: CI
 # the `dev` image built by .github/actions/dev-image or their own pinned tools. Branch protection
 # keeps the required ids `blood`, `infra`, `python`, `frontend` and `docker` stable: `blood` is the
 # Blood verification (including the package graph, version and lock license/source policy), and
-# `infra` is the fast infrastructure policy gate (`just lint-infra`: toolchain pins, compose
-# config, actionlint, zizmor and hadolint).
+# `infra` is the fast infrastructure policy gate (`just lint-infra`: toolchain pins, glibc-sysroot
+# sync, compose config, actionlint, zizmor and hadolint). Preview publishing additionally requires
+# `lifecycle` from the same run; that is an extra preview requirement, not a required main check.
 
 on:
   push:
@@ -50,9 +51,9 @@ jobs:
         run: just check-blood
 
   # Fast infrastructure/policy gate kept under the required `infra` id. It needs no dev image and no
-  # Blood toolchain: `just lint-infra` syncs the toolchain pins and runs compose config, actionlint,
-  # zizmor and hadolint. The package graph, license and version policy runs in `blood` via
-  # `just check-blood`.
+  # Blood toolchain: `just lint-infra` syncs the toolchain pins and glibc-sysroot block and runs
+  # compose config, actionlint, zizmor and hadolint. The package graph, license and version policy
+  # runs in `blood` via `just check-blood`.
   infra:
     name: infra
     runs-on: ubuntu-latest

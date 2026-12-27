@@ -84,6 +84,14 @@ function sameErrors(left: readonly PluginLoadError[], right: readonly PluginLoad
   return true;
 }
 
+/** Structured diagnostic emitted when an ESM `import()` stays pending past `importTimeoutMs`. */
+export interface PluginImportTimeoutDiagnostic {
+  name: string;
+  attempt: number;
+  url: string;
+  timeoutMs: number;
+}
+
 export interface PluginLoaderDeps {
   origin: string;
   getToken: () => string | undefined;
@@ -97,6 +105,13 @@ export interface PluginLoaderDeps {
   /** Called after a successful load/unload so the Quick Access Menu can re-render. */
   onChange?: () => void;
   onError?: (error: PluginLoadError) => void;
+  /**
+   * Optional diagnostic timeout (ms) for a pending ESM `import()`. Emits a structured warning
+   * without cancelling module evaluation or altering load/disable semantics.
+   */
+  importTimeoutMs?: number;
+  /** Optional sink for import-timeout diagnostics; defaults to `console.warn`. */
+  onImportTimeout?: (diagnostic: PluginImportTimeoutDiagnostic) => void;
 }
 
 const ESMODULE_V1 = 1;
@@ -107,6 +122,7 @@ interface LoadAttempt {
   /** Picker ownership identity for this activation, independent from older attempts. */
   readonly owner: object;
   api?: DeckyApiActivation;
+  importTimer?: ReturnType<typeof setTimeout>;
   released: boolean;
 }
 
@@ -119,6 +135,10 @@ function isLoadable(summary: PluginSummary): boolean {
  * Loads Decky plugin bundles without recompiling them. ESM plugins import from
  * `/plugins/<name>/dist/index.js`; legacy plugins evaluate `/plugins/<name>/frontend_bundle` and
  * receive the compatibility API object.
+ *
+ * Plugins share the Steam page JS realm (no sandbox isolation). Native ESM `import()` evaluates
+ * top-level module code before resolving and cannot be cancelled by a generation change; the
+ * generation guard protects factory execution and plugin activation so stale plugins never mount.
  */
 export class PluginLoader {
   private readonly deps: Required<Pick<PluginLoaderDeps, 'origin' | 'getToken' | 'router'>> &
@@ -255,8 +275,10 @@ export class PluginLoader {
 
     for (const summary of summaries) {
       if (!isLoadable(summary)) {
-        // `unload` also invalidates an in-flight import so stale plugin code never evaluates;
-        // entering safe mode or disabling a plugin dismounts it and clears its stale load error.
+        // `unload` also invalidates an in-flight attempt so a stale factory never runs or
+        // activates. Native ESM `import()` evaluates top-level module code before resolving and
+        // cannot be cancelled in the shared Steam page. Entering safe mode or disabling a plugin
+        // dismounts it and clears its stale load error.
         this.unload(summary.name);
         if (this.errors.delete(summary.name)) {
           this.snapshotDirty = true;
@@ -333,8 +355,9 @@ export class PluginLoader {
         summary.load_type === ESMODULE_V1
           ? await this.loadEsm(summary, token, attempt)
           : await this.loadLegacy(summary, token, attempt);
-      // The token moved while the module was imported or the legacy bundle was fetched: do not
-      // evaluate stale plugin code, and never let it register listeners over a newer instance.
+      // The attempt moved while the module was imported or the legacy bundle was fetched: top-level
+      // ESM evaluation cannot be cancelled, so do not run or publish a stale factory, and never
+      // let it keep listeners over a newer instance.
       if (!definition || this.disposed) {
         return;
       }
@@ -343,7 +366,11 @@ export class PluginLoader {
       }
       // The desired state may have changed while an import, fetch or factory was in flight.
       if (!this.isAttemptCurrent(summary, token, attempt)) {
-        definition.onDismount?.();
+        try {
+          definition.onDismount?.();
+        } catch (err: unknown) {
+          console.warn(`[ZeroDeck] onDismount failed for ${summary.name}`, err);
+        }
         return;
       }
       this.loaded.set(summary.name, {
@@ -477,9 +504,17 @@ export class PluginLoader {
     );
   }
 
+  private clearImportTimer(attempt: LoadAttempt): void {
+    if (attempt.importTimer !== undefined) {
+      clearTimeout(attempt.importTimer);
+      attempt.importTimer = undefined;
+    }
+  }
+
   private releaseAttempt(attempt: LoadAttempt): void {
     if (attempt.released) return;
     attempt.released = true;
+    this.clearImportTimer(attempt);
     attempt.api?.dispose();
     cancelActivePickers(attempt.owner);
   }
@@ -496,7 +531,32 @@ export class PluginLoader {
     const importModule =
       this.deps.importModule ??
       ((url: string) => import(/* @vite-ignore */ url) as Promise<{ default?: unknown }>);
-    const module = await importModule(moduleUrl);
+    const timeoutMs = this.deps.importTimeoutMs;
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      attempt.importTimer = setTimeout(() => {
+        attempt.importTimer = undefined;
+        if (!this.isAttemptCurrent(summary, token, attempt)) return;
+        const diagnostic: PluginImportTimeoutDiagnostic = {
+          name: summary.name,
+          attempt: token,
+          url: moduleUrl,
+          timeoutMs,
+        };
+        if (this.deps.onImportTimeout) {
+          this.deps.onImportTimeout(diagnostic);
+        } else {
+          console.warn('[ZeroDeck] plugin ESM import is still pending', diagnostic);
+        }
+      }, timeoutMs);
+    }
+    // Native `import()` runs top-level module evaluation before this promise resolves; the
+    // generation guard below prevents stale factory invocation and activation, not evaluation.
+    let module: { default?: unknown };
+    try {
+      module = await importModule(moduleUrl);
+    } finally {
+      this.clearImportTimer(attempt);
+    }
     if (!this.isAttemptCurrent(summary, token, attempt)) {
       return undefined;
     }

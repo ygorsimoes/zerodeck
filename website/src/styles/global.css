@@ -248,7 +248,34 @@ body > footer a:where(:hover) {
 }
 
 .zd-breadcrumb a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
   transition: color 150ms ease;
+}
+
+.zd-changelog a {
+  min-width: 1.5rem;
+  font-weight: 550;
+  color: var(--color-fd-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.zd-terminal-bar a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding-inline: 0.25rem;
+}
+
+.zd-anchor-heading h2 > a,
+.zd-anchor-heading h3 > a,
+.zd-anchor-heading h4 > a,
+.zd-anchor-heading h5 > a,
+.zd-anchor-heading h6 > a {
+  color: inherit;
+  text-decoration: none;
 }
 
 .zd-pagination a > div {
@@ -289,6 +316,12 @@ body > footer a:where(:hover) {
 }
 
 .zd-docs-body p {
+  text-wrap: pretty;
+}
+
+.zd-changelog p {
+  margin-top: 0.85rem;
+  overflow-wrap: anywhere;
   text-wrap: pretty;
 }
 
@@ -346,6 +379,36 @@ body > footer a:where(:hover) {
 .zd-docs-body hr {
   margin: 2.5rem 0;
   border-color: var(--color-fd-border);
+}
+
+.zd-changelog code {
+  padding: 0.14em 0.4em;
+  font-family: var(--zd-font-mono);
+  font-size: 0.84em;
+  color: var(--color-fd-foreground);
+  border: 1px solid color-mix(in oklab, var(--zd-accent) 14%, var(--color-fd-border));
+  border-radius: 0.4rem;
+  background: color-mix(in oklab, var(--color-fd-muted) 75%, var(--color-fd-card));
+}
+
+.zd-changelog pre {
+  margin-top: 1rem;
+  padding: 1rem;
+  overflow-x: auto;
+  font-family: var(--zd-font-mono);
+  font-size: 0.875rem;
+  line-height: 1.7;
+  color: var(--color-fd-foreground);
+  background: var(--zd-code-bg);
+  border: 1px solid var(--zd-code-border);
+  border-radius: var(--zd-radius-md);
+}
+
+.zd-changelog pre code {
+  padding: 0;
+  font-size: inherit;
+  border: 0;
+  background: transparent;
 }
 
 .zd-docs-body a code {
@@ -509,6 +572,44 @@ body > footer a:where(:hover) {
   background: color-mix(in oklab, var(--callout-color) 80%, transparent);
 }
 
+.zd-docs-body figure.shiki button {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+}
+
+.zd-changelog {
+  min-width: 0;
+  max-width: 68ch;
+  margin-top: 2rem;
+  overflow-wrap: anywhere;
+  color: var(--color-fd-foreground);
+  font-size: 1rem;
+  line-height: 1.75;
+}
+
+.zd-changelog h2 {
+  margin-top: 2.5rem;
+  padding-bottom: 0.4rem;
+  overflow-wrap: anywhere;
+  font-size: 1.5rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.zd-changelog h3 {
+  margin-top: 1.75rem;
+  overflow-wrap: anywhere;
+  font-size: 1.125rem;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.zd-changelog li > p {
+  margin-top: 0.5rem;
+}
+
 /* ── Sidebar and table of contents ───────────────────────────────────────── */
 
 #nd-subnav {
@@ -533,6 +634,7 @@ body > footer a:where(:hover) {
 }
 
 #nd-toc a {
+  min-height: 2.25rem;
   border-radius: 0.375rem;
   transition: color 150ms ease;
 }
@@ -788,13 +890,6 @@ textarea::placeholder {
   padding-inline-end: 3rem;
 }
 
-.zd-anchor-heading h2 > a,
-.zd-anchor-heading h3 > a,
-.zd-anchor-heading h4 > a {
-  color: inherit;
-  text-decoration: none;
-}
-
 .zd-anchor-button {
   position: absolute;
   top: 50%;
@@ -816,15 +911,15 @@ textarea::placeholder {
     color 150ms ease;
 }
 
-.zd-anchor-heading:hover .zd-anchor-button,
-.zd-anchor-heading:focus-within .zd-anchor-button,
-.zd-anchor-button:focus-visible {
-  opacity: 1;
-}
-
 .zd-anchor-button:hover {
   color: var(--color-fd-foreground);
   background: var(--color-fd-accent);
+}
+
+.zd-anchor-button:focus-visible,
+.zd-anchor-heading:hover .zd-anchor-button,
+.zd-anchor-heading:focus-within .zd-anchor-button {
+  opacity: 1;
 }
 
 .zd-anchor-button svg {
@@ -838,11 +933,6 @@ textarea::placeholder {
   }
 }
 
-.zd-docs-body figure.shiki button {
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-}
-
 .zd-docs-body figure.shiki pre[tabindex="0"],
 .zd-docs-body figure.shiki [tabindex="0"] {
   outline-offset: 2px;
@@ -854,8 +944,7 @@ textarea::placeholder {
 }
 
 #nd-sidebar button,
-#nd-sidebar-mobile button,
-#nd-toc a {
+#nd-sidebar-mobile button {
   min-height: 2.25rem;
 }
 
@@ -866,37 +955,6 @@ textarea::placeholder {
 }
 
 /* ── Changelog ───────────────────────────────────────────────────────────── */
-
-.zd-changelog {
-  min-width: 0;
-  max-width: 68ch;
-  margin-top: 2rem;
-  color: var(--color-fd-foreground);
-  font-size: 1rem;
-  line-height: 1.75;
-}
-
-.zd-changelog h2 {
-  margin-top: 2.5rem;
-  padding-bottom: 0.4rem;
-  font-size: 1.5rem;
-  font-weight: 650;
-  line-height: 1.3;
-  letter-spacing: -0.02em;
-  border-bottom: 1px solid var(--color-fd-border);
-}
-
-.zd-changelog h3 {
-  margin-top: 1.75rem;
-  font-size: 1.125rem;
-  font-weight: 650;
-  line-height: 1.4;
-}
-
-.zd-changelog p {
-  margin-top: 0.85rem;
-  text-wrap: pretty;
-}
 
 .zd-changelog ul {
   margin-top: 0.85rem;
@@ -911,88 +969,7 @@ textarea::placeholder {
 
 .zd-changelog li {
   margin-top: 0.4rem;
-}
-
-.zd-changelog li > p {
-  margin-top: 0.5rem;
-}
-
-.zd-changelog a {
-  font-weight: 550;
-  color: var(--color-fd-primary);
-  text-decoration: underline;
-  text-underline-offset: 0.22em;
-}
-
-.zd-changelog code {
-  padding: 0.14em 0.4em;
-  font-family: var(--zd-font-mono);
-  font-size: 0.84em;
-  color: var(--color-fd-foreground);
-  border: 1px solid color-mix(in oklab, var(--zd-accent) 14%, var(--color-fd-border));
-  border-radius: 0.4rem;
-  background: color-mix(in oklab, var(--color-fd-muted) 75%, var(--color-fd-card));
-}
-
-.zd-changelog pre {
-  margin-top: 1rem;
-  padding: 1rem;
-  overflow-x: auto;
-  font-family: var(--zd-font-mono);
-  font-size: 0.875rem;
-  line-height: 1.7;
-  color: var(--color-fd-foreground);
-  background: var(--zd-code-bg);
-  border: 1px solid var(--zd-code-border);
-  border-radius: var(--zd-radius-md);
-}
-
-.zd-changelog pre code {
-  padding: 0;
-  font-size: inherit;
-  border: 0;
-  background: transparent;
-}
-
-/* ── Reduced motion ──────────────────────────────────────────────────────── */
-
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-
-  .zd-pagination a,
-  .zd-button,
-  .zd-feature-card,
-  .zd-copy-button,
-  .zd-inline-link,
-  .zd-nav-link,
-  .zd-docs-source,
-  .zd-theme-toggle,
-  .zd-anchor-button,
-  #nd-sidebar a[href],
-  #nd-sidebar button,
-  #nd-sidebar-mobile a[href],
-  #nd-sidebar-mobile button,
-  .zd-docs-body a,
-  .zd-docs-body tbody tr {
-    transition: none !important;
-  }
-
-  .zd-pagination a:hover,
-  .zd-button:hover,
-  .zd-feature-card:hover {
-    transform: none !important;
-  }
+  overflow-wrap: anywhere;
 }
 
 /* ── Installation selector ───────────────────────────────────────────────── */
@@ -1093,12 +1070,6 @@ textarea::placeholder {
   user-select: text;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .zd-choice {
-    transition: none !important;
-  }
-}
-
 .zd-outline-action {
   display: inline-flex;
   align-items: center;
@@ -1123,12 +1094,6 @@ textarea::placeholder {
   border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-control-border));
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .zd-outline-action {
-    transition: none !important;
-  }
-}
-
 /* ── Link touch targets in prose and shared actions ──────────────────────── */
 
 .zd-inline-link {
@@ -1150,36 +1115,52 @@ textarea::placeholder {
   text-decoration-color: currentColor;
 }
 
-.zd-breadcrumb a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 2rem;
-}
-
-.zd-terminal-bar a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 2.75rem;
-  padding-inline: 0.25rem;
-}
-
-.zd-changelog {
-  overflow-wrap: anywhere;
-}
-
-.zd-changelog h2,
-.zd-changelog h3,
-.zd-changelog p,
-.zd-changelog li {
-  overflow-wrap: anywhere;
-}
+/* ── Reduced motion ─────────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
-  .zd-inline-link {
-    transition: none !important;
+  html {
+    scroll-behavior: auto;
   }
-}
 
-.zd-changelog a {
-  min-width: 1.5rem;
+  :root:root:root *,
+  :root:root:root *::before,
+  :root:root:root *::after {
+    scroll-behavior: auto;
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+  }
+
+  :root:root:root
+    :is(
+      .zd-pagination a,
+      .zd-button,
+      .zd-feature-card,
+      .zd-copy-button,
+      .zd-inline-link,
+      .zd-nav-link,
+      .zd-docs-source,
+      .zd-theme-toggle,
+      .zd-anchor-button,
+      .zd-choice,
+      .zd-outline-action,
+      .zd-docs-body a,
+      .zd-docs-body tbody tr
+    ) {
+    transition: none;
+  }
+
+  :root:root:root :is(.zd-pagination a:hover, .zd-button:hover, .zd-feature-card:hover) {
+    transform: none;
+  }
+
+  :root:root:root
+    :is(
+      #nd-sidebar a[href],
+      #nd-sidebar button,
+      #nd-sidebar-mobile a[href],
+      #nd-sidebar-mobile button
+    ) {
+    transition: none;
+  }
 }

@@ -185,8 +185,12 @@ priv fn process_ws_message_impl(
             } else {
                 "[]"
             }
-            let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
-            match coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json, fp_json, fp_err) {
+            let action = if call.route == "utilities/filepicker" {
+                handle_filepicker_call(mut coord, now_ns, token.raw, scope.clone(), replay.WS_CODE_CALL, call)
+            } else {
+                coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_CALL, call, plugins_json, health_json, .None, .None)
+            }
+            match action {
                 .SendNow { frame } => {
                     flush_deferred_ws_outputs(mut coord, mut ws_loop)
                     enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))
@@ -228,8 +232,12 @@ priv fn process_ws_message_impl(
                 } else {
                     "[]"
                 }
-                let (fp_json, fp_err) = precompute_filepicker(coord, call.route.clone(), call.args_json.clone())
-                match coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, fp_json, fp_err) {
+                let action = if call.route == "utilities/filepicker" {
+                    handle_filepicker_call(mut coord, now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call)
+                } else {
+                    coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, .None, .None)
+                }
+                match action {
                     .SendNow { frame } => {
                         flush_deferred_ws_outputs(mut coord, mut ws_loop)
                         enqueue_to_token(mut ws_loop, token.raw, encode_reply_frame(frame))

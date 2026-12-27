@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -29,6 +37,28 @@ test('exported HTML internal links and assets resolve under /zerodeck', () => {
 test('exported landing shows the Blood toolchain version from workspace.blood', () => {
   const html = readFileSync(path.join(defaultDistDir, 'index.html'), 'utf8');
   assert.ok(html.includes(`Blood ${readBloodToolchain()}`));
+});
+
+test('exported HTML has no published-release or changelog links', () => {
+  const htmlFiles: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(absolute);
+      else if (entry.name.endsWith('.html')) htmlFiles.push(absolute);
+    }
+  };
+  walk(defaultDistDir);
+  assert.ok(htmlFiles.length > 0, 'the build must contain HTML pages');
+  for (const file of htmlFiles) {
+    const relative = path.relative(defaultDistDir, file);
+    const html = readFileSync(file, 'utf8');
+    assert.equal(html.includes('releases/latest'), false, `${relative} links to releases/latest`);
+    assert.equal(html.includes('/changelog/'), false, `${relative} links to /changelog/`);
+  }
+  assert.equal(existsSync(path.join(defaultDistDir, 'changelog')), false);
+  const sitemap = readFileSync(path.join(defaultDistDir, 'sitemap-0.xml'), 'utf8');
+  assert.equal(sitemap.includes('/changelog/'), false, 'sitemap must not include /changelog/');
 });
 
 test('exported docs sidebar groups pages in order and keeps Download reachable', () => {

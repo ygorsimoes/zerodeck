@@ -1,7 +1,7 @@
 ---
 import Layout from '@/layouts/Layout.astro';
 import { readBloodToolchain } from '@/lib/blood-version';
-import { INSTALLER_URL } from '@/lib/install';
+import { BUILD_FROM_MAIN_COMMAND, DEV_RUN_URL } from '@/lib/install';
 import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const docsHome = docsRoute('');
@@ -13,7 +13,7 @@ const performanceBudgets = docsRoute('architecture/performance-budget');
 const threatModel = docsRoute('architecture/threat-model');
 const previewDescriptors = docsRoute('architecture/preview-descriptors');
 const downloadPage = `${BASE_PATH}/download/`;
-const installCommand = `curl -fsSL ${INSTALLER_URL} | bash`;
+const installCommand = BUILD_FROM_MAIN_COMMAND;
 const bloodLabel = `Blood ${readBloodToolchain()}`;
 
 const facts = [
@@ -87,9 +87,9 @@ const features = [
 const steps = [
   {
     number: '01',
-    title: 'Install the signed release',
+    title: 'Build from main',
     description:
-      'The installer verifies the signed manifest and both archives, preflights disk space and shows the plan before applying it.',
+      'The checked-in dev-run script clones main, builds the daemon and CLI with the pinned Blood toolchain or Docker, and starts zerodeckd on loopback.',
   },
   {
     number: '02',
@@ -160,7 +160,7 @@ const steps = [
         </div>
         <p class="mt-4 text-sm text-fd-muted-foreground">
           <a href="#quickstart" class="zd-inline-link font-medium">
-            Jump to the one-line install command <span aria-hidden="true">↓</span>
+            Jump to the build-from-main command <span aria-hidden="true">↓</span>
           </a>
         </p>
         <ul
@@ -200,12 +200,14 @@ const steps = [
             id="quickstart-title"
             class="mt-3 text-balance text-2xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-3xl"
           >
-            Install in one command
+            Build from main (pre-release)
           </h2>
           <p class="mt-3 text-pretty text-base leading-7 text-fd-muted-foreground">
-            Open <strong class="font-medium text-fd-foreground">Konsole</strong> in Desktop Mode
-            as your normal desktop user and run the verified installer. Stop Decky Loader first —
-            both use <code class="font-mono text-fd-foreground">127.0.0.1:1337</code>.
+            <strong class="font-medium text-fd-foreground">No ZeroDeck version has been published yet.</strong>
+            Open <strong class="font-medium text-fd-foreground">Konsole</strong> in Desktop Mode as your
+            normal desktop user and run the checked-in build script to clone main, build and start
+            ZeroDeck. Stop Decky Loader first — both use
+            <code class="font-mono text-fd-foreground">127.0.0.1:1337</code>.
           </p>
           <ul class="mt-5 space-y-2.5 text-base leading-7 text-fd-muted-foreground">
             <li class="flex gap-2.5">
@@ -221,7 +223,7 @@ const steps = [
               >
                 <path d="m4 10.5 4 4 8-9"></path>
               </svg>
-              <span>Verifies the signed manifest and both archives before changing anything.</span>
+              <span>Builds the daemon and CLI with host Blood or the pinned Docker image.</span>
             </li>
             <li class="flex gap-2.5">
               <svg
@@ -236,7 +238,7 @@ const steps = [
               >
                 <path d="m4 10.5 4 4 8-9"></path>
               </svg>
-              <span>Keeps a previous generation selectable and preserves ~/homebrew plugins and data.</span>
+              <span>Needs no root and keeps plugins, settings, data and binaries in ./.dev-home.</span>
             </li>
             <li class="flex gap-2.5">
               <svg
@@ -273,10 +275,10 @@ const steps = [
               <span class="font-mono uppercase tracking-[0.14em]">Konsole · Desktop Mode</span>
             </span>
             <a
-              href={INSTALLER_URL}
+              href={DEV_RUN_URL}
               class="font-mono text-xs text-fd-muted-foreground underline underline-offset-2 hover:text-fd-foreground"
             >
-              install.sh
+              dev-run.sh
             </a>
           </div>
           <div class="p-4 sm:p-5">
@@ -308,12 +310,12 @@ const steps = [
               </button>
               <span class="text-xs leading-5 text-fd-muted-foreground" data-copy-fallback>
                 Select the command to copy it, or open the
-                <a href={INSTALLER_URL} class="zd-fallback-link underline underline-offset-2 hover:text-fd-foreground"
-                  >raw install script</a
+                <a href={DEV_RUN_URL} class="zd-fallback-link underline underline-offset-2 hover:text-fd-foreground"
+                  >checked-in build script</a
                 >.
               </span>
               <span class="text-xs text-fd-muted-foreground">
-                The installer asks for sudo once, shows the plan and waits for confirmation first.
+                Builds from main, needs no sudo and runs on loopback.
               </span>
               <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
             </div>

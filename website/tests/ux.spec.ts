@@ -72,7 +72,7 @@ function contrastRatio(a: string, b: string): number {
 }
 
 test.describe('skip link and landmarks', () => {
-  const routes = ['/', '/download/', '/changelog/', '/404.html'];
+  const routes = ['/', '/download/', '/404.html'];
 
   for (const route of routes) {
     test(`${route} exposes a skip link, one main landmark and top-level navigation`, async ({
@@ -105,9 +105,8 @@ test.describe('skip link and landmarks', () => {
       expect(landmarks.navsInsideMain).toBe(0);
       expect(landmarks.footer).toBe(1);
       expect(landmarks.themeToggle).toBe(1);
-      expect(landmarks.navLinks).toEqual(
-        expect.arrayContaining(['Docs', 'Download', 'Changelog', 'GitHub']),
-      );
+      expect(landmarks.navLinks).toEqual(expect.arrayContaining(['Docs', 'Download', 'GitHub']));
+      expect(landmarks.navLinks).not.toContain('Changelog');
     });
   }
 
@@ -128,6 +127,7 @@ test.describe('skip link and landmarks', () => {
       headersInsideMain: document.querySelectorAll('main header').length,
       globalNavInsideMain: document.querySelectorAll('main nav[aria-label="Main navigation"]')
         .length,
+      downloadLink: document.querySelectorAll('#nd-sidebar a[href="/zerodeck/download/"]').length,
       changelogLink: document.querySelectorAll('#nd-sidebar a[href="/zerodeck/changelog/"]').length,
       githubLink: Array.from(document.querySelectorAll('#nd-sidebar a[href]')).some((link) =>
         (link.getAttribute('href') ?? '').includes('github.com/ygorsimoes/zerodeck'),
@@ -135,7 +135,8 @@ test.describe('skip link and landmarks', () => {
     }));
     expect(landmarks.headersInsideMain).toBe(0);
     expect(landmarks.globalNavInsideMain).toBe(0);
-    expect(landmarks.changelogLink).toBeGreaterThan(0);
+    expect(landmarks.downloadLink).toBeGreaterThan(0);
+    expect(landmarks.changelogLink).toBe(0);
     expect(landmarks.githubLink).toBe(true);
   });
 });
@@ -146,7 +147,6 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     await page.goto(`${BASE}/download/`);
-    await page.getByText('PR Preview', { exact: true }).click();
 
     const result = await page.evaluate(() => {
       const parse = (value: string): [number, number, number] => {
@@ -204,23 +204,11 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
         border: token('--color-fd-control-border'),
         ring: token('--color-fd-ring'),
       };
-      const input = document.querySelector<HTMLInputElement>('input[data-install-input="pr"]');
-      const checkbox = document.querySelector<HTMLInputElement>('input[data-install-input="full"]');
-      const unselected = document.querySelector<HTMLElement>('.zd-choice[data-selected="false"]');
-      const inputStyle = input ? getComputedStyle(input) : null;
-      const checkboxStyle = checkbox ? getComputedStyle(checkbox) : null;
-      const cardStyle = unselected ? getComputedStyle(unselected) : null;
-      const placeholder = input ? getComputedStyle(input, '::placeholder').color : '';
-      const inputBg = inputStyle?.backgroundColor ?? '';
       const ratios = {
         borderOnBg: ratio(tokens.border, tokens.bg),
         borderOnCard: ratio(tokens.border, tokens.card),
         borderOnMuted: ratio(tokens.border, tokens.muted),
         borderOnAccent: ratio(tokens.border, tokens.accent),
-        inputBorderOnBg: inputStyle ? ratio(inputStyle.borderTopColor, tokens.bg) : 0,
-        checkboxBorderOnBg: checkboxStyle ? ratio(checkboxStyle.borderTopColor, tokens.bg) : 0,
-        cardBorderOnCard: cardStyle ? ratio(cardStyle.borderTopColor, tokens.card) : 0,
-        placeholderOnInput: ratio(placeholder, inputBg),
         fgOnBg: ratio(tokens.fg, tokens.bg),
         fgOnCard: ratio(tokens.fg, tokens.card),
         mutedOnBg: ratio(tokens.mutefg, tokens.bg),
@@ -231,9 +219,6 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
       };
       return {
         dark: document.documentElement.classList.contains('dark'),
-        tokenBorder: tokens.border,
-        inputBorder: inputStyle?.borderTopColor ?? '',
-        cardBorder: cardStyle?.borderTopColor ?? '',
         ratios,
       };
     });
@@ -243,10 +228,6 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
     expect(result.ratios.borderOnCard).toBeGreaterThanOrEqual(3);
     expect(result.ratios.borderOnMuted).toBeGreaterThanOrEqual(3);
     expect(result.ratios.borderOnAccent).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.inputBorderOnBg).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.checkboxBorderOnBg).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.cardBorderOnCard).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.placeholderOnInput).toBeGreaterThanOrEqual(4.5);
     expect(result.ratios.fgOnBg).toBeGreaterThanOrEqual(4.5);
     expect(result.ratios.fgOnCard).toBeGreaterThanOrEqual(4.5);
     expect(result.ratios.mutedOnBg).toBeGreaterThanOrEqual(4.5);
@@ -292,51 +273,12 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
   }
 });
 
-test('download selector shows keyboard focus, non-color selection and 44px touch targets', async ({
-  page,
-}) => {
+test('download command shows keyboard focus and 44px touch targets', async ({ page }) => {
   await page.goto(`${BASE}/download/`);
+  const command = page.getByTestId('install-command');
+  await expect(command).toContainText('./scripts/dev-run.sh');
+  await expect(command).toHaveAttribute('tabindex', '0');
 
-  await tabTo(page, 'input[name="install-mode"]:checked');
-  const selectedLabel = page.locator('[data-install-choice="stable"]');
-  await expectVisibleFocus(selectedLabel);
-  await expect(selectedLabel).toHaveAttribute('data-selected', 'true');
-  const checkOpacities = await page.evaluate(() => ({
-    selected: getComputedStyle(
-      document.querySelector('[data-install-choice="stable"] .zd-choice-check svg') as Element,
-    ).opacity,
-    unselected: getComputedStyle(
-      document.querySelector('[data-install-choice="version"] .zd-choice-check svg') as Element,
-    ).opacity,
-  }));
-  expect(checkOpacities.selected).toBe('1');
-  expect(checkOpacities.unselected).toBe('0');
-
-  await page.keyboard.press('ArrowRight');
-  await expect(page.locator('[data-install-choice="beta"]')).toHaveAttribute(
-    'data-selected',
-    'true',
-  );
-  await expect(page.locator('[data-install-choice="stable"]')).toHaveAttribute(
-    'data-selected',
-    'false',
-  );
-  await page.keyboard.press('ArrowRight');
-  await expect(page.locator('[data-install-choice="preview"]')).toHaveAttribute(
-    'data-selected',
-    'true',
-  );
-  await expect(page.locator('[data-install-fields="preview"]')).toBeVisible();
-
-  await page.keyboard.press('Tab');
-  const prInput = page.getByLabel('Pull request number');
-  await expect(prInput).toBeFocused();
-  await expectVisibleFocus(prInput);
-  await prInput.fill('123');
-  await page.keyboard.press('Tab');
-  const checkbox = page.getByLabel('Full preview');
-  await expect(checkbox).toBeFocused();
-  await expectVisibleFocus(checkbox);
   await tabTo(page, '[data-install-copy]');
   await expectVisibleFocus(page.locator('[data-install-copy]'));
   await tabTo(page, '.zd-outline-action');
@@ -372,7 +314,6 @@ test('download selector shows keyboard focus, non-color selection and 44px touch
       '[data-install-copy]',
       '.zd-outline-action',
       'body > footer a',
-      '.zd-choice',
     ];
     const issues: string[] = [];
     for (const selector of selectors) {
@@ -459,7 +400,7 @@ test('prefers-reduced-motion disables smooth scrolling and hover transforms', as
 });
 
 test.describe('320px and 360px overflow', () => {
-  const routes = ['/', '/download/', '/changelog/', '/docs/', '/docs/architecture/wire-protocol/'];
+  const routes = ['/', '/download/', '/docs/', '/docs/architecture/wire-protocol/'];
 
   for (const width of [320, 360]) {
     test(`no horizontal overflow at ${width}px`, async ({ page }) => {
@@ -668,7 +609,7 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
     '/zerodeck/docs/architecture/performance-budget/',
   );
   await expect(
-    page.getByRole('link', { name: /Jump to the one-line install command/ }),
+    page.getByRole('link', { name: /Jump to the build-from-main command/ }),
   ).toHaveAttribute('href', '#quickstart');
 
   const nativeCard = page
@@ -676,20 +617,6 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
     .filter({ has: page.getByRole('heading', { name: 'Native core' }) });
   await expect(nativeCard.locator('code')).toHaveText(['std', 'pkg/http']);
   await expect(nativeCard).not.toContainText('`');
-});
-
-test('changelog renders semantic markdown instead of a raw pre block', async ({ page }) => {
-  await page.goto(`${BASE}/changelog/`);
-  const article = page.locator('.zd-changelog');
-  await expect(article.getByRole('heading', { level: 2, name: 'Unreleased' })).toBeVisible();
-  await expect(article.locator('h3').first()).toBeVisible();
-  await expect(article.locator('ul li').first()).toBeVisible();
-  await expect(article.getByRole('link', { name: /ADR 0023/ }).first()).toHaveAttribute(
-    'href',
-    /github\.com\/ygorsimoes\/zerodeck\/blob\/main/,
-  );
-  await expect(article.locator('code').first()).toBeVisible();
-  await expect(article).not.toContainText('## [Unreleased]');
 });
 
 test('docs keep heading anchor buttons out of heading names and lift targets', async ({ page }) => {
@@ -734,13 +661,7 @@ test('docs anchor copy uses one status region and reports clipboard failures', a
 
 test('all routes keep visible interactive targets at least 24px', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
-  for (const route of [
-    '/',
-    '/download/',
-    '/changelog/',
-    '/docs/',
-    '/docs/architecture/wire-protocol/',
-  ]) {
+  for (const route of ['/', '/download/', '/docs/', '/docs/architecture/wire-protocol/']) {
     await page.goto(`${BASE}${route}`);
     const small = await page.evaluate(() => {
       const issues: string[] = [];

@@ -1,28 +1,34 @@
 ---
 import Layout from '@/layouts/Layout.astro';
 import InstallSelector from '@/components/InstallSelector.astro';
+import { DEV_RUN_URL } from '@/lib/install';
 import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const steamDeckGuide = docsRoute('guides/steamdeck');
 const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
+const uninstallScript =
+  'https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/uninstall.sh';
 ---
 
-<Layout title="Download — ZeroDeck" description="Install ZeroDeck on Steam Deck using the official installer.">
+<Layout
+  title="Download — ZeroDeck"
+  description="Build ZeroDeck from main (pre-release) to try it on Steam Deck."
+>
   <div class="mx-auto w-full max-w-4xl flex-1 px-6 py-12">
     <p class="text-sm text-fd-muted-foreground">
       <a class="zd-inline-link" href={`${BASE_PATH}/`}>← ZeroDeck</a>
     </p>
-    <h1 class="mt-4 text-4xl font-bold">Install ZeroDeck</h1>
+    <h1 class="mt-4 text-4xl font-bold">Build ZeroDeck from main</h1>
     <p class="mt-3 text-base leading-7 text-fd-muted-foreground">
-      Run the command in Konsole on Desktop Mode as your normal desktop user. The installer verifies
-      the release, requests elevation once, shows the plan and asks for confirmation before applying
-      it.
+      <strong class="font-semibold text-fd-foreground">Pre-release:</strong> No ZeroDeck version has
+      been published yet, so there are no release downloads or signed installer scripts. Build the
+      current <code>main</code> branch in Konsole on Desktop Mode as your normal desktop user.
     </p>
     <p class="mt-3 rounded-lg border border-fd-border bg-fd-muted/40 px-4 py-3 text-base leading-7 text-fd-muted-foreground">
-      The installer verifies the signed channel metadata and bounded, hashed archives before
-      changing anything. It supports <code>--channel stable|beta|testing</code>,
-      <code>--version vX.Y.Z</code>, <code>--pr N [--full]</code> and
-      <code>--check</code>/<code>--dry-run</code>; verified local archives remain available too.
+      The checked-in build script requires Docker or Blood <code>0.0.22</code> plus
+      <code>git</code>. It builds <code>daemon.main</code> and <code>zerodeck_cli.main</code>, keeps
+      its state in <code>./.dev-home</code> and runs <code>zerodeckd</code> on
+      <code>http://127.0.0.1:1337</code> without root.
     </p>
 
     <div class="mt-8">
@@ -30,24 +36,22 @@ const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
     </div>
 
     <section class="mt-10 rounded-2xl border border-fd-border p-6">
-      <h2 class="text-xl font-semibold">Graphical installer</h2>
+      <h2 class="text-xl font-semibold">Release artifacts</h2>
       <p class="mt-2 text-base leading-7 text-fd-muted-foreground">
-        Prefer the desktop launcher? Download the official installer launcher from the latest release:
+        No release has been published yet. The release train's <code>install.sh</code>,
+        <code>uninstall.sh</code>, <code>ZeroDeck-Install.desktop</code> and signed channel archives
+        are produced only by release packaging, so there is no graphical installer or one-line
+        install download today.
       </p>
-      <a
-        class="zd-outline-action mt-4"
-        href="https://github.com/ygorsimoes/zerodeck/releases/latest/download/ZeroDeck-Install.desktop"
-      >
-        Download ZeroDeck-Install.desktop
-      </a>
+      <a class="zd-outline-action mt-4" href={DEV_RUN_URL}>View scripts/dev-run.sh</a>
     </section>
 
     <section class="mt-8 space-y-3 text-base leading-7 text-fd-muted-foreground">
       <p>
-        Requirements: stock SteamOS on a Steam Deck, Desktop Mode access and a supported x86_64 release.
-        ZeroDeck is pre-alpha; read the
+        Requirements: stock SteamOS on a Steam Deck, Desktop Mode access and a supported x86_64
+        build host. ZeroDeck is pre-alpha; read the
         <a class="underline" href={steamDeckGuide}>Steam Deck guide</a>
-        before installing, and check the
+        before building, and check the
         <a class="underline" href={compatibilityMatrix}>compatibility matrix</a>.
       </p>
       <p>
@@ -55,11 +59,13 @@ const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
         port and cannot operate simultaneously. Keep at most one loader active at a time: disable or
         uninstall Decky Loader before starting ZeroDeck, and review the
         <a class="underline" href={steamDeckGuide}>compatibility notes</a>
-        and recovery instructions first. Uninstall with the official
-        <a class="underline" href="https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh">uninstall script</a>.
+        and recovery instructions first. A main build from <code>scripts/dev-run.sh</code> is not
+        installed system-wide; stop it with <code>Ctrl-C</code>. The managed
+        <a class="underline break-words" href={uninstallScript}>deploy/update/uninstall.sh</a>
+        helper applies only once a packaged installation exists.
       </p>
       <p>
-        This website only generates installation instructions and links to official artifacts. It
+        This website only shows build-from-source instructions and links to repository files. It
         never executes commands, accesses the local daemon or receives signing keys.
       </p>
     </section>

@@ -5,13 +5,15 @@ test('landing page loads', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toContainText('Your Steam Deck');
 });
 
-test('landing page shows the real install command, copy control and feature grid', async ({
+test('landing page shows the build-from-main command, copy control and feature grid', async ({
   page,
 }) => {
   await page.goto('/zerodeck/');
-  await expect(page.getByTestId('install-command')).toContainText(
-    'curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash',
-  );
+  const command = page.getByTestId('install-command');
+  await expect(command).toContainText('git clone https://github.com/ygorsimoes/zerodeck.git');
+  await expect(command).toContainText('./scripts/dev-run.sh');
+  await expect(page.locator('body')).toContainText('No ZeroDeck version has been published yet');
+  await expect(page.locator('a[href*="releases/latest"]')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Get started' })).toHaveAttribute(
     'href',
     '/zerodeck/docs/guides/steamdeck/',
@@ -172,15 +174,15 @@ test('theme toggle is available and changes the document theme', async ({ page }
   await expect.poll(async () => page.locator('html').getAttribute('class')).not.toBe(before);
 });
 
-test('install selector validates input and generates commands', async ({ page }) => {
+test('download page shows the build-from-main command and pre-release notice', async ({ page }) => {
   await page.goto('/zerodeck/download/');
-  await expect(page.getByTestId('install-command')).toContainText('| bash');
+  const command = page.getByTestId('install-command');
+  await expect(command).toContainText('git clone https://github.com/ygorsimoes/zerodeck.git');
+  await expect(command).toContainText('./scripts/dev-run.sh');
+  await expect(page.locator('body')).toContainText('No ZeroDeck version has been published yet');
   await expect(page.locator('body')).toContainText('cannot operate simultaneously');
-  await page.getByText('PR Preview', { exact: true }).click();
-  await page.getByLabel('Pull request number').fill('0');
-  await expect(page.getByRole('alert')).toContainText('valid');
-  await page.getByLabel('Pull request number').fill('123');
-  await expect(page.getByTestId('install-command')).toContainText('--pr 123');
+  await expect(page.locator('a[href*="releases/latest"]')).toHaveCount(0);
+  await expect(page.locator('a[href*="/changelog/"]')).toHaveCount(0);
 });
 
 test('static search endpoint exists', async ({ request }) => {
@@ -244,7 +246,7 @@ test.describe('without JavaScript', () => {
   test('landing page keeps the command and a manual copy fallback', async ({ page }) => {
     await page.goto('/zerodeck/');
     await expect(page.getByRole('heading', { level: 1 })).toContainText('Your Steam Deck');
-    await expect(page.getByTestId('install-command')).toContainText('install.sh | bash');
+    await expect(page.getByTestId('install-command')).toContainText('./scripts/dev-run.sh');
     await expect(page.locator('body')).toContainText('Select the command');
   });
 });

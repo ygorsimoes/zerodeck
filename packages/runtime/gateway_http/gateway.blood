@@ -183,6 +183,7 @@ pub struct GatewayConfig {
     pub version: str,
     pub build_id: str,
     pub python_host_ready: bool,
+    pub frontend_ready: bool = false,
     pub safe_mode: bool,
     pub invocation_id: str,
     pub auth_token: str,
@@ -206,6 +207,7 @@ pub struct ReadinessPayload {
     pub version: str,
     pub build_id: str,
     pub python_host_ready: bool,
+    pub frontend_ready: bool,
     pub safe_mode: bool,
     pub invocation_id: str,
 }
@@ -244,6 +246,7 @@ pub fn readyz_response(cfg: GatewayConfig) -> http.Response {
         version: cfg.version.clone(),
         build_id: cfg.build_id.clone(),
         python_host_ready: cfg.python_host_ready,
+        frontend_ready: cfg.frontend_ready,
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
     }

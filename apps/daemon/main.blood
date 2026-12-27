@@ -531,6 +531,37 @@ pub fn healthcheck_host_header(host: str, port: u16) -> str {
     "${probe_host}:${port}"
 }
 
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// Probes the configured bind address before plugin discovery/worker startup so a busy port
+/// fails fast instead of leaving orphaned workers behind (DXB-07).
+pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = if host == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        match (try std.sys.SocketAddr.parse_ip(host.clone(), port)) {
+            .Ok(a) => a,
+            .Err(_) => return .Ok(()),
+        }
+    };
+    match (try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })) {
+        .Ok(listener) => {
+            std.sys.Net.close_quiet(move listener);
+            .Ok(())
+        }
+        .Err(_) => .Err("port ${host}:${port} is already in use (stop Decky Loader or another zerodeckd, or pass --port <N>)"),
+    }
+}
+
 pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
     let probe_host = healthcheck_probe_host(host)
     let host_header = healthcheck_host_header(host, port)
@@ -620,6 +651,24 @@ priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str)
     }
 }
 
+/// Formats the daemon startup log line including resolved frontend/python/update paths.
+pub fn startup_log_line(
+    version: str,
+    plugins_dir: str,
+    discovered: u64,
+    python_host_ready: bool,
+    frontend_dir: Option<str>,
+    frontend_ready: bool,
+    python_host_dir: str,
+    update_root: str,
+) -> str {
+    let frontend_label = match frontend_dir {
+        .Some(d) => d,
+        .None => "none".clone(),
+    }
+    "zerodeckd starting version=${version} plugins_dir=${plugins_dir} discovered=${discovered} python_host_ready=${python_host_ready} frontend_dir=${frontend_label} frontend_ready=${frontend_ready} python_host_dir=${python_host_dir} update_root=${update_root}"
+}
+
 priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     std.sys.Stdio,
     std.sys.Env,
@@ -664,6 +713,15 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     defer {
         if ready_raw >= 0i32 {
             std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
+        }
+    }
+    if !cfg.check_config {
+        match preflight_bind(cfg.host.clone(), cfg.port) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("zerodeckd ${msg}")
+                return 1i32
+            }
         }
     }
     let probe_uid: Option<u32> = .None
@@ -729,9 +787,29 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
         }
     }
-    std.sys.Stdio.eprintln(
-        "zerodeckd starting version=${cfg.version} plugins_dir=${cfg.plugins_dir} discovered=${discovered.len()} python_host_ready=${python_host_ready}",
-    )
+    let frontend_dir_label = match cfg.frontend_dir.clone() {
+        .Some(d) => d,
+        .None => "none".clone(),
+    }
+    let frontend_ready = match cfg.frontend_dir.clone() {
+        .Some(dir) => (try std.sys.Fs.exists("${dir}/index.js")) is .Ok(true),
+        .None => false,
+    }
+    if cfg.frontend_dir is .None {
+        std.sys.Stdio.eprintln("zerodeckd warning: no frontend directory configured (set ZERODECK_FRONTEND_DIR or build frontend/dist); /frontend/* will return 404")
+    } else if !frontend_ready {
+        std.sys.Stdio.eprintln("zerodeckd warning: frontend directory ${frontend_dir_label} has no index.js; /frontend/* will return 404")
+    }
+    std.sys.Stdio.eprintln(startup_log_line(
+        cfg.version.clone(),
+        cfg.plugins_dir.clone(),
+        discovered.len(),
+        python_host_ready,
+        cfg.frontend_dir.clone(),
+        frontend_ready,
+        cfg.python_host_dir.clone(),
+        cfg.update_root.clone(),
+    ))
 
     if cfg.check_config {
         if !python_host_ready {
@@ -869,6 +947,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         version: cfg.version.clone(),
         build_id: cfg.build_id.clone(),
         python_host_ready,
+        frontend_ready,
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
         auth_token,
@@ -889,7 +968,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             .Some(move s)
         } catch {
             std.sys.IoError { path: _, kind: _ } => {
-                std.sys.Stdio.eprintln("zerodeckd failed to bind ${cfg.host}:${cfg.port}")
+                std.sys.Stdio.eprintln("zerodeckd failed to bind ${cfg.host}:${cfg.port}: port may already be in use (stop Decky Loader or pass --port <N>)")
                 .None
             }
             _ => {
@@ -1078,6 +1157,16 @@ pub fn main() needs {
             std.sys.Process.exit(2u8)
             return
         }
+    }
+    let meta_exit = meta_exit_code(cfg.show_help, cfg.show_version)
+    if meta_exit is .Some(exit_code) {
+        if cfg.show_help {
+            write_stdout_line(help_text())
+        } else {
+            write_stdout_line("zerodeckd ${cfg.version}")
+        }
+        std.sys.Process.exit(exit_code.to_u8())
+        return
     }
     if cfg.healthcheck {
         let code = run_healthcheck(cfg.host, cfg.port)

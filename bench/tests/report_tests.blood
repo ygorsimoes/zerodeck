@@ -1,0 +1,800 @@
+/// Tests for `bench/report.blood`: JSON schema, atomic artifacts, results/report consistency,
+/// deltas and comparability, N/A semantics, secret sanitization, run-id collisions, retained logs
+/// and small-sample annotations.
+namespace bench
+
+priv fn rt_json(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn rt_field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(field) => field.to_owned(),
+        .None => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn rt_str(v: std.json.Value, key: str) -> str {
+    match rt_field(v, key).as_str() {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false
+            "".clone()
+        }
+    }
+}
+
+priv fn rt_u64(v: std.json.Value, key: str) -> u64 {
+    match rt_field(v, key).as_u64() {
+        .Some(n) => n,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn rt_bool(v: std.json.Value, key: str) -> bool {
+    match rt_field(v, key).as_bool() {
+        .Some(b) => b,
+        .None => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn rt_env(run_id: str) -> EnvironmentInfo {
+    EnvironmentInfo {
+        run_id: run_id.clone(),
+        created_at: "2026-12-27T10:00:00Z".clone(),
+        profile: .Smoke,
+        scenarios: [.Startup, .Idle, .Rpc],
+        targets: [.Zerodeck],
+        mode: BENCH_MODE_HEADLESS.clone(),
+        scope: BENCH_SCOPE_ISOLATED.clone(),
+        toolchain: ToolchainInfo {
+            zerodeck_version: .Some("0.1.7".clone()),
+            zerodeck_bench_version: "0.1.7".clone(),
+            blood_version: .Some("blood 0.0.24".clone()),
+            reason: .None,
+        },
+        host: HostInfo {
+            kernel: .Some("6.1.0-test".clone()),
+            os: .Some("Test OS".clone()),
+            arch: .Some("x86_64".clone()),
+            cpus: .Some(8u64),
+            mem_total_kib: .Some(16384u64),
+            missing: [],
+            reason: .None,
+        },
+        uid: 1000u64,
+        transport_backend: TRANSPORT_BACKEND_NAME.clone(),
+        transport: TransportInfo {
+            backend: TRANSPORT_BACKEND_NAME.clone(),
+            file: "bench/transport.py".clone(),
+            description: TRANSPORT_DESCRIPTION.clone(),
+        },
+        cgroup: CgroupEnvInfo {
+            available: false,
+            path: .None,
+            reason: .Some(NO_CGROUP_REASON.clone()),
+        },
+        fixture: FixtureInfo {
+            name: BENCH_FIXTURE_NAME.clone(),
+            template_version: FIXTURE_TEMPLATE_VERSION.clone(),
+            count: FIXTURE_COUNT_V1,
+            files: [
+                FixtureFile { name: "main.py".clone(), bytes: 106u64 },
+                FixtureFile { name: "package.json".clone(), bytes: 130u64 },
+                FixtureFile { name: "plugin.json".clone(), bytes: 173u64 },
+            ],
+            fingerprint: .Some("fnv1a32:deadbeef".clone()),
+            fingerprint_algorithm: FIXTURE_FINGERPRINT_ALGORITHM.clone(),
+            reason: .None,
+        },
+        order: BENCH_EXECUTION_ORDER.clone(),
+        notes: BENCH_NOTES.clone(),
+    }
+}
+
+priv fn rt_ctx() -> ContextKey {
+    ContextKey {
+        profile: "smoke".clone(),
+        transport_backend: TRANSPORT_BACKEND_NAME.clone(),
+        fixture_name: BENCH_FIXTURE_NAME.clone(),
+        fixture_version: FIXTURE_TEMPLATE_VERSION.clone(),
+        fixture_fingerprint: "fnv1a32:deadbeef".clone(),
+        mode: BENCH_MODE_HEADLESS.clone(),
+        scope: BENCH_SCOPE_ISOLATED.clone(),
+        host_kernel: .Some("6.1.0-test".clone()),
+        host_os: .Some("Test OS".clone()),
+        host_arch: .Some("x86_64".clone()),
+        host_cpus: .Some(8u64),
+        host_mem_total_kib: .Some(16384u64),
+    }
+}
+
+priv fn rt_metric(
+    name: str,
+    unit: str,
+    value: Option<f64>,
+    status: ResultStatus,
+    reason: Option<str>,
+    n: Option<u64>,
+) -> MetricResult {
+    MetricResult {
+        name: name.clone(),
+        unit: unit.clone(),
+        value,
+        status,
+        reason: reason.clone(),
+        n,
+    }
+}
+
+priv fn rt_result(
+    target: TargetId,
+    scenario: Scenario,
+    profile: Profile,
+    status: ResultStatus,
+    metrics: Vec<MetricResult>,
+    raw: RawData,
+) -> ScenarioResult {
+    ScenarioResult {
+        target,
+        scenario,
+        profile,
+        attempt: 0u64,
+        status,
+        error_class: .None,
+        error_detail: .None,
+        metrics: metrics.clone(),
+        raw: raw.clone(),
+    }
+}
+
+priv fn rt_startup_result(target: TargetId, reps: u64) -> ScenarioResult {
+    let raw: RawData = empty_raw_data()
+    let i: u64 = 0u64
+    while i < reps {
+        raw.startup_ns.push(10_000_000u64 + i * 1_000_000u64)
+        i = i + 1u64
+    }
+    let metrics = build_startup_metrics(raw.startup_ns.clone(), raw.error_counts.clone())
+    rt_result(target, .Startup, .Smoke, .Ok, metrics, raw)
+}
+
+priv fn rt_find_metric_json(metrics: std.json.Value, name: str) -> Option<std.json.Value> {
+    let i: u64 = 0u64
+    let count: u64 = metrics.len()
+    while i < count {
+        let .Some(item) = metrics.at_view(i) else {
+            return .None
+        }
+        let owned: std.json.Value = item.to_owned()
+        if rt_str(owned.clone(), "name") == name {
+            return .Some(owned)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "UTC formatting, run-id determinism and slug" {
+    assert format_utc_iso8601(0u64) == "1970-01-01T00:00:00Z"
+    assert format_run_stamp(0u64) == "19700101T000000Z"
+    assert format_utc_iso8601(1_798_365_615u64) == "2026-12-27T10:00:15Z"
+    assert format_run_stamp(1_798_365_615u64) == "20261227T100015Z"
+
+    let targets: Vec<TargetId> = [.Zerodeck]
+    let id: str = make_run_id(1_798_365_600u64, .Quick, targets.clone(), .All)
+    assert id == "20261227T100000Z-quick-zerodeck-all"
+    assert benchmark_slug(.Smoke, targets, .Only(.Rpc)) == "smoke-zerodeck-rpc"
+
+    let two: Vec<TargetId> = [.Zerodeck, .DeckyRust]
+    assert benchmark_slug(.Quick, two, .All) == "quick-zerodeck+decky-rust-all"
+}
+
+test "delta_percent handles reference-positive deltas and rejects zero/negative references" {
+    match delta_percent(100.0, 80.0) {
+        .Some(d) => assert d > -20.0001 && d < -19.9999,
+        .None => assert false,
+    }
+    match delta_percent(100.0, 120.0) {
+        .Some(d) => assert d > 19.9999 && d < 20.0001,
+        .None => assert false,
+    }
+    match delta_percent(100.0, 100.0) {
+        .Some(d) => assert d == 0.0,
+        .None => assert false,
+    }
+    assert delta_percent(0.0, 50.0) is .None
+    assert delta_percent(0.0, 0.0) is .None
+    assert delta_percent(-10.0, 5.0) is .None
+    assert format_delta(.Some(-20.0)) == "-20.0%"
+    assert format_delta(.Some(20.0)) == "+20.0%"
+    assert format_delta(.None) == "N/A"
+}
+
+test "comparable rejects every differing context dimension and accepts identical contexts" {
+    let base: ContextKey = rt_ctx()
+    assert comparable(base.clone(), rt_ctx())
+    assert comparable_reason(base.clone(), rt_ctx()) is .None
+
+    let p = rt_ctx()
+    p.profile = "quick".clone()
+    assert !comparable(base.clone(), p.clone())
+    match comparable_reason(base.clone(), p) {
+        .Some(reason) => assert reason.contains("profile"),
+        .None => assert false,
+    }
+
+    let t = rt_ctx()
+    t.transport_backend = "other-backend".clone()
+    assert !comparable(base.clone(), t.clone())
+    match comparable_reason(base.clone(), t) {
+        .Some(reason) => assert reason.contains("transport"),
+        .None => assert false,
+    }
+
+    let fn1 = rt_ctx()
+    fn1.fixture_name = "other-fixture".clone()
+    assert !comparable(base.clone(), fn1.clone())
+    let fv = rt_ctx()
+    fv.fixture_version = "9.9.9".clone()
+    assert !comparable(base.clone(), fv.clone())
+    let ff = rt_ctx()
+    ff.fixture_fingerprint = "fnv1a32:00000000".clone()
+    assert !comparable(base.clone(), ff.clone())
+    match comparable_reason(base.clone(), ff) {
+        .Some(reason) => assert reason.contains("fixture"),
+        .None => assert false,
+    }
+
+    let mode = rt_ctx()
+    mode.mode = "game-mode".clone()
+    assert !comparable(base.clone(), mode.clone())
+    match comparable_reason(base.clone(), mode) {
+        .Some(reason) => assert reason.contains("mode"),
+        .None => assert false,
+    }
+
+    let scope = rt_ctx()
+    scope.scope = "multi-target-shared".clone()
+    assert !comparable(base.clone(), scope.clone())
+    match comparable_reason(base.clone(), scope) {
+        .Some(reason) => assert reason.contains("scope"),
+        .None => assert false,
+    }
+
+    let kernel = rt_ctx()
+    kernel.host_kernel = .Some("6.2.0".clone())
+    assert !comparable(base.clone(), kernel.clone())
+    let os = rt_ctx()
+    os.host_os = .Some("Other OS".clone())
+    assert !comparable(base.clone(), os.clone())
+    let arch = rt_ctx()
+    arch.host_arch = .Some("aarch64".clone())
+    assert !comparable(base.clone(), arch.clone())
+    let cpus = rt_ctx()
+    cpus.host_cpus = .Some(4u64)
+    assert !comparable(base.clone(), cpus.clone())
+    let mem = rt_ctx()
+    mem.host_mem_total_kib = .Some(8192u64)
+    assert !comparable(base.clone(), mem.clone())
+    match comparable_reason(base.clone(), mem) {
+        .Some(reason) => assert reason.contains("host context"),
+        .None => assert false,
+    }
+    let missing_host = rt_ctx()
+    missing_host.host_kernel = .None
+    assert !comparable(base, missing_host)
+}
+
+test "environment JSON carries schema_version 1 fields and null plus reason for missing host data" {
+    let env: EnvironmentInfo = rt_env("20261227T100000Z-smoke-zerodeck-all".clone())
+    let missing_env = env.clone()
+    missing_env.host.kernel = .None
+    missing_env.host.missing = ["kernel".clone()]
+    missing_env.host.reason = .Some("kernel: /proc/sys/kernel/osrelease unreadable".clone())
+
+    let doc: std.json.Value = rt_json(render_environment_json(missing_env))
+    assert rt_u64(doc.clone(), "schema_version") == 1u64
+    assert rt_str(doc.clone(), "run_id") == "20261227T100000Z-smoke-zerodeck-all"
+    assert rt_str(doc.clone(), "created_at") == "2026-12-27T10:00:00Z"
+    assert rt_str(doc.clone(), "profile") == "smoke"
+    assert rt_str(doc.clone(), "transport_backend") == "python-stdlib-websocket"
+    assert rt_str(doc.clone(), "mode") == "headless-loopback"
+    assert rt_str(doc.clone(), "scope") == "single-target-isolated"
+    assert rt_str(doc.clone(), "notes").contains("CEF disabled")
+    assert rt_str(doc.clone(), "notes").contains("startup measurement")
+    assert rt_u64(doc.clone(), "uid") == 1000u64
+    assert rt_field(doc.clone(), "scenarios").len() == 3u64
+    assert rt_field(doc.clone(), "targets").len() == 1u64
+
+    let toolchain = rt_field(doc.clone(), "toolchain")
+    assert rt_str(toolchain.clone(), "zerodeck_version") == "0.1.7"
+    assert rt_str(toolchain.clone(), "zerodeck_bench_version") == "0.1.7"
+    assert rt_str(toolchain, "blood_version") == "blood 0.0.24"
+
+    let host = rt_field(doc.clone(), "host")
+    assert rt_field(host.clone(), "kernel") is .Null
+    assert rt_str(host.clone(), "os") == "Test OS"
+    assert rt_str(host.clone(), "arch") == "x86_64"
+    assert rt_u64(host.clone(), "cpus") == 8u64
+    assert rt_u64(host.clone(), "mem_total_kib") == 16384u64
+    assert rt_field(host.clone(), "missing").len() == 1u64
+    assert rt_str(host, "reason").contains("osrelease")
+
+    let cgroup = rt_field(doc.clone(), "cgroup")
+    assert !rt_bool(cgroup.clone(), "available")
+    assert rt_field(cgroup.clone(), "path") is .Null
+    assert rt_str(cgroup, "reason").contains("cgroup")
+
+    let fixture = rt_field(doc.clone(), "fixture")
+    assert rt_str(fixture.clone(), "name") == "bench-echo"
+    assert rt_str(fixture.clone(), "template_version") == "0.1.0"
+    assert rt_u64(fixture.clone(), "count") == 1u64
+    assert rt_field(fixture.clone(), "files").len() == 3u64
+    assert rt_str(fixture.clone(), "fingerprint").starts_with("fnv1a32:")
+    assert rt_str(fixture, "fingerprint_algorithm").contains("non-cryptographic")
+
+    let transport = rt_field(doc, "transport")
+    assert rt_str(transport.clone(), "backend") == "python-stdlib-websocket"
+    assert rt_str(transport, "description").len() > 0u64
+}
+
+
+test "sanitize_sensitive_text scrubs auth token api_key secret and case variants (F6)" {
+    let text = "GET /ws?auth=abc123&session=x token=zzz api_key=k secret=s X-Decky-Auth: topsecret"
+    let out = sanitize_sensitive_text(text)
+    assert !out.contains("abc123")
+    assert !out.contains("topsecret")
+    assert !out.contains("token=zzz")
+    assert !out.contains("api_key=k")
+    assert !out.contains("secret=s")
+    assert out.contains("[REDACTED]")
+
+    let json_spaced = "{\"token\" : \"supersecret\" , \"ok\":true}"
+    let out2 = sanitize_sensitive_text(json_spaced)
+    assert !out2.contains("supersecret")
+    assert out2.contains("\"token\":\"[REDACTED]\"")
+
+    let lower_header = "x-decky-auth: abcdef"
+    let out3 = sanitize_sensitive_text(lower_header)
+    assert !out3.contains("abcdef")
+    assert out3.contains("[REDACTED]")
+
+    let authz = "Authorization: Bearer abc.def.ghi"
+    let out4 = sanitize_sensitive_text(authz)
+    assert !out4.contains("abc.def.ghi")
+    assert out4.contains("Authorization:[REDACTED]")
+
+    let auth_json = "{\"auth\" : \"AUTHSECRET\", \"TOKEN\": \"UPPERSECRET\", \"ok\":true}"
+    let out5 = sanitize_sensitive_text(auth_json)
+    assert !out5.contains("AUTHSECRET")
+    assert !out5.contains("UPPERSECRET")
+    assert out5.contains("\"auth\":\"[REDACTED]\"")
+    assert out5.contains("\"token\":\"[REDACTED]\"")
+
+    let mixed = "AUTH=MIXEDSECRET Token=TokSecret X-DECKY-AUTH: HdrSecret lower x-decky-auth: lowerSecret"
+    let out6 = sanitize_sensitive_text(mixed)
+    assert !out6.contains("MIXEDSECRET")
+    assert !out6.contains("TokSecret")
+    assert !out6.contains("HdrSecret")
+    assert !out6.contains("lowerSecret")
+}
+test "results JSON carries schema v1 raw data, exact metrics and N/A never serialized as zero" {
+    let env: EnvironmentInfo = rt_env("20261227T100000Z-smoke-zerodeck-all".clone())
+
+    let startup_raw: RawData = empty_raw_data()
+    startup_raw.startup_ns = [10_000_000u64, 30_000_000u64]
+    startup_raw.ready_version = .Some("0.1.7".clone())
+    startup_raw.ready_build_id = .Some("build-test".clone())
+    startup_raw.error_counts = add_error_count([], "timeout")
+    let startup_metrics = build_startup_metrics(startup_raw.startup_ns.clone(), startup_raw.error_counts.clone())
+    let startup_result = rt_result(.Zerodeck, .Startup, .Smoke, .Ok, startup_metrics, startup_raw)
+
+    let idle_raw: RawData = empty_raw_data()
+    idle_raw.pss_samples = [PssPoint {
+        timestamp_ns: 1_000u64,
+        total_kib: 2048u64,
+        processes: 2u64,
+        complete: true,
+        missing_pids: [],
+    }]
+    idle_raw.fd_counts = [12u64]
+    let idle_metrics = build_idle_metrics(
+        idle_raw.pss_samples.clone(),
+        .None,
+        .None,
+        .Some(NO_CGROUP_REASON.clone()),
+        3000u64,
+        idle_raw.fd_counts.clone(),
+    )
+    let idle_result = rt_result(.Zerodeck, .Idle, .Smoke, .Ok, idle_metrics, idle_raw)
+
+    let rpc_raw: RawData = empty_raw_data()
+    rpc_raw.ping_ns = [1_000_000u64]
+    rpc_raw.echo_ns = [2_000_000u64]
+    rpc_raw.pipeline_echo_ns = [3_000_000u64]
+    rpc_raw.pipeline_window_ns = 1_000_000_000u64
+    rpc_raw.pipeline_successes = 1u64
+    rpc_raw.pipeline_errors = 0u64
+    rpc_raw.warmup_calls = 5u64
+    rpc_raw.session_id = .Some("bench-rpc-zerodeck-0".clone())
+    let rpc_metrics = build_rpc_metrics(rpc_raw.clone())
+    let rpc_result = rt_result(.Zerodeck, .Rpc, .Smoke, .Ok, rpc_metrics, rpc_raw)
+
+    let doc: std.json.Value = rt_json(render_results_json(env, [startup_result, idle_result, rpc_result]))
+    assert rt_u64(doc.clone(), "schema_version") == 1u64
+    assert rt_str(doc.clone(), "run_id") == "20261227T100000Z-smoke-zerodeck-all"
+    assert rt_str(doc.clone(), "environment") == "environment.json"
+    let results = rt_field(doc, "results")
+    assert results.len() == 3u64
+
+    let .Some(r0_view) = results.at_view(0u64) else {
+        assert false
+        return
+    }
+    let r0: std.json.Value = r0_view.to_owned()
+    assert rt_str(r0.clone(), "target") == "zerodeck"
+    assert rt_str(r0.clone(), "scenario") == "startup"
+    assert rt_str(r0.clone(), "profile") == "smoke"
+    assert rt_u64(r0.clone(), "attempt") == 0u64
+    assert rt_str(r0.clone(), "status") == "ok"
+    let r0_metrics = rt_field(r0.clone(), "metrics")
+    let .Some(p50) = rt_find_metric_json(r0_metrics, "startup_ms_p50") else {
+        assert false
+        return
+    }
+    assert rt_str(p50.clone(), "unit") == "ms"
+    assert rt_str(p50.clone(), "status") == "ok"
+    assert rt_u64(p50.clone(), "n") == 2u64
+    match rt_field(p50, "value").as_f64() {
+        .Some(v) => assert v == 10.0,
+        .None => assert false,
+    }
+    let r0_raw = rt_field(r0.clone(), "raw")
+    assert rt_field(r0_raw.clone(), "startup_ns").len() == 2u64
+    assert rt_str(r0_raw.clone(), "ready_version") == "0.1.7"
+    assert rt_str(r0_raw.clone(), "ready_build_id") == "build-test"
+    assert rt_field(r0_raw.clone(), "error_counts").len() == 1u64
+    assert rt_field(r0_raw, "pss_samples").len() == 0u64
+
+    let .Some(r1_view) = results.at_view(1u64) else {
+        assert false
+        return
+    }
+    let r1: std.json.Value = r1_view.to_owned()
+    let r1_metrics = rt_field(r1.clone(), "metrics")
+    let .Some(cpu) = rt_find_metric_json(r1_metrics, "cpu_percent") else {
+        assert false
+        return
+    }
+    assert rt_field(cpu.clone(), "value") is .Null
+    assert rt_str(cpu.clone(), "status") == "unsupported"
+    assert rt_str(cpu, "reason").contains("cgroup")
+    let raw1 = rt_field(r1, "raw")
+    assert rt_field(raw1.clone(), "pss_samples").len() == 1u64
+    assert rt_field(raw1, "cpu_windows").len() == 0u64
+
+    let .Some(r2_view) = results.at_view(2u64) else {
+        assert false
+        return
+    }
+    let r2: std.json.Value = r2_view.to_owned()
+    let raw2 = rt_field(r2, "raw")
+    assert rt_u64(raw2.clone(), "pipeline_window_ns") == 1_000_000_000u64
+    assert rt_u64(raw2.clone(), "pipeline_successes") == 1u64
+    assert rt_u64(raw2.clone(), "pipeline_errors") == 0u64
+    assert rt_u64(raw2.clone(), "warmup_calls") == 5u64
+    assert rt_str(raw2, "session_id") == "bench-rpc-zerodeck-0"
+}
+
+test "run directory allocates collision suffixes and rejects non-directory output" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-report-run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let base: str = "20261227T100000Z-smoke-zerodeck-all".clone()
+
+        let p1: RunPaths = create_run_dir(root.clone(), base.clone())?
+        assert p1.run_id == base
+        assert p1.run_dir == "${root}/${base}"
+        assert std.sys.Fs.exists(p1.logs_dir.clone())?
+        let logs_st: std.sys.Stat = std.sys.Fs.lstat(p1.logs_dir.clone())?
+        assert logs_st.kind is .Dir
+        assert (logs_st.mode.to_u32() & 0o777u32) == 0o755u32
+
+        let p2: RunPaths = create_run_dir(root.clone(), base.clone())?
+        assert p2.run_id == "${base}-2"
+        assert p2.run_dir == "${root}/${base}-2"
+        let p3: RunPaths = create_run_dir(root.clone(), base.clone())?
+        assert p3.run_id == "${base}-3"
+
+        let file_path: str = "${root}/not-a-dir"
+        let bytes: [u8] = "x"
+        std.sys.Fs.write_durable(file_path.clone(), bytes, .Stable)?
+        match create_run_dir(file_path, base) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .Lifecycle,
+        }
+    }
+}
+
+test "reports are written atomically with parseable JSON and Markdown numbers match results" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-report-write")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let env: EnvironmentInfo = rt_env("20261227T100000Z-smoke-zerodeck-all".clone())
+        let result: ScenarioResult = rt_startup_result(.Zerodeck, 2u64)
+        let paths: RunPaths = create_run_dir(root, "20261227T100000Z-smoke-zerodeck-all".clone())?
+
+        write_reports(paths.clone(), env.clone(), [result.clone()])?
+
+        assert std.sys.Fs.exists(paths.environment_path.clone())?
+        assert std.sys.Fs.exists(paths.results_path.clone())?
+        assert std.sys.Fs.exists(paths.report_path.clone())?
+        let env_st: std.sys.Stat = std.sys.Fs.lstat(paths.environment_path.clone())?
+        assert (env_st.mode.to_u32() & 0o777u32) == 0o644u32
+        let results_st: std.sys.Stat = std.sys.Fs.lstat(paths.results_path.clone())?
+        assert (results_st.mode.to_u32() & 0o777u32) == 0o644u32
+        let report_st: std.sys.Stat = std.sys.Fs.lstat(paths.report_path.clone())?
+        assert (report_st.mode.to_u32() & 0o777u32) == 0o644u32
+
+        let env_text: str = std.sys.Fs.read_text(paths.environment_path.clone())?
+        let results_text: str = std.sys.Fs.read_text(paths.results_path.clone())?
+        let report_text: str = std.sys.Fs.read_text(paths.report_path.clone())?
+        let env_doc: std.json.Value = rt_json(env_text)
+        let results_doc: std.json.Value = rt_json(results_text)
+        assert rt_u64(env_doc, "schema_version") == 1u64
+        assert rt_u64(results_doc.clone(), "schema_version") == 1u64
+
+        // Raw samples recompute the reported nearest-rank p50/p95/p99.
+        let raw_startup: Vec<u64> = result.raw.startup_ns.clone()
+        let .Some(summary) = summarize_u64(raw_startup) else {
+            assert false
+            return
+        }
+        let expected_p50: f64 = ns_to_ms_f64(summary.p50)
+        let expected_p95: f64 = ns_to_ms_f64(summary.p95)
+        let expected_p99: f64 = ns_to_ms_f64(summary.p99)
+
+        let results_arr = rt_field(results_doc, "results")
+        let .Some(r0_view) = results_arr.at_view(0u64) else {
+            assert false
+            return
+        }
+        let r0_metrics = rt_field(r0_view.to_owned(), "metrics")
+        let .Some(json_p50) = rt_find_metric_json(r0_metrics.clone(), "startup_ms_p50") else {
+            assert false
+            return
+        }
+        let .Some(json_p95) = rt_find_metric_json(r0_metrics.clone(), "startup_ms_p95") else {
+            assert false
+            return
+        }
+        let .Some(json_p99) = rt_find_metric_json(r0_metrics, "startup_ms_p99") else {
+            assert false
+            return
+        }
+        let p50_num: f64 = rt_field(json_p50, "value").as_f64() ?? -1.0
+        let p95_num: f64 = rt_field(json_p95, "value").as_f64() ?? -1.0
+        let p99_num: f64 = rt_field(json_p99, "value").as_f64() ?? -1.0
+        assert p50_num == expected_p50
+        assert p95_num == expected_p95
+        assert p99_num == expected_p99
+
+        // Markdown derives the same values and annotates small samples (smoke n=2).
+        assert report_text.contains("# ZeroDeck benchmark report")
+        assert report_text.contains("Run ID: `20261227T100000Z-smoke-zerodeck-all`")
+        assert report_text.contains("## Scenario: startup")
+        assert report_text.contains("| startup_ms_p50 | ${p50_num} | ms | 2 | ok |")
+        assert report_text.contains("| startup_ms_p95 (n=2, small sample — ≈max) | ${p95_num} | ms | 2 | ok |")
+        assert report_text.contains("| startup_ms_p99 (n=2, small sample — ≈max) | ${p99_num} | ms | 2 | ok |")
+        assert report_text.contains("| errors_total | 0.0 | count | - | ok |")
+    }
+}
+
+test "N/A metrics appear as N/A with reason and never as zero in results or report" {
+    let env: EnvironmentInfo = rt_env("20261227T100000Z-smoke-zerodeck-all".clone())
+    let raw: RawData = empty_raw_data()
+    let metrics: Vec<MetricResult> = build_idle_metrics(
+        [],
+        .Some("daemon failed to launch".clone()),
+        .None,
+        .Some(NO_CGROUP_REASON.clone()),
+        0u64,
+        [],
+    )
+    let result: ScenarioResult = rt_result(.Zerodeck, .Idle, .Smoke, .Error, metrics, raw)
+    let results_text: str = render_results_json(env.clone(), [result.clone()])
+    let report_text: str = render_markdown(env, [result])
+    let doc: std.json.Value = rt_json(results_text)
+    let arr = rt_field(doc, "results")
+    let .Some(r0_view) = arr.at_view(0u64) else {
+        assert false
+        return
+    }
+    let metrics_arr = rt_field(r0_view.to_owned(), "metrics")
+    let .Some(cpu) = rt_find_metric_json(metrics_arr.clone(), "cpu_percent") else {
+        assert false
+        return
+    }
+    assert rt_field(cpu.clone(), "value") is .Null
+    assert rt_str(cpu.clone(), "status") == "unsupported"
+    assert rt_str(cpu, "reason").contains("cgroup")
+    let .Some(p50) = rt_find_metric_json(metrics_arr, "pss_kib_p50") else {
+        assert false
+        return
+    }
+    assert rt_field(p50.clone(), "value") is .Null
+    assert rt_str(p50.clone(), "status") == "unsupported"
+    assert rt_str(p50, "reason") == "daemon failed to launch"
+
+    assert report_text.contains("| cpu_percent | N/A | percent | - | unsupported: no validated dedicated cgroup")
+    assert report_text.contains("| pss_kib_p50 | N/A | KiB | 0 | unsupported: daemon failed to launch |")
+    assert !report_text.contains("| cpu_percent | 0")
+}
+
+test "sanitization redacts tokens and keys from generated artifacts and retained logs" {
+    let raw: RawData = empty_raw_data()
+    let metrics: Vec<MetricResult> = build_startup_metrics([], add_error_count([], "ready"))
+    let result: ScenarioResult = ScenarioResult {
+        target: .Zerodeck,
+        scenario: .Startup,
+        profile: .Smoke,
+        attempt: 0u64,
+        status: .Error,
+        error_class: .Some("ready".clone()),
+        error_detail: .Some(
+            "GET /ws?auth=SECRETTOKEN123&x=1 token=KEY999 X-Decky-Auth: HDRSECRET {\"token\":\"JSONSECRET\"} x-decky-auth: LOWERSECRET {\"auth\": \"AUTHJSONSECRET\"}".clone(),
+        ),
+        metrics,
+        raw,
+    }
+    let env: EnvironmentInfo = rt_env("20261227T100000Z-smoke-zerodeck-all".clone())
+    let results_text: str = render_results_json(env.clone(), [result.clone()])
+    let report_text: str = render_markdown(env.clone(), [result])
+    let env_text: str = render_environment_json(env)
+    for text in [results_text.clone(), report_text.clone(), env_text.clone()] {
+        assert !text.contains("SECRETTOKEN123")
+        assert !text.contains("KEY999")
+        assert !text.contains("HDRSECRET")
+        assert !text.contains("JSONSECRET")
+        assert !text.contains("LOWERSECRET")
+        assert !text.contains("AUTHJSONSECRET")
+    }
+    assert results_text.contains("[REDACTED]")
+    assert report_text.contains("[REDACTED]")
+    let clean: str = sanitize_sensitive_text("auth=abc123&next=1 token=xyz X-Decky-Auth: hdr \"token\":\"json\" api_key=k1 secret=s1".clone())
+    assert !clean.contains("abc123")
+    assert !clean.contains("xyz")
+    assert !clean.contains("hdr")
+    assert !clean.contains("json")
+    assert !clean.contains("k1")
+    assert !clean.contains("s1")
+    assert clean.contains("next=1")
+
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-report-logs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        let scratch: str = "${root}/scratch"
+        prepare_scratch(scratch.clone())?
+        let failure_dir: str = "${scratch}/failure-logs"
+        std.sys.Fs.make_dir_all(failure_dir.clone())?
+        write_report_file(
+            "${failure_dir}/startup.log".clone(),
+            "token=LOGTOKEN777 auth=LOGAUTH888 ordinary line\n".clone(),
+            0o644u32,
+        )?
+        let logs_dir: str = "${root}/logs"
+        let copied: u64 = retain_failure_logs(scratch.clone(), logs_dir.clone())?
+        assert copied == 1u64
+        let log_text: str = std.sys.Fs.read_text("${logs_dir}/startup.log".clone())?
+        assert log_text.contains("[REDACTED]")
+        assert log_text.contains("ordinary line")
+        assert !log_text.contains("LOGTOKEN777")
+        assert !log_text.contains("LOGAUTH888")
+        cleanup_scratch(scratch)?
+    }
+}
+
+test "report annotates p95 at n<20 and p99 at n<100 only" {
+    let p95_small = rt_metric("startup_ms_p95", "ms", .Some(30.0), .Ok, .None, .Some(2u64))
+    assert small_sample_annotation(p95_small.clone()) is .Some(_)
+    match small_sample_annotation(p95_small.clone()) {
+        .Some(note) => {
+            assert note.contains("n=2")
+            assert note.contains("small sample")
+            assert note.contains("≈max")
+        }
+        .None => assert false,
+    }
+    assert metric_display_name(p95_small) == "startup_ms_p95 (n=2, small sample — ≈max)"
+
+    let p95_ok = rt_metric("startup_ms_p95", "ms", .Some(30.0), .Ok, .None, .Some(20u64))
+    assert small_sample_annotation(p95_ok.clone()) is .None
+    assert metric_display_name(p95_ok) == "startup_ms_p95"
+
+    let p99_small = rt_metric("echo_ms_p99", "ms", .Some(9.0), .Ok, .None, .Some(99u64))
+    assert small_sample_annotation(p99_small.clone()) is .Some(_)
+    assert metric_display_name(p99_small).contains("n=99, small sample — ≈max")
+    let p99_ok = rt_metric("echo_ms_p99", "ms", .Some(9.0), .Ok, .None, .Some(100u64))
+    assert small_sample_annotation(p99_ok.clone()) is .None
+    assert metric_display_name(p99_ok) == "echo_ms_p99"
+
+    let na = rt_metric("pss_kib_p95", "KiB", .None, .Unsupported, .Some("no PSS samples".clone()), .Some(0u64))
+    assert small_sample_annotation(na.clone()) is .None
+    assert metric_display_name(na) == "pss_kib_p95"
+}
+
+test "report emits comparison table with signed deltas and direction when comparable" {
+    let env: EnvironmentInfo = rt_env("20261227T100000Z-smoke-zerodeck-all".clone())
+    let ref_raw: RawData = empty_raw_data()
+    let ref_metrics: Vec<MetricResult> = [
+        rt_metric("startup_ms_p50", "ms", .Some(100.0), .Ok, .None, .Some(20u64)),
+        rt_metric("throughput_rps", "req/s", .Some(100.0), .Ok, .None, .Some(20u64)),
+        rt_metric("cpu_percent", "percent", .None, .Unsupported, .Some("no validated dedicated cgroup".clone()), .None),
+    ]
+    let ref_result: ScenarioResult = rt_result(.Zerodeck, .Startup, .Smoke, .Ok, ref_metrics, ref_raw)
+    let cmp_raw: RawData = empty_raw_data()
+    let cmp_metrics: Vec<MetricResult> = [
+        rt_metric("startup_ms_p50", "ms", .Some(80.0), .Ok, .None, .Some(20u64)),
+        rt_metric("throughput_rps", "req/s", .Some(120.0), .Ok, .None, .Some(20u64)),
+        rt_metric("cpu_percent", "percent", .None, .Unsupported, .Some("no validated dedicated cgroup".clone()), .None),
+    ]
+    let cmp_result: ScenarioResult = rt_result(.Decky, .Startup, .Smoke, .Ok, cmp_metrics, cmp_raw)
+    let report: str = render_markdown(env.clone(), [ref_result.clone(), cmp_result.clone()])
+    assert report.contains("## Comparisons")
+    assert report.contains("Comparability: `comparable`")
+    assert report.contains("| startup_ms_p50 | 100.0 | 80.0 | -20")
+    assert report.contains("lower is better")
+    assert report.contains("| throughput_rps | 100.0 | 120.0 | +20")
+    assert report.contains("higher is better")
+    assert report.contains("not_comparable: metric unavailable on both sides")
+    assert metric_direction("startup_ms_p50") == .Lower
+    assert metric_direction("pss_kib_p50") == .Lower
+    assert metric_direction("cpu_percent") == .Lower
+    assert metric_direction("throughput_rps") == .Higher
+    assert metric_direction("warmup_calls") == .Neutral
+
+    // Non-positive reference values never divide by zero.
+    let zero_raw: RawData = empty_raw_data()
+    let zero_metrics: Vec<MetricResult> = [
+        rt_metric("startup_ms_p50", "ms", .Some(0.0), .Ok, .None, .Some(20u64)),
+    ]
+    let zero_result: ScenarioResult = rt_result(.Decky, .Startup, .Smoke, .Ok, zero_metrics, zero_raw)
+    let ref_zero_metrics: Vec<MetricResult> = [
+        rt_metric("startup_ms_p50", "ms", .Some(0.0), .Ok, .None, .Some(20u64)),
+    ]
+    let ref_zero: ScenarioResult = rt_result(.Zerodeck, .Startup, .Smoke, .Ok, ref_zero_metrics, empty_raw_data())
+    let zero_report: str = render_markdown(env.clone(), [ref_zero, zero_result])
+    assert zero_report.contains("not_comparable: reference value is zero or non-positive; delta undefined")
+
+    // Differing result profiles make the pair not comparable instead of producing a delta.
+    let other_profile: ScenarioResult = rt_result(
+        .Decky,
+        .Startup,
+        .Quick,
+        .Ok,
+        [rt_metric("startup_ms_p50", "ms", .Some(80.0), .Ok, .None, .Some(20u64))],
+        empty_raw_data(),
+    )
+    let nc_report: str = render_markdown(env, [ref_result, other_profile])
+    assert nc_report.contains("Comparability: `not_comparable`")
+    assert nc_report.contains("profile differs")
+}

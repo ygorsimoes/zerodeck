@@ -660,7 +660,7 @@ pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs
     // Blood declarations: every package.blood, generated contracts constants, recover constant,
     // and app source rules must agree with VERSION.
     let manifests: Vec<str> = []
-    for base in ["apps", "packages", "tools/dto-gen"] {
+    for base in ["apps", "packages", "tools/dto-gen", "bench"] {
         match collect_package_manifests_rel(root, base, mut manifests) {
             .Ok(()) => {}
             .Err(err) => problems.push(err),
@@ -796,7 +796,7 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
     let py_version: str = python_version(version)
 
     let manifests: Vec<str> = []
-    for base in ["apps", "packages", "tools/dto-gen"] {
+    for base in ["apps", "packages", "tools/dto-gen", "bench"] {
         collect_package_manifests_rel(root, base, mut manifests)?
     }
     let manifests = sorted_strings(mut manifests)

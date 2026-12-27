@@ -1,0 +1,117 @@
+/// Final benchmark run orchestration for `zerodeck-bench`.
+///
+/// `main` validates the configuration with `preflight` before touching disk; `run_scenarios`
+/// repeats that check, allocates the run directory, executes scenarios with scratch under the run
+/// directory, retains sanitized failure logs, always removes the scratch tree, and writes
+/// `environment.json`, `results.json` and `report.md` even when scenario results contain errors.
+namespace bench
+
+pub fn run_scenarios(
+    config: Config,
+) -> Result<RunOutcome, BenchError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let checked: Config = preflight(config)?
+    let epoch_secs: u64 = wall_epoch_secs()
+    let base_id: str = make_run_id(
+        epoch_secs,
+        checked.profile,
+        checked.targets.clone(),
+        checked.scenario,
+    )
+    let paths: RunPaths = create_run_dir(checked.output.clone(), base_id)?
+    let created_at: str = format_utc_iso8601(epoch_secs)
+    let environment: EnvironmentInfo = collect_environment(
+        checked.clone(),
+        paths.run_id.clone(),
+        created_at,
+    )
+
+    match prepare_scratch(paths.scratch_dir.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            let _ = try {
+                std.sys.Fs.remove_tree(paths.run_dir.clone())?
+                0u64
+            } catch {
+                _ => 0u64
+            }
+            return .Err(err)
+        }
+    }
+
+    let exec_res: Result<Vec<ScenarioResult>, BenchError> = execute(checked.clone(), paths.scratch_dir.clone())
+    let results: Vec<ScenarioResult> = match exec_res {
+        .Ok(list) => list,
+        .Err(err) => {
+            match retain_failure_logs(paths.scratch_dir.clone(), paths.logs_dir.clone()) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match cleanup_scratch(paths.scratch_dir.clone()) {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
+            // S6: still write sanitized partial artifacts so the failure is inspectable.
+            let clean_detail: str = sanitize_sensitive_text(err.message)
+            let scenarios: Vec<Scenario> = match checked.scenario {
+                .All => [.Startup, .Idle, .Rpc],
+                .Only(sc) => [sc],
+            }
+            let partial: Vec<ScenarioResult> = []
+            for tgt in checked.targets.clone() {
+                for sc in scenarios.clone() {
+                    partial.push(ScenarioResult {
+                        target: tgt,
+                        scenario: sc,
+                        profile: checked.profile,
+                        attempt: 1u64,
+                        status: .Error,
+                        error_class: .Some("execute".clone()),
+                        error_detail: .Some(clean_detail.clone()),
+                        metrics: [
+                            MetricResult {
+                                name: "execute_error".clone(),
+                                unit: "count".clone(),
+                                value: .Some(1.0),
+                                status: .Error,
+                                reason: .Some(clean_detail.clone()),
+                                n: .None,
+                            },
+                        ],
+                        raw: empty_raw_data(),
+                    })
+                }
+            }
+            let _ = write_reports(paths.clone(), environment.clone(), partial)
+            return .Err(BenchError.new(
+                err.code,
+                "${err.message} (partial run directory: ${paths.run_dir}; error artifacts written)",
+            ))
+        }
+    }
+
+    match retain_failure_logs(paths.scratch_dir.clone(), paths.logs_dir.clone()) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match cleanup_scratch(paths.scratch_dir.clone()) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+
+    match write_reports(paths.clone(), environment.clone(), results.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            return .Err(BenchError.new(
+                err.code,
+                "${err.message} (run directory: ${paths.run_dir})",
+            ))
+        }
+    }
+
+    .Ok(RunOutcome { paths, environment, results })
+}

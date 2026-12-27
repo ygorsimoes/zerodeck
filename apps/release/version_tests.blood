@@ -255,6 +255,7 @@ priv fn seed_blood_fixture(root: str, version: str) needs { std.sys.Fs, std.test
         "namespace contracts.version\n// x-zerodeck-version-start\npub const DECLARED_VERSION: str = \"${version}\"\npub const DECLARED_PYTHON_VERSION: str = \"${py_ver}\"\n// x-zerodeck-version-end\n",
     )
     write_file("${root}/tools/dto-gen/package.blood", "Package {\n    name: \"dto_gen\"\n    version: \"${version}\"\n}\n")
+    write_file("${root}/bench/package.blood", "Package {\n    name: \"bench\"\n    version: \"${version}\"\n}\n")
     write_file("${root}/hosts/python/pyproject.toml", sample_pyproject(py_ver))
     write_file("${root}/frontend/package.json", sample_package_json(version))
 }
@@ -284,6 +285,7 @@ test "syncs every Blood version declaration without Cargo" {
         assert read_file("${root}/apps/recover/package.blood").contains("version: \"1.2.4-beta.1\"")
         assert read_file("${root}/packages/contracts/package.blood").contains("version: \"1.2.4-beta.1\"")
         assert read_file("${root}/tools/dto-gen/package.blood").contains("version: \"1.2.4-beta.1\"")
+        assert read_file("${root}/bench/package.blood").contains("version: \"1.2.4-beta.1\"")
         assert read_file("${root}/packages/contracts/version.blood").contains("DECLARED_VERSION: str = \"1.2.4-beta.1\"")
         assert read_file("${root}/packages/contracts/version.blood").contains("DECLARED_PYTHON_VERSION: str = \"1.2.4b1\"")
         assert read_file("${root}/apps/recover/version.blood").contains("DECLARED_VERSION: str = \"1.2.4-beta.1\"")
@@ -341,6 +343,7 @@ test "versions check reports every mismatch class" {
         seed_blood_fixture(multi, "0.1.7")
         write_file("${multi}/apps/controller/package.blood", "Package {\n    name: \"controller\"\n    version: \"0.1.6\"\n}\n")
         write_file("${multi}/tools/dto-gen/package.blood", "Package {\n    name: \"dto_gen\"\n    version: \"0.1.5\"\n}\n")
+        write_file("${multi}/bench/package.blood", "Package {\n    name: \"bench\"\n    version: \"0.1.1\"\n}\n")
         write_file(
             "${multi}/packages/contracts/version.blood",
             "namespace contracts.version\n// x-zerodeck-version-start\npub const DECLARED_VERSION: str = \"0.1.6\"\npub const DECLARED_PYTHON_VERSION: str = \"0.1.6\"\n// x-zerodeck-version-end\n",
@@ -356,6 +359,7 @@ test "versions check reports every mismatch class" {
             .Err(errs) => {
                 assert errs_contain(errs.view_of(), "apps/controller/package.blood")
                 assert errs_contain(errs.view_of(), "tools/dto-gen/package.blood")
+                assert errs_contain(errs.view_of(), "bench/package.blood")
                 assert errs_contain(errs.view_of(), "packages/contracts/version.blood DECLARED_VERSION")
                 assert errs_contain(errs.view_of(), "packages/contracts/version.blood DECLARED_PYTHON_VERSION")
                 assert errs_contain(errs.view_of(), "apps/recover/version.blood DECLARED_VERSION")

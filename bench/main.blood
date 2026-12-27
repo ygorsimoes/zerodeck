@@ -1,0 +1,65 @@
+/// `zerodeck-bench` entry point.
+///
+/// Serves `--help`, `--version`, `--list-targets` and `run`; `run` is parsed into a typed `Config`,
+/// checked by `preflight` (which refuses unqualified targets with exit 2 before touching disk),
+/// and executed by `run_scenarios`, which writes the run artifacts and returns a `RunOutcome`.
+/// Exit codes: 0 valid execution (including `N/A` metrics), 1 scenario/infrastructure errors
+/// (partial results still written), 2 usage or preflight refusal.
+namespace bench
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let code: u8 = match parse_args(args.view_of()) {
+        .Err(err) => {
+            write_stderr_line("zerodeck-bench: ${err.message}\n\nRun 'zerodeck-bench --help' for usage.")
+            BenchError.exit_code(err)
+        }
+        .Ok(.Help) => {
+            write_stdout_line(help_text())
+            0u8
+        }
+        .Ok(.Version) => {
+            write_stdout_line(version_text())
+            0u8
+        }
+        .Ok(.ListTargets) => {
+            write_stdout_line(targets_text())
+            0u8
+        }
+        .Ok(.Run(config)) => match preflight(config) {
+            .Err(err) => {
+                write_stderr_line("zerodeck-bench: ${err.message}\n\nRun 'zerodeck-bench --help' for usage.")
+                BenchError.exit_code(err)
+            }
+            .Ok(ready) => match run_scenarios(ready) {
+                .Ok(outcome) => {
+                    let failed: bool = has_scenario_errors(outcome.results.clone())
+                    write_stdout_line(format_run_summary(outcome))
+                    if failed { 1u8 } else { 0u8 }
+                }
+                .Err(err) => {
+                    write_stderr_line("zerodeck-bench: ${err.message}")
+                    BenchError.exit_code(err)
+                }
+            }
+        }
+    }
+    if code != 0u8 {
+        std.sys.Process.exit(code)
+    }
+}

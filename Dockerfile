@@ -230,6 +230,7 @@ COPY workspace.blood package.lock VERSION ./
 COPY apps/ apps/
 COPY packages/ packages/
 COPY tools/ tools/
+COPY bench/ bench/
 COPY contracts/ contracts/
 RUN --mount=type=cache,target=/root/.cache/blood \
     blood pkg fetch

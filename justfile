@@ -399,6 +399,18 @@ perf:
 [group('release')]
 perf-workload:
     just _perf-workload
+
+# Run the benchmark suite: profile (smoke|quick), comma-separated targets, scenario (startup|idle|rpc|all).
+# Builds zerodeck-bench and zerodeckd, then runs them as a non-root container user with results under bench/results.
+[group('release')]
+bench profile="quick" targets="zerodeck" scenario="all":
+    just _bench "{{ profile }}" "{{ targets }}" "{{ scenario }}"
+
+# Benchmark CI smoke: smoke profile, all v1 scenarios, ZeroDeck target (no thresholds).
+[group('release')]
+bench-smoke:
+    just _bench "smoke" "zerodeck" "all"
+
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('release')]
 dist-managed tag image="zerodeck:runtime":
@@ -505,6 +517,43 @@ _perf:
     mkdir -p .blood/bin
     {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
     bash deploy/perf/measure.sh .blood/bin/zerodeckd
+
+[private]
+_bench-build:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build --release bench.main -o .blood/bin/zerodeck-bench
+    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
+
+[private]
+_bench profile targets scenario: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out="bench/results"
+    mkdir -p "${out}"
+    if [[ "{{ native }}" == "true" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            echo "error: run the benchmark as a non-root user; plugin workers refuse to load as root" >&2
+            exit 1
+        fi
+        exec ./bench/run.sh run --profile "{{ profile }}" --targets "{{ targets }}" --scenario "{{ scenario }}" --output "${out}"
+    fi
+    env_args=()
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_TRANSPORT ZERODECK_BENCH_CGROUP ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
+        if [[ -n "${!name:-}" ]]; then
+            env_args+=(-e "${name}=${!name}")
+        fi
+    done
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" \
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
+        "${env_args[@]+${env_args[@]}}" \
+        -v "$PWD:/workspace" \
+        -v "${cache_dir}:/home/dev/.cache/blood" \
+        -w /workspace \
+        "{{ blood_image }}" \
+        ./bench/run.sh run --profile "{{ profile }}" --targets "{{ targets }}" --scenario "{{ scenario }}" --output "${out}"
 
 [private]
 _perf-workload:

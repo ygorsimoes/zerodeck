@@ -1,0 +1,16 @@
+/// `bench`: ZeroDeck benchmark suite v1 (non-shipped workspace package).
+///
+/// `Stdio`/`Process` serve CLI output and exit; `Env`/`Fs`/`Clock` are used for run dirs, logs,
+/// monotonic timing and environment capture. Network/FFI stay outside Blood (stdlib adapter process).
+/// The package depends only on pure `contracts` for the declared version constant. Tests use
+/// `Env`/`Fs`/`Process`/`Clock` as declared by `test_caps`.
+Package {
+    name: "bench"
+    version: "0.1.7"
+    entry: "bench.main"
+    caps: [.Stdio, .Process, .Env, .Fs, .Clock]
+    test_caps: [.Env, .Fs, .Process, .Clock]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+    ]
+}

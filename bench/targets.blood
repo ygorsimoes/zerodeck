@@ -1,0 +1,113 @@
+/// Static target registry for the benchmark suite.
+///
+/// The registry lists the three v1 candidates (`zerodeck`, `decky`, `decky-rust`) without
+/// embedding any third-party URLs or binaries. Only ZeroDeck is qualified in v1; the other
+/// targets are refused during preflight until an operator supplies verified release artifacts
+/// and isolation.
+namespace bench
+
+@derive(Copy, Eq)
+pub enum TargetId {
+    Zerodeck,
+    Decky,
+    DeckyRust,
+}
+
+pub fn TargetId.as_str(id: TargetId) -> str {
+    match id {
+        .Zerodeck => "zerodeck",
+        .Decky => "decky",
+        .DeckyRust => "decky-rust",
+    }
+}
+
+pub fn parse_target_id(raw: str) -> Option<TargetId> {
+    match raw {
+        "zerodeck" => .Some(.Zerodeck),
+        "decky" => .Some(.Decky),
+        "decky-rust" => .Some(.DeckyRust),
+        _ => .None,
+    }
+}
+
+pub const UNQUALIFIED_REASON: str = "not qualified in v1: requires operator-provided release artifact and isolation; see bench/README.md"
+
+@derive(Eq)
+pub struct TargetSpec {
+    pub id: TargetId
+    pub display_name: str
+    pub protocol_family: str
+    pub qualified: bool
+    pub refusal: Option<str>
+}
+
+/// Returns the static specification for one target id.
+pub fn target_spec(id: TargetId) -> TargetSpec {
+    match id {
+        .Zerodeck => TargetSpec {
+            id: .Zerodeck,
+            display_name: "ZeroDeck",
+            protocol_family: "zerodeck-wire (HTTP JSON + WebSocket JSON)",
+            qualified: true,
+            refusal: .None,
+        },
+        .Decky => TargetSpec {
+            id: .Decky,
+            display_name: "Decky Loader",
+            protocol_family: "decky-wire (HTTP JSON + WebSocket JSON)",
+            qualified: false,
+            refusal: .Some(UNQUALIFIED_REASON),
+        },
+        .DeckyRust => TargetSpec {
+            id: .DeckyRust,
+            display_name: "Decky Loader Rust",
+            protocol_family: "decky-wire (HTTP JSON + WebSocket JSON)",
+            qualified: false,
+            refusal: .Some(UNQUALIFIED_REASON),
+        },
+    }
+}
+
+/// Registry order is stable for `--list-targets` and tests.
+pub fn target_specs() -> [TargetSpec; 3] {
+    [target_spec(.Zerodeck), target_spec(.Decky), target_spec(.DeckyRust)]
+}
+
+/// Refuses any unqualified target before execution. Exit code 2 via `TargetNotQualified`.
+pub fn preflight(config: Config) -> Result<Config, BenchError> {
+    if config.targets.len() == 0u64 {
+        return .Err(BenchError.new(.Usage, "at least one target is required"))
+    }
+    let i: u64 = 0u64
+    while i < config.targets.len() {
+        let id: TargetId = config.targets[i]
+        let spec: TargetSpec = target_spec(id)
+        if !spec.qualified {
+            let reason: str = match spec.refusal {
+                .Some(value) => value,
+                .None => "not qualified in v1",
+            }
+            return .Err(BenchError.new(
+                .TargetNotQualified,
+                "target '${TargetId.as_str(id)}' is ${reason}",
+            ))
+        }
+        i = i + 1u64
+    }
+    .Ok(config.clone())
+}
+
+/// Renders the target registry for `--list-targets`, including qualification status and refusal.
+pub fn targets_text() -> str {
+    let lines: Vec<str> = []
+    for spec in target_specs() {
+        let status: str = if spec.qualified { "qualified" } else { "not qualified" }
+        let base: str = "${TargetId.as_str(spec.id)}\t${spec.display_name}\t${status}\t${spec.protocol_family}"
+        let line: str = match spec.refusal {
+            .Some(reason) => "${base}\trefusal: ${reason}",
+            .None => base,
+        }
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}

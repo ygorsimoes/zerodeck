@@ -71,10 +71,6 @@ Run `blood pkg fetch` once inside the container (online) to populate `v1/pkgs/` 
 packages; afterwards `BLOOD_OFFLINE=1 blood pkg fetch`, `blood check` and the native suite work from
 the mounted cache.
 
-For parity with older verification workflows, tag the same image as
-`zerodeck-blood-dev:0.0.24-verify` (`docker tag zerodeck-blood-dev:0.0.24 zerodeck-blood-dev:0.0.24-verify`);
-the image already carries `git` and the bundled `share/migrations` needed by `blood rewrite --to`.
-
 ## Re-pinning the Toolchain
 
 When bumping `toolchain` in `workspace.blood`:
@@ -84,7 +80,6 @@ When bumping `toolchain` in `workspace.blood`:
 2. Rebuild `zerodeck-blood-dev:<version>` and verify `blood --version`.
 3. Run `blood pkg update` (updating `blood pkg lock` once packages are declared), update the
    reviewed license/source metadata in `package-licenses.json`, and review the diff across the
-   43/44 TS files and any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`, `pkg/verify`), following the
-   checkpoint policy in `docs/migration/zerodeck-blood-analysis.md`.
+   43/44 TS files and any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`, `pkg/verify`).
 4. Re-verify `blood check`, `blood test --engine native`, `blood build`, `ldd`, and the
    `GLIBC_` symbol floor.

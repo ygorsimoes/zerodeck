@@ -10,7 +10,7 @@ git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
 just setup      # once: build the pinned dev image and install frontend dependencies
 just check      # Blood checks, Python/frontend tests and licenses
-just dev        # run zerodeckd on 127.0.0.1:1337 with home in ./.dev-homebrew
+just dev        # run zerodeckd on 127.0.0.1:1337 with home in ./.dev-home
 ```
 
 Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. The
@@ -76,7 +76,7 @@ test-privileged` mounts a dedicated named volume at `/root/.cache/blood`).
 
 ```bash
 just setup          # once (and after toolchain changes): build the dev image, install workspace deps
-just check          # Blood check/lint, Python lint/tests, frontend and website checks
+just check          # Blood check, Python lint/tests, frontend and website checks
 just ci             # everything CI runs: check + Python matrix + infra lint + smoke + test-privileged
 just fmt            # format frontend code
 just lint           # lints only
@@ -84,7 +84,7 @@ just test           # tests only (Blood, Python worker host, frontend)
 just website         # Astro/Fumadocs development server on 127.0.0.1:4321
 just check-website   # website lint, typecheck, build and Playwright tests
 just website-build   # build the static website into website/dist
-just dev            # run zerodeckd from source on 127.0.0.1:1337, home in ./.dev-homebrew
+just dev            # run zerodeckd from source on 127.0.0.1:1337, home in ./.dev-home
 just shell          # shell inside the dev container
 just clean          # drop the dev containers and their cache volumes
 ```
@@ -95,7 +95,7 @@ Focused checks:
 blood check                                   # Blood workspace check
 blood test --engine native                    # full native test suite
 blood test --engine native packages/runtime/ws_session
-blood lint                                    # workspace lints
+blood lint                                    # advisory style checks only (not part of the gate)
 blood build daemon.main -o /tmp/zd-daemon     # build the daemon binary
 blood pkg fetch                               # populate the package cache when missing
 ./tools/check-graph.sh                        # package graph, capabilities and FFI policy
@@ -159,13 +159,13 @@ branch protection, with the `blood` job running the Blood verification.
 
 | Job | Recipe | Required |
 |---|---|:---:|
-| `blood` | Blood check/lint and native tests, including package graph, version markers and lock license/source policy | ✅ |
+| `blood` | Blood check and native tests, including package graph, version markers and lock license/source policy | ✅ |
 | `infra` | `just lint-infra` — toolchain pins, compose config, actionlint, zizmor and hadolint | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `website` | `just check-website` | ✅ |
-| `docker` | runtime image build, `just check-runtime <tag>` | ✅ |
-| `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
+| `docker` | runtime image build, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
+| `lifecycle` | `just test-lifecycle`, `just test-recovery` and `just test-qualification` on the `ci-package` artifact | |
 | `qualify` | `just test-qualification` + `just qualify-release` on exact archives (release train) | |
 | `privileged` | `just test-privileged` | |
 | `fuzz` | `blood test --fuzz 30s packages/runtime/ws_session` | |
@@ -175,15 +175,18 @@ unprivileged user, checks the authenticated `/readyz` build identity and fronten
 worker over the same WebSocket route the frontend uses, then repeats with a fixture whose handler
 must fail with its own exception. Daemon logs are printed when it fails. Archive packaging,
 qualification and the release / preview / channel publishing jobs are wired to `apps/release`.
-The CI `docker` job still does not export a `ci-package` artifact or invoke
-`just test-qualification`; packaged qualification runs in `qualify-release.yml` on the candidate
-archives. The online `install.sh` channel/exact/preview selection is active and verifies signed
-metadata and bounded downloads before the host transaction.
+The CI `docker` job exports the packaged archives as the `ci-package` artifact; the `lifecycle`
+job downloads it, verifies `SHA256SUMS.txt`, and runs `just test-lifecycle`, `just test-recovery`
+and `just test-qualification`. Packaged qualification also runs in `qualify-release.yml` on the
+candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
+signed metadata and bounded downloads before the host transaction.
 
 The `infra` job runs `just lint-infra` (toolchain pin sync, compose config, actionlint, zizmor and
 hadolint) without building a dev image. The `blood` job runs the package graph, license and version
-policy through `just check-blood`, which calls `tools/check-graph.sh`, `tools/check-license.sh` and
-`tools/check-version.sh`; the local `just check-policy` recipe checks the same policy.
+policy through `just check-blood` (`_blood-lint` = `blood check`, `tools/check-graph.sh`,
+`tools/check-license.sh` and `tools/check-version.sh`) plus the native suite; the local
+`just check-policy` recipe checks the same policy. `blood lint` is advisory only and outside the
+gate: Blood 0.0.24 reports style advisories and exits non-zero, so do not use it as a merge gate.
 Because `package.lock` (Blood 0.0.24) has no license field, `package-licenses.json` is the reviewed
 metadata snapshot for each locked dependency; `tools/check-license.sh` fails closed if a locked
 entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,

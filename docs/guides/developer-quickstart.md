@@ -61,5 +61,5 @@ installation exists.
 - **Port 1337 already in use:** stop Decky Loader or another `zerodeckd`, or pass `--port 1338`.
 - **CEF not found:** `dev-run.sh` only starts the daemon; QAM/CEF features need Steam running with
   remote debugging enabled. HTTP/WebSocket endpoints work without it.
-- **More details:** see [`docs/migration/final-report.md`](../migration/final-report.md) and
+- **More details:** see [`docs/README.md`](../README.md) and
   [`tools/blood/README.md`](../../tools/blood/README.md).

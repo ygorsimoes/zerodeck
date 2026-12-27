@@ -20,11 +20,10 @@ async function createFixtureRepo() {
     `${JSON.stringify({ title: 'Documentation', pages: ['index', 'guides'] }, null, 2)}\n`,
   );
   await write(root, 'docs/guides/steamdeck.md', '# Steam Deck\n\nOriginal body.\n');
-  await write(root, 'docs/guides/lifecycle-stabilization.md', '# Lifecycle\n\nBody.\n');
   await write(
     root,
     'docs/guides/meta.json',
-    `${JSON.stringify({ title: 'Guides', pages: ['steamdeck', 'lifecycle-stabilization'] }, null, 2)}\n`,
+    `${JSON.stringify({ title: 'Guides', pages: ['steamdeck', '...'] }, null, 2)}\n`,
   );
   await write(root, 'docs/architecture/wire-protocol.md', '# Wire protocol\n\nBody.\n');
   await write(
@@ -212,7 +211,7 @@ test('sync-docs handles create, edit, remove and rename without stale files', as
   }
 });
 
-test('sync-docs skips leading implementation-note blockquotes for descriptions', async () => {
+test('sync-docs skips leading blockquotes for descriptions', async () => {
   const root = await createFixtureRepo();
   try {
     await write(
@@ -221,7 +220,7 @@ test('sync-docs skips leading implementation-note blockquotes for descriptions',
       [
         '# ADR with a note',
         '',
-        '> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023.md).',
+        '> **Note:** leading notes are not part of the page description.',
         '',
         '## Context',
         '',
@@ -241,7 +240,7 @@ test('sync-docs skips leading implementation-note blockquotes for descriptions',
       generated,
       /^---\ntitle: "ADR with a note"\ndescription: "The real summary belongs to the first prose paragraph\."\n---\n/,
     );
-    assert.equal(generated.includes('description: "Implementation note'), false);
+    assert.equal(generated.includes('description: "Note:'), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

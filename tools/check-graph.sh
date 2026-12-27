@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Verifica o grafo de pacotes Blood contra a matriz de permissoes do §5.2 de
-# docs/migration/zerodeck-blood-analysis.md.
+# Verifica o grafo de pacotes Blood contra as permissoes declaradas em AGENTS.md.
 #
 # Regras verificadas (falha fechado):
 #   1. Todo package.blood declara `caps:`; capacidades declaradas sao subconjunto do teto

@@ -1,5 +1,5 @@
 /// Independent validation regressions for plugin lifecycle findings W3-2.4, W3-2.5, W3-2.6
-/// and W3-2.9 (`notes/validation-w3-lifecycle.md`).
+/// and W3-2.9.
 ///
 /// These tests encode the required behaviour and intentionally fail against the unfixed tree.
 namespace daemon

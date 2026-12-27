@@ -1,15 +1,15 @@
 # Performance budgets
 
-These are engineering budgets for the Phase 4 release candidate, not Steam Deck measurements. Any
+These are engineering budgets for the release candidate, not Steam Deck measurements. Any
 numbers observed on a physical device are optional context for a pull request or release note; they
 never gate a merge or a channel.
 
-> **Baseline at a glance:** `zerodeckd` release binary **9.5 MiB**, startup to first `/healthz`
+> **Reference measurements:** `zerodeckd` release binary **9.5 MiB**, startup to first `/healthz`
 > **62 ms p95**, idle RSS **9.4 MiB** measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf`.
-> Treat these as a pre-Blood development baseline, not a device guarantee; Blood native
-> measurements are recorded in [`docs/migration/perf-review.md`](../migration/perf-review.md).
+> Treat these as development reference measurements, not a device guarantee; re-run `just perf`
+> on the target host to refresh them.
 
-## Measured baseline
+## Reference measurements
 
 | Metric | Measured | Context |
 |---|---:|---|

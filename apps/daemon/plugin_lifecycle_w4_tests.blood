@@ -1,5 +1,5 @@
 /// Independent Wave-4 validation regressions for asynchronous plugin lifecycle findings
-/// P1-04, P1-05, P1-06 and P1-07 (`notes/validation-w4-lifecycle.md`).
+/// P1-04, P1-05, P1-06 and P1-07.
 ///
 /// These tests encode the required invariants and intentionally fail against the unfixed tree.
 namespace daemon

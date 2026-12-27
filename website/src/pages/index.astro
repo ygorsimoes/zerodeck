@@ -6,7 +6,7 @@ import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const docsHome = docsRoute('');
 const steamDeckGuide = docsRoute('guides/steamdeck');
-const bloodMigration = docsRoute('architecture/adr/0023-blood-migration-in-one-pull-request');
+const architectureOverview = docsRoute('architecture/overview');
 const wireProtocol = docsRoute('architecture/wire-protocol');
 const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
 const performanceBudgets = docsRoute('architecture/performance-budget');
@@ -22,7 +22,7 @@ const facts = [
     label: 'MIT License',
     href: 'https://github.com/ygorsimoes/zerodeck/blob/main/LICENSE',
   },
-  { label: bloodLabel, href: bloodMigration },
+  { label: bloodLabel, href: architectureOverview },
   { label: 'Decky subset tested', href: compatibilityMatrix },
 ];
 
@@ -61,7 +61,7 @@ const features = [
   {
     title: 'Fast and small',
     description:
-      'Measured baseline: 62 ms p95 startup and 9.4 MiB idle memory. The performance budgets document the scope, baseline context and how to reproduce them.',
+      'Reference measurements: 62 ms p95 startup and 9.4 MiB idle memory. The performance budgets document the scope, reference measurements and how to reproduce them.',
     href: performanceBudgets,
     linkLabel: 'Performance budgets',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>`,
@@ -132,7 +132,7 @@ const steps = [
           A plugin loader for Steam Deck. Its core is written in
           <a
             class="font-medium text-fd-primary underline underline-offset-2"
-            href={bloodMigration}>{bloodLabel}</a
+            href={architectureOverview}>{bloodLabel}</a
           >, a compact systems language for native binaries, with signed updates and isolated
           plugins. It runs the tested subset of the Decky plugin ecosystem — see the
           <a

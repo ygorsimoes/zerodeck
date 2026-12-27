@@ -75,7 +75,6 @@ test('exported docs sidebar groups pages in order and keeps Download reachable',
   const orderedMarkers = [
     'fd-page-tree-item-name">Guides',
     `href="${SITE_BASE}/docs/guides/steamdeck"`,
-    `href="${SITE_BASE}/docs/guides/lifecycle-stabilization"`,
     'fd-page-tree-item-name">Architecture',
     `href="${SITE_BASE}/docs/contributing"`,
     `href="${SITE_BASE}/docs/security"`,

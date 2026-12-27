@@ -16,6 +16,12 @@ const Z_PATH =
   'M122.00,34.00 L51.00,34.00 L30.00,57.00 L81.99,57.00 L44.04,85.84 L51.00,95.00 L30.00,118.00 L101.00,118.00 L122.00,95.00 L70.01,95.00 L107.96,66.16 L101.00,57.00 L122.00,34.00 Z';
 const BANNER_TEXT = 'ZeroDeck — A stupidly fast plugin loader for Steam Deck.';
 
+test('README uses the generated local Blood badge instead of a hardcoded shields.io badge', () => {
+  const readme = readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  assert.ok(readme.includes('[![Blood](docs/assets/badge-blood.svg)](workspace.blood)'));
+  assert.equal(/shields\.io\/badge\/Blood-/i.test(readme), false);
+});
+
 test('logo uses the emblem hexagon and Z without gradients or masks', () => {
   const logo = readAsset('logo.svg');
   assert.match(logo, /<title>ZeroDeck<\/title>/);

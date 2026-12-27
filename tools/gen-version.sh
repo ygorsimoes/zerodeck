@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single-writer version generator for the Blood migration.
+# Single-writer version generator for Blood package and contract versions.
 #
 # `VERSION` is the only declared product version. This script derives:
 #   - every Blood `package.blood` `version:` field,

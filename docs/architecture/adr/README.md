@@ -7,8 +7,7 @@ and what it costs, so a later change can either follow it or supersede it explic
 `Superseded by ADR-NNNN`.
 
 **Format:** `NNNN-title.md` with Context, Decision, Consequences and Status (`Accepted`,
-`Superseded`). Accepted ADRs keep their original text; where the contract still applies, an
-implementation note at the top points to [ADR 0023](0023-blood-migration-in-one-pull-request.md).
+`Superseded`).
 
 ## Index
 
@@ -30,15 +29,11 @@ implementation note at the top points to [ADR 0023](0023-blood-migration-in-one-
 | [0017](0017-native-host-transaction-and-recovery.md) | Native host transaction and independent recovery journal | Installer and recovery | Accepted |
 | [0018](0018-channel-selection-and-pinning.md) | Channel selection, pinning and offline rollback | Updates | Accepted |
 | [0019](0019-preview-publication.md) | Manual preview publication and signed index | Previews | Accepted |
-| [0020](0020-native-installer-entry.md) | Minimal Bash entry and a Rust installer | Installer | Accepted (note: Blood port per ADR 0023) |
 | [0021](0021-native-qam-adapter.md) | The native QAM adapter is a reversible contract over Steam's UI | Steam UI | Accepted |
 | [0022](0022-qam-admin-authorization.md) | QAM administration requires authorization outside the Steam page | Security and QAM | Accepted |
-| [0023](0023-blood-migration-in-one-pull-request.md) | The ZeroDeck runtime migrates to Blood in a single pull request | Migration | Accepted |
-| [0024](0024-blood-lifecycle-strict-administration.md) | Blood lifecycle persistence mirrors Rust; admin plans keep strict validation | Updates and security | Accepted |
 
 ## Related references
 
-- [Final migration report](../../migration/final-report.md) — close-out summary of the Rust → Blood `0.0.22` migration.
 - [Compatibility matrix](../compatibility-matrix.md) — current tested behavior.
 - [Threat model](../threat-model.md) — assets, trust boundaries and residual risks.
 - [Release runbook](../../../deploy/update/RELEASE.md) — operational contract for the release train.

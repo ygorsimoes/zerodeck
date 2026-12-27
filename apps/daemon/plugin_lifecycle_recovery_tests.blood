@@ -1,5 +1,5 @@
 /// Wave-4 P1-07 fault-injection / crash-point recovery tests for the pure journal state machine
-/// and the daemon startup reconciler (`notes/validation-w4-lifecycle.md`).
+/// and the daemon startup reconciler.
 namespace daemon
 
 priv fn lcr_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -2,8 +2,8 @@
 ///
 /// Ported from `crates/zerodeck-cef/src/state.rs`, `crates/zerodeck-cef/src/tab.rs`,
 /// `crates/zerodeck-cef/src/error.rs`, and `crates/zerodeck-protocol/src/cef.rs`,
-/// following the event -> behavior contract in `docs/migration/zerodeck-blood-analysis.md` §5.4
-/// and ADR 0008 (`docs/architecture/adr/0008-cef-runtime-diagnostics.md`).
+/// following the event -> behavior contract in ADR 0008
+/// (`docs/architecture/adr/0008-cef-runtime-diagnostics.md`).
 ///
 /// Pure domain package (`caps: []`, no `needs`, no sockets, no RNG, no real clock).
 /// Time is always passed explicitly as monotonic `now_ns: u64`.

@@ -3,9 +3,8 @@
 # Blood 0.0.24 development image for ZeroDeck (`zerodeck-blood-dev:0.0.24`).
 #
 # Why 0.0.24:
-#   `workspace.blood` pins `toolchain: "0.0.24"`. Blood is pre-alpha and moves quickly
-#   (see docs/migration/zerodeck-blood-analysis.md, risk R1), so every build and worker
-#   must run against this exact compiler release.
+#   `workspace.blood` pins `toolchain: "0.0.24"`. Blood is pre-alpha and moves quickly,
+#   so every build and worker must run against this exact compiler release.
 #
 # Compiler tarball & SHA-256 (verified fail-closed before extraction):
 #   blood-0.0.24-linux-x86_64.tar.gz
@@ -26,8 +25,7 @@
 #   2. Rebuild the image and confirm `blood --version` matches the new release vintage.
 #   3. Run `blood pkg update` (updating `blood pkg lock` when packages are introduced) and
 #      inspect the diff across the 43/44 TS files and `pkg/*` APIs (`pkg/http`, `pkg/tui`,
-#      `pkg/verify`). Follow the checkpoint policy in
-#      docs/migration/zerodeck-blood-analysis.md (if more than 2 modules break, defer).
+#      `pkg/verify`); defer if more than 2 modules break.
 #   4. Re-run `blood check`, `blood test --engine native`, `blood build`, and record the
 #      new `ldd` output and `GLIBC_` symbol floor.
 

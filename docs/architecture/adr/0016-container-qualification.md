@@ -1,19 +1,18 @@
 # 0016 — Release qualification runs the Docker lifecycle suite
 
-> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
-
 ## Context
 
 The previous gate booted a generic Linux/systemd VM under QEMU, installed the package with the retired `bootstrap.sh`, and produced `stable-vm/v1` attestations. It required KVM, a pinned cloud image,
 SSH credentials, and root-only recovery scenarios. That infrastructure duplicated the controller
 lifecycle in a second environment, made pull-request feedback depend on runner privileges, and
-kept a VM code path alive long after the controller and recovery logic moved to Rust.
+kept a VM code path alive long after the controller and recovery logic were already part of the
+native runtime.
 
 ## Decision
 
 - Qualify a release with the Docker lifecycle suite. The test runs the real packaged archives and
   the real controller inside the pinned `dev` image. `systemctl`, readiness, and process faults are
-  explicit seams in Rust, not a simulated operating system.
+  explicit seams in Blood, not a simulated operating system.
 - Evidence is `release-qualification/v2`: an in-toto predicate bound to the tag, source SHA/ref,
   release id, workflow run/attempt, platform, profile, scenario list, and the digests of every
   shipped asset (`manual`, `managed`, `installer`, `launcher`, `install.sh`, `host`, `units`,

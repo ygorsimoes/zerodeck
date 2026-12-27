@@ -9,7 +9,7 @@
 **A stupidly fast plugin loader for Steam Deck.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=f4e9ea&label=CI&labelColor=0a0507)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
-[![Blood 0.0.24](https://img.shields.io/badge/Blood-0.0.24-c1121f?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZD0iTTEyIDIuMkMxMiAyLjIgNSAxMC4xIDUgMTQuOGE3IDcgMCAwIDAgMTQgMEMxOSAxMC4xIDEyIDIuMiAxMiAyLjJ6IiBmaWxsPSIjZjRlOWVhIi8%2BPC9zdmc%2B&logoColor=f4e9ea&labelColor=0a0507)](workspace.blood)
+[![Blood](docs/assets/badge-blood.svg)](workspace.blood)
 [![SteamOS: Steam Deck](https://img.shields.io/badge/SteamOS-Steam_Deck-c1121f?style=for-the-badge&logo=steamdeck&logoColor=f4e9ea&labelColor=0a0507)](docs/guides/steamdeck.md)
 [![Backends: Python](https://img.shields.io/badge/Backends-Python-6b4f54?style=for-the-badge&logo=python&logoColor=f4e9ea&labelColor=0a0507)](docs/architecture/compatibility-matrix.md)
 [![Docs: Website](https://img.shields.io/badge/Docs-Website-6b4f54?style=for-the-badge&logo=astro&logoColor=f4e9ea&labelColor=0a0507)](https://ygorsimoes.github.io/zerodeck/)
@@ -63,7 +63,7 @@ More: [developer quickstart](docs/guides/developer-quickstart.md) · [Steam Deck
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Pre-Blood baseline: 9.5 MiB release binary and 9.4 MiB idle RSS ([performance budgets](docs/architecture/performance-budget.md)).
+- Reference measurements: 9.5 MiB release binary and 9.4 MiB idle RSS ([performance budgets](docs/architecture/performance-budget.md)).
 
 ## 🎮 Commands
 
@@ -84,7 +84,7 @@ Full reference: [Steam Deck guide](docs/guides/steamdeck.md#the-zerodeck-command
 
 - **Start here:** [Documentation map](docs/README.md) · [Steam Deck guide](docs/guides/steamdeck.md) · [Developer quickstart](docs/guides/developer-quickstart.md)
 - **Architecture:** [Overview](docs/architecture/overview.md) · [Wire protocol](docs/architecture/wire-protocol.md) · [Threat model](docs/architecture/threat-model.md) · [Compatibility matrix](docs/architecture/compatibility-matrix.md)
-- **Reference:** [Performance budgets](docs/architecture/performance-budget.md) · [Plugin frontend ABI](docs/architecture/plugin-frontend-abi.md) · [ADR index](docs/architecture/adr/README.md) · [Blood migration report](docs/migration/final-report.md)
+- **Reference:** [Performance budgets](docs/architecture/performance-budget.md) · [Plugin frontend ABI](docs/architecture/plugin-frontend-abi.md) · [ADR index](docs/architecture/adr/README.md)
 - **Operations:** [Security policy](SECURITY.md) · [Release runbook](deploy/update/RELEASE.md) · [Documentation website](https://ygorsimoes.github.io/zerodeck/)
 
 ## 🤝 Contributing

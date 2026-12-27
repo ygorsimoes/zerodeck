@@ -1,6 +1,6 @@
 /// Canonical deduplication key for WebSocket `CALL` / `FULL_SYNC` replay caching.
 ///
-/// Implements Policy 2 of `docs/migration/zerodeck-blood-analysis.md` §6.1:
+/// Implements Policy 2 of the WebSocket replay deduplication contract:
 /// - Parses `args` JSON via `std.json.Value.parse` (NO `std.crypto`, NO raw socket bytes).
 /// - Normalizes numbers using `std.json.Value`'s numeric views (matching `serde_json`
 ///   byte-for-byte on integers and finite floats via `std.json.encode`):

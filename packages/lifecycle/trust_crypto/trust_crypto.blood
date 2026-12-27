@@ -10,7 +10,6 @@
 ///   `verify_signature` using `VerifyingKey::verify_strict`)
 /// - `crates/zerodeck-updater/src/preview.rs:212-235,289-307` (verify exact raw bytes before
 ///   parsing any descriptor or index field)
-/// - `docs/migration/zerodeck-blood-analysis.md` §5.6 (crypto boundary decision)
 ///
 /// Strict verification rules enforced by `sodium_ed25519.c` + libsodium:
 /// - `signature.len == 64` and `pubkey.len == 32` (fail closed otherwise)
@@ -67,8 +66,7 @@ priv fn zeroed_vec(n: u64) -> Vec<u8> {
 /// Verifies a detached 64-byte Ed25519 signature over `descriptor_bytes` under `pubkey`
 /// (32 raw bytes) with `verify_strict` semantics.
 ///
-/// Callers must pass the exact wire bytes before any JSON parsing or re-serialization
-/// (`docs/migration/zerodeck-blood-analysis.md` §6.1).
+/// Callers must pass the exact wire bytes before any JSON parsing or re-serialization.
 pub fn verify(descriptor_bytes: [u8], signature: [u8], pubkey: [u8]) -> CheckResult needs { SodiumSys } {
     if pubkey.len != PK_LEN || signature.len != SIG_LEN {
         return .Invalid

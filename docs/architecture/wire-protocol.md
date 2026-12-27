@@ -16,7 +16,7 @@ Loader plugin compatibility. It is a technical reference; see the
   `Access-Control-Expose-Headers`, so the Steam-origin frontend can negotiate safe replay and
   structured QAM status before reconnecting.
 - Protected HTTP endpoints require header `X-Decky-Auth: <token>` (or `?auth=<token>` on `/ws` and `/fetch`).
-- `GET /readyz` requires `X-Decky-Auth` and returns `{"version", "build_id", "python_host_ready", "safe_mode", "invocation_id"}` without filesystem paths. `safe_mode` is `true` when the daemon was started with `--safe-mode` and does not execute plugins. It is the local activation readiness contract for the loader generation itself; unrelated plugin failures do not gate it. `GET /healthz` remains an unauthenticated liveness probe.
+- `GET /readyz` requires `X-Decky-Auth` and returns `{"version", "build_id", "python_host_ready", "frontend_ready", "safe_mode", "invocation_id"}` without filesystem paths. `frontend_ready` is `true` only when the resolved `frontend_dir` exists and contains `index.js`; it is `false` when no frontend directory is configured or when `index.js` is missing. `safe_mode` is `true` when the daemon was started with `--safe-mode` and does not execute plugins. It is the local activation readiness contract for the loader generation itself; unrelated plugin failures do not gate it, and a missing frontend does not change the HTTP status. `GET /healthz` remains an unauthenticated liveness probe.
 - CORS origin allowlist: `https://steamloopback.host` with `allow_credentials = true`.
 - `Host` allowlist (DNS-rebinding defense): every request carrying a `Host` header must name a loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`, any port); anything else gets `403 Forbidden`.
 - Bind policy: `SERVER_HOST`/`--host` selects the bind address and defaults to `127.0.0.1`. The daemon does not reject a non-loopback bind itself, so exposing it makes `/auth/token` reachable to clients that can spoof the loopback `Host` header. The runtime container listens on `0.0.0.0` inside the container and relies on its loopback-only port mapping (`127.0.0.1:1337:1337`).
@@ -28,7 +28,7 @@ Loader plugin compatibility. It is a technical reference; see the
 ### Static, Plugin Asset & Frontend Bundle Routes
 All file routes percent-decode path segments, reject empty/`..`/backslash/null-byte segments, canonicalize against per-root `SafePath` jails, and stream bytes with extension-based `Content-Type` (`js`/`mjs` -> `text/javascript; charset=utf-8`, `css`, `json`, `html`, `svg`, `png`, `jpg`/`jpeg`, `webp`, `woff2`, `wasm`, `gif`, `ico`, `avif`, `ttf`, `otf`, `woff`, `map`, `txt`, `mp3`, `ogg`, `wav`, `mp4`, `webm`, fallback `application/octet-stream`):
 - Every file response (`200` and `304`) carries `X-Content-Type-Options: nosniff` and a second-precision `Last-Modified`. A `GET`/`HEAD` with `If-Modified-Since` at or after the file's mtime gets `304 Not Modified` with no body; unparsable validators are ignored. The frontend bundle routes (`/plugins/load_main/{name}`, `/plugins/{name}/frontend_bundle`) are exempt: they always send `Cache-Control: no-store` and never answer `304`.
-- `GET /frontend/{*path}`: serves from resolved `frontend_dir` (`ZERODECK_FRONTEND_DIR` -> `/opt/zerodeck/frontend` -> `<exe_dir>/../frontend`, then, in debug builds only, `frontend/dist` -> `<workspace>/frontend/dist`).
+- `GET /frontend/{*path}`: serves from the resolved `frontend_dir`. Resolution is: (1) a non-empty `ZERODECK_FRONTEND_DIR` only when it names an existing directory (if it is missing or is not a directory, resolution stops at `None` without falling through); (2) otherwise `frontend/dist` relative to the daemon working directory; (3) otherwise `/workspace/frontend/dist`; (4) otherwise `None` (all builds use this chain). The daemon logs a warning when `frontend_dir` is `None` (`zerodeckd warning: no frontend directory configured (set ZERODECK_FRONTEND_DIR or build frontend/dist); /frontend/* will return 404`) or when the directory has no `index.js` (`zerodeckd warning: frontend directory <dir> has no index.js; /frontend/* will return 404`). With no resolved directory, `/frontend/*`, `/static/*` and `/locales/*` return `404`. The startup log line reports the resolved paths in `frontend_dir=<path|none> frontend_ready=<bool> python_host_dir=<path> update_root=<path>` alongside `version`, `plugins_dir`, `discovered` and `python_host_ready`; these paths are not included in `/readyz`.
 - `GET /static/{*path}`: serves from `<frontend_dir>/static`.
 - `GET /locales/{*path}`: serves from `<frontend_dir>/locales`.
 - `GET /plugins/load_main/{name}` and `GET /plugins/{name}/frontend_bundle`: resolve `{name}` (`manifest.name` first, falling back to directory name) and serve `<plugins_dir>/<dir>/dist/index.js` with `Content-Type: text/javascript; charset=utf-8` and `Cache-Control: no-store`. They return `403 Forbidden` when the plugin is not loadable (safe mode, or disabled in `loader.json`).
@@ -247,21 +247,25 @@ Each line is a UTF-8 JSON object terminated by `\n` (up to 4 MiB per frame):
 | `0` | `CALL` | Daemon -> Worker | `id` (UUID string), `method`, `args`, `legacy` (optional bool) |
 | `1` | `RESPONSE` | Worker -> Daemon | `id`, `success`, `res`, `error` (optional) |
 | `2` | `EVENT` | Worker -> Daemon | `event`, `args` |
-| `3` | `STARTUP_PROBE` | Daemon -> Worker | `generation`, `probe` (`0` at startup, `1` after observation) |
-| `3` | `STARTUP` | Worker -> Daemon | `generation`, `status` (`ready` with matching `probe`, or `startup_failed` with `error`) |
+| `3` | `STARTUP_PROBE` | Daemon -> Worker | `generation`, `probe` (`0` in the current daemon; the Python worker also acknowledges `1`) |
+| `3` | `STARTUP` | Worker -> Daemon | `generation`, `status` (`ready` or `startup_failed` with `error`) |
 | — | `CONTROL` | Daemon -> Worker | `uninstall: bool` |
 
 When `success` is `false`, `res` holds the error message string and the worker adds `error: { "name": string, "traceback": string | null }` (the exception class name and formatted traceback), which maps onto the WebSocket `ERROR` frame's `name`/`traceback`. Receivers must treat `error` as optional and ignore it if malformed.
 
 `STARTUP` is internal. The daemon supplies the opaque generation at launch and ignores reports for
 any other generation. The worker answers the first probe through its IPC handler after import and
-migration, subject to a 15-second startup deadline by default. Confirmation requires a two-second
-observation without a crash or early `_main` failure, followed by a second IPC response within one
-second. A later automatic retry cannot retroactively confirm a failed first attempt.
+migration, subject to a 10-second startup deadline by default (`STARTUP_PROBE_TIMEOUT_NS`). The
+current Blood daemon sends a single `STARTUP_PROBE` with `probe: 0` and treats the first `ready`
+response for the matching generation as confirmation; it validates `type`, `generation` and
+`status` but does not require a matching echoed `probe`, and it does not send a second probe or wait
+a separate observation window. The Python worker acknowledges matching-generation probes `0` or `1`
+and echoes the probe value. `startup_failed` (with optional `error`) fails the worker with that
+error.
 
 The daemon spawns each Python plugin over an anonymous Unix `socketpair()` FD (`--fd`, clearing `FD_CLOEXEC` in `pre_exec`) with a sanitized environment (`env_clear()`), `cwd` set to `DECKY_PLUGIN_DIR`, and `stdout`/`stderr` piped into structured `tracing` logs. The worker takes ownership of the inherited IPC socket FD and closes it on shutdown. On graceful uninstall (`Control { uninstall: true }` followed by socket write-half shutdown), the worker completes `_unload` and `_uninstall` before exiting; hung workers are terminated with `SIGKILL` after the shutdown grace timeout.
 
-A compiled backend declared by `plugin.json` `backend` uses the same JSON lines over a Unix socket named by `DECKY_PLUGIN_SOCKET` instead of an inherited FD. The daemon binds the listener before launch. For a root daemon running the plugin as the host user, the socket lives in a root-owned `0711` directory outside plugin data, is `0600`, and is owned by the plugin user; an unprivileged daemon uses the plugin's `0700` data directory. The backend must connect before the startup timeout. The public SDK has no Python `StartupProbe`; readiness is connection plus a short liveness observation, which is weaker than the Python two-probe handshake. `root` + `backend` is refused.
+A compiled backend declared by `plugin.json` `backend` uses the same JSON lines over a Unix socket named by `DECKY_PLUGIN_SOCKET` instead of an inherited FD. The daemon binds the listener before launch. For a root daemon running the plugin as the host user, the socket lives in a root-owned `0711` directory outside plugin data, is `0600`, and is owned by the plugin user; an unprivileged daemon uses the plugin's `0700` data directory. The backend must connect before the startup timeout. The public SDK has no Python `StartupProbe`; readiness is a verified same-UID connection plus a short liveness observation (`250 ms`), which is weaker than the Python worker's startup-probe acknowledgment. `root` + `backend` is refused.
 
 ## 3. Plugin Manifests, Settings & Python Runtime
 

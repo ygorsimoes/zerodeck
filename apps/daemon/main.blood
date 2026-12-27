@@ -63,6 +63,19 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
 priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 priv const MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES: u64 = 1_048_576u64
 
+pub const EVENT_REACTOR_FATAL: str = "reactor.fatal"
+
+/// Why the daemon's HTTP/WS reactor loop exited.
+///
+/// A clean shutdown signal (`SIGTERM`/`SIGINT` drain completion) is `Requested` and exits `0`.
+/// I/O failures from either reactor step are fatal: the loop fails fast without retry and
+/// exits non-zero after logging the failing component. There is no silent retry loop.
+pub enum ExitReason {
+    Requested,
+    HttpReactorFatal { detail: str },
+    WsLoopFatal { detail: str },
+}
+
 priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
     match move raw {
         .Some(value) => {
@@ -998,7 +1011,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
         auth_token,
-        now_secs: .Some(std.sys.Clock.now() / 1_000_000_000u64),
+        now_secs: .None,
     }
     let srv_cfg = gateway_http.GatewayServerConfig {
         host: cfg.host.clone(),
@@ -1065,12 +1078,16 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let shutdown_deadline_ns: u64 = 0u64
     runtime.put_pair(rt_state, move plugin_jobs)
 
+    let exit_reason = ExitReason.Requested
     provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
         let settings_persist_retry = SettingsPersistRetry.new()
         loop {
             let keep_http = match (try server.step()) {
                 .Ok(k) => k,
-                .Err(_) => false,
+                .Err(err) => {
+                    exit_reason = .HttpReactorFatal { detail: storage.io_error_detail(err) }
+                    break
+                }
             }
             let (taken_state, plugin_jobs) = runtime.take_pair()
             let .Some(rt_state) = taken_state else {
@@ -1101,14 +1118,21 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             } else {
                 .Some(0u64)
             }
-            if (try ws_loop.step_at(now_ns, ws_wait_ns)) is .Ok(report) {
-                for closed in report.closed {
-                    rt_state.coord.on_disconnect(closed.token.raw)
-                }
-                for ev in report.events {
-                    if ev.event is .Message { text } {
-                        process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+            match (try ws_loop.step_at(now_ns, ws_wait_ns)) {
+                .Ok(report) => {
+                    for closed in report.closed {
+                        rt_state.coord.on_disconnect(closed.token.raw)
                     }
+                    for ev in report.events {
+                        if ev.event is .Message { text } {
+                            process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+                        }
+                    }
+                }
+                .Err(err) => {
+                    runtime.put_pair(rt_state, move plugin_jobs)
+                    exit_reason = .WsLoopFatal { detail: storage.io_error_detail(err) }
+                    break
                 }
             }
 
@@ -1174,8 +1198,20 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         stop_runtime_leftover_within(runtime.take(), stop_budget_ms)
     }
     runtime.release()
-    std.sys.Stdio.eprintln("zerodeckd stopped")
-    0i32
+    match exit_reason {
+        .Requested => {
+            std.sys.Stdio.eprintln("zerodeckd stopped")
+            0i32
+        }
+        .HttpReactorFatal { detail } => {
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_REACTOR_FATAL} component=http error=${detail}")
+            1i32
+        }
+        .WsLoopFatal { detail } => {
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_REACTOR_FATAL} component=ws error=${detail}")
+            1i32
+        }
+    }
 }
 
 pub fn main() needs {

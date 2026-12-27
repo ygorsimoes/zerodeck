@@ -161,7 +161,7 @@ branch protection, with the `rust` job running the Blood verification.
 |---|---|:---:|
 | `rust` | Blood check/lint and native tests, including package graph, version markers and lock license/source policy | ✅ |
 | `deny` | `just lint-infra` — toolchain pins, compose config, actionlint, zizmor and hadolint | ✅ |
-| `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
+| `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `website` | `just check-website` | ✅ |
 | `docker` | runtime image build, `just check-runtime <tag>` | ✅ |

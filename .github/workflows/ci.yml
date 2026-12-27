@@ -108,8 +108,8 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: ruff, pyright (strict), unittest
         run: just check-python
-      - name: Release tooling and script checks
-        run: just check-release
+      - name: Release tooling script checks
+        run: just check-release-scripts
 
   frontend:
     name: frontend

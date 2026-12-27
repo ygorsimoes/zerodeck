@@ -204,6 +204,12 @@ docs-links:
 check-release:
     {{ dev }} just _release-scripts
 
+# Release shell scripts: install/uninstall entrypoints and git-cliff baseline (CI python job; the
+# rust job already runs the Blood apps/release suite natively)
+[group('checks')]
+check-release-scripts:
+    {{ dev }} just _release-script-checks
+
 # Browser E2E: load the packaged frontend in headless Chrome against a running daemon. The daemon
 # must serve the production bundle plus `harness.js` and `e2e.html` (see docs/guides/steamdeck.md).
 # Exits 77 when no Chrome/Chromium is available; set CHROME_PATH to point at a specific build.
@@ -825,12 +831,15 @@ _test-privileged:
     blood test --engine native
 
 [private]
-_release-scripts:
+_release-scripts: _release-script-checks
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --engine native apps/release
+
+[private]
+_release-script-checks:
     bash deploy/update/tests/entrypoints.sh
     bash deploy/update/tests/install-local-e2e.sh
     bash deploy/update/tests/git_cliff_baseline.sh
-    {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native apps/release
 
 [private]
 _docs-links: _blood-build-release

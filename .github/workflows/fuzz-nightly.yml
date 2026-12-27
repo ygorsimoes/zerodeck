@@ -48,3 +48,4 @@ jobs:
           name: fuzz-artifacts
           path: .blood/fuzz-logs/**
           if-no-files-found: ignore
+          retention-days: 14

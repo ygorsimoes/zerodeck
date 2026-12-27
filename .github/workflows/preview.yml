@@ -105,10 +105,12 @@ jobs:
           if [[ -n "${RUN_INPUT}" ]]; then
             run_id="${RUN_INPUT}"
           else
-            run_id="$(gh run list --repo "${REPO}" --workflow ci.yml --event pull_request \
-              --branch "${PR_HEAD_REF}" --limit 30 --json databaseId,headBranch,conclusion \
-              --jq ".[] | select(.headBranch == \"${PR_HEAD_REF}\" and .conclusion == \"success\") | .databaseId" \
-              | head -n 1)"
+            # Resolve by exact PR head SHA instead of a bounded branch run list, so a long-lived
+            # branch or force-push history cannot hide the successful run. The run/attempt/branch/
+            # PR/artifact/expiry validations below still validate every selected run.
+            run_id="$(gh api \
+              "repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=100" \
+              --jq '(.workflow_runs | map(select(.conclusion == "success")) | sort_by(.created_at) | reverse | .[0].id) // empty')"
           fi
           [[ "${run_id}" =~ ^[0-9]+$ ]] || {
             echo "no successful CI run for PR head ${PR_HEAD_SHA}" >&2

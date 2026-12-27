@@ -359,9 +359,15 @@ priv fn main_run() needs {
         let sub: str = args[0]
         let root: str = if args.len() >= 2u64 { args[1].clone() } else { globals.root.clone() }
         if sub == "check" {
-            match check_versions(root) {
-                .Ok(v) => write_stdout(v),
-                .Err(err) => fail_and_exit("versions check failed: ${err}"),
+            match check_versions_all(root) {
+                .Ok(v) => write_stdout("check-version: ok (${v})"),
+                .Err(problems) => {
+                    for p in problems {
+                        std.sys.Stdio.eprintln("check-version: ${p}")
+                    }
+                    std.sys.Stdio.eprintln("check-version: version mismatch(es)")
+                    std.sys.Process.exit(1u8)
+                }
             }
         } else if sub == "sync" {
             match sync_versions(root) {

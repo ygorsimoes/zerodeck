@@ -57,7 +57,7 @@ test "parse_session_param accepts legacy and valid ASCII/hyphen ids and rejects 
     assert parse_session_param(.Some("../x")) == .Err(.InvalidSession)
     assert parse_session_param(.Some("a b")) == .Err(.InvalidSession)
     assert parse_session_param(.Some("has_underscore")) == .Err(.InvalidSession)
-    assert parse_session_param(.Some("café")) == .Err(.InvalidSession)
+    assert parse_session_param(.Some("€")) == .Err(.InvalidSession)
     assert SyncScope.label(.Legacy) == "<legacy>"
     assert SyncScope.label(.Session("abc-1")) == "session:abc-1"
 }
@@ -110,7 +110,7 @@ test "dedup_key Policy 2 canonicalization and dirty-case collision table" {
     // Escapes and Unicode surrogate pairs: COLLIDE.
     assert canonicalize_args_json("\"\\u0041\\/a\"") == .Ok("\"A/a\"")
     assert canonicalize_args_json("\"A/a\"") == .Ok("\"A/a\"")
-    assert canonicalize_args_json("\"\\u00e9\"") == .Ok("\"é\"")
+    assert canonicalize_args_json("\"\\u20ac\"") == .Ok("\"€\"")
     assert canonicalize_args_json("\"\\uD83D\\uDE00\"") == .Ok("\"😀\"")
 
     // Duplicate object keys: LAST WINS (including when keys differ only by escape).

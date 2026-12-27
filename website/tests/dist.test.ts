@@ -107,12 +107,12 @@ test('same-page fragments match ids and external or self fragments are ignored',
   const dist = makeDist(t, {
     'index.html': [
       '<a href="#start">Start</a>',
-      '<a href="#caf%C3%A9">Cafe</a>',
+      '<a href="#%E2%82%AC">Euro</a>',
       '<a href="#">Top</a>',
       '<a href="https://example.com/#missing">External</a>',
       '<a href="//example.com/#missing">Protocol relative</a>',
       '<section id="start"></section>',
-      '<section id="café"></section>',
+      '<section id="€"></section>',
     ].join(''),
   });
   assert.deepEqual(collectDistIssues(dist), []);

@@ -19,7 +19,7 @@
 /// - Sorts object keys lexicographically by UTF-8 byte order (matching Rust `BTreeMap<String, Value>`
 ///   when `serde_json` is built without `preserve_order`, as in `crates/zerodeck-server/src/ws_sync.rs:351`).
 /// - Emits compact JSON with no insignificant whitespace and canonical string escapes via
-///   `std.json.encode` (`"\u0041\/a"` -> `"A/a"`, `"\u00e9"` -> `"é"`, `"\uD83D\uDE00"` -> `"😀"`).
+///   `std.json.encode` (`"\u0041\/a"` -> `"A/a"`, `"\u20ac"` -> `"€"`, `"\uD83D\uDE00"` -> `"😀"`).
 /// - Object dedupe uses `std.Map` (O(1) average upsert) and key ordering uses the standard
 ///   `Vec.sort` (O(n log n)), avoiding quadratic work on attacker-controlled large objects.
 ///
@@ -40,7 +40,7 @@
 /// | `{"b":1,"a":2}` vs `{"a":2,"b":1}` | `{"a":2,"b":1}` | YES |
 /// | `[ 1 , { "b" : 2 , "a" : 1 } ]` vs `[1,{"a":1,"b":2}]` | `[1,{"a":1,"b":2}]` | YES |
 /// | `"\u0041\/a"` vs `"A/a"` | `"A/a"` | YES |
-/// | `"\u00e9"` vs `"é"` | `"é"` | YES |
+/// | `"\u20ac"` vs `"€"` | `"€"` | YES |
 /// | `"\uD83D\uDE00"` vs `"😀"` | `"😀"` | YES |
 /// | `{"a":1,"a":2}` vs `{"a":2}` | `{"a":2}` | YES (last wins) |
 /// | `{"b":1,"a":2,"b":3}` vs `{"a":2,"b":3}` | `{"a":2,"b":3}` | YES (last wins + sort) |

@@ -134,7 +134,7 @@ test('reload uses a fresh generation URL', async () => {
   assert.match(urls[1], /generation=1\.2\.3-1-1$/);
 });
 
-test('a load that finishes after disable never evaluates plugin code', async () => {
+test('a load that finishes after disable never runs its factory', async () => {
   let resolveImport: ((value: { default?: () => { content: string } }) => void) | undefined;
   const importPromise = new Promise<{ default?: () => { content: string } }>((resolve) => {
     resolveImport = resolve;
@@ -223,7 +223,7 @@ test('a plugin disabled while importing never runs its factory', async () => {
   release?.();
   await pending;
 
-  assert.equal(factories, 0, 'the stale import must not evaluate plugin code');
+  assert.equal(factories, 0, 'the stale import must not run its factory');
   assert.equal(loader.plugins().length, 0);
 });
 
@@ -391,7 +391,7 @@ test('a disable event wins over an import that is still running', async () => {
   release?.();
   await Promise.all([first, disabled]);
 
-  assert.equal(factories, 0, 'disabled plugin code must never evaluate');
+  assert.equal(factories, 0, 'a disabled plugin must not run its factory');
   assert.equal(loader.plugins().length, 0);
 });
 

@@ -1,6 +1,6 @@
 /// Streaming `/fetch` CORS proxy adapter over `pkg/http` pure framing and `network_policy`.
 ///
-/// Trade-off: mirrors `gateway_http` — Blood 0.0.22 requires declared `caps` to cover every
+/// Trade-off: mirrors `gateway_http` — Blood 0.0.24 requires declared `caps` to cover every
 /// capability of direct dependency `pkg/http`, so `caps` and `test_caps` mirror `pkg/http`'s set.
 /// The code itself uses only `Net`, `Poll`, and `Clock` APIs: no `Fs`/`Process`/`Random` calls,
 /// no TLS transport usage (`http.Tls`, `tls.`, `TlsTransport`), and no `std.crypto`.

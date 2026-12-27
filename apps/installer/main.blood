@@ -102,7 +102,7 @@ fn lower_case_copy(raw: str) -> str {
     }
 }
 
-// `std.text.lower` does not exist in Blood 0.0.22; keep the helper above explicit.
+// `std.text.lower` does not exist in Blood 0.0.24; keep the helper above explicit.
 fn reject_normalized(detail: str) -> MappedError {
     reject(detail)
 }

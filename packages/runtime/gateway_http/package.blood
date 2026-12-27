@@ -3,7 +3,7 @@
 /// Trade-off: we depend on `pkg/http` rather than hand-rolling an HTTP/1.1 parser in a root
 /// daemon. Request smuggling, duplicate Content-Length, obs-fold, and HEAD/conditional-GET edge
 /// cases are a larger security liability than carrying an unused TLS module in the dependency
-/// graph. Blood 0.0.22 requires a package's declared `caps` to cover every capability declared by
+/// graph. Blood 0.0.24 requires a package's declared `caps` to cover every capability declared by
 /// its direct dependency (`pkg/http`), so `caps` and `test_caps` mirror `pkg/http`'s set.
 /// The gateway source itself stays strictly limited to Net and Clock APIs: no Fs/Process calls,
 /// no TLS transport usage, and no secret-dependent std.crypto use.

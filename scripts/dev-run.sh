@@ -117,16 +117,27 @@ else
       || die "failed to build Blood image ${BLOOD_IMAGE}" "check network access and tools/blood/Dockerfile, then rerun"
   fi
   # Reuse an existing host cache; never mount a missing path because Docker would create it as root.
-  CACHE_HOST="${HOME:-${HOME_DIR}}/.cache/blood"
-  if [[ ! -d "${CACHE_HOST}" ]]; then
-    CACHE_HOST="${HOME_DIR}/blood-cache"
-    mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache in ${CACHE_HOST}" "pass --home DIR pointing to a writable directory"
+  # Keep the fallback outside the checkout, matching CONTRIBUTING.md and tools/blood/README.md.
+  if [[ -n "${HOME:-}" && -d "${HOME}/.cache/blood" ]]; then
+    CACHE_HOST="${HOME}/.cache/blood"
+  else
+    if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+      cache_root="${XDG_CACHE_HOME}"
+    elif [[ -n "${HOME:-}" ]]; then
+      cache_root="${HOME}/.cache"
+    else
+      die "cannot locate the Blood cache" "set HOME or XDG_CACHE_HOME to a cache directory outside the checkout"
+    fi
+    CACHE_HOST="${cache_root}/zerodeck-blood"
+    mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache in ${CACHE_HOST}" "set HOME or XDG_CACHE_HOME to a writable directory"
   fi
   BIN_DIR="/dev-home/bin"
   run_blood() {
     (cd "${ROOT}" && docker run --rm --user "$(id -u):$(id -g)" \
-      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" -v "${CACHE_HOST}:/blood-cache" \
-      -w /workspace -e BLOOD_PKG_CACHE=/blood-cache "${BLOOD_IMAGE}" blood "$@")
+      -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" \
+      -v "${CACHE_HOST}:/home/dev/.cache/blood" \
+      -w /workspace "${BLOOD_IMAGE}" blood "$@")
   }
 fi
 

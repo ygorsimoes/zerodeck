@@ -1048,15 +1048,45 @@ _qam-probe *args:
 [private]
 _fuzz target seconds:
     {{ blood }} blood pkg fetch
-    {{ blood }} blood test --fuzz {{ seconds }}s {{ target }}
+    {{ blood }} python3 tools/fuzz-check.py --label "{{ target }} (fuzz)" -- blood test --no-color --fuzz {{ seconds }}s "{{ target }}"
 
 [private]
 _fuzz-all seconds:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ blood }} blood pkg fetch
-    for package in packages/platform/archives packages/runtime/ws_session; do
-        echo "::group::fuzz ${package}"
-        {{ blood }} blood test --fuzz {{ seconds }}s "${package}"
+    # Blood 0.0.24 does not combine --seeds and --fuzz; targets with seed-only tests get a
+    # --seeds START:COUNT lane alongside the VM --fuzz lane. Every lane runs independently so
+    # a refusal or failure in one lane never hides the others.
+    lanes=(
+        "packages/platform/archives|seeds|1:8"
+        "packages/platform/archives|fuzz|{{ seconds }}s"
+        "packages/runtime/ws_session|fuzz|{{ seconds }}s"
+    )
+    failed=()
+    passed=()
+    for entry in "${lanes[@]}"; do
+        IFS='|' read -r package mode arg <<< "${entry}"
+        if [[ "${mode}" == "seeds" ]]; then
+            flag="--seeds"
+        else
+            flag="--fuzz"
+        fi
+        label="${package} (${mode})"
+        echo "::group::fuzz ${label}"
+        if {{ blood }} python3 tools/fuzz-check.py --label "${label}" -- blood test --no-color "${flag}" "${arg}" "${package}"; then
+            passed+=("${label}")
+        else
+            echo "error: fuzz lane failed: ${label}" >&2
+            failed+=("${label}")
+        fi
         echo "::endgroup::"
     done
+    echo "fuzz-all summary: passed=${#passed[@]} failed=${#failed[@]}"
+    if [[ ${#passed[@]} -gt 0 ]]; then
+        echo "  passed: ${passed[*]}"
+    fi
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        echo "  failed: ${failed[*]}" >&2
+        exit 1
+    fi

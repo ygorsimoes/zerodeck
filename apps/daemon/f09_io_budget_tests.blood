@@ -273,7 +273,7 @@ priv fn filepicker_names(json: str, mut out: Vec<str>) {
     }
 }
 
-test "filepicker early cutoff preserves small-dir output and stops statting at budget" {
+test "filepicker only early-cuts on max_entries 0 and scans full dir for positive budgets" {
     let probe = ProbeHandle.new()
     let probe_layer = probe.share()
     defer probe.release()

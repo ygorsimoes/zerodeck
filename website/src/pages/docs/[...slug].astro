@@ -29,7 +29,12 @@ const sourcePath = Object.entries(docsManifest as DocsManifest).find(
 )?.[0];
 ---
 
-<Layout title={`${page.data.title} — ZeroDeck`} description={page.data.description}>
+<Layout
+  title={page.data.title.startsWith('ZeroDeck') ? page.data.title : `${page.data.title} — ZeroDeck`}
+  description={page.data.description}
+  type="article"
+  chrome={false}
+>
   <Docs
     client:load
     transition:persist="docs"

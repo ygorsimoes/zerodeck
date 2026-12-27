@@ -142,7 +142,7 @@ test('sync-docs strips a leading H1 inside a centered HTML wrapper', async () =>
 
     await syncDocs({ repoRoot: root, quiet: true });
     const generated = await readFile(path.join(outDir, 'architecture/wrapped.md'), 'utf8');
-    assert.match(generated, /^---\ntitle: "Wrapped title"\n---\n/);
+    assert.match(generated, /^---\ntitle: "Wrapped title"\ndescription: "Pick a path\."\n---\n/);
     assert.equal(generated.includes('# Wrapped title'), false);
     assert.match(generated, /<div align="center">/);
     assert.match(generated, /## Start here/);
@@ -207,6 +207,41 @@ test('sync-docs handles create, edit, remove and rename without stale files', as
     assert.equal(result.manifest['docs/architecture/renamed-page.md'], undefined);
     assert.equal(await exists(path.join(publicAssetsDir, 'logo.svg')), false);
     assert.equal(await exists(manifestPath), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('sync-docs skips leading implementation-note blockquotes for descriptions', async () => {
+  const root = await createFixtureRepo();
+  try {
+    await write(
+      root,
+      'docs/architecture/adr/0002-note.md',
+      [
+        '# ADR with a note',
+        '',
+        '> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023.md).',
+        '',
+        '## Context',
+        '',
+        'The real summary belongs to the first prose paragraph.',
+        '',
+        '## Decision',
+        '',
+        'Details.',
+        '',
+      ].join('\n'),
+    );
+    const outDir = path.join(root, 'website/.generated/content/docs');
+
+    await syncDocs({ repoRoot: root, quiet: true });
+    const generated = await readFile(path.join(outDir, 'architecture/adr/0002-note.md'), 'utf8');
+    assert.match(
+      generated,
+      /^---\ntitle: "ADR with a note"\ndescription: "The real summary belongs to the first prose paragraph\."\n---\n/,
+    );
+    assert.equal(generated.includes('description: "Implementation note'), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -1,37 +1,35 @@
 'use client';
 
-import { useStaticSearch } from 'fumadocs-core/search/client';
-import {
-  SearchDialog,
-  SearchDialogClose,
-  SearchDialogContent,
-  SearchDialogHeader,
-  SearchDialogIcon,
-  SearchDialogInput,
-  SearchDialogList,
-  SearchDialogOverlay,
-} from 'fumadocs-ui/components/dialog/search';
 import type { SharedProps } from 'fumadocs-ui/contexts/search';
-import { withBase } from '@/lib/urls';
+import { lazy, Suspense, useEffect, useRef } from 'react';
 
-function searchEndpoint(): string {
-  return withBase('/api/search');
-}
+const SearchDialog = lazy(() => import('@/components/search-dialog'));
 
-export default function DefaultSearchDialog(props: SharedProps) {
-  const search = useStaticSearch({ from: searchEndpoint() });
+export default function LazySearchDialog(props: SharedProps) {
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
 
+  useEffect(() => {
+    if (props.open && !wasOpen.current) {
+      const active = document.activeElement;
+      triggerRef.current =
+        active instanceof HTMLElement && active !== document.body ? active : null;
+    } else if (!props.open && wasOpen.current) {
+      const trigger = triggerRef.current;
+      triggerRef.current = null;
+      if (trigger?.isConnected) {
+        requestAnimationFrame(() => {
+          if (!props.open) trigger.focus({ preventScroll: true });
+        });
+      }
+    }
+    wasOpen.current = props.open;
+  }, [props.open]);
+
+  if (!props.open) return null;
   return (
-    <SearchDialog {...search} {...props}>
-      <SearchDialogOverlay />
-      <SearchDialogContent>
-        <SearchDialogHeader>
-          <SearchDialogIcon />
-          <SearchDialogInput />
-          <SearchDialogClose />
-        </SearchDialogHeader>
-        <SearchDialogList />
-      </SearchDialogContent>
-    </SearchDialog>
+    <Suspense fallback={null}>
+      <SearchDialog {...props} />
+    </Suspense>
   );
 }

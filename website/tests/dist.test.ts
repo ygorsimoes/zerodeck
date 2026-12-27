@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { collectDistIssues, defaultDistDir, SITE_BASE } from '../scripts/check-dist.mjs';
 import { readBloodToolchain } from '../src/lib/blood-version.ts';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 function makeDist(t: TestContext, files: Record<string, string>) {
   const dist = mkdtempSync(path.join(tmpdir(), 'zerodeck-dist-'));
@@ -64,6 +67,12 @@ test('exported docs sidebar groups pages in order and keeps Download reachable',
   );
 });
 
+test('docs overview title does not repeat the ZeroDeck brand', () => {
+  const html = readFileSync(path.join(defaultDistDir, 'docs/index.html'), 'utf8');
+  assert.match(html, /<title>ZeroDeck documentation<\/title>/);
+  assert.equal(html.includes('<title>ZeroDeck documentation — ZeroDeck</title>'), false);
+});
+
 test('same-page fragments match ids and external or self fragments are ignored', (t) => {
   const dist = makeDist(t, {
     'index.html': [
@@ -112,4 +121,45 @@ test('missing cross-page fragments are reported', (t) => {
   assert.ok(issue);
   assert.match(issue, /cross-page fragment "\/zerodeck\/docs\/#missing-anchor"/);
   assert.match(issue, /docs\/index\.html/);
+});
+
+test('docs pages have unique, non-empty meta descriptions', () => {
+  const docsDir = path.join(defaultDistDir, 'docs');
+  const htmlFiles: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(absolute);
+      else if (entry.name.endsWith('.html')) htmlFiles.push(absolute);
+    }
+  };
+  walk(docsDir);
+  assert.ok(htmlFiles.length > 0, 'the docs build must contain HTML pages');
+
+  const descriptions = new Map<string, string[]>();
+  for (const file of htmlFiles) {
+    const html = readFileSync(file, 'utf8');
+    const match = /<meta name="description" content="([^"]*)"/.exec(html);
+    const description = match?.[1]?.trim() ?? '';
+    assert.ok(description.length > 0, `${path.relative(defaultDistDir, file)} has no description`);
+    const relative = path.relative(defaultDistDir, file);
+    descriptions.set(description, [...(descriptions.get(description) ?? []), relative]);
+  }
+  const duplicates = [...descriptions.entries()].filter(([, pages]) => pages.length > 1);
+  assert.deepEqual(
+    duplicates.map(([description, pages]) => ({ description, pages })),
+    [],
+    'docs meta descriptions must be unique per page',
+  );
+});
+
+test('social and touch icons are real PNGs with expected dimensions', () => {
+  const pngSize = (name: string) => {
+    const bytes = readFileSync(path.join(repoRoot, 'docs/assets', name));
+    assert.equal(bytes.subarray(1, 4).toString('ascii'), 'PNG');
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  };
+  assert.deepEqual(pngSize('og-image.png'), { width: 1200, height: 630 });
+  assert.deepEqual(pngSize('apple-touch-icon.png'), { width: 180, height: 180 });
+  assert.deepEqual(pngSize('favicon-32x32.png'), { width: 32, height: 32 });
 });

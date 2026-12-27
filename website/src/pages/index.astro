@@ -6,47 +6,80 @@ import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const docsHome = docsRoute('');
 const steamDeckGuide = docsRoute('guides/steamdeck');
+const bloodMigration = docsRoute('architecture/adr/0023-blood-migration-in-one-pull-request');
+const wireProtocol = docsRoute('architecture/wire-protocol');
+const compatibilityMatrix = docsRoute('architecture/compatibility-matrix');
+const performanceBudgets = docsRoute('architecture/performance-budget');
+const threatModel = docsRoute('architecture/threat-model');
+const previewDescriptors = docsRoute('architecture/preview-descriptors');
 const downloadPage = `${BASE_PATH}/download/`;
-const changelogPage = `${BASE_PATH}/changelog/`;
 const installCommand = `curl -fsSL ${INSTALLER_URL} | bash`;
+const bloodLabel = `Blood ${readBloodToolchain()}`;
 
-const facts = ['Pre-alpha', 'MIT License', `Blood ${readBloodToolchain()}`, 'Decky-compatible'];
+const facts = [
+  { label: 'Pre-alpha' },
+  {
+    label: 'MIT License',
+    href: 'https://github.com/ygorsimoes/zerodeck/blob/main/LICENSE',
+  },
+  { label: bloodLabel, href: bloodMigration },
+  { label: 'Decky subset tested', href: compatibilityMatrix },
+];
+
+function renderDescription(text: string): string {
+  return text.replace(
+    /`([^`]+)`/g,
+    '<code class="rounded bg-fd-muted px-1 py-0.5 font-mono text-[0.9em] text-fd-foreground">$1</code>',
+  );
+}
 
 const features = [
   {
     title: 'Native core',
     description:
       'One Blood daemon built on `std` and `pkg/http` — no bundled interpreter in the core.',
+    href: wireProtocol,
+    linkLabel: 'Wire protocol',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>`,
   },
   {
     title: 'Decky compatibility',
     description:
-      'Loads existing plugin manifests, ESM and legacy frontend bundles, and Python backends.',
+      'Runs the tested subset of Decky plugin manifests, ESM and legacy frontend bundles, and Python backends. The compatibility matrix lists what works today and what is still partial.',
+    href: compatibilityMatrix,
+    linkLabel: 'Compatibility matrix',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-10 0V8Z"/><path d="M12 17v5"/></svg>`,
   },
   {
     title: 'Hardened by default',
     description:
       'Path jails, atomic writes, verified downloads, signed updates and privilege drop.',
+    href: threatModel,
+    linkLabel: 'Threat model',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.4 3.1 8.1 7.5 9.5 4.4-1.4 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>`,
   },
   {
     title: 'Fast and small',
     description:
-      'Millisecond startup, single-digit MiB idle memory and a compact release binary.',
+      'Measured baseline: 62 ms p95 startup and 9.4 MiB idle memory. The performance budgets document the scope, baseline context and how to reproduce them.',
+    href: performanceBudgets,
+    linkLabel: 'Performance budgets',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>`,
   },
   {
     title: 'MIT, clean-room',
     description:
       'Built from public protocols and plugin contracts; no Decky Loader code is copied.',
+    href: 'https://github.com/ygorsimoes/zerodeck/blob/main/LICENSE',
+    linkLabel: 'MIT license',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Z"/><path d="M14 3v6h6"/><path d="m9 15 2 2 4-4"/></svg>`,
   },
   {
     title: 'Signed updates',
     description:
       'Monotonic signed channels with explicit upgrades, version pinning and offline rollback.',
+    href: previewDescriptors,
+    linkLabel: 'Preview descriptors',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l3 3"/></svg>`,
   },
 ];
@@ -77,27 +110,7 @@ const steps = [
   title="ZeroDeck — A native, security-first plugin loader for Steam Deck"
   description="A native, security-first plugin loader for Steam Deck. MIT licensed and intended to replace decky-loader."
 >
-  <main class="zd-landing flex-1 overflow-x-clip">
-    <header
-      class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-5 sm:px-6 sm:py-6"
-    >
-      <a
-        href={`${BASE_PATH}/`}
-        class="flex shrink-0 items-center gap-2.5 text-base font-semibold tracking-tight text-fd-foreground sm:text-lg"
-      >
-        <img src={`${BASE_PATH}/docs/assets/logo.svg`} alt="" class="h-8 w-8" />
-        ZeroDeck
-      </a>
-      <nav
-        class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-fd-muted-foreground"
-        aria-label="Main navigation"
-      >
-        <a href={docsHome} class="zd-nav-link">Docs</a>
-        <a href={downloadPage} class="zd-nav-link">Download</a>
-        <a href={changelogPage} class="zd-nav-link">Changelog</a>
-      </nav>
-    </header>
-
+  <div class="zd-landing flex-1 overflow-x-clip">
     <section
       class="zd-hero relative isolate mx-auto max-w-6xl px-5 pb-16 pt-8 sm:px-6 sm:pb-24 sm:pt-14 lg:pt-20"
     >
@@ -116,8 +129,16 @@ const steps = [
         <p
           class="mx-auto mt-6 max-w-2xl text-pretty text-base leading-7 text-fd-muted-foreground sm:text-lg sm:leading-8"
         >
-          A native, security-first plugin loader designed for Steam Deck. Signed updates,
-          isolated plugins and compatibility with the Decky plugin ecosystem.
+          A native, security-first plugin loader designed for Steam Deck. Its core is written in
+          <a
+            class="font-medium text-fd-primary underline underline-offset-2"
+            href={bloodMigration}>{bloodLabel}</a
+          >, a compact systems language for native binaries, with signed updates and isolated
+          plugins. It runs the tested subset of the Decky plugin ecosystem — see the
+          <a
+            class="font-medium text-fd-primary underline underline-offset-2"
+            href={compatibilityMatrix}>compatibility matrix</a
+          > for what works today.
         </p>
         <div class="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
           <a href={steamDeckGuide} class="zd-button zd-button-primary">
@@ -137,14 +158,28 @@ const steps = [
           </a>
           <a href={docsHome} class="zd-button zd-button-secondary">Documentation</a>
         </div>
+        <p class="mt-4 text-sm text-fd-muted-foreground">
+          <a href="#quickstart" class="zd-inline-link font-medium">
+            Jump to the one-line install command <span aria-hidden="true">↓</span>
+          </a>
+        </p>
         <ul
-          class="mx-auto mt-10 flex max-w-2xl flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-fd-muted-foreground"
+          class="mx-auto mt-8 flex max-w-2xl flex-wrap items-center justify-center gap-x-6 gap-y-2 text-base text-fd-muted-foreground"
           aria-label="Project facts"
         >
           {facts.map((fact) => (
             <li class="flex items-center gap-2">
               <span class="zd-stat-mark" aria-hidden="true"></span>
-              {fact}
+              {fact.href ? (
+                <a
+                  class="underline decoration-fd-muted-foreground/50 underline-offset-2 hover:text-fd-foreground"
+                  href={fact.href}
+                >
+                  {fact.label}
+                </a>
+              ) : (
+                fact.label
+              )}
             </li>
           ))}
         </ul>
@@ -167,12 +202,12 @@ const steps = [
           >
             Install in one command
           </h2>
-          <p class="mt-3 text-pretty text-sm leading-6 text-fd-muted-foreground sm:text-base sm:leading-7">
+          <p class="mt-3 text-pretty text-base leading-7 text-fd-muted-foreground">
             Open <strong class="font-medium text-fd-foreground">Konsole</strong> in Desktop Mode
             as your normal desktop user and run the verified installer. Stop Decky Loader first —
             both use <code class="font-mono text-fd-foreground">127.0.0.1:1337</code>.
           </p>
-          <ul class="mt-5 space-y-2.5 text-sm leading-6 text-fd-muted-foreground">
+          <ul class="mt-5 space-y-2.5 text-base leading-7 text-fd-muted-foreground">
             <li class="flex gap-2.5">
               <svg
                 viewBox="0 0 20 20"
@@ -313,7 +348,10 @@ const steps = [
             <h3 class="mt-5 text-lg font-semibold tracking-[-0.01em] text-fd-foreground">
               {feature.title}
             </h3>
-            <p class="mt-2 text-sm leading-6 text-fd-muted-foreground">{feature.description}</p>
+            <p class="mt-2 text-base leading-7 text-fd-muted-foreground" set:html={renderDescription(feature.description)} />
+            <a class="zd-inline-link mt-3 text-sm font-medium" href={feature.href}>
+              {feature.linkLabel} <span aria-hidden="true">→</span>
+            </a>
           </li>
         ))}
       </ul>
@@ -333,30 +371,42 @@ const steps = [
             >
               How it works
             </h2>
-            <p class="mt-3 text-pretty text-sm leading-6 text-fd-muted-foreground sm:text-base">
+            <p class="mt-3 text-pretty text-base leading-7 text-fd-muted-foreground">
               Signed installs, isolated plugin workers and offline rollback are part of the core
               design — not an add-on.
             </p>
           </div>
-          <a href={steamDeckGuide} class="zd-inline-link shrink-0 text-sm font-medium">
-            Read the full guide <span aria-hidden="true">→</span>
-          </a>
+          <div class="flex shrink-0 flex-wrap gap-x-5 gap-y-1">
+            <a href={steamDeckGuide} class="zd-inline-link text-sm font-medium">
+              Read the full guide <span aria-hidden="true">→</span>
+            </a>
+            <a href={compatibilityMatrix} class="zd-inline-link text-sm font-medium">
+              Compatibility matrix <span aria-hidden="true">→</span>
+            </a>
+          </div>
         </div>
         <ol class="mt-8 grid gap-6 md:grid-cols-3">
           {steps.map((step) => (
             <li class="min-w-0">
               <span class="zd-step-number" aria-hidden="true">{step.number}</span>
               <h3 class="mt-4 text-base font-semibold text-fd-foreground">{step.title}</h3>
-              <p class="mt-2 text-sm leading-6 text-fd-muted-foreground">{step.description}</p>
+              <p class="mt-2 text-base leading-7 text-fd-muted-foreground">{step.description}</p>
             </li>
           ))}
         </ol>
       </div>
     </section>
-  </main>
+  </div>
 </Layout>
 
 <script>
+  import {
+    COPY_FAILED_MESSAGE,
+    COPY_FEEDBACK_MS,
+    COPY_SUCCESS_MESSAGE,
+    copyText,
+  } from '@/lib/clipboard';
+
   function revealCopyButtons() {
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy-command]')) {
       const targetId = button.dataset.copyTarget;
@@ -392,31 +442,16 @@ const steps = [
         ?.querySelector<HTMLElement>('[data-copy-status]');
       const status = scopedStatus ?? document.querySelector<HTMLElement>('[data-copy-status]');
 
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(text);
-        copied = true;
-      } catch {
-        const selection = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(target);
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-        try {
-          copied = document.execCommand('copy');
-        } catch {
-          copied = false;
-        }
-      }
+      const copied = await copyText(text, target);
 
       if (!copied) {
-        if (status) status.textContent = 'Copy failed. Select the command to copy it manually.';
+        if (status) status.textContent = COPY_FAILED_MESSAGE;
         return;
       }
 
       button.dataset.copied = 'true';
       if (label) label.textContent = 'Copied';
-      if (status) status.textContent = 'Installation command copied to clipboard.';
+      if (status) status.textContent = COPY_SUCCESS_MESSAGE;
 
       const previousTimer = Number(button.dataset.resetTimer ?? '');
       if (Number.isFinite(previousTimer) && previousTimer > 0) {
@@ -427,7 +462,7 @@ const steps = [
         delete button.dataset.resetTimer;
         if (label) label.textContent = 'Copy command';
         if (status) status.textContent = '';
-      }, 2000);
+      }, COPY_FEEDBACK_MS);
       button.dataset.resetTimer = String(timer);
     });
   }
@@ -437,14 +472,6 @@ const steps = [
 </script>
 
 <style>
-  .zd-nav-link {
-    transition: color 150ms ease;
-  }
-
-  .zd-nav-link:hover {
-    color: var(--color-fd-foreground);
-  }
-
   .zd-hero-glow {
     position: absolute;
     inset: -6rem 0 auto;
@@ -558,17 +585,16 @@ const steps = [
   .zd-button-secondary {
     color: var(--color-fd-foreground);
     background: color-mix(in oklab, var(--color-fd-card) 84%, transparent);
-    border-color: var(--color-fd-border);
+    border-color: var(--color-fd-control-border);
     backdrop-filter: blur(8px);
   }
 
   .zd-button-secondary:hover {
     background: var(--color-fd-accent);
-    border-color: color-mix(in oklab, var(--zd-accent) 40%, var(--color-fd-border));
+    border-color: color-mix(in oklab, var(--zd-accent) 40%, var(--color-fd-control-border));
   }
 
   .zd-button:focus-visible,
-  .zd-nav-link:focus-visible,
   .zd-inline-link:focus-visible,
   .zd-copy-button:focus-visible,
   .zd-terminal-bar a:focus-visible,
@@ -640,13 +666,13 @@ const steps = [
     display: inline-flex;
     align-items: center;
     gap: 0.45rem;
-    min-height: 2.25rem;
-    padding: 0.4rem 0.8rem;
-    font-size: 0.8125rem;
+    min-height: 2.75rem;
+    padding: 0.5rem 0.9rem;
+    font-size: 0.875rem;
     font-weight: 550;
     color: var(--color-fd-foreground);
     background: color-mix(in oklab, var(--color-fd-card) 82%, transparent);
-    border: 1px solid var(--zd-code-border);
+    border: 1px solid var(--color-fd-control-border);
     border-radius: var(--zd-radius-md);
     transition:
       background-color 150ms ease,
@@ -660,30 +686,12 @@ const steps = [
 
   .zd-copy-button:hover {
     background: var(--color-fd-accent);
-    border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--zd-code-border));
+    border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-control-border));
   }
 
   .zd-copy-button[data-copied='true'] {
     color: var(--color-fd-primary);
-    border-color: color-mix(in oklab, var(--zd-accent) 55%, var(--zd-code-border));
-  }
-
-  .zd-inline-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    color: var(--color-fd-primary);
-    text-decoration: underline;
-    text-decoration-color: color-mix(in oklab, var(--zd-accent) 55%, transparent);
-    text-underline-offset: 0.25em;
-    transition:
-      color 150ms ease,
-      text-decoration-color 150ms ease;
-  }
-
-  .zd-inline-link:hover {
-    color: var(--color-fd-primary);
-    text-decoration-color: currentColor;
+    border-color: color-mix(in oklab, var(--zd-accent) 55%, var(--color-fd-control-border));
   }
 
   .zd-feature-card {
@@ -748,16 +756,4 @@ const steps = [
     border-radius: 999px;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .zd-button,
-    .zd-feature-card,
-    .zd-copy-button {
-      transition: none;
-    }
-
-    .zd-button:hover,
-    .zd-feature-card:hover {
-      transform: none;
-    }
-  }
 </style>

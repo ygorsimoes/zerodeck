@@ -59,6 +59,66 @@ function titleOf(content, fallback) {
   return heading?.[1]?.replace(/[*_`]/g, '').trim() || fallback;
 }
 
+function stripMarkdown(value) {
+  return value
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function descriptionOf(body) {
+  const lines = body.split(/\r?\n/);
+  let index = 0;
+  while (index < lines.length) {
+    const line = (lines[index] ?? '').trim();
+    if (!line) {
+      index += 1;
+      continue;
+    }
+    if (
+      /^<\/?[a-zA-Z]/.test(line) ||
+      /^<!--/.test(line) ||
+      /^#{1,6}\s/.test(line) ||
+      /^```/.test(line) ||
+      /^\|/.test(line) ||
+      /^>/.test(line) ||
+      /^\s*(?:[-*+]|\d+\.)\s/.test(line) ||
+      /^(?:-{3,}|\*{3,}|_{3,})$/.test(line)
+    ) {
+      index += 1;
+      continue;
+    }
+    const collected = [];
+    while (index < lines.length) {
+      const current = (lines[index] ?? '').trim();
+      if (!current) break;
+      if (
+        collected.length > 0 &&
+        (/^<\/?[a-zA-Z]/.test(current) ||
+          /^#{1,6}\s/.test(current) ||
+          /^```/.test(current) ||
+          /^\|/.test(current) ||
+          /^>/.test(current) ||
+          /^\s*(?:[-*+]|\d+\.)\s/.test(current))
+      ) {
+        break;
+      }
+      collected.push(current);
+      index += 1;
+    }
+    const text = stripMarkdown(collected.join(' '));
+    if (!text) continue;
+    if (text.length <= 160) return text;
+    const truncated = text.slice(0, 157);
+    const lastSpace = truncated.lastIndexOf(' ');
+    return `${(lastSpace > 100 ? truncated.slice(0, lastSpace) : truncated).replace(/[.,;:]$/, '')}…`;
+  }
+  return '';
+}
+
 function withoutLeadingHeading(content) {
   const lines = content.split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
@@ -122,7 +182,11 @@ export async function syncDocs(options = {}) {
     const fallback = path.basename(source, '.md').replace(/[-_]/g, ' ');
     const title = titleOf(content, fallback);
     const body = withoutLeadingHeading(content);
-    await writeFile(destination, `---\ntitle: ${JSON.stringify(title)}\n---\n\n${body}`, 'utf8');
+    const description = descriptionOf(body);
+    const frontmatter = `---\ntitle: ${JSON.stringify(title)}\n${
+      description ? `description: ${JSON.stringify(description)}\n` : ''
+    }---\n\n`;
+    await writeFile(destination, `${frontmatter}${body}`, 'utf8');
     manifestEntries.push([
       source,
       {

@@ -1,5 +1,9 @@
 # ZeroDeck release runbook
 
+> **Release status:** No Blood-era ZeroDeck release has been published yet; legacy pre-Blood
+> `v0.1.x` builds are historical only. The workflow and tooling below are maintained and tested for
+> the first Blood-era release.
+
 The Release workflow (`.github/workflows/release.yml` → `release-pipeline.yml`) is the only release
 train. The git tag and the GitHub Release are the source of truth. Nothing is pushed to `main` or to
 a branch, and there is no release pull request.
@@ -14,7 +18,7 @@ a branch, and there is no release pull request.
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | the managed generation root: `release.json`, `bin/zerodeckd`, `python/`, `frontend/` |
 | `zerodeck-install-linux-x86_64` | the Blood installer verified by the minimal `install.sh` |
 | `zerodeck-recover-linux-x86_64` | independent journal recovery binary |
-| `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; published as release assets (no release has been published yet) |
+| `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; not yet published as release assets (no Blood-era release has been published yet; legacy pre-Blood `v0.1.x` builds are historical only) |
 | `candidate.json` | attested candidate identity and asset table |
 | `SHA256SUMS.txt` | checksums for every asset except `candidate.json` and the manifest itself |
 
@@ -99,9 +103,10 @@ recovery scenario interrupts a real host transaction and finishes it with `zerod
 Published releases built before schema 2 are accepted only through an explicit
 `tag + sourceSha + manualSha256 + managedSha256 + profile` entry in
 `deploy/update/qualification-allowlist.json`. There is no implicit fallback. The `v0.1.8`
-entry is the historical bridge for the last release published before schema 2: it is backed by
-the verified `stable-vm/v1` attestation (`archiveSha256`, `sourceCommit` and profile `full`) and
-by the exact manual/managed digests. It is not evidence of a `release-qualification/v2` run.
+entry is the historical bridge for the last pre-Blood release published before schema 2: it is
+backed by the verified `stable-vm/v1` attestation (`archiveSha256`, `sourceCommit` and profile
+`full`) and by the exact manual/managed digests. It is not evidence of a
+`release-qualification/v2` run and does not mean a Blood-era release has been published.
 
 ## Channels
 
@@ -143,9 +148,11 @@ transaction and pins it; a later channel upgrade does not move it.
 
 ## Installer and host transaction
 
-Users install and remove with the `install.sh` and `uninstall.sh` release assets. No release has been
-published yet; pre-release users build from `main` with `./scripts/dev-run.sh` (see the
-[Steam Deck guide](../../docs/guides/steamdeck.md)).
+Users install and remove with the `install.sh` and `uninstall.sh` release assets. No Blood-era
+ZeroDeck release has been published yet; legacy pre-Blood `v0.1.x` builds are historical only.
+Pre-release users build from `main` with `./scripts/dev.sh` (see the
+[Steam Deck guide](../../docs/guides/steamdeck.md) and the
+[Contributor quickstart](../../docs/guides/quickstart.md)).
 
 `uninstall.sh` delegates to the installed `zerodeck uninstall` command and keeps the same interactive
 confirmation and data-preservation rules as the CLI.
@@ -270,7 +277,10 @@ just ci
 
 `just check-release` runs the release entrypoint script checks, the git-cliff baseline and the
 `apps/release` suite (archive identity, qualification, channel signing, install manifest, preview
-publishing and release tooling). `just docs-links` checks the repository documentation links,
-`just check-policy` enforces the package graph, license and version-marker policy, and `just check`
-aggregates the Blood, Python, frontend, website and release checks. `just ci` adds the Python matrix,
-infra lint, lifecycle/recovery, runtime smoke and root-only tests.
+publishing and release tooling). `just check-release-scripts` runs only the installation entrypoint
+and git-cliff shell checks, while `just check-release-versions` verifies declared version markers
+with `zerodeck-release versions check`. `just docs-links` checks the repository documentation links,
+`just check-policy` enforces the package graph, license and version-marker policy through the Blood
+`zerodeck-policy` and `zerodeck-release` tools, and `just check` aggregates the Blood, Python,
+frontend, website and release checks. `just ci` adds the Python matrix, infra lint,
+lifecycle/recovery, runtime smoke and root-only tests.

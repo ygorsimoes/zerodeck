@@ -15,9 +15,10 @@ export const GET: APIRoute = async () => {
     '# ZeroDeck documentation (full)',
     '',
     '> **Development documentation from the `main` branch.** This is not the official documentation',
-    '> for any released version. **Pre-release — no ZeroDeck version has been published yet.**',
-    '> Build from `main` with `git clone https://github.com/ygorsimoes/zerodeck.git && cd zerodeck',
-    '> && ./scripts/dev-run.sh`. Official artifacts and release notes do not exist yet.',
+    '> for any released version. **Pre-release — No Blood-era ZeroDeck release has been published yet;',
+    '> legacy pre-Blood `v0.1.x` builds are historical only.** There are no Blood-era official',
+    '> artifacts or release notes yet. Build from `main` with `git clone',
+    '> https://github.com/ygorsimoes/zerodeck.git && cd zerodeck && ./scripts/dev.sh`.',
     '',
     `Revision: \`${revision}\``,
   ];

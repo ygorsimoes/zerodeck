@@ -42,3 +42,6 @@ website/public/docs/assets/
 
 # Blood build cache
 .blood/
+
+# Local dev home created by scripts/dev.sh
+.dev-home/

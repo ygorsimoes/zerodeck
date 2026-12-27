@@ -96,7 +96,7 @@ jobs:
     # required check. Always run so the explicit guard below can fail the job.
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Require every Python interpreter to pass
         if: needs.python-tests.result != 'success'
@@ -111,6 +111,8 @@ jobs:
         run: just check-python
       - name: Release tooling script checks
         run: just check-release-scripts
+      - name: Developer entrypoint smoke (scripts/dev.sh)
+        run: just dev-smoke
 
   frontend:
     name: frontend

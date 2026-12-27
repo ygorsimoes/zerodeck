@@ -513,11 +513,11 @@ priv fn g_check_dep(
         }
     } else if dep_key == "deps" {
         if !gp_contains(allowed, dep.name.clone()) {
-            errors.push("${display} depends on '${dep.name}' outside the §5.2 allowed dependencies")
+            errors.push("${display} depends on '${dep.name}' outside the AGENTS.md §2/§4 allowed dependencies")
         }
     } else {
         if !gp_contains(allowed, dep.name.clone()) && !gp_contains(extra_test, dep.name.clone()) {
-            errors.push("${display} declares test_dep '${dep.name}' outside the §5.2 allowed dependencies")
+            errors.push("${display} declares test_dep '${dep.name}' outside the AGENTS.md §2/§4 allowed dependencies")
         }
     }
     if is_external && ext_idx is .None {
@@ -617,7 +617,7 @@ priv fn g_check_packages(
         let allowed: Vec<str> = match g_lookup_set(rules.allowed_deps.view_of(), rel.clone()) {
             .Some(names) => names,
             .None => {
-                errors.push("${display} is not in the §5.2 permissions matrix")
+                errors.push("${display} is not in the AGENTS.md §2/§4 permissions matrix")
                 []
             }
         }

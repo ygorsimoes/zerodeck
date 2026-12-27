@@ -44,7 +44,7 @@ pub fn help_text() -> str {
 
 pub fn subcommand_help_text(command: str) -> str {
     if command == "graph" {
-        return "Verify the Blood package graph against the AGENTS.md §5.2 policy\n\nUsage: zerodeck-policy graph [OPTIONS]\n\nOptions:\n      --root <DIR>  Workspace root directory [default: .]\n      --json        Emit machine-readable JSON result on stdout\n  -h, --help        Print help\n  -V, --version     Print version\n\nJSON schema:\n  {\"ok\": bool, \"packages\": number, \"errors\": [string]}\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or missing/invalid input\n  2  Usage error"
+        return "Verify the Blood package graph against the AGENTS.md §2/§4 policy\n\nUsage: zerodeck-policy graph [OPTIONS]\n\nOptions:\n      --root <DIR>  Workspace root directory [default: .]\n      --json        Emit machine-readable JSON result on stdout\n  -h, --help        Print help\n  -V, --version     Print version\n\nJSON schema:\n  {\"ok\": bool, \"packages\": number, \"errors\": [string]}\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or missing/invalid input\n  2  Usage error"
     }
     if command == "license" {
         return "Verify package.lock and package-licenses.json against license/origin policy\n\nUsage: zerodeck-policy license [OPTIONS]\n\nOptions:\n      --root <DIR>       Workspace root directory [default: .]\n      --lock <PATH>      Path to package.lock [default: <root>/package.lock]\n      --licenses <PATH>  Path to package-licenses.json [default: <root>/package-licenses.json]\n      --json             Emit machine-readable JSON result on stdout\n  -h, --help             Print help\n  -V, --version          Print version\n\nExit codes:\n  0  All locked dependencies verified\n  1  Policy violation or missing/invalid input\n  2  Usage error"
@@ -63,7 +63,7 @@ priv fn usage_err(msg: str) -> CliError {
 /// Parses CLI arguments excluding argv[0].
 pub fn parse_cli(args: [str]) -> Result<PolicyCommand, CliError> {
     if args.len() == 0u64 {
-        return .Err(usage_err("missing subcommand (expected 'license')"))
+        return .Err(usage_err("missing subcommand (expected 'graph' or 'license')"))
     }
     let first: str = args[0u64]
     if first == "-h" || first == "--help" {

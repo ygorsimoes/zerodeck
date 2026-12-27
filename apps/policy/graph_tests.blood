@@ -224,7 +224,7 @@ test "graph rejects matrix, workspace divergence, grant ceiling and cycles" {
         )
         let report: GraphReport = check_graph_files(root)
         assert !report.is_ok()
-        assert gt_errors_contain(report.errors.view_of(), "§5.2 permissions matrix".clone())
+        assert gt_errors_contain(report.errors.view_of(), "AGENTS.md §2/§4 permissions matrix".clone())
         assert gt_errors_contain(report.errors.view_of(), "members ['apps/*'] diverge from expected".clone())
         assert gt_errors_contain(report.errors.view_of(), "above the audited ['Fs']".clone())
         assert gt_errors_contain(report.errors.view_of(), "Blood dependency cycle: loop -> loop".clone())

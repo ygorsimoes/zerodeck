@@ -59,8 +59,14 @@ test "cli parses help, version, license flags and rejects invalid usage" {
         _ => std.test.fail_msg("expected parsed license opts"),
     }
 
-    assert parse_cli([]) is .Err(_)
-    assert parse_cli(["unknown"]) is .Err(_)
+    match parse_cli([]) {
+        .Err(err) => assert err.message == "missing subcommand (expected 'graph' or 'license')",
+        .Ok(_) => std.test.fail_msg("expected missing-subcommand usage error"),
+    }
+    match parse_cli(["unknown"]) {
+        .Err(err) => assert err.message == "unknown subcommand 'unknown' (expected 'graph' or 'license')",
+        .Ok(_) => std.test.fail_msg("expected unknown-subcommand usage error"),
+    }
     assert parse_cli(["--unknown"]) is .Err(_)
     assert parse_cli(["license", "--nope"]) is .Err(_)
     assert parse_cli(["license", "--root"]) is .Err(_)

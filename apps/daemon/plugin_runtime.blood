@@ -102,71 +102,133 @@ priv fn allow_unverified_installs(settings_json: str) -> bool {
     }
 }
 
-/// Persists `coord.settings_json` atomically to `<settings_dir>/loader.json`.
-pub fn persist_loader_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
-    if coord.settings_dir.len() == 0u64 {
-        coord.settings_dirty = false
+/// Stable error/event codes for settings and uninstall failure telemetry (F37 slice).
+pub const CODE_SETTINGS_PERSIST_FAILED: str = "settings_persist_failed"
+pub const CODE_SETTINGS_PERSIST_INDETERMINATE: str = "settings_persist_indeterminate"
+pub const CODE_UNINSTALL_PARTIAL_PURGE: str = "uninstall_partial_purge"
+pub const EVENT_SETTINGS_PERSIST_RETRY: str = "settings_persist_retry"
+pub const EVENT_SETTINGS_PERSIST_ABANDONED: str = "settings_persist_abandoned"
+
+/// Bounded retry state for the daemon tick's dirty-settings writer.
+pub struct SettingsPersistRetry {
+    pub attempts: u64,
+    pub next_attempt_at_ns: u64,
+    pub backoff_ns: u64,
+    pub abandoned_logged: bool,
+}
+
+pub fn SettingsPersistRetry.new() -> SettingsPersistRetry {
+    SettingsPersistRetry {
+        attempts: 0u64,
+        next_attempt_at_ns: 0u64,
+        backoff_ns: 25_000_000u64,
+        abandoned_logged: false,
+    }
+}
+
+pub const SETTINGS_PERSIST_BACKOFF_BASE_NS: u64 = 25_000_000u64
+pub const SETTINGS_PERSIST_BACKOFF_MAX_NS: u64 = 1_600_000_000u64
+pub const SETTINGS_PERSIST_MAX_ATTEMPTS: u64 = 5u64
+
+priv fn loader_settings_published(settings_dir: str, settings_json: str) -> bool needs { std.sys.Fs } {
+    let path = "${settings_dir}/loader.json"
+    let existing: str = try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => return false,
+    }
+    existing == settings_json
+}
+
+/// Atomically persists `settings_json` to `<settings_dir>/loader.json`, distinguishing a
+/// pre-rename failure from an indeterminate commit after the rename succeeded.
+pub fn write_loader_settings_json(
+    settings_dir: str,
+    settings_json: str,
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    if settings_dir.len() == 0u64 {
         return .Ok(())
     }
-    let dir = coord.settings_dir.clone()
-    match storage.create_dir_mode(dir.clone(), 0o755u32) {
+    match storage.create_dir_mode(settings_dir.clone(), 0o755u32) {
         .Ok(()) => {}
-        .Err(err) => return .Err(("BackendError", "cannot create settings directory: ${storage.platform_error_message(err)}")),
+        .Err(err) => return .Err(("BackendError", "${CODE_SETTINGS_PERSIST_FAILED}: cannot create settings directory: ${storage.platform_error_message(err)}")),
     }
-    let path = "${dir}/loader.json"
-    let bytes = std.bytes.of_str(coord.settings_json.clone())
+    let path = "${settings_dir}/loader.json"
+    let bytes = std.bytes.of_str(settings_json.clone())
     match storage.write_durable_mode(path, bytes.view_of(), 0o644u32, .Stable) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => {
+            let detail = storage.platform_error_message(err)
+            if loader_settings_published(settings_dir, settings_json) {
+                .Err(("BackendError", "${CODE_SETTINGS_PERSIST_INDETERMINATE}: loader.json rename succeeded but durability sync failed: ${detail}"))
+            } else {
+                .Err(("BackendError", "${CODE_SETTINGS_PERSIST_FAILED}: cannot write loader.json: ${detail}"))
+            }
+        }
+    }
+}
+
+/// Persists `coord.settings_json` atomically to `<settings_dir>/loader.json`.
+pub fn persist_loader_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    match write_loader_settings_json(coord.settings_dir.clone(), coord.settings_json.clone()) {
         .Ok(()) => {
             coord.settings_dirty = false
             .Ok(())
         }
-        .Err(err) => .Err(("BackendError", "cannot write loader.json: ${storage.platform_error_message(err)}")),
+        .Err(err) => .Err(err),
     }
 }
 
-fn update_disabled_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
-    let json = string_array_json(coord.disabled_plugins.clone())
-    let updated = match settings_set_json(coord.settings_json.clone(), plugins.DISABLED_PLUGINS_KEY.clone(), json) {
+priv fn prepare_disabled_settings(settings_json: str, disabled: Vec<str>) -> Result<str, (str, str)> {
+    let json = string_array_json(disabled)
+    let updated = match settings_set_json(settings_json, plugins.DISABLED_PLUGINS_KEY.clone(), json) {
         .Ok(s) => s,
         .Err(msg) => return .Err(("ValueError", msg)),
     }
-    coord.settings_json = settings_remove_top_key(updated, plugins.LEGACY_DISABLED_PLUGINS_KEY.clone())
-    coord.settings_dirty = true
-    persist_loader_settings(mut coord)
+    .Ok(settings_remove_top_key(updated, plugins.LEGACY_DISABLED_PLUGINS_KEY.clone()))
 }
 
-fn update_order_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
-    let json = string_array_json(coord.plugin_order.clone())
-    let updated = match settings_set_json(coord.settings_json.clone(), plugins.PLUGIN_ORDER_KEY.clone(), json) {
-        .Ok(s) => s,
-        .Err(msg) => return .Err(("ValueError", msg)),
+priv fn prepare_order_settings(settings_json: str, order: Vec<str>) -> Result<str, (str, str)> {
+    let json = string_array_json(order)
+    match settings_set_json(settings_json, plugins.PLUGIN_ORDER_KEY.clone(), json) {
+        .Ok(s) => .Ok(s),
+        .Err(msg) => .Err(("ValueError", msg)),
     }
-    coord.settings_json = updated
-    coord.settings_dirty = true
-    persist_loader_settings(mut coord)
 }
 
-/// Strips a removed plugin name from `pluginOrder` and disabled lists and persists.
-fn strip_plugin_from_settings(mut coord: CallCoordinator, name: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+priv struct PreparedSettingsStrip {
+    settings_json: str,
+    disabled_plugins: Vec<str>,
+    plugin_order: Vec<str>,
+    valid_root: bool,
+}
+
+/// Builds the post-uninstall settings document in memory without mutating the coordinator.
+priv fn prepare_strip_plugin_settings(coord: CallCoordinator, name: str) -> PreparedSettingsStrip {
     let next_disabled = Vec.new<str>()
     for p in coord.disabled_plugins.clone() {
         if p != name {
             next_disabled.push(p.clone())
         }
     }
-    coord.disabled_plugins = next_disabled
     let next_order = Vec.new<str>()
     for p in coord.plugin_order.clone() {
         if p != name {
             next_order.push(p.clone())
         }
     }
-    coord.plugin_order = next_order
     let root = match (try std.json.Value.parse(coord.settings_json.clone())) {
         .Ok(v) => v,
-        .Err(_) => return .Ok(()),
+        .Err(_) => {
+            return PreparedSettingsStrip {
+                settings_json: coord.settings_json.clone(),
+                disabled_plugins: next_disabled,
+                plugin_order: next_order,
+                valid_root: false,
+            }
+        }
     }
-    if root is .Object { keys, values } {
+    let base_json = if root is .Object { keys, values } {
         let ob = std.json.object()
         for i in 0u64..keys.len() {
             let k = keys[i]
@@ -175,18 +237,33 @@ fn strip_plugin_from_settings(mut coord: CallCoordinator, name: str) -> Result<(
             }
             ob.push(k.clone(), values[i].clone())
         }
-        coord.settings_json = std.json.encode(ob.finish())
+        std.json.encode(ob.finish())
+    } else {
+        coord.settings_json.clone()
     }
-    let disabled_json = string_array_json(coord.disabled_plugins.clone())
-    if settings_set_json(coord.settings_json.clone(), plugins.DISABLED_PLUGINS_KEY.clone(), disabled_json) is .Ok(with_disabled) {
-        coord.settings_json = with_disabled
+    let disabled_json = string_array_json(next_disabled.clone())
+    let with_disabled = base_json.clone()
+    if settings_set_json(base_json.clone(), plugins.DISABLED_PLUGINS_KEY.clone(), disabled_json) is .Ok(s) {
+        with_disabled = s
     }
-    let order_json = string_array_json(coord.plugin_order.clone())
-    if settings_set_json(coord.settings_json.clone(), plugins.PLUGIN_ORDER_KEY.clone(), order_json) is .Ok(with_order) {
-        coord.settings_json = with_order
+    let order_json = string_array_json(next_order.clone())
+    let with_order = with_disabled.clone()
+    if settings_set_json(with_disabled, plugins.PLUGIN_ORDER_KEY.clone(), order_json) is .Ok(s) {
+        with_order = s
     }
-    coord.settings_dirty = true
-    persist_loader_settings(mut coord)
+    PreparedSettingsStrip {
+        settings_json: with_order,
+        disabled_plugins: next_disabled,
+        plugin_order: next_order,
+        valid_root: true,
+    }
+}
+
+priv fn commit_prepared_strip(mut coord: CallCoordinator, prepared: PreparedSettingsStrip) {
+    coord.disabled_plugins = prepared.disabled_plugins.clone()
+    coord.plugin_order = prepared.plugin_order.clone()
+    coord.settings_json = prepared.settings_json.clone()
+    coord.settings_dirty = false
 }
 
 /// Finds a plugin by manifest name or directory entry name.
@@ -230,46 +307,80 @@ fn remove_plugin_entry(mut coord: CallCoordinator, directory: str) {
     coord.plugin_mutation_dirty = true
 }
 
-fn lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+/// Distinguishes an absent path (`ENOENT` -> `.Ok(.None)`) from real stat failures.
+fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, std.sys.IoError> needs { std.sys.Fs } {
     match (try std.sys.Fs.lstat(path)) {
-        .Ok(st) => .Some(st),
-        .Err(_) => .None,
+        .Ok(st) => .Ok(.Some(st)),
+        .Err(err) => if err.kind is .NotFound { .Ok(.None) } else { .Err(err) },
     }
 }
 
 fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
-    if lstat_optional(path.clone()) is .Some(_) {
-        let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+    match lstat_optional(path.clone()) {
+        .Ok(.Some(_)) => {
+            let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+        }
+        _ => {}
     }
 }
 
 priv fn remove_path_checked(path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
-        .None => .Ok(()),
-        .Some(st) => if st.kind is .Dir {
-            match (try std.sys.Fs.remove_tree(path.clone())) {
-                .Ok(()) => .Ok(()),
-                .Err(err) => .Err(err),
+        .Err(err) => .Err(err.clone()),
+        .Ok(.None) => .Ok(()),
+        .Ok(.Some(st)) => {
+            let removed: Result<(), std.sys.IoError> = if st.kind is .Dir {
+                try std.sys.Fs.remove_tree(path.clone())
+            } else {
+                try std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))
             }
-        } else {
-            match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))) {
-                .Ok(()) => .Ok(()),
-                .Err(err) => .Err(err),
+            match removed {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err),
             }
-        },
+            match lstat_optional(path.clone()) {
+                .Ok(.None) => .Ok(()),
+                .Ok(.Some(_)) => .Err(std.sys.io_of(std.os.EIO, path.clone())),
+                .Err(err) => .Err(err.clone()),
+            }
+        }
+    }
+}
+
+/// Verified durable removal used by uninstall: missing paths are success, any inspection,
+/// removal or post-removal presence check failure is reported as an explicit detail string.
+priv fn remove_path_verified(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = match lstat_optional(path.clone()) {
+        .Ok(.None) => return .Ok(()),
+        .Ok(.Some(st)) => st,
+        .Err(err) => return .Err("cannot inspect path: ${storage.io_error_detail(err)}"),
+    }
+    let removed: Result<(), std.sys.IoError> = if st.kind is .Dir {
+        try std.sys.Fs.remove_tree(path.clone())
+    } else {
+        try std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))
+    }
+    match removed {
+        .Ok(()) => {}
+        .Err(err) => return .Err("remove failed: ${storage.io_error_detail(err)}"),
+    }
+    match lstat_optional(path.clone()) {
+        .Ok(.None) => .Ok(()),
+        .Ok(.Some(_)) => .Err("path still exists after removal".clone()),
+        .Err(err) => .Err("cannot verify removal: ${storage.io_error_detail(err)}"),
     }
 }
 
 fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
-        .Some(st) => {
+        .Ok(.Some(st)) => {
             if st.kind is .Dir {
                 let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
             } else {
                 let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?; () } catch { _ => () }
             }
         }
-        .None => {}
+        _ => {}
     }
 }
 
@@ -719,13 +830,14 @@ struct ExtractedStaging {
 priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<ExtractedStaging, (str, str)> needs { std.sys.Fs } {
     let root_manifest = "${raw_dir}/plugin.json"
     match lstat_optional(root_manifest) {
-        .Some(st) => {
+        .Ok(.Some(st)) => {
             if !(st.kind is .File) {
                 return .Err(("ArchiveError", "archive root plugin.json is not a regular file".clone()))
             }
             return .Ok(ExtractedStaging { staging_root, staged_dir: raw_dir.clone(), wrapper_dir: .None })
         }
-        .None => {}
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("ArchiveError", "cannot inspect extracted archive: ${storage.io_error_detail(err)}")),
     }
     let entries = match (try std.sys.Fs.list(raw_dir)) {
         .Ok(l) => l,
@@ -748,12 +860,13 @@ priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<
     }
     let wrapper_path = "${raw_dir}/${wrapper.name}"
     match lstat_optional("${wrapper_path}/plugin.json") {
-        .Some(st) => {
+        .Ok(.Some(st)) => {
             if !(st.kind is .File) {
                 return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
             }
         }
-        .None => return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone())),
+        .Ok(.None) => return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone())),
+        .Err(err) => return .Err(("ArchiveError", "cannot inspect extracted archive: ${storage.io_error_detail(err)}")),
     }
     .Ok(ExtractedStaging {
         staging_root,
@@ -840,12 +953,13 @@ priv fn stage_remote_binaries(
     }
     let bin_dir = "${staged_dir}/bin"
     match lstat_optional(bin_dir.clone()) {
-        .Some(st) => {
+        .Ok(.Some(st)) => {
             if !(st.kind is .Dir) {
                 return .Err(("BackendError", "plugin bin path exists and is not a directory".clone()))
             }
         }
-        .None => {}
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin bin path: ${storage.io_error_detail(err)}")),
     }
     match storage.create_dir_mode(bin_dir.clone(), 0o755u32) {
         .Ok(()) => {}
@@ -976,13 +1090,17 @@ priv fn stage_remote_binaries(
         }
         let target = "${bin_dir}/${spec.name}"
         match lstat_optional(target.clone()) {
-            .Some(st) => {
+            .Ok(.Some(st)) => {
                 if st.kind is .Symlink || st.kind is .Dir || !(st.kind is .File) {
                     remove_path_quiet(temp.clone())
                     return .Err(("ValueError", "remote_binary target `${spec.name}` is not a regular file".clone()))
                 }
             }
-            .None => {}
+            .Ok(.None) => {}
+            .Err(err) => {
+                remove_path_quiet(temp.clone())
+                return .Err(("BackendError", "cannot inspect remote_binary target `${spec.name}`: ${storage.io_error_detail(err)}"))
+            }
         }
         match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(temp.clone()), std.path.OsPath.from_str(target.clone()))) {
             .Ok(()) => {}
@@ -992,8 +1110,9 @@ priv fn stage_remote_binaries(
             }
         }
         let st = match lstat_optional(target.clone()) {
-            .Some(s) => s,
-            .None => return .Err(("BackendError", "remote_binary `${spec.name}` disappeared after write".clone())),
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => return .Err(("BackendError", "remote_binary `${spec.name}` disappeared after write".clone())),
+            .Err(err) => return .Err(("BackendError", "cannot inspect remote_binary target `${spec.name}`: ${storage.io_error_detail(err)}")),
         }
         if st.kind is .Symlink || !(st.kind is .File) || (st.mode.to_u32() & 0o777u32) != 0o755u32 {
             return .Err(("BackendError", "remote_binary `${spec.name}` was not installed as an executable regular file".clone()))
@@ -1327,9 +1446,16 @@ pub fn install_plugin_managed_with_workers(
     }
     let target_path = "${plugins_dir}/${target_dir_name}"
     let journal_path = "${plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
-    if lstat_optional(journal_path.clone()) is .Some(_) {
-        remove_tree_quiet(staging_root)
-        return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone()))
+    match lstat_optional(journal_path.clone()) {
+        .Ok(.Some(_)) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone()))
+        }
+        .Ok(.None) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "cannot inspect installation journal for `${target_dir_name}`: ${storage.io_error_detail(err)}"))
+        }
     }
     let install_id = match new_uuid_text() {
         .Ok(v) => v,
@@ -1392,11 +1518,19 @@ pub fn install_plugin_managed_with_workers(
     }
     let backup_path = "${plugins_dir}/${backup_name}"
     if replaced {
-        if lstat_optional(target_path.clone()) is .Some(_) {
-            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+        match lstat_optional(target_path.clone()) {
+            .Ok(.Some(_)) => {
+                if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+                    remove_path_quiet(journal_path)
+                    remove_tree_quiet(staging_root)
+                    return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
                 remove_path_quiet(journal_path)
                 remove_tree_quiet(staging_root)
-                return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+                return .Err(("BackendError", "cannot inspect the existing plugin tree: ${storage.io_error_detail(err)}"))
             }
         }
     }
@@ -1406,11 +1540,11 @@ pub fn install_plugin_managed_with_workers(
             let restored_ok = false
             if replaced {
                 match lstat_optional(backup_path.clone()) {
-                    .Some(_) => match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+                    .Ok(.Some(_)) => match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))) {
                         .Ok(()) => restored_ok = true,
                         .Err(_) => restored_ok = false,
                     },
-                    .None => restored_ok = false,
+                    _ => restored_ok = false,
                 }
             } else {
                 restored_ok = true
@@ -1446,7 +1580,8 @@ pub fn install_plugin_managed_with_workers(
     )
 }
 
-/// Enables or disables an installed plugin by manifest name and persists `loader.json`.
+/// Enables or disables an installed plugin by manifest name and persists `loader.json`
+/// transactionally: persist the candidate settings before committing in-memory state or revision.
 pub fn set_plugin_disabled(
     mut coord: CallCoordinator,
     plugin_name: str,
@@ -1474,11 +1609,17 @@ pub fn set_plugin_disabled(
     if disable && !present {
         next.push(name.clone())
     }
-    coord.disabled_plugins = next
-    match update_disabled_settings(mut coord) {
-        .Ok(()) => {}
-        .Err(err) => return .Err(err.clone()),
+    let next_json = match prepare_disabled_settings(coord.settings_json.clone(), next.clone()) {
+        .Ok(json) => json,
+        .Err(err) => return .Err(err),
     }
+    match write_loader_settings_json(coord.settings_dir.clone(), next_json.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    coord.disabled_plugins = next
+    coord.settings_json = next_json
+    coord.settings_dirty = false
     if disable {
         coord.discard_and_queue_outputs(now_ns, name.clone())
     }
@@ -1487,16 +1628,22 @@ pub fn set_plugin_disabled(
     .Ok("true".clone())
 }
 
-/// Updates `pluginOrder` and persists `loader.json`.
+/// Updates `pluginOrder` and persists `loader.json` transactionally.
 pub fn set_plugin_order_managed(
     mut coord: CallCoordinator,
     order: Vec<str>,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
-    coord.plugin_order = order.clone()
-    match update_order_settings(mut coord) {
+    let next_json = match prepare_order_settings(coord.settings_json.clone(), order.clone()) {
+        .Ok(json) => json,
+        .Err(err) => return .Err(err),
+    }
+    match write_loader_settings_json(coord.settings_dir.clone(), next_json.clone()) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
+    coord.plugin_order = order.clone()
+    coord.settings_json = next_json
+    coord.settings_dirty = false
     coord.plugin_mutation_dirty = true
     coord.inventory_revision = coord.inventory_revision + 1u64
     .Ok("true".clone())
@@ -1524,10 +1671,12 @@ pub fn reload_plugin_managed(
         return .Err(("PluginDisabledError", "plugin `${existing.name}` is disabled".clone()))
     }
     let dir_path = "${coord.plugins_dir}/${existing.directory}"
-    if lstat_optional(dir_path.clone()) is .None {
-        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    match lstat_optional(dir_path.clone()) {
+        .Ok(.None) => return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone())),
+        .Ok(.Some(_)) => {}
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin directory: ${storage.io_error_detail(err)}")),
     }
-    let refreshed = match discover_single_plugin(dir_path, existing.directory.clone()) {
+    let refreshed = match discover_single_plugin(dir_path.clone(), existing.directory.clone()) {
         .Ok(p) => p,
         .Err(msg) => return .Err(("BackendError", msg)),
     }
@@ -1536,10 +1685,15 @@ pub fn reload_plugin_managed(
             return .Err(("DuplicatePluginNameError", "plugin name `${refreshed.name}` is already used by directory `${p.directory}`".clone()))
         }
     }
+    let has_main = match lstat_optional("${dir_path}/main.py") {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin entrypoint: ${storage.io_error_detail(err)}")),
+    }
     if refreshed.name != existing.name {
         coord.discard_and_queue_outputs(now_ns, existing.name.clone())
         coord.plugin_reload_pending.push(existing.name.clone())
-    } else if lstat_optional("${dir_path}/main.py") is .Some(_) || refreshed.has_native_backend {
+    } else if has_main || refreshed.has_native_backend {
         coord.discard_and_queue_outputs(now_ns, existing.name.clone())
         let exists = false
         for r in coord.plugin_reload_pending.clone() {
@@ -1555,7 +1709,60 @@ pub fn reload_plugin_managed(
     .Ok("true".clone())
 }
 
+/// Returns true when an install journal at `journal_path` belongs to `dir_name`; absent or foreign
+/// journals are left untouched (foreign identity is never deleted). Inspection/read/parse errors
+/// and a journal carved for a different install identity of the same directory are reported so
+/// uninstall cannot silently skip a journal it could not verify.
+priv fn uninstall_journal_owned(
+    journal_path: str,
+    target_path: str,
+    dir_name: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    match lstat_optional(journal_path.clone()) {
+        .Ok(.None) => return .Ok(false),
+        .Ok(.Some(st)) => {
+            if st.kind is .Dir {
+                return .Err("install journal path is a directory".clone())
+            }
+        }
+        .Err(err) => return .Err("cannot inspect install journal: ${storage.io_error_detail(err)}"),
+    }
+    let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(journal_path.clone(), plugins.MAX_INSTALL_JOURNAL_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Ok(false)
+            }
+            return .Err("cannot read install journal: ${storage.io_error_detail(err)}")
+        }
+    }
+    let journal = match plugins.parse_journal(bytes.view_of(), plugins.MAX_INSTALL_JOURNAL_BYTES) {
+        .Ok(j) => j,
+        .Err(err) => return .Err("cannot parse install journal: ${plugins.InstallError.code(err)}"),
+    }
+    if journal.directory != dir_name {
+        return .Ok(false)
+    }
+    match read_install_identity(target_path) {
+        .Ok(.Some(target_id)) => {
+            if journal.install_id != target_id {
+                return .Err("install journal belongs to another install identity `${journal.install_id}`".clone())
+            }
+        }
+        .Ok(.None) => {}
+        .Err(detail) => return .Err(detail),
+    }
+    .Ok(true)
+}
+
 /// Removes an installed plugin tree, its install journal/parked backups and optionally its data.
+/// Durable removals are verified and any failure is reported as `uninstall_partial_purge`; the
+/// catalog and settings stay unchanged so an idempotent retry can converge.
 pub fn uninstall_plugin_managed(
     mut coord: CallCoordinator,
     plugin_name: str,
@@ -1577,37 +1784,77 @@ pub fn uninstall_plugin_managed(
     let plugins_dir = coord.plugins_dir.clone()
     let dir_name = plugin.directory.clone()
     let journal_path = "${plugins_dir}/${plugins.journal_file_name(dir_name.clone())}"
-    remove_path_quiet(journal_path)
+    let target_path = "${plugins_dir}/${dir_name}"
+    match uninstall_journal_owned(journal_path.clone(), target_path.clone(), dir_name.clone()) {
+        .Ok(false) => {}
+        .Ok(true) => {
+            match remove_path_verified(journal_path.clone()) {
+                .Ok(()) => {}
+                .Err(detail) => return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: install journal `${journal_path}`: ${detail}")),
+            }
+        }
+        .Err(detail) => return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: install journal `${journal_path}`: ${detail}")),
+    }
     let prefix = ".${dir_name}.previous-"
+    let backups = Vec.new<str>()
     match (try std.sys.Fs.list(plugins_dir.clone())) {
         .Ok(entries) => {
             for i in 0u64..entries.len() {
                 let name = entries[i].clone().name
                 if name.starts_with(prefix.clone()) {
-                    remove_path_quiet("${plugins_dir}/${name}")
+                    backups.push("${plugins_dir}/${name}")
                 }
             }
         }
-        .Err(_) => {}
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: cannot list plugin backups: ${storage.io_error_detail(err)}"))
+            }
+        }
     }
-    remove_path_quiet("${plugins_dir}/${dir_name}")
+    let backup_failures = Vec.new<str>()
+    for b in backups {
+        match remove_path_verified(b.clone()) {
+            .Ok(()) => {}
+            .Err(detail) => backup_failures.push("`${b}`: ${detail}"),
+        }
+    }
+    if !backup_failures.is_empty() {
+        return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: ${std.text.join(backup_failures, "; ")}"))
+    }
+    match remove_path_verified(target_path.clone()) {
+        .Ok(()) => {}
+        .Err(detail) => return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: plugin tree `${plugins_dir}/${dir_name}`: ${detail}")),
+    }
     if purge_data {
+        let data_failures = Vec.new<str>()
         if coord.settings_dir.len() > 0u64 {
-            remove_path_quiet("${coord.settings_dir}/${dir_name}")
+            let path = "${coord.settings_dir}/${dir_name}"
+            match remove_path_verified(path.clone()) {
+                .Ok(()) => {}
+                .Err(detail) => data_failures.push("`${path}`: ${detail}"),
+            }
         }
         if coord.data_dir.len() > 0u64 {
-            remove_path_quiet("${coord.data_dir}/${dir_name}")
+            let path = "${coord.data_dir}/${dir_name}"
+            match remove_path_verified(path.clone()) {
+                .Ok(()) => {}
+                .Err(detail) => data_failures.push("`${path}`: ${detail}"),
+            }
+        }
+        if !data_failures.is_empty() {
+            return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: ${std.text.join(data_failures, "; ")}"))
         }
     }
+    let prepared = prepare_strip_plugin_settings(coord.clone(), plugin.name.clone())
+    if prepared.valid_root {
+        match write_loader_settings_json(coord.settings_dir.clone(), prepared.settings_json.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    commit_prepared_strip(mut coord, prepared)
     remove_plugin_entry(mut coord, dir_name.clone())
-    let remove_failure = false
-    match strip_plugin_from_settings(mut coord, plugin.name.clone()) {
-        .Ok(()) => {}
-        .Err(_) => remove_failure = true,
-    }
-    if remove_failure {
-        return .Err(("BackendError", "plugin was removed but loader.json could not be updated".clone()))
-    }
     .Ok("true".clone())
 }
 
@@ -1755,28 +2002,45 @@ pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker
     }
 }
 
-fn install_state_exists(path: str) -> bool needs { std.sys.Fs } {
-    lstat_optional(path) is .Some(_)
+fn install_state_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match lstat_optional(path.clone()) {
+        .Ok(.Some(_)) => .Ok(true),
+        .Ok(.None) => .Ok(false),
+        .Err(err) => .Err("cannot inspect `${path}`: ${storage.io_error_detail(err)}"),
+    }
 }
 
-fn read_install_identity(target: str) -> Option<str> needs { std.sys.Fs } {
+fn read_install_identity(target: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let path = "${target}/${plugins.INSTALL_ID_FILE}"
-    if lstat_optional(path.clone()) is .None {
-        return .None
+    match lstat_optional(path.clone()) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => return .Ok(.None),
+        .Err(err) => return .Err("cannot inspect plugin install identity: ${storage.io_error_detail(err)}"),
     }
-    match (try std.sys.Fs.read_regular_bounded_nofollow(path, 256u64)) {
-        .Ok(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
-            .Ok(text) => {
-                let trimmed = text.trim().clone()
-                if trimmed.len() > 0u64 && trimmed.len() <= plugins.MAX_INSTALL_ID_LEN {
-                    .Some(trimmed)
-                } else {
-                    .None
-                }
+    let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 256u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Ok(.None)
             }
-            .Err(_) => .None,
-        },
-        .Err(_) => .None,
+            return .Err("cannot read plugin install identity: ${storage.io_error_detail(err)}")
+        }
+    }
+    match (try std.bytes.to_str(bytes.view_of())) {
+        .Ok(text) => {
+            let trimmed = text.trim().clone()
+            if trimmed.len() > 0u64 && trimmed.len() <= plugins.MAX_INSTALL_ID_LEN {
+                .Ok(.Some(trimmed))
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Err(_) => .Err("plugin install identity is not valid UTF-8".clone()),
     }
 }
 
@@ -1786,8 +2050,10 @@ fn read_install_identity(target: str) -> Option<str> needs { std.sys.Fs } {
 /// already-restored tree converge; unreferenced legacy parked trees are restored by the pure
 /// `plugins.reconcile_legacy` policy. Ambiguous state still fails closed.
 pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs { std.sys.Fs } {
-    if lstat_optional(plugins_dir.clone()) is .None {
-        return .Ok(())
+    match lstat_optional(plugins_dir.clone()) {
+        .Ok(.None) => return .Ok(()),
+        .Ok(.Some(_)) => {}
+        .Err(err) => return .Err("cannot inspect plugins directory: ${storage.io_error_detail(err)}"),
     }
     let entries = match (try std.sys.Fs.list(plugins_dir.clone())) {
         .Ok(list) => list,
@@ -1823,10 +2089,23 @@ pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs
             .Some(p) => .Some("${plugins_dir}/${p}"),
             .None => .None,
         }
-        let target_exists = install_state_exists(target.clone())
-        let target_install_id: Option<str> = if target_exists { read_install_identity(target.clone()) } else { .None }
+        let target_exists = match install_state_exists(target.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let target_install_id: Option<str> = if target_exists {
+            match read_install_identity(target.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            }
+        } else {
+            .None
+        }
         let previous_exists = match previous.clone() {
-            .Some(p) => install_state_exists(p),
+            .Some(p) => match install_state_exists(p) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            },
             .None => false,
         }
         let disk = plugins.DiskState {
@@ -1954,7 +2233,10 @@ pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs
         let directory = parked_dirs[i].clone()
         let items = parked_groups[i].clone()
         let target = "${plugins_dir}/${directory}"
-        let target_exists = install_state_exists(target.clone())
+        let target_exists = match install_state_exists(target.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
         match plugins.reconcile_legacy(target_exists, items.len()) {
             .RestoreSingleBackup => {
                 match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(items[0u64].clone()), std.path.OsPath.from_str(target.clone()))) {
@@ -2357,8 +2639,10 @@ priv fn create_extracted_file_fd(dest: str) -> Result<std.os.Fd, (str, str)> nee
         .Ok(()) => {}
         .Err(msg) => return .Err(("ArchiveError", msg)),
     }
-    if lstat_optional(dest.clone()) is .Some(_) {
-        remove_path_quiet(dest.clone())
+    match lstat_optional(dest.clone()) {
+        .Ok(.Some(_)) => remove_path_quiet(dest.clone()),
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("ArchiveError", "cannot inspect extracted file destination: ${storage.io_error_detail(err)}")),
     }
     let opened: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest.clone()), .CreateNew, 0o600u32)?)
@@ -3191,12 +3475,13 @@ priv fn step_install_job(
         }
         let bin_dir = "${job.staged_dir}/bin"
         match lstat_optional(bin_dir.clone()) {
-            .Some(st) => {
+            .Ok(.Some(st)) => {
                 if !(st.kind is .Dir) {
                     return .Err(("BackendError", "plugin bin path exists and is not a directory".clone()))
                 }
             }
-            .None => {}
+            .Ok(.None) => {}
+            .Err(err) => return .Err(("BackendError", "cannot inspect plugin bin path: ${storage.io_error_detail(err)}")),
         }
         match storage.create_dir_mode(bin_dir.clone(), 0o755u32) {
             .Ok(()) => {}
@@ -3385,20 +3670,22 @@ priv fn step_install_job(
             }
             let target = "${bin_dir}/${spec_name}"
             match lstat_optional(target.clone()) {
-                .Some(st) => {
+                .Ok(.Some(st)) => {
                     if st.kind is .Symlink || st.kind is .Dir || !(st.kind is .File) {
                         return .Err(("ValueError", "remote_binary target `${spec_name}` is not a regular file".clone()))
                     }
                 }
-                .None => {}
+                .Ok(.None) => {}
+                .Err(err) => return .Err(("BackendError", "cannot inspect remote_binary target `${spec_name}`: ${storage.io_error_detail(err)}")),
             }
             match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(job.remote_bin_temp.clone()), std.path.OsPath.from_str(target.clone()))) {
                 .Ok(()) => {}
                 .Err(err) => return .Err(("BackendError", "cannot write remote_binary `${spec_name}`: ${storage.io_error_detail(err)}")),
             }
             let st = match lstat_optional(target.clone()) {
-                .Some(s) => s,
-                .None => return .Err(("BackendError", "remote_binary `${spec_name}` disappeared after write".clone())),
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => return .Err(("BackendError", "remote_binary `${spec_name}` disappeared after write".clone())),
+                .Err(err) => return .Err(("BackendError", "cannot inspect remote_binary target `${spec_name}`: ${storage.io_error_detail(err)}")),
             }
             if st.kind is .Symlink || !(st.kind is .File) || (st.mode.to_u32() & 0o777u32) != 0o755u32 {
                 return .Err(("BackendError", "remote_binary `${spec_name}` was not installed as an executable regular file".clone()))
@@ -3454,8 +3741,10 @@ priv fn step_install_job(
         }
         let target_path = "${job.plugins_dir}/${target_dir_name}"
         let journal_path = "${job.plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
-        if lstat_optional(journal_path.clone()) is .Some(_) {
-            return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone()))
+        match lstat_optional(journal_path.clone()) {
+            .Ok(.Some(_)) => return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone())),
+            .Ok(.None) => {}
+            .Err(err) => return .Err(("BackendError", "cannot inspect installation journal for `${target_dir_name}`: ${storage.io_error_detail(err)}")),
         }
         let install_id = match new_uuid_text() {
             .Ok(v) => v,
@@ -3504,10 +3793,17 @@ priv fn step_install_job(
         }
         let backup_path = "${job.plugins_dir}/${backup_name}"
         if replaced {
-            if lstat_optional(target_path.clone()) is .Some(_) {
-                if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+            match lstat_optional(target_path.clone()) {
+                .Ok(.Some(_)) => {
+                    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+                        remove_path_quiet(journal_path.clone())
+                        return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(err) => {
                     remove_path_quiet(journal_path.clone())
-                    return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+                    return .Err(("BackendError", "cannot inspect the existing plugin tree: ${storage.io_error_detail(err)}"))
                 }
             }
         }
@@ -3517,11 +3813,11 @@ priv fn step_install_job(
                 let restored_ok = false
                 if replaced {
                     match lstat_optional(backup_path.clone()) {
-                        .Some(_) => match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+                        .Ok(.Some(_)) => match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))) {
                             .Ok(()) => restored_ok = true,
                             .Err(_) => restored_ok = false,
                         },
-                        .None => restored_ok = false,
+                        _ => restored_ok = false,
                     }
                 } else {
                     restored_ok = true

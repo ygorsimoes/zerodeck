@@ -645,18 +645,56 @@ priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn persist_settings_if_dirty(mut coord: CallCoordinator, settings_dir: str) needs { std.sys.Fs } {
+priv fn persist_settings_if_dirty(
+    mut coord: CallCoordinator,
+    settings_dir: str,
+    mut retry: SettingsPersistRetry,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
     if !coord.settings_dirty {
+        retry.attempts = 0u64
+        retry.next_attempt_at_ns = 0u64
+        retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        retry.abandoned_logged = false
         return
     }
-    let _ = try std.sys.Fs.make_dir_all(settings_dir)
-    let path = "${settings_dir}/loader.json"
-    let res = try std.sys.Fs.write_durable(path, coord.settings_json, .Stable)
-    match res {
+    if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+        if !retry.abandoned_logged {
+            retry.abandoned_logged = true
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${retry.attempts}")
+        }
+        return
+    }
+    if retry.next_attempt_at_ns != 0u64 && now_ns < retry.next_attempt_at_ns {
+        return
+    }
+    retry.attempts = retry.attempts + 1u64
+    match write_loader_settings_json(settings_dir, coord.settings_json.clone()) {
         .Ok(()) => {
             coord.settings_dirty = false
+            retry.attempts = 0u64
+            retry.next_attempt_at_ns = 0u64
+            retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+            retry.abandoned_logged = false
         }
-        .Err(_) => {}
+        .Err(err) => {
+            if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+                retry.abandoned_logged = true
+                retry.next_attempt_at_ns = 0u64
+                std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${retry.attempts} error=${err.1}")
+            } else {
+                let backoff = retry.backoff_ns
+                let next = if now_ns > u64.MAX - backoff { u64.MAX } else { now_ns + backoff }
+                retry.next_attempt_at_ns = next
+                let doubled = if backoff > SETTINGS_PERSIST_BACKOFF_MAX_NS / 2u64 {
+                    SETTINGS_PERSIST_BACKOFF_MAX_NS
+                } else {
+                    backoff * 2u64
+                }
+                retry.backoff_ns = if doubled > SETTINGS_PERSIST_BACKOFF_MAX_NS { SETTINGS_PERSIST_BACKOFF_MAX_NS } else { doubled }
+                std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_RETRY} code=${CODE_SETTINGS_PERSIST_FAILED} attempt=${retry.attempts} next_retry_ms=${backoff / 1_000_000u64} error=${err.1}")
+            }
+        }
     }
 }
 
@@ -1028,6 +1066,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     runtime.put_pair(rt_state, move plugin_jobs)
 
     provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
+        let settings_persist_retry = SettingsPersistRetry.new()
         loop {
             let keep_http = match (try server.step()) {
                 .Ok(k) => k,
@@ -1079,7 +1118,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
             flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
             dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
-            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir)
+            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir, mut settings_persist_retry, now_ns)
             refresh_update_status_at(mut rt_state.coord, now_ns, false)
             let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
             flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)

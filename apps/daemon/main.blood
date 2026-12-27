@@ -387,6 +387,7 @@ priv fn poll_workers(
         }
     }
     dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
+    update_worker_degradation(mut coord, mut workers, now_ns)
 }
 
 priv fn poll_workers_with_jobs(
@@ -431,6 +432,8 @@ priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64)
             crash_recorded: _,
             pending_events: _,
             in_flight_calls: _,
+            saturated_since_ns: _,
+            degraded: _,
             out_log_buf: _,
             err_log_buf: _,
             socket_path,
@@ -522,6 +525,50 @@ priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, bud
         return
     }
     let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers_within(move workers, budget_ms)
+}
+
+/// Stops leftover workers and emits the bounded counters snapshot once at shutdown (F37).
+priv fn stop_runtime_leftover_within_logged(
+    move taken: Option<DaemonRuntimeState>,
+    budget_ms: u64,
+    fatal_http: bool,
+    fatal_ws: bool,
+    ws_connection_rejected: u64,
+    ws_detach_item_rejected: u64,
+    ws_rejected_bytes: u64,
+    ws_frame_rejected: u64,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    if fatal_http {
+        coord.counters.record_reactor_fatal("http".clone())
+    }
+    if fatal_ws {
+        coord.counters.record_reactor_fatal("ws".clone())
+    }
+    coord.counters.record_ws_rejections(
+        ws_connection_rejected,
+        ws_detach_item_rejected,
+        ws_rejected_bytes,
+        ws_frame_rejected,
+    )
+    let degraded_current = 0u64
+    let orphaned_total = 0u64
+    let worker_count = workers.len_linear()
+    for i in 0u64..worker_count {
+        if workers.items[i].degraded {
+            degraded_current = degraded_current + 1u64
+        }
+        let live = coord.live_client_calls(workers.items[i].info.name.clone())
+        orphaned_total = orphaned_total + workers.items[i].timed_out_outstanding_calls(live)
+    }
+    coord.counters.worker_degraded_current = degraded_current
+    coord.counters.worker_orphaned_calls = orphaned_total
+    std.sys.Stdio.eprintln(format_counters_snapshot(coord.counters.clone()))
     admin_shutdown_jobs(mut coord)
     stop_all_workers_within(move workers, budget_ms)
 }
@@ -699,6 +746,7 @@ priv fn persist_settings_if_dirty(
             retry.abandoned_logged = false
         }
         .Err(err) => {
+            coord.counters.record_settings_persist_failure(err.1.clone())
             if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
                 retry.abandoned_logged = true
                 retry.next_attempt_at_ns = 0u64
@@ -1189,6 +1237,12 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         }
     }
 
+    let ws_connection_rejected = queue.rejected_connections()
+    let ws_detach_item_rejected = queue.rejected_detach_items()
+    let ws_rejected_bytes = queue.rejected_bytes()
+    let ws_frame_rejected = ws_loop.total_rejected_frames()
+    let fatal_http = exit_reason is .HttpReactorFatal { .. }
+    let fatal_ws = exit_reason is .WsLoopFatal { .. }
     ws_loop.close()
     server.close()
     plugin_cache.release()
@@ -1202,9 +1256,27 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         2000u64
     }
     if stop_budget_ms == 0u64 {
-        stop_runtime_leftover_within(runtime.take(), 200u64)
+        stop_runtime_leftover_within_logged(
+            runtime.take(),
+            200u64,
+            fatal_http,
+            fatal_ws,
+            ws_connection_rejected,
+            ws_detach_item_rejected,
+            ws_rejected_bytes,
+            ws_frame_rejected,
+        )
     } else {
-        stop_runtime_leftover_within(runtime.take(), stop_budget_ms)
+        stop_runtime_leftover_within_logged(
+            runtime.take(),
+            stop_budget_ms,
+            fatal_http,
+            fatal_ws,
+            ws_connection_rejected,
+            ws_detach_item_rejected,
+            ws_rejected_bytes,
+            ws_frame_rejected,
+        )
     }
     runtime.release()
     match exit_reason {

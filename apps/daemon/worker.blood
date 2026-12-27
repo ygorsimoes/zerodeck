@@ -18,6 +18,15 @@ priv const LOG_DRAIN_MAX_CHUNKS: u64 = 32u64
 /// Native backend socket readiness observation window (matches Rust `NATIVE_READINESS_WINDOW`).
 priv const NATIVE_READINESS_NS: u64 = 250_000_000u64
 priv const NATIVE_SOCKET_BACKLOG: i32 = 16i32
+/// Maximum timed-out wire calls tolerated above live-client calls before a worker is considered
+/// saturated. Zero headroom means any orphaned timed-out work is counted (ADR-0002 keeps the
+/// physical worker running; this only surfaces the degraded state and never rejects new calls).
+pub const WORKER_SATURATION_HEADROOM: u64 = 0u64
+/// How long timed-out work may remain outstanding before the worker is marked degraded.
+pub const WORKER_DEGRADED_AFTER_NS: u64 = 5_000_000_000u64
+/// Stable structured log event and code for hung-worker saturation observability.
+pub const EVENT_WORKER_DEGRADED: str = "worker.degraded"
+pub const CODE_WORKER_HUNG_SATURATION: str = "worker_hung_saturation"
 
 /// Discovered plugin metadata from `UNPRIVILEGED_PATH/plugins/<dir>`.
 @derive(Eq)
@@ -106,8 +115,14 @@ pub linear struct PluginWorker {
     pub crash_recorded: bool = false,
     /// Pending `decky.emit` events parsed from worker IPC lines.
     pub pending_events: Vec<PluginEvent> = Vec.new<PluginEvent>(),
-    /// IPC calls sent to this worker and not yet answered.
+    /// Physical outstanding wire IPC calls sent and not yet answered, including calls whose
+    /// client-facing coordinator deadline already expired (tracked separately from live-client
+    /// pending calls in `CallCoordinator.pending_active_by_plugin`).
     pub in_flight_calls: u64 = 0u64,
+    /// Monotonic start of the current timed-out-outstanding interval (`0` when healthy).
+    pub saturated_since_ns: u64 = 0u64,
+    /// True once hung timed-out work stayed outstanding past `WORKER_DEGRADED_AFTER_NS`.
+    pub degraded: bool = false,
     /// Per-stream partial line buffers for bounded stdout/stderr logging.
     pub out_log_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub err_log_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -1981,11 +1996,60 @@ priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) 
     }
 }
 
+/// Physical outstanding wire calls (unanswered IPC frames, including timed-out work).
+pub fn PluginWorker.physical_outstanding_calls(w: PluginWorker) -> u64 {
+    w.in_flight_calls
+}
+
+/// Timed-out physical wire work still outstanding after subtracting live-client calls.
+pub fn PluginWorker.timed_out_outstanding_calls(w: PluginWorker, live_client_calls: u64) -> u64 {
+    if live_client_calls > w.in_flight_calls {
+        return 0u64
+    }
+    w.in_flight_calls - live_client_calls
+}
+
+/// Updates the degraded/saturated observability state for every worker at `now_ns`.
+///
+/// This is observability only: coordinator admission (W4 P1-03) stays unchanged, timed-out calls
+/// are never replayed, and no worker is restarted here. A worker becomes degraded once timed-out
+/// wire work stays outstanding above `WORKER_SATURATION_HEADROOM` for
+/// `WORKER_DEGRADED_AFTER_NS`, logging the stable event/code exactly once per transition.
+pub fn update_worker_degradation(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) needs { std.sys.Stdio } {
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        let name = workers.items[i].info.name.clone()
+        let wire = workers.items[i].physical_outstanding_calls()
+        let live = coord.live_client_calls(name.clone())
+        let orphaned = workers.items[i].timed_out_outstanding_calls(live)
+        let saturated = !workers.items[i].dead && orphaned > WORKER_SATURATION_HEADROOM
+        if !saturated {
+            workers.items[i].saturated_since_ns = 0u64
+            workers.items[i].degraded = false
+            continue
+        }
+        if workers.items[i].saturated_since_ns == 0u64 {
+            workers.items[i].saturated_since_ns = now_ns
+        }
+        let since = workers.items[i].saturated_since_ns
+        let elapsed = if now_ns > since { now_ns - since } else { 0u64 }
+        if !workers.items[i].degraded && elapsed >= WORKER_DEGRADED_AFTER_NS {
+            workers.items[i].degraded = true
+            coord.counters.worker_degraded_transitions = coord.counters.worker_degraded_transitions + 1u64
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_WORKER_DEGRADED} code=${CODE_WORKER_HUNG_SATURATION} plugin=${name} wire_in_flight=${wire} live_calls=${live} timed_out_outstanding=${orphaned} threshold_ms=${WORKER_DEGRADED_AFTER_NS / 1_000_000u64}")
+        }
+    }
+}
+
 /// Queues a plugin method IPC call onto `worker` (non-blocking).
 ///
 /// `CallCoordinator` is the single source of truth for `WORKER_MAX_CONCURRENT_CALLS` (mirroring
 /// Rust `supervisor.rs` where dropping a timed-out call's permit allows new calls while the old
-/// worker method finishes). `w.in_flight_calls` only tracks unanswered wire IPC frames, and
+/// worker method finishes). `w.in_flight_calls` tracks physical unanswered wire IPC frames, and
 /// `WORKER_MAX_QUEUED_CALL_BYTES` bounds outbound socket buffering.
 pub fn PluginWorker.enqueue_call(
     mut w: PluginWorker,
@@ -2090,6 +2154,8 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
         crash_recorded: _,
         pending_events: _,
         in_flight_calls: _,
+        saturated_since_ns: _,
+        degraded: _,
         out_log_buf: _,
         err_log_buf: _,
         socket_path,

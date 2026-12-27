@@ -1,0 +1,282 @@
+/// F12 hung-worker saturation observability tests: physical wire in-flight accounting stays
+/// separate from live-client pending calls, timed-out hung work marks the worker degraded after
+/// the threshold with a stable log event, a healthy worker keeps answering, and no call is
+/// replayed. Admission semantics stay unchanged (ADR-0002 / W4 P1-03).
+namespace daemon
+
+priv fn wd_fake_worker(name: str, move sock: std.os.Fd) -> PluginWorker needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
+        .Ok(p) => move p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move sock)
+            fail err
+        }
+    }
+    let (out_fd, out_peer) = move out_pair
+    let err_pair = match (try std.sys.Unix.pair_nonblocking()) {
+        .Ok(p) => move p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move sock)
+            std.sys.Net.close_quiet(move out_fd)
+            std.sys.Net.close_quiet(move out_peer)
+            fail err
+        }
+    }
+    let (err_fd, err_peer) = move err_pair
+    std.sys.Net.close_quiet(move out_peer)
+    std.sys.Net.close_quiet(move err_peer)
+    match (try std.sys.Net.set_nonblocking(sock, true)) {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Net.close_quiet(move sock)
+            std.sys.Net.close_quiet(move out_fd)
+            std.sys.Net.close_quiet(move err_fd)
+            fail err
+        }
+    }
+    PluginWorker {
+        info: DiscoveredPlugin {
+            name: name.clone(),
+            dir: "/var/tmp/wd-${name}",
+            entrypoint: "/var/tmp/wd-${name}/main.py",
+            version: .Some("1.0.0".clone()),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+            directory: name.clone(),
+            revision: .Some("rev-wd".clone()),
+        },
+        pid: 0i32,
+        generation: "gen-${name}-fake",
+        state: "running".clone(),
+        sock: move sock,
+        out_fd: move out_fd,
+        err_fd: move err_fd,
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        dead: false,
+    }
+}
+
+priv fn wd_spawn_fake(name: str) -> (PluginWorker, std.os.Fd) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let pair = std.sys.Unix.pair_nonblocking()?
+    let (sock, peer) = move pair
+    let worker = try {
+        wd_fake_worker(name, move sock)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move peer)
+            fail err
+        }
+    }
+    (move worker, move peer)
+}
+
+priv fn wd_send_reply(peer: std.os.Fd, ipc_id: str, result_json: str) needs { std.sys.Net } {
+    let line = "{\"type\":1,\"id\":${std.json.encode(ipc_id)},\"success\":true,\"res\":${result_json}}\n"
+    let _ = try { std.sys.Net.send(peer, line)?; 0u64 } catch { _ => 0u64 }
+}
+
+priv fn wd_issue_call(
+    mut workers: Vec<PluginWorker>,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    token_raw: u64,
+    scope: replay.SyncScope,
+    call_id: u64,
+    plugin: str,
+    method: str,
+) -> Result<str, str> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Env,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let args_json = "[${std.json.encode(plugin.clone())},${std.json.encode(method.clone())}]"
+    let act = coord.handle_call_with(
+        now_ns,
+        token_raw,
+        scope,
+        replay.WS_CODE_CALL,
+        ParsedCall {
+            id: call_id,
+            route: "loader/call_plugin_method".clone(),
+            args_json,
+        },
+        "[]",
+        "[]",
+        .None,
+        .None,
+    )
+    let (ipc_id, plugin_name, method_name, forwarded, legacy) = match act {
+        .InvokePlugin { ipc_id, plugin_name, method_name, args_json, legacy, .. } => {
+            (ipc_id, plugin_name, method_name, args_json, legacy)
+        }
+        _ => return .Err("call was not admitted as InvokePlugin".clone()),
+    }
+    let errs = dispatch_invoke_plugin(
+        mut workers,
+        mut coord,
+        now_ns,
+        ipc_id.clone(),
+        plugin_name,
+        method_name,
+        forwarded,
+        legacy,
+    )
+    if !errs.is_empty() {
+        return .Err(errs[0u64].text.clone())
+    }
+    .Ok(ipc_id)
+}
+
+test "F12 hung worker becomes degraded after threshold while healthy worker keeps answering" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+    } {
+        let workers = Vec.new_linear<PluginWorker>()
+        defer stop_all_workers(move workers)
+        let (hung_worker, hung_peer) = wd_spawn_fake("HangPlug".clone())?
+        defer std.sys.Net.close_quiet(move hung_peer)
+        workers.push_linear(move hung_worker)
+        let (healthy_worker, healthy_peer) = wd_spawn_fake("HealthyPlug".clone())?
+        defer std.sys.Net.close_quiet(move healthy_peer)
+        workers.push_linear(move healthy_worker)
+
+        let coord = CallCoordinator.new()
+        let scope = replay.SyncScope.Session("wd-f12")
+        let t0: u64 = 1_000_000_000_000u64
+        let hung_ids = Vec.new<str>()
+        let i = 1u64
+        while i <= 16u64 {
+            let ipc_id = match wd_issue_call(mut workers, mut coord, t0, 7u64, scope.clone(), i, "HangPlug".clone(), "hang".clone()) {
+                .Ok(id) => id,
+                .Err(msg) => {
+                    std.test.fail_msg("hung call ${i} failed to dispatch: ${msg}")
+                    return
+                }
+            }
+            hung_ids.push(ipc_id)
+            i = i + 1u64
+        }
+        assert workers.items[0u64].physical_outstanding_calls() == 16u64
+        assert coord.live_client_calls("HangPlug".clone()) == 16u64
+        assert workers.items[0u64].timed_out_outstanding_calls(16u64) == 0u64
+
+        // Healthy plugin keeps answering normally while the hung worker is saturated.
+        let healthy_id = match wd_issue_call(mut workers, mut coord, t0, 8u64, scope.clone(), 100u64, "HealthyPlug".clone(), "ping".clone()) {
+            .Ok(id) => id,
+            .Err(msg) => {
+                std.test.fail_msg("healthy call failed to dispatch: ${msg}")
+                return
+            }
+        }
+        wd_send_reply(healthy_peer, healthy_id, "\"pong\"".clone())
+        let healthy_replies = workers.items[1u64].poll()
+        assert healthy_replies.len() == 1u64
+        let healthy_outs = coord.complete_ipc(t0, "HealthyPlug".clone(), healthy_replies[0u64].clone())
+        assert healthy_outs.len() == 1u64
+        assert healthy_outs[0u64].text.contains("\"id\":100")
+        assert healthy_outs[0u64].text.contains("\"result\":\"pong\"")
+
+        // Coordinator timeouts release client permits while physical wire frames stay outstanding.
+        let t_timeout = t0 + contracts.limits.RPC_TIMEOUT_NS
+        let expired = coord.expire_pending_calls(t_timeout)
+        assert expired.len() == 16u64
+        for out in expired {
+            assert out.text.contains("CallTimeoutError")
+        }
+        assert coord.pending.len() == 0u64
+        assert coord.cache.in_flight_count() == 0u64
+        assert coord.live_client_calls("HangPlug".clone()) == 0u64
+        assert workers.items[0u64].physical_outstanding_calls() == 16u64
+        assert workers.items[0u64].timed_out_outstanding_calls(0u64) == 16u64
+        assert !workers.items[0u64].degraded
+        assert coord.counters.worker_call_timeouts == 16u64
+
+        // Below the deadline: still not degraded; past it: degraded and logs the stable code once.
+        let t_start = t_timeout + 1_000_000_000u64
+        update_worker_degradation(mut coord, mut workers, t_start)
+        assert !workers.items[0u64].degraded
+        assert coord.counters.worker_degraded_transitions == 0u64
+        update_worker_degradation(mut coord, mut workers, t_start + WORKER_DEGRADED_AFTER_NS - 1u64)
+        assert !workers.items[0u64].degraded
+        assert coord.counters.worker_degraded_transitions == 0u64
+        update_worker_degradation(mut coord, mut workers, t_start + WORKER_DEGRADED_AFTER_NS)
+        assert workers.items[0u64].degraded
+        assert !workers.items[1u64].degraded
+        assert coord.counters.worker_degraded_transitions == 1u64
+        update_worker_degradation(mut coord, mut workers, t_start + WORKER_DEGRADED_AFTER_NS + 1_000_000_000u64)
+        assert coord.counters.worker_degraded_transitions == 1u64
+
+        let captured = std.sys.Stdio.Capture.stderr_text()?
+        assert captured.contains("event=${EVENT_WORKER_DEGRADED}")
+        assert captured.contains("code=${CODE_WORKER_HUNG_SATURATION}")
+        assert captured.contains("plugin=HangPlug")
+        assert captured.contains("wire_in_flight=16")
+        assert captured.contains("timed_out_outstanding=16")
+
+        // Healthy plugin keeps answering even after the hung worker is marked degraded.
+        let t_after: u64 = t_start + WORKER_DEGRADED_AFTER_NS + 2_000_000_000u64
+        let healthy_id2 = match wd_issue_call(mut workers, mut coord, t_after, 8u64, scope.clone(), 101u64, "HealthyPlug".clone(), "ping".clone()) {
+            .Ok(id) => id,
+            .Err(msg) => {
+                std.test.fail_msg("healthy call after degradation failed: ${msg}")
+                return
+            }
+        }
+        wd_send_reply(healthy_peer, healthy_id2, "\"pong\"".clone())
+        let healthy_replies2 = workers.items[1u64].poll()
+        assert healthy_replies2.len() == 1u64
+        let healthy_outs2 = coord.complete_ipc(t_after, "HealthyPlug".clone(), healthy_replies2[0u64].clone())
+        assert healthy_outs2.len() == 1u64
+        assert healthy_outs2[0u64].text.contains("\"id\":101")
+
+        // Late replies to timed-out calls drain physical accounting but never replay outputs.
+        for id in hung_ids {
+            wd_send_reply(hung_peer, id, "{\"released\":true}".clone())
+        }
+        let late_replies = 0u64
+        let late_outputs = 0u64
+        let steps = 0u64
+        while workers.items[0u64].physical_outstanding_calls() > 0u64 && steps < 100u64 {
+            let replies = workers.items[0u64].poll()
+            for rep in replies {
+                late_replies = late_replies + 1u64
+                let outs = coord.complete_ipc(t_after, "HangPlug".clone(), rep)
+                late_outputs = late_outputs + outs.len()
+            }
+            steps = steps + 1u64
+        }
+        assert late_replies == 16u64
+        assert late_outputs == 0u64
+        assert workers.items[0u64].physical_outstanding_calls() == 0u64
+        assert coord.pending.len() == 0u64
+        update_worker_degradation(mut coord, mut workers, t_after + 1_000_000_000u64)
+        assert !workers.items[0u64].degraded
+        assert coord.counters.worker_degraded_transitions == 1u64
+    }
+}

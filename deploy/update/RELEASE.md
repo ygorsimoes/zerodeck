@@ -14,7 +14,7 @@ a branch, and there is no release pull request.
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | the managed generation root: `release.json`, `bin/zerodeckd`, `python/`, `frontend/` |
 | `zerodeck-install-linux-x86_64` | the Blood installer verified by the minimal `install.sh` |
 | `zerodeck-recover-linux-x86_64` | independent journal recovery binary |
-| `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; use `releases/latest/download/install.sh` or `uninstall.sh` |
+| `install.sh`, `uninstall.sh`, `install.sh.sha256`, `ZeroDeck-Install.desktop` | one-command install/remove entry points and detached installer digest; published as release assets (no release has been published yet) |
 | `candidate.json` | attested candidate identity and asset table |
 | `SHA256SUMS.txt` | checksums for every asset except `candidate.json` and the manifest itself |
 
@@ -141,12 +141,9 @@ transaction and pins it; a later channel upgrade does not move it.
 
 ## Installer and host transaction
 
-Users can install and remove from Konsole without manually downloading an asset:
-
-```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
-```
+Users install and remove with the `install.sh` and `uninstall.sh` release assets. No release has been
+published yet; pre-release users build from `main` with `./scripts/dev-run.sh` (see the
+[Steam Deck guide](../../docs/guides/steamdeck.md)).
 
 `uninstall.sh` delegates to the installed `zerodeck uninstall` command and keeps the same interactive
 confirmation and data-preservation rules as the CLI.

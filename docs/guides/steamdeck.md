@@ -5,10 +5,12 @@ recovery and removal. Other Linux systems work for development, but they are not
 path.
 
 > [!IMPORTANT]
-> ZeroDeck is pre-alpha. The native QAM adapter is implemented but not yet verified on a physical
-> Steam client; the visible-document overlay is the fallback. Read
-> [Compatibility and known limits](#compatibility-and-known-limits) before installing, and keep Decky
-> Loader if you need its tab today.
+> **Pre-release — no ZeroDeck version has been published yet.** There are no signed release archives
+> or channel installers. Build and run [`main`](https://github.com/ygorsimoes/zerodeck) with
+> `./scripts/dev-run.sh`; see [Install](#install). ZeroDeck is also pre-alpha: the native QAM adapter
+> is implemented but not yet verified on a physical Steam client, and the visible-document overlay is
+> the fallback. Read [Compatibility and known limits](#compatibility-and-known-limits) before
+> building, and keep Decky Loader if you need its tab today.
 
 **Jump to:** [Before you start](#before-you-start) · [Install](#install) · [Commands](#the-zerodeck-command) ·
 [Gaming Mode](#open-it-in-gaming-mode) · [Updates](#update-channels-and-rollback) ·
@@ -17,11 +19,13 @@ path.
 ## Before you start
 
 - **Desktop Mode:** press **STEAM**, open **Power**, then **Switch to Desktop**.
-- **Administrator access:** the installer asks once for the password of your desktop account (usually
-  `deck`) and the input stays invisible. If you never set one, cancel, run `passwd` in Konsole and
-  start again. ZeroDeck never creates or changes your password and never enables passwordless sudo.
-- **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before installing;
-  ZeroDeck refuses to bind while another process owns the port. The installer never inspects or
+- **Administrator access:** `./scripts/dev-run.sh` runs as your normal desktop user and needs no
+  root. A packaged release installer (not yet published) asks once for the password of your desktop
+  account (usually `deck`) and the input stays invisible. If you never set one, cancel, run `passwd`
+  in Konsole and start again. ZeroDeck never creates or changes your password and never enables
+  passwordless sudo.
+- **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before running;
+  ZeroDeck refuses to bind while another process owns the port. The build script never inspects or
   modifies Decky's files.
 - **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
   directory on install, update, rollback and uninstall. Back it up if it matters to you:
@@ -38,42 +42,38 @@ path.
 
 ## Install
 
-### Online channel install (Konsole)
+### Build from main (pre-release)
 
-Open **Konsole** in Desktop Mode as your normal desktop user and run the signed channel installer:
-
-```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
-```
-
-The installer defaults to **Stable**. Use `--channel stable|beta|testing` (or `--beta`),
-`--version vX.Y.Z` to pin one exact signed release descriptor, and `--pr N [--full]` to install
-the official baseline and switch to an approved preview. Add `--check`/`--dry-run` to verify the
-signed metadata and print the plan without changing the host. `install.sh` verifies the pinned
-Blood helper and signed channel/install metadata, bounds every archive download by its signed
-size, verifies SHA-256 before extraction and delegates the host transaction to
-`zerodeck-install`.
-
-### Local verified archive install (Konsole)
-
-For offline or manual installs, pass both verified release archives and their SHA-256 digests to
-the checkout entry point:
+No ZeroDeck version has been published yet, so there are no release archives, signed channels or
+`install.sh` downloads. Install ZeroDeck by building the current `main` checkout. Open **Konsole** in
+Desktop Mode as your normal desktop user, stop Decky Loader, and run:
 
 ```bash
-./deploy/update/install.sh \
-  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
-  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
+git clone https://github.com/ygorsimoes/zerodeck.git
+cd zerodeck
+./scripts/dev-run.sh
 ```
 
-You can also pass `--manifest` and `--signature` together to verify the signed local manifest
-before installation.
+The script requires either Docker or Blood `0.0.22` on `PATH` plus `git`. It detects the host, uses
+host Blood or the pinned `zerodeck-blood-dev:0.0.22` Docker image, builds `daemon.main` and
+`zerodeck_cli.main`, and runs `zerodeckd` in the foreground on `http://127.0.0.1:1337` (`/healthz` is
+polled before the ready line). Plugins, settings, data, logs and binaries live in `./.dev-home`
+inside the checkout; no root is required and nothing is installed system-wide. Press `Ctrl-C` to
+stop the daemon. Add `--check` to run the Blood checks instead, `--build-only` to build and exit, or
+`--port 1338` if port `1337` is busy. See the
+[Developer quickstart](developer-quickstart.md) for all flags and troubleshooting.
 
-### With the desktop launcher
+### Release installer (not yet available)
 
-The release train publishes `ZeroDeck-Install.desktop` with each release. It runs the signed
-online `install.sh` flow from the release assets.
+The release train defines `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, local verified
+archive installs and signed channel updates, but no release has been published yet. Those artifacts
+and the `--channel`, `--version`, `--pr`/`--full` and `--beta` online options are not downloadable
+today; see the [release runbook](../../deploy/update/RELEASE.md) for the maintainer workflow. When
+releases are published, the installer will verify the trusted root, signed metadata and both
+archives, preflight disk space, keep the previous generation selectable and journal rollback on
+failure.
 
-### What the installer verifies
+### What the release installer will verify
 
 - The trusted root, signed channel or exact-release metadata and signatures, monotonic sequence
   and expiry before trusting any release target.
@@ -83,53 +83,8 @@ online `install.sh` flow from the release assets.
 - A journaled rollback on failure: the previous generation stays selectable and every journaled
   controller/unit/config path is restored before the error is returned.
 
-It never stops or edits Decky Loader, never changes Steam's settings, never disables the SteamOS
-read-only root and never creates a sudo password.
-
-### Stable can lag the newest release
-
-A launcher downloaded from one release can install an older Stable release, because Stable only moves
-after the newer release passes Docker lifecycle qualification. That is intentional: a newer launcher
-is not a newer payload. The installer prints stages such as verification, the selected plan,
-downloads, package checks, daemon readiness and commit. Failures include a stage, stable error code,
-detail and next action:
-
-```text
-zerodeck-install: Not enough free disk space to install safely. (space, INSUFFICIENT_SPACE)
-  next: Free space on the target and temporary filesystems, then retry. Managed files were not changed.
-```
-
-Stable remains the default. Testing is used only when you pass `--channel testing`; there is no
-silent fallback. The installer refuses to continue when the manifest signature is invalid, expired
-or for another channel, when an archive is missing, modified or from another build, or when the
-system is not x86_64 systemd Linux.
-
-The installer targets the stock layout: update root `/home/.zerodeck`, plugins and data
-`~/homebrew`. A custom `PRIVILEGED_PATH`, `UNPRIVILEGED_PATH` or update root is an administrative
-layout; use the packaged `bin/zerodeck-install` and `zerodeckctl` directly as described in the
-[release runbook](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/RELEASE.md).
-
-### Install from Konsole (manual archive)
-
-Use this path if your release predates `install.sh` or you prefer the terminal. Download the manual
-archive, the managed archive and `SHA256SUMS.txt` from the release, verify the digests, then run the
-packaged helper as root:
-
-```bash
-cd ~/Downloads
-sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf zerodeck-v<version>-linux-x86_64.tar.gz
-cd zerodeck-v<version>-linux-x86_64
-sudo ./bin/zerodeck-install host \
-  --package ../zerodeck-v<version>-linux-x86_64.tar.gz \
-  --sha256 <manual-sha256-from-SHA256SUMS> \
-  --generation ../zerodeck-v<version>-linux-x86_64.managed.tar.gz \
-  --generation-sha256 <managed-sha256-from-SHA256SUMS> \
-  --start
-```
-
-The hashes must come from the release page or another trusted source, not from the downloaded files
-alone.
+It will never stop or edit Decky Loader, never change Steam's settings, never disable the SteamOS
+read-only root and never create a sudo password.
 
 ## The zerodeck command
 
@@ -283,6 +238,9 @@ Do not paste the `X-Decky-Auth` token or a URL carrying `?auth=` into an issue.
 
 ## Update, channels and rollback
 
+These commands apply to a managed installation created by the release installer; no release has
+been published yet, so a main build from `./scripts/dev-run.sh` has no signed channel to check.
+
 The default channel is **Stable**. Beta is the continuous prerelease channel; `testing` remains for
 older installations. Previews are explicit, approved PR builds and are not a sandbox in Full scope.
 
@@ -376,18 +334,25 @@ sudo /home/.zerodeck/bin/zerodeckctl recover --discard-request   # only when not
 
 ## Uninstall
 
-### One command (Konsole)
+### Remove a main build
 
-```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/uninstall.sh | bash
-```
+`./scripts/dev-run.sh` does not install anything system-wide. Stop it with `Ctrl-C`; remove the
+checkout's `./.dev-home` directory if you also want to discard its dev plugins, settings and data.
 
-The script delegates to the installed `zerodeck uninstall` command, prints the removal plan and asks
-you to type `yes` in the terminal before changing anything. Use `| bash -s -- --yes` only for
-automation. For a custom installation where the CLI is not in a default path, set `ZERODECK_CLI` to
-the installed `zerodeck` binary.
+### Release uninstall helper
+
+The release uninstall entry point lives in the repository at
+[`deploy/update/uninstall.sh`](https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/uninstall.sh).
+It delegates to the installed `zerodeck uninstall` command, prints the removal plan and asks you to
+type `yes` in the terminal before changing anything. Use `--yes` (`| bash -s -- --yes` when piped)
+only for automation. For a custom installation where the CLI is not in a default path, set
+`ZERODECK_CLI` to the installed `zerodeck` binary. It applies only to a managed installation created
+by the release installer; no versions have been published yet, so there is no downloadable
+`uninstall.sh` asset today.
 
 ### Direct controller command
+
+For a managed installation, the direct controller command is:
 
 ```bash
 sudo /home/.zerodeck/bin/zerodeckctl uninstall

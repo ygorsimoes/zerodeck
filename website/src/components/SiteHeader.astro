@@ -4,7 +4,6 @@ import { BASE_PATH, docsRoute } from '@/lib/urls';
 
 const docsHome = docsRoute('');
 const downloadPage = `${BASE_PATH}/download/`;
-const changelogPage = `${BASE_PATH}/changelog/`;
 const githubUrl = 'https://github.com/ygorsimoes/zerodeck';
 const current = Astro.url.pathname;
 
@@ -32,9 +31,6 @@ function currentPage(href: string): 'page' | undefined {
     <nav class="zd-site-nav" aria-label="Main navigation">
       <a href={docsHome} class="zd-nav-link" aria-current={currentPage(docsHome)}>Docs</a>
       <a href={downloadPage} class="zd-nav-link" aria-current={currentPage(downloadPage)}>Download</a>
-      <a href={changelogPage} class="zd-nav-link" aria-current={currentPage(changelogPage)}>
-        Changelog
-      </a>
       <a href={githubUrl} class="zd-nav-link" rel="noopener noreferrer">GitHub</a>
       <ThemeToggle />
     </nav>

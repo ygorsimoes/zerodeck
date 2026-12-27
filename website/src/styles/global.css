@@ -254,14 +254,6 @@ body > footer a:where(:hover) {
   transition: color 150ms ease;
 }
 
-.zd-changelog a {
-  min-width: 1.5rem;
-  font-weight: 550;
-  color: var(--color-fd-primary);
-  text-decoration: underline;
-  text-underline-offset: 0.22em;
-}
-
 .zd-terminal-bar a {
   display: inline-flex;
   align-items: center;
@@ -319,12 +311,6 @@ body > footer a:where(:hover) {
   text-wrap: pretty;
 }
 
-.zd-changelog p {
-  margin-top: 0.85rem;
-  overflow-wrap: anywhere;
-  text-wrap: pretty;
-}
-
 .zd-docs-body h2,
 .zd-docs-body h3,
 .zd-docs-body h4 {
@@ -379,36 +365,6 @@ body > footer a:where(:hover) {
 .zd-docs-body hr {
   margin: 2.5rem 0;
   border-color: var(--color-fd-border);
-}
-
-.zd-changelog code {
-  padding: 0.14em 0.4em;
-  font-family: var(--zd-font-mono);
-  font-size: 0.84em;
-  color: var(--color-fd-foreground);
-  border: 1px solid color-mix(in oklab, var(--zd-accent) 14%, var(--color-fd-border));
-  border-radius: 0.4rem;
-  background: color-mix(in oklab, var(--color-fd-muted) 75%, var(--color-fd-card));
-}
-
-.zd-changelog pre {
-  margin-top: 1rem;
-  padding: 1rem;
-  overflow-x: auto;
-  font-family: var(--zd-font-mono);
-  font-size: 0.875rem;
-  line-height: 1.7;
-  color: var(--color-fd-foreground);
-  background: var(--zd-code-bg);
-  border: 1px solid var(--zd-code-border);
-  border-radius: var(--zd-radius-md);
-}
-
-.zd-changelog pre code {
-  padding: 0;
-  font-size: inherit;
-  border: 0;
-  background: transparent;
 }
 
 .zd-docs-body a code {
@@ -575,39 +531,6 @@ body > footer a:where(:hover) {
 .zd-docs-body figure.shiki button {
   min-width: 2.75rem;
   min-height: 2.75rem;
-}
-
-.zd-changelog {
-  min-width: 0;
-  max-width: 68ch;
-  margin-top: 2rem;
-  overflow-wrap: anywhere;
-  color: var(--color-fd-foreground);
-  font-size: 1rem;
-  line-height: 1.75;
-}
-
-.zd-changelog h2 {
-  margin-top: 2.5rem;
-  padding-bottom: 0.4rem;
-  overflow-wrap: anywhere;
-  font-size: 1.5rem;
-  font-weight: 650;
-  line-height: 1.3;
-  letter-spacing: -0.02em;
-  border-bottom: 1px solid var(--color-fd-border);
-}
-
-.zd-changelog h3 {
-  margin-top: 1.75rem;
-  overflow-wrap: anywhere;
-  font-size: 1.125rem;
-  font-weight: 650;
-  line-height: 1.4;
-}
-
-.zd-changelog li > p {
-  margin-top: 0.5rem;
 }
 
 /* ── Sidebar and table of contents ───────────────────────────────────────── */
@@ -954,24 +877,6 @@ textarea::placeholder {
   align-items: center;
 }
 
-/* ── Changelog ───────────────────────────────────────────────────────────── */
-
-.zd-changelog ul {
-  margin-top: 0.85rem;
-  padding-left: 1.25rem;
-  list-style: disc;
-}
-
-.zd-changelog ul ul {
-  margin-top: 0.35rem;
-  list-style: circle;
-}
-
-.zd-changelog li {
-  margin-top: 0.4rem;
-  overflow-wrap: anywhere;
-}
-
 /* ── Installation selector ───────────────────────────────────────────────── */
 
 .zd-choice {
@@ -1067,6 +972,7 @@ textarea::placeholder {
 }
 
 .zd-install-command {
+  overflow-wrap: anywhere;
   user-select: text;
 }
 

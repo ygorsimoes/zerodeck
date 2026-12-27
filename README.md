@@ -12,7 +12,6 @@
 Runs Decky plugins on a smaller, faster, security-first core.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/ygorsimoes/zerodeck?style=flat-square&label=release)](https://github.com/ygorsimoes/zerodeck/releases/latest)
 [![Blood](docs/assets/badge-blood.svg)](workspace.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111111?style=flat-square)](LICENSE)
 
@@ -21,10 +20,10 @@ Runs Decky plugins on a smaller, faster, security-first core.
 </div>
 
 > [!IMPORTANT]
-> **ZeroDeck is pre-alpha.** The daemon, plugin host, installer and panel run on real releases, and
-> the native QAM adapter is implemented. Physical Steam client verification is still pending, so the
-> visible overlay remains the fallback. If you need a verified native tab today, keep
-> [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader). The
+> **Pre-release.** No ZeroDeck version has been published yet. The daemon, plugin host, installer
+> and panel build from `main`, and the native QAM adapter is implemented. Physical Steam client
+> verification is still pending, so the visible overlay remains the fallback. If you need a verified
+> native tab today, keep [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader). The
 > [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what is tested.
 
 ## Why ZeroDeck
@@ -40,55 +39,44 @@ Runs Decky plugins on a smaller, faster, security-first core.
   `package.lock` entry against the SPDX allowlist and pinned source/commit/hash metadata.
 - **Migration complete (runtime & core).** All 43 Blood packages (7 apps, 35 packages,
   `tools/dto-gen`) pass `blood check` and the native test suite; see the
-  [final migration report](docs/migration/final-report.md). Release cutting, signed channels,
-  previews, qualification, provenance verification and the online `install.sh` channel flow are
-  active.
+  [final migration report](docs/migration/final-report.md). Release tooling (cutting, signed
+  channels, previews, qualification, provenance verification and the online `install.sh` channel
+  flow) is implemented, but no version has been published yet.
 
 ## Install on Steam Deck
 
-Install from **Konsole** in Desktop Mode with the signed channel installer:
+**Pre-release:** no ZeroDeck version has been published yet, so there are no release archives,
+signed channels or one-line installer downloads. Install by building the `main` branch in
+**Konsole** on Desktop Mode as your normal desktop user:
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+git clone https://github.com/ygorsimoes/zerodeck.git
+cd zerodeck
+./scripts/dev-run.sh
 ```
 
-`install.sh` verifies the pinned Blood helper, signed channel metadata and bounded archive
-downloads, then runs the journaled host transaction. Run as your normal desktop user, it requests
-`sudo` once, prints the verified plan and asks `[y/N]` confirmation before changing the host; pass
-`--yes` for noninteractive automation. Use `--channel stable|beta|testing`
-(`--beta` is an alias), `--version vX.Y.Z` for an exact signed descriptor, `--pr N [--full]` for
-an approved preview, and `--check`/`--dry-run` to inspect the signed plan without changing the
-host. From a checkout the same entry point is `./deploy/update/install.sh`.
+The script needs either Docker or Blood `0.0.22` on `PATH` plus `git`. It detects the host, builds
+`daemon.main` and `zerodeck_cli.main` with the pinned Blood toolchain (or the pinned Docker image),
+and runs `zerodeckd` in the foreground on `http://127.0.0.1:1337`. No root is needed and nothing is
+installed system-wide: plugins, settings, data, logs and binaries live in `./.dev-home` inside the
+checkout, and `Ctrl-C` stops the daemon. Add `--check` to run the Blood checks instead, or
+`--port 1338` if port `1337` is busy. See the
+[Developer quickstart](docs/guides/developer-quickstart.md) for all flags and troubleshooting.
 
-Local verified archive installs remain supported
-(`./deploy/update/install.sh --package <manual.tar.gz> --sha256 <hex> --generation <managed.tar.gz> --generation-sha256 <hex>`,
-with optional `--manifest` / `--signature`), as are source development runs via
-`./scripts/dev-run.sh` and full Blood verification via `just check-blood`.
+Stop Decky Loader before running ZeroDeck: both use `127.0.0.1:1337`, and ZeroDeck refuses to bind
+while another process owns the port. The build script never modifies Decky's files.
 
-Stop Decky Loader before installing: both use `127.0.0.1:1337`, and ZeroDeck refuses to run while
-another process owns the port. The installer never modifies Decky's files.
-
-Once you have a verified release archive pair (`manual` and `managed`) and their SHA-256 digests,
-install from **Konsole** in Desktop Mode:
-
-```bash
-./deploy/update/install.sh \
-  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
-  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
-```
-
-To try ZeroDeck directly from a checkout without installing system-wide, run `./scripts/dev-run.sh`
-(see [Development](#development) and [`docs/guides/developer-quickstart.md`](docs/guides/developer-quickstart.md)).
-
-The installer verifies the signed manifest (when passed) and both archives before touching the
-installation, preflights real disk space on the target and temp filesystems, keeps the previous
-generation selectable and preserves `~/homebrew` plugins, settings and data. See the
-[Steam Deck guide](docs/guides/steamdeck.md) for Desktop Mode setup, manual installation,
-troubleshooting and uninstall details.
+The release train still owns `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, local archive
+verification and signed channel updates, but no release has been published yet. Those artifacts are
+not downloadable today; see the [Steam Deck guide](docs/guides/steamdeck.md) and
+[`deploy/update/RELEASE.md`](deploy/update/RELEASE.md) for the maintainer workflow.
 
 ## Essential commands
 
-Run these in Konsole. Mutating commands ask for your desktop password through `sudo` unless noted.
+These commands describe a managed installation produced by the release installer; no release has
+been published yet. For a main build, use `./scripts/dev-run.sh` (the CLI binary is built into
+`./.dev-home/bin/zerodeck`). Mutating commands ask for your desktop password through `sudo` unless
+noted.
 
 | Command | What it does |
 |---|---|

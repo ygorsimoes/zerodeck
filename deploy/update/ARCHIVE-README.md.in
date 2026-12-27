@@ -22,10 +22,11 @@ install and recover the loader without network access.
 
 ## Install
 
-The preferred path is the one-command installer published with the release:
+The preferred path is the one-command installer shipped in this archive (also published with the
+release as the `install.sh` asset):
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+bash ./install.sh
 ```
 
 For a manual install from the downloaded archives, verify the digests against the release page and

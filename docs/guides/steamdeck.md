@@ -26,8 +26,10 @@ path.
   `passwd` in Konsole and start again. ZeroDeck never creates or changes your password and never
   enables passwordless sudo.
 - **Decky Loader:** ZeroDeck and Decky both listen on `127.0.0.1:1337`. Stop Decky before running;
-  ZeroDeck refuses to bind while another process owns the port. The dev script never inspects or
-  modifies Decky's files.
+  ZeroDeck does not detect or stop a running Decky process automatically and fails to bind while
+  another process owns the port. Install, update and uninstall never modify or delete Decky's files
+  without consent. Live Decky-to-ZeroDeck migration validation on a physical Steam Deck is still
+  pending.
 - **Your data:** plugins, settings and plugin data live in `~/homebrew`. ZeroDeck preserves that
   directory on install, update, rollback and uninstall. See
   [Back up and restore settings](#back-up-and-restore-settings) before making changes.
@@ -421,6 +423,8 @@ is the source of truth. In short:
   module/scope search or Steam's internal router receive a diagnostic.
 - **Native QAM tab:** partial. Renderer adapter, tab, readiness and fallback are implemented; physical
   verification is pending. The visible overlay is the supported surface.
+- **Decky-to-ZeroDeck migration:** live migration and return validation on a physical Steam Deck is
+  still pending. Keep Decky stopped while running ZeroDeck and back up `~/homebrew` first.
 
 The installer and `doctor` never change your SteamOS or Steam update channel.
 

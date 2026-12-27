@@ -213,6 +213,18 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   - `zerodeck logs` invokes `journalctl` for a managed systemd installation; for local dev runs,
     check `<home>/logs/daemon.log`.
 
+## Common daemon startup and runtime errors
+
+| Message / symptom | Cause | Fix |
+|---|---|---|
+| `refusing non-loopback bind host \`<host>\`: ZeroDeck binds loopback by default; set ZERODECK_ALLOW_NON_LOOPBACK=1 to explicitly allow a non-loopback SERVER_HOST/--host` | `SERVER_HOST`/`--host` is not `localhost`, `127.0.0.0/8`, or `::1`/`[::1]` without opt-in | Bind to `127.0.0.1` (default). Only set `ZERODECK_ALLOW_NON_LOOPBACK=1` (or `true`) in controlled setups such as a container behind a loopback port mapping. |
+| `zerodeckd event=reactor.fatal component=http\|ws error=<detail>` (exit code `1`) | Fatal I/O error in the HTTP or WebSocket reactor loop (clean `SIGTERM`/`SIGINT` exits `0`) | Inspect the preceding OS/FD error, fix the underlying resource or socket failure, and restart the daemon. The loop fails fast without retrying. |
+| `OperationConflictError: plugin \`<name>\` has an operation in progress` | Another async install or admin operation holds the identity/directory reservation for that plugin | Wait for the in-flight install/operation to commit, roll back, or time out, then retry. |
+| `BackendError: uninstall_partial_purge: ...` | Deleting the owned install journal, parked backups, plugin tree, or requested `data/` failed with a real I/O error (not `ENOENT`) | Check ownership/permissions/read-only filesystem on the named path and retry uninstall after resolving the I/O error. |
+| `settings_persist_failed:` / `settings_persist_indeterminate:` or `event=settings_persist_retry` / `event=settings_persist_abandoned` | Writing `loader.json` failed before rename, or durability sync failed after rename; dirty-tick retries are bounded (`5` attempts with exponential backoff) | Check free space and permissions on `settings/`. For `settings_persist_indeterminate`, verify `loader.json` contents on disk before retrying. |
+| `zerodeckd event=worker.degraded code=worker_hung_saturation ...` | Timed-out wire IPC calls remained unanswered in a worker for more than `5 s` | Observability signal only (ADR-0002 keeps the worker running and never replays timed-out calls). Inspect the plugin logs or reload the plugin if it is wedged. |
+| HTTP `503` `"WebSocket capacity exceeded"` or WS close `1013` `"capacity exceeded"` | Active + detached WebSocket connections hit `256` or the detach queue hit `256` items / `16 MiB` buffered bytes | Close stale clients or reduce reconnect storms. Check `zerodeckd event=counters.snapshot schema=1 ...` emitted at shutdown for `ws_connection_rejected`, `ws_detach_item_rejected`, `ws_rejected_bytes`, and `ws_frame_rejected`. |
+
 ## `docs-links` failures or ignored paths
 
 - **Symptom:** `just docs-links` fails on a missing relative target or fragment, or a broken link

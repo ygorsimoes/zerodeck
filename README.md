@@ -23,9 +23,12 @@
 
 > [!IMPORTANT]
 > **Pre-release:** no Blood-based ZeroDeck release has been published yet; historical `v0.1.x` tags
-> predate the Blood rewrite. Build and run from `main` with `./scripts/dev.sh`.
-> Native QAM awaits physical Steam Deck verification; the visible overlay is the fallback.
-> See the [Steam Deck guide](docs/guides/steamdeck.md) for current limits.
+> predate the Blood rewrite. The single supported install route today is building from `main` with
+> `./scripts/dev.sh`. Stop Decky Loader first (both listen on `127.0.0.1:1337`); ZeroDeck never
+> modifies or deletes Decky files without consent, and live Decky-to-ZeroDeck migration validation
+> on hardware is still pending. Native QAM awaits physical Steam Deck verification; the visible
+> overlay is the fallback. See the [Steam Deck guide](docs/guides/steamdeck.md) for current limits,
+> backups and recovery.
 
 ---
 
@@ -59,9 +62,12 @@ gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common subcommands: `
 forwards to `scripts/dev.sh run`).
 
 **Local dev on Steam Deck:** run as your normal desktop user in Konsole and stop Decky Loader first
-(both listen on `127.0.0.1:1337`). Stock SteamOS has neither Docker nor Blood `0.0.24` on an
-immutable root; follow the [Quickstart guide](docs/guides/quickstart.md) instead of disabling
-`steamos-readonly` just to install packages.
+(both listen on `127.0.0.1:1337`). Back up `~/homebrew` before changing an existing setup (see the
+[Steam Deck guide](docs/guides/steamdeck.md#back-up-and-restore-settings)); ZeroDeck never deletes
+Decky files without consent, and live migration validation on a device is still pending. Stock
+SteamOS has neither Docker nor Blood `0.0.24` on an immutable root; follow the
+[Quickstart guide](docs/guides/quickstart.md) instead of disabling `steamos-readonly` just to
+install packages.
 
 More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/development.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Steam Deck install](docs/guides/steamdeck.md#install).
 

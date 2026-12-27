@@ -61,9 +61,13 @@ that threw before the panel committed, therefore cannot pin the page: the next i
   survive an update.
 - A plugin failure is isolated: the loader records it, keeps other plugins loaded, and exposes the
   error through `DeckyPluginLoader.loadErrors()`. The error is cleared when the plugin is no longer
-  loadable (disabled or blocked by safe mode) or is removed from the inventory. A load that finishes
-  after its plugin was disabled is discarded and dismounted instead of being inserted into the
-  active list.
+  loadable (disabled or blocked by safe mode) or is removed from the inventory. Plugins share the
+  Steam page JS realm (no sandbox isolation): native ESM `import()` evaluates top-level module code
+  before resolving and cannot be cancelled by a disable event or generation change. The generation
+  guard protects factory execution and activation, so a stale load never runs its factory or mounts;
+  a stale post-factory definition is discarded and dismounted (with any `onDismount` error caught so
+  attempt resources are still released). Optional `importTimeoutMs` emits a structured warning for a
+  pending `import()` without cancelling evaluation.
 - Legacy bundles are evaluated with indirect `eval` to preserve the completion value of an IIFE,
   including a trailing semicolon and a source-map comment, matching the published Decky contract.
 

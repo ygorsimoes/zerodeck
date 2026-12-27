@@ -44,10 +44,14 @@ sudo ./bin/zerodeck-install host \
 ```
 
 `zerodeck-install host` copies the inputs into a root-only work directory, verifies those copies,
-validates both archive layouts and the shared build identity, refuses a running Decky or an
-unreviewed existing ZeroDeck install, writes the recovery journal before the first mutation, installs
-a generation under `/home/.zerodeck/generations/<sha256>`, and confirms the authenticated `/readyz`
-identity before reporting success. An interrupted transaction is restored by
+validates both archive layouts and the shared build identity, requires `--convert-existing-zerodeck`
+when an existing ZeroDeck installation is present, rejects pending or active journals and mismatched
+existing destinations, writes the recovery journal before the first mutation, installs a generation
+under `/home/.zerodeck/generations/<sha256>`, and confirms the authenticated `/readyz` identity
+before reporting success. It does **not** detect or stop a running Decky Loader process — stop Decky
+first because both listen on `127.0.0.1:1337`, or the daemon will fail to bind — and it never
+modifies or deletes Decky files without consent. Live Decky-to-ZeroDeck migration validation on a
+Steam Deck is still pending. An interrupted transaction is restored by
 `bin/zerodeck-recover --root /home/.zerodeck`. It never creates a sudo password, never
 disables the SteamOS read-only root and never edits Steam's remote-debugging settings.
 

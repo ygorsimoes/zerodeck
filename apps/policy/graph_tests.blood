@@ -1,0 +1,298 @@
+/// Tests for `zerodeck-policy graph` (`graph_parse.blood`, `graph.blood`, CLI).
+namespace policy
+
+priv fn gt_write_file(root: str, rel: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    let full: str = "${root}/${rel}"
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < full.len {
+        if full.byte(i) == 47u8 {
+            last = i
+        }
+        i = i + 1u64
+    }
+    if last > 0u64 {
+        let parent: str = full[0u64..last].clone()
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            e => std.test.fail_msg("mkdir ${parent}: ${e.kind}"),
+        }
+    }
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_durable(full.clone(), bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${full}: ${e.kind}"),
+    }
+}
+
+priv fn gt_app_manifest(name: str) -> str {
+    "Package {\n    name: \"${name}\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n"
+}
+
+priv fn gt_contracts_manifest(test_caps: str, verify_caps: str) -> str {
+    "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: ${test_caps}\n    test_deps: [Dep { name: \"verify\", source: .Blood, caps: ${verify_caps} }]\n}\n"
+}
+
+priv fn gt_workspace(members: str, extra_grant: str) -> str {
+    let tls_io: str = std.text.concat("tls", ".io")
+    "Workspace {\n    toolchain: \"0.0.24\"\n    members: ${members}\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n${extra_grant}    ]\n}\n"
+}
+
+priv fn gt_notify_source(extra_fn: str) -> str {
+    let header: str = std.text.concat("extern", " service NotifySys {")
+    "${header}\n    fn getenv_raw(name: str) -> i32 = \"getenv\";\n${extra_fn}}\n"
+}
+
+priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
+    gt_write_file(root, "workspace.blood".clone(), gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\"]".clone(), "".clone()))
+    gt_write_file(root, "package.lock".clone(), "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n  ]\n}\n")
+    gt_write_file(root, "apps/cli/package.blood".clone(), gt_app_manifest("cli".clone()))
+    gt_write_file(root, "apps/controller/package.blood".clone(), gt_app_manifest("controller".clone()))
+    gt_write_file(root, "apps/daemon/package.blood".clone(), gt_app_manifest("daemon".clone()))
+    gt_write_file(root, "apps/installer/package.blood".clone(), gt_app_manifest("installer".clone()))
+    gt_write_file(root, "apps/policy/package.blood".clone(), gt_app_manifest("policy".clone()))
+    gt_write_file(root, "apps/recover/package.blood".clone(), gt_app_manifest("recover".clone()))
+    gt_write_file(root, "apps/release/package.blood".clone(), gt_app_manifest("release".clone()))
+    gt_write_file(root, "apps/signer/package.blood".clone(), gt_app_manifest("signer".clone()))
+    gt_write_file(root, "tools/dto-gen/package.blood".clone(), gt_app_manifest("dto_gen".clone()))
+    gt_write_file(root, "packages/contracts/package.blood".clone(), gt_contracts_manifest("[]".clone(), "[]".clone()))
+    gt_write_file(root, "packages/platform/notify/package.blood".clone(), "Package {\n    name: \"notify\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    ffi: Ffi {\n        symbols: [\"getenv\"]\n    }\n}\n")
+    gt_write_file(root, "packages/platform/notify/notify.blood".clone(), gt_notify_source("".clone()))
+    gt_write_file(root, "packages/platform/storage/package.blood".clone(), "Package {\n    name: \"storage\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n")
+}
+
+priv fn gt_errors_contain(errors: [str], needle: str) -> bool {
+    for err in errors {
+        if std.text.contains(err.clone(), needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+test "graph clean synthetic workspace passes with exact success line and json" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-clean")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        let report: GraphReport = check_graph_files(root)
+        assert report.is_ok()
+        assert report.packages == 12u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (12 packages)"
+        let js: str = format_graph_json(report)
+        assert std.text.contains(js, "\"ok\":true")
+        assert std.text.contains(js, "\"packages\":12")
+        assert std.text.contains(js, "\"errors\":[]")
+    }
+}
+
+test "graph rejects external test_only dep caps above lock" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-a")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/contracts/package.blood".clone(),
+            gt_contracts_manifest("[]".clone(), "[.Fs]".clone()),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "above the lock".clone())
+        let lines: Vec<str> = format_graph_human_errors(report.errors.view_of())
+        assert lines[0u64].starts_with("check-graph: ")
+        assert lines[lines.len() - 1u64] == "check-graph: 1 problem(s)"
+    }
+}
+
+test "graph rejects extern symbol missing from ffi.symbols" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-b1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/platform/notify/notify.blood".clone(),
+            gt_notify_source("    fn sneaked() -> i32 = \"zc_sneaked_sym\";\n".clone()),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "zc_sneaked_sym".clone())
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "not listed in packages/platform/notify/package.blood ffi.symbols".clone(),
+        )
+    }
+}
+
+test "graph rejects extra C file outside allowed shims" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-b2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/platform/storage/evil.c".clone(),
+            "int evil(void) { return 0; }\n".clone(),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "ALLOWED_C_SHIMS".clone())
+        assert gt_errors_contain(report.errors.view_of(), "evil.c".clone())
+    }
+}
+
+test "graph rejects test_caps exceeding ceiling" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-c")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/contracts/package.blood".clone(),
+            gt_contracts_manifest("[.Net]".clone(), "[]".clone()),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "test_caps".clone())
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "test_caps ['Net'] exceed the ceiling []".clone(),
+        )
+    }
+}
+
+test "graph rejects unauthorized workspace grant" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-d")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "workspace.blood".clone(),
+            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\"]".clone(), "        Grant { via: [\"evil\", \"pkg\"], caps: [.Process] }\n".clone()),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "Grant not authorized".clone())
+        assert gt_errors_contain(report.errors.view_of(), "['evil', 'pkg']".clone())
+    }
+}
+
+test "graph rejects banned crypto and TLS references" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-src")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        let crypto_token: str = std.text.concat("std.", "crypto")
+        let tls_token: str = std.text.concat("http.", "Tls")
+        let content: str = "// comment\nlet a = ${crypto_token}.hash()\nlet b = ${tls_token}\n"
+        gt_write_file(root.clone(), "packages/contracts/bad.blood".clone(), content)
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "packages/contracts/bad.blood:2".clone())
+        assert gt_errors_contain(report.errors.view_of(), "banned across the graph".clone())
+        assert gt_errors_contain(report.errors.view_of(), "packages/contracts/bad.blood:3".clone())
+        assert gt_errors_contain(report.errors.view_of(), "unaudited TLS".clone())
+    }
+}
+
+test "graph rejects matrix, workspace divergence, grant ceiling and cycles" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-more")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/runtime/loop/package.blood".clone(),
+            "Package {\n    name: \"loop\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"loop\" }]\n}\n",
+        )
+        gt_write_file(
+            root.clone(),
+            "workspace.blood".clone(),
+            gt_workspace("[\"apps/*\"]".clone(), "        Grant { via: [\"http\", \"tls\"], caps: [.Net] }\n".clone()),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "§5.2 permissions matrix".clone())
+        assert gt_errors_contain(report.errors.view_of(), "members ['apps/*'] diverge from expected".clone())
+        assert gt_errors_contain(report.errors.view_of(), "above the audited ['Fs']".clone())
+        assert gt_errors_contain(report.errors.view_of(), "Blood dependency cycle: loop -> loop".clone())
+    }
+}
+
+test "graph reports missing package.blood and missing workspace.blood" {
+    provide { std.sys.SystemFs } {
+        let td_empty = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-empty")?
+        defer std.r#test.TempDir.close_quiet(move td_empty)
+        let empty_root: str = td_empty.path().clone()
+        let empty_report: GraphReport = check_graph_files(empty_root)
+        assert !empty_report.is_ok()
+        assert empty_report.no_manifests
+        assert empty_report.packages == 0u64
+        assert empty_report.errors.len() == 0u64
+        let js: str = format_graph_json(empty_report)
+        assert std.text.contains(js, "no package.blood found")
+
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-nows")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_setup(root.clone())
+        std.sys.Fs.remove("${root}/workspace.blood")?
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(report.errors.view_of(), "workspace.blood is missing".clone())
+    }
+}
+
+test "graph cli parses flags, help and rejects invalid usage" {
+    match parse_cli(["graph"]) {
+        .Ok(.Graph { opts }) => {
+            assert opts.root == "."
+            assert !opts.json
+        }
+        _ => std.test.fail_msg("expected default graph opts"),
+    }
+    match parse_cli(["graph", "--root", "/ws", "--json"]) {
+        .Ok(.Graph { opts }) => {
+            assert opts.root == "/ws"
+            assert opts.json
+        }
+        _ => std.test.fail_msg("expected parsed graph opts"),
+    }
+    match parse_cli(["graph", "--root=/ws"]) {
+        .Ok(.Graph { opts }) => {
+            assert opts.root == "/ws"
+            assert !opts.json
+        }
+        _ => std.test.fail_msg("expected inline root graph opts"),
+    }
+    assert parse_cli(["graph", "--help"]) is .Ok(.SubcommandHelp { command: "graph" })
+    assert parse_cli(["graph", "--version"]) is .Ok(.Version)
+    assert parse_cli(["graph", "--unknown"]) is .Err(_)
+    assert parse_cli(["graph", "--root"]) is .Err(_)
+    assert parse_cli(["graph", "--root", "a", "--root", "b"]) is .Err(_)
+    assert parse_cli(["graph", "--root="]) is .Err(_)
+    assert parse_cli(["graph", "extra"]) is .Err(_)
+    assert std.text.contains(subcommand_help_text("graph"), "JSON schema")
+    assert std.text.contains(help_text(), "graph")
+}
+
+test "real repository package graph passes" {
+    provide { std.sys.SystemFs } {
+        let report: GraphReport = check_graph_files(".".clone())
+        assert report.is_ok()
+        assert report.packages == 44u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (44 packages)"
+    }
+}

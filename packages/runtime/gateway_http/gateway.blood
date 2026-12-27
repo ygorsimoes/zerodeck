@@ -213,6 +213,12 @@ pub struct GatewayConfig {
     /// Optional deterministic wall-clock seconds override for `If-Modified-Since` checks (tests).
     /// When `None`, conditional requests read the live `std.time.wall_ns()` wall clock.
     pub now_secs: Option<u64> = Option<u64>.None,
+    /// Maximum active + detached WebSocket connections (0 uses `DEFAULT_WS_MAX_CONNECTIONS`).
+    pub ws_max_connections: u64 = DEFAULT_WS_MAX_CONNECTIONS,
+    /// Maximum detached WebSocket connections queued for `WsLoop` adoption.
+    pub ws_detach_queue_max_items: u64 = DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS,
+    /// Maximum buffered bytes retained by queued detached WebSocket connections.
+    pub ws_detach_queue_max_bytes: u64 = DEFAULT_WS_DETACH_QUEUE_MAX_BYTES,
 }
 
 /// JSON payload returned by `GET /healthz`.

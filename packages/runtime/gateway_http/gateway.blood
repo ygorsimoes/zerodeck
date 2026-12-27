@@ -437,10 +437,6 @@ priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: 
     false
 }
 
-/// F37 slice: stable event/code names for the conditional-GET asset shortcut (no new route).
-pub const EVENT_ASSET_NOT_MODIFIED_BODY_SKIPPED: str = "asset_not_modified_body_skipped"
-pub const CODE_ASSET_METADATA_UNAVAILABLE: str = "asset_metadata_unavailable"
-
 @derive(Eq)
 priv enum AssetRouteTarget {
     Static { root: StaticRoot, rel: str }

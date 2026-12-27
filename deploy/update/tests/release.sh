@@ -132,10 +132,19 @@ if [[ "${mode}" == "manual" && "${current_docs}" -eq 1 ]]; then
     tar -xzf "${archive}" -C "${extract}"
     wrapper="$(find "${extract}" -mindepth 1 -maxdepth 1 -type d -print -quit)"
     release_tool docs-links check "${wrapper}" \
-        --require README.md --require docs/README.md \
-        --require docs/guides/steamdeck.md --require docs/RELEASE.md \
-        --require docs/PERFORMANCE.md --require install.sh \
-        --require ZeroDeck-Install.desktop
+        --require README.md --require LICENSE --require install.sh --require uninstall.sh \
+        --require ZeroDeck-Install.desktop \
+        --require docs/README.md --require docs/RELEASE.md --require docs/PERFORMANCE.md \
+        --require docs/guides/steamdeck.md --require docs/guides/quickstart.md \
+        --require docs/guides/troubleshooting.md --require docs/guides/development.md \
+        --require docs/architecture/compatibility-matrix.md \
+        --require docs/architecture/threat-model.md \
+        --require docs/architecture/wire-protocol.md \
+        --require docs/architecture/adr/0022-qam-admin-authorization.md \
+        --require docs/architecture/qam-probe.md --require docs/architecture/qam-qa.md \
+        --require SECURITY.md --require deploy/update/RELEASE.md \
+        --require deploy/update/uninstall.sh --require tools/blood/README.md \
+        --require tools/blood/Dockerfile --require frontend/src/protocol/README.md
 fi
 
 # A manual archive built before the hardware checklist was removed still validates: unknown docs

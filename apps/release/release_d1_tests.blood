@@ -82,6 +82,28 @@ priv fn d1_read(path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
     }
 }
 
+priv fn d1_extract_archive(archive_path: str, dest: str) needs { std.sys.Fs, std.test.Asserts } {
+    let members: Vec<ArchiveMember> = match open_and_read_archive(archive_path) {
+        .Ok(m) => m,
+        .Err(err) => {
+            std.test.fail_msg("extract ${archive_path}: ${err}")
+            Vec.new<ArchiveMember>()
+        }
+    }
+    for m in members {
+        let out: str = path_join(dest.clone(), m.name.clone())
+        if m.is_dir {
+            try {
+                std.sys.Fs.make_dir_all(out)?
+            } catch {
+                e => std.test.fail_msg("mkdir ${out}: ${e.kind}"),
+            }
+        } else {
+            d1_write_bin(out, m.data.view_of())
+        }
+    }
+}
+
 priv fn d1_run(program: str, args: [str]) -> ProcOutput needs { std.sys.Process, std.test.Asserts } {
     match run_program(program.clone(), args) {
         .Ok(out) => out,
@@ -381,9 +403,22 @@ priv fn d1_seed_package_root(root: str) -> str needs { std.sys.Fs, std.test.Asse
     d1_write_text("${root}/deploy/update/ZeroDeck-Install.desktop.in", "[Desktop Entry]\nExec=__ZERODECK_TAG__\n")
     d1_write_text("${root}/deploy/update/ARCHIVE-README.md.in", "# Archive readme\n")
     d1_write_text("${root}/deploy/update/ARCHIVE-DOCS-README.md.in", "# Archive docs\n")
-    d1_write_text("${root}/deploy/update/RELEASE.md", "# Release runbook\n")
-    d1_write_text("${root}/docs/guides/steamdeck.md", "# Steam Deck guide\n")
+    d1_write_text("${root}/deploy/update/RELEASE.md", "# Release runbook\n\n[Steam Deck guide](../../docs/guides/steamdeck.md) and [Contributor quickstart](../../docs/guides/quickstart.md).\n")
+    d1_write_text("${root}/docs/guides/steamdeck.md", "# Steam Deck guide\n\n[Quickstart](quickstart.md) and [Runbook](../../deploy/update/RELEASE.md).\n")
+    d1_write_text("${root}/docs/guides/quickstart.md", "# Contributor quickstart\n\n[Development](development.md) and [Troubleshooting](troubleshooting.md).\n")
+    d1_write_text("${root}/docs/guides/troubleshooting.md", "# Troubleshooting\n\n[Quickstart](quickstart.md) and [Dockerfile](../../tools/blood/Dockerfile).\n")
+    d1_write_text("${root}/docs/guides/development.md", "# Development\n\n[Blood](../../tools/blood/README.md) and [Protocol](../../frontend/src/protocol/README.md).\n")
+    d1_write_text("${root}/docs/architecture/compatibility-matrix.md", "# Compatibility matrix\n")
+    d1_write_text("${root}/docs/architecture/threat-model.md", "# Threat model\n\n[Security](../../SECURITY.md), [Wire](wire-protocol.md), [ADR](adr/0022-qam-admin-authorization.md).\n")
+    d1_write_text("${root}/docs/architecture/wire-protocol.md", "# Wire protocol\n\n[Map](../README.md).\n")
+    d1_write_text("${root}/docs/architecture/adr/0022-qam-admin-authorization.md", "# ADR\n")
+    d1_write_text("${root}/docs/architecture/qam-probe.md", "# QAM probe\n")
+    d1_write_text("${root}/docs/architecture/qam-qa.md", "# QAM QA\n")
     d1_write_text("${root}/docs/architecture/performance-budget.md", "# Performance\n")
+    d1_write_text("${root}/SECURITY.md", "# Security\n\n[Threat model](docs/architecture/threat-model.md) and [Docs](docs/README.md).\n")
+    d1_write_text("${root}/tools/blood/README.md", "# Blood tools\n")
+    d1_write_text("${root}/tools/blood/Dockerfile", "FROM scratch\n")
+    d1_write_text("${root}/frontend/src/protocol/README.md", "# Protocol docs\n")
     d1_write_text("${root}/LICENSE", "MIT\n")
     d1_write_text("${root}/deploy/polkit/com.zerodeck.admin.policy", "<policy/>\n")
     for unit in REQUIRED_UNITS {
@@ -466,6 +501,24 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
         let managed: str = path_join(outdir.clone(), managed_asset_name("v0.1.7".clone(), "x86_64".clone()))
         assert validate_archive_with(manual.clone(), .Manual, true, .Some("0.1.7".clone()), .Some("v0.1.7-abc".clone()), false) is .Ok(_)
         assert validate_archive_with(managed.clone(), .Managed, false, .Some("0.1.7".clone()), .Some("v0.1.7-abc".clone()), false) is .Ok(_)
+        // The unpacked archive must pass the same documentation-link check as the repository.
+        let extract: str = "${base}/extract"
+        d1_extract_archive(manual.clone(), extract.clone())
+        let wrapper_dir: str = path_join(extract.clone(), "zerodeck-v0.1.7-linux-x86_64")
+        match check_docs_links(wrapper_dir.clone(), Vec.new<str>()) {
+            .Ok(report) => {
+                if report.failures.len() > 0u64 {
+                    std.test.fail_msg("archive docs-links failed: ${report.failures[0]}")
+                }
+            }
+            .Err(err) => std.test.fail_msg("archive docs-links: ${err}"),
+        }
+        let archive_release: str = d1_read(path_join(wrapper_dir.clone(), "docs/RELEASE.md"))
+        assert archive_release.contains("](guides/steamdeck.md)")
+        assert archive_release.contains("](guides/quickstart.md)")
+        assert !archive_release.contains("](../../docs/guides/")
+        let repo_release: str = d1_read(path_join(wrapper_dir, "deploy/update/RELEASE.md"))
+        assert repo_release.contains("](../../docs/guides/steamdeck.md)")
         let sums_st: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.lstat(path_join(outdir.clone(), SUMS.clone()))?)
         } catch {

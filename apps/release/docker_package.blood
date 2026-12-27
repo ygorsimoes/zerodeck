@@ -367,12 +367,25 @@ priv fn pkg_stage_manual(
         }
     }
 
-    let docs_copy: [[str; 2]; 6] = [
+    let docs_copy: [[str; 2]; 19] = [
         ["deploy/update/ARCHIVE-README.md.in".clone(), "README.md".clone()],
         ["deploy/update/ARCHIVE-DOCS-README.md.in".clone(), "docs/README.md".clone()],
         ["docs/guides/steamdeck.md".clone(), "docs/guides/steamdeck.md".clone()],
-        ["deploy/update/RELEASE.md".clone(), "docs/RELEASE.md".clone()],
+        ["docs/guides/quickstart.md".clone(), "docs/guides/quickstart.md".clone()],
+        ["docs/guides/troubleshooting.md".clone(), "docs/guides/troubleshooting.md".clone()],
+        ["docs/guides/development.md".clone(), "docs/guides/development.md".clone()],
+        ["docs/architecture/compatibility-matrix.md".clone(), "docs/architecture/compatibility-matrix.md".clone()],
+        ["docs/architecture/threat-model.md".clone(), "docs/architecture/threat-model.md".clone()],
+        ["docs/architecture/wire-protocol.md".clone(), "docs/architecture/wire-protocol.md".clone()],
+        ["docs/architecture/adr/0022-qam-admin-authorization.md".clone(), "docs/architecture/adr/0022-qam-admin-authorization.md".clone()],
+        ["docs/architecture/qam-probe.md".clone(), "docs/architecture/qam-probe.md".clone()],
+        ["docs/architecture/qam-qa.md".clone(), "docs/architecture/qam-qa.md".clone()],
         ["docs/architecture/performance-budget.md".clone(), "docs/PERFORMANCE.md".clone()],
+        ["SECURITY.md".clone(), "SECURITY.md".clone()],
+        ["deploy/update/uninstall.sh".clone(), "deploy/update/uninstall.sh".clone()],
+        ["tools/blood/README.md".clone(), "tools/blood/README.md".clone()],
+        ["tools/blood/Dockerfile".clone(), "tools/blood/Dockerfile".clone()],
+        ["frontend/src/protocol/README.md".clone(), "frontend/src/protocol/README.md".clone()],
         ["LICENSE".clone(), "LICENSE".clone()],
     ]
     for pair in docs_copy {
@@ -382,6 +395,30 @@ priv fn pkg_stage_manual(
             0o644u32,
         )?
     }
+    // The maintainer runbook lives at deploy/update/RELEASE.md in the repository and at
+    // docs/RELEASE.md in the archive. Ship both repo-relative and archive-relative copies so the
+    // Steam Deck guide's link resolves unchanged, and rewrite the two repo-relative guide links in
+    // the archive copy for its docs/ location.
+    let release_src: str = pkg_join_root(opts.root.clone(), "deploy/update/RELEASE.md".clone())
+    let release_text: str = try {
+        std.sys.Fs.read_text(release_src.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${release_src}: ${kind}"),
+        std.Malformed { .. } => return .Err("${release_src} is not UTF-8"),
+    }
+    let release_bytes: [u8] = release_text.clone()
+    let _ = pkg_write_file(
+        path_join(stage.clone(), "deploy/update/RELEASE.md".clone()),
+        release_bytes,
+        0o644u32,
+    )?
+    let archive_release: str = release_text.replace("](../../docs/guides/", "](guides/")
+    let archive_release_bytes: [u8] = archive_release
+    let _ = pkg_write_file(
+        path_join(stage.clone(), "docs/RELEASE.md".clone()),
+        archive_release_bytes,
+        0o644u32,
+    )?
 
     let keys: str = pkg_trusted_keys_joined(opts.root.clone())?
     let installer_digest: str = sha256_file(path_join(stage.clone(), "bin/zerodeck-install".clone()))?
@@ -418,10 +455,11 @@ priv fn pkg_stage_manual(
         let _ = pkg_chmod(path_join(stage.clone(), file.clone()), 0o755u32)?
     }
     pkg_verify_frontend(path_join(stage.clone(), "frontend".clone()), work.clone(), opts.node_bin.clone())?
+    for required in CURRENT_MANUAL_DOCS {
+        pkg_require_nonempty(path_join(stage.clone(), required.clone()), required.clone())?
+    }
     for required in [
-        "README.md", "LICENSE", "docs/README.md", "docs/guides/steamdeck.md",
-        "docs/RELEASE.md", "docs/PERFORMANCE.md", "install.sh", "uninstall.sh",
-        "ZeroDeck-Install.desktop",
+        "README.md", "LICENSE", "install.sh", "uninstall.sh", "ZeroDeck-Install.desktop",
     ] {
         pkg_require_nonempty(path_join(stage.clone(), required.clone()), required.clone())?
     }

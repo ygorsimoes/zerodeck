@@ -37,34 +37,20 @@ just check-blood               # full CI Blood gate (check, graph, license, vers
 
 ## Install on a Steam Deck
 
-From Konsole in Desktop Mode, with Decky Loader stopped, run the signed online installer
-(`--channel stable|beta|testing`, `--version vX.Y.Z`, `--pr N [--full]`, and `--check`/`--dry-run`
-are supported):
+**Pre-release:** no ZeroDeck version has been published yet, so there are no release archives or
+signed online installers. Build and run from `main` in Konsole with Decky Loader stopped:
 
 ```bash
-curl -fsSL https://github.com/ygorsimoes/zerodeck/releases/latest/download/install.sh | bash
+git clone https://github.com/ygorsimoes/zerodeck.git
+cd zerodeck
+./scripts/dev-run.sh
 ```
 
-Local verified archives remain available:
-
-```bash
-./deploy/update/install.sh \
-  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
-  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
-zerodeck doctor
-```
-
-Preview the local install plan without changing the host by adding `--check`:
-
-```bash
-./deploy/update/install.sh --check \
-  --package ./zerodeck-manual.tar.gz --sha256 <manual-sha256> \
-  --generation ./zerodeck-managed.tar.gz --generation-sha256 <managed-sha256>
-```
-
-`./deploy/update/install.sh --help` shows the options from a checkout; release packaging fills in
-the tag, helper digest and signing keys. Uninstall with `uninstall.sh` or
-`zerodeck uninstall` (plugins, settings and data are preserved).
+`./scripts/dev-run.sh` uses Docker or host Blood `0.0.22`, builds the daemon and CLI, and runs the
+daemon on `http://127.0.0.1:1337`; press `Ctrl-C` to stop. A main build is not installed
+system-wide, so there is nothing managed to uninstall. The release uninstall entry point is
+[`deploy/update/uninstall.sh`](../../deploy/update/uninstall.sh), but it applies only once a packaged
+installation exists.
 
 ## Troubleshooting
 

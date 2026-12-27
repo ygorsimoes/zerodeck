@@ -193,15 +193,15 @@ export function remoteWarning(state: SystemRemoteState): string | null {
     case 'fresh':
       return null;
     case 'loading':
-      return 'Carregando estado do sistema…';
+      return 'Loading system state…';
     case 'stale':
-      return `Estado do sistema desatualizado (${state.reason}). Ações privilegiadas desabilitadas.`;
+      return `System state is stale (${state.reason}). Privileged actions are disabled.`;
     case 'disconnected':
-      return `Daemon desconectado (${state.reason}). Ações privilegiadas desabilitadas.`;
+      return `Daemon disconnected (${state.reason}). Privileged actions are disabled.`;
     case 'incompatible':
-      return `Contrato administrativo incompatível (${state.reason}). Ações desabilitadas.`;
+      return `Incompatible administrative contract (${state.reason}). Actions are disabled.`;
     case 'indeterminate':
-      return `Resultado da operação indeterminado (${state.reason}). Reconcilie o estado antes de repetir.`;
+      return `Operation outcome is indeterminate (${state.reason}). Reconcile the state before retrying.`;
   }
 }
 

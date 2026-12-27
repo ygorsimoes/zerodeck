@@ -184,7 +184,7 @@ rollback controls; plan details are collapsed by default. When the daemon advert
 the panel can prepare or cancel a plan and shows the exact `admin authorize --plan <id>` handoff;
 the external command prints the plan and requires explicit confirmation before approval. After that
 approval the panel applies the same id through the single `apply` route, including uninstall.
-`unavailable` hides the privileged actions entirely. An active preview is presented as **Sair do
+`unavailable` hides the privileged actions entirely. An active preview is presented as **Leave
 preview**, distinct from an offline generation rollback.
 Diagnostics reports daemon, Steam
 environment, CEF runtime, surface, safe mode, Python-host readiness and plugin failures.

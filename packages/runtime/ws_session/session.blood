@@ -36,8 +36,7 @@ pub const DEFAULT_PONG_TIMEOUT_NS: u64 = 30_000_000_000u64
 // `crates/zerodeck-server/src/ws/socket.rs:289-302`.
 pub const DEFAULT_AWAITING_TIMEOUT_NS: u64 = 60_000_000_000u64
 
-// Byte-retention ceiling introduced for the Blood migration
-// (`docs/migration/zerodeck-blood-analysis.md` §5.4).
+// Byte-retention ceiling for caller IPC bytes waiting in the writer queue.
 pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 // Error frame name preserved from `crates/zerodeck-server/src/ws/socket.rs:251`.

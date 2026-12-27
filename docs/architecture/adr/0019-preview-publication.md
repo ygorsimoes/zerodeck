@@ -1,7 +1,5 @@
 # 0019 — Manual preview publication and signed index
 
-> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
-
 ## Context
 
 Preview support existed in the client, but publication was ad hoc. A preview must never execute PR
@@ -27,7 +25,7 @@ code with release secrets, and clients need a monotonic, expiring, revocable ind
   A reused descriptor must match the requested PR, head, tested merge, base, run id, run attempt,
   artifact id, version, build id and scope. The preview key is written to the runner temp directory,
   its public half must equal `PREVIEW_PUBLIC_KEY`, and it is mounted read-only into the
-  pinned dev container; it never enters the workspace or `dist/`. Preview and Channels runs share
+  pinned Blood container; it never enters the workspace or `dist/`. Preview and Channels runs share
   one concurrency group because both write the unprotected `channels` branch, and Channels signing
   runs only from protected `main`.
 - Before merging, the publisher verifies the existing signed index and descriptor with the preview

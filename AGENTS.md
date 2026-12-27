@@ -6,7 +6,7 @@ This file defines mandatory rules, architectural invariants, and verification wo
 
 - **ZeroDeck** is a clean-room, **MIT-licensed** Blood replacement for `decky-loader`.
 - **NEVER copy GPL-licensed code** (or any copyleft code) from `decky-loader` or external GPL projects. Implement against public wire/IPC contracts documented in `docs/architecture/wire-protocol.md`.
-- All Blood dependencies in `package.lock` must satisfy the repository license policy (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`; no wildcards or unknown sources). Pin `.Blood` packages in `package.lock` with `blood pkg lock`. Because Blood 0.0.22's lock has no license field, record the reviewed SPDX license and pinned source/commit/hash metadata for every locked entry in `package-licenses.json`; `tools/check-license.sh` (run by `just deny` and the `deny` CI job) fails closed on any missing, disallowed, unpinned or mismatched entry.
+- All Blood dependencies in `package.lock` must satisfy the repository license policy (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`; no wildcards or unknown sources). Pin `.Blood` packages in `package.lock` with `blood pkg lock`. Because Blood 0.0.24's lock has no license field, record the reviewed SPDX license and pinned source/commit/hash metadata for every locked entry in `package-licenses.json`; `tools/check-license.sh` (run by `just check-policy` and by the `blood` CI job via `just check-blood`) fails closed on any missing, disallowed, unpinned or mismatched entry.
 
 ## 2. Repository Architecture & Package Boundaries
 
@@ -19,13 +19,13 @@ apps/controller (zerodeckctl), apps/installer (zerodeck-install), apps/recover (
 apps/release (zerodeck-release, offline release tooling), apps/signer (offline signing helper)
 packages/contracts ── no dependencies, caps: [] (wire DTOs, routes, limits, error codes)
 packages/lifecycle/* ── pure decisions (caps: []); host_fs/journal_fs/boot_fs are adapters
-packages/platform/* ── storage, archives, network policy, notify, processes, hash
-packages/runtime/* ── replay, ws_session, steam, steam_bundle, cef_cdp, plugins, inventory, gateway_*
+packages/platform/* ── storage, archives, network policy, notify, processes, hash, native TLS/DNS
+packages/runtime/* ── replay, ws_session, steam, steam_bundle, cef_cdp, plugins, inventory, gateway_*, http_policy
 tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.ts
 ```
 
 - `packages/contracts` MUST have **zero** internal dependencies and `caps: []`.
-- Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `platform/storage/pure`, `platform/network/policy`, `platform/hash`) declare `caps: []` and no service `needs`.
+- Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages including `lifecycle/state`, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `http_policy`, `packages/platform/storage/pure`, `platform/network/policy`, `platform/hash`, and `packages/terminal`) declare `caps: []` and no service `needs`.
 - `apps/recover` MUST depend only on `packages/lifecycle/recover_reader` (never the controller, `journal_fs`, or `contracts`) so controller regressions cannot break recovery.
 - `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary are the only packages with `ffi`; `ffi.symbols` lists every imported symbol and `spawn.c`/`safe_open.c`/`tls_native.c`/`dns_native.c`/`sodium_ed25519.c` are the only C shims. `pkg/tls`, `pkg/jwt`, `pkg/bls`, `pkg/secp256k1` and `std.crypto` are blocked across the entire graph (no exceptions); `tools/check-graph.sh` enforces this.
 - The terminal dashboard is a UI leaf and never linked into the daemon.
@@ -34,10 +34,10 @@ tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.
 
 ## 3. Toolchain & Code Standards
 
-- **Blood:** Pinned to `0.0.22` (`toolchain: "0.0.22"` in `workspace.blood`), formatted with 4-space indentation per `.editorconfig`; package manifests use `package.blood` with explicit `caps`/`test_caps`, `deps`, `test_deps`, `batches` and `unloaded`.
+- **Blood:** Pinned to `0.0.24` (`toolchain: "0.0.24"` in `workspace.blood`), formatted with 4-space indentation per `.editorconfig`; package manifests use `package.blood` with explicit `caps`/`test_caps`, `deps`, `test_deps`, `batches` and `unloaded`.
   - Use `needs { … }`, `fails { … }` and explicit `caps`; keep domain packages pure (`caps: []`) and put I/O behind adapters composed in `main`.
   - Enforce FFI only in `packages/platform/*` with explicit `ffi.symbols` and an `allow_ffi: true` grant; keep `std.Unsafe` inside the adapter package.
-  - Run `blood check`, `blood lint`, `blood test --engine native`, `./tools/check-graph.sh` and `./tools/check-version.sh` in CI. `blood build <entry>` must succeed for every app entry.
+  - Run `blood check`, `blood test --engine native`, `./tools/check-graph.sh`, `./tools/check-license.sh` and `./tools/check-version.sh` in CI (the gate is `just check-blood` / `_blood-lint` plus the native suite; `blood lint` is advisory only and exits non-zero on Blood 0.0.24 style advisories). `blood build <entry>` must succeed for every app entry.
 - **Python (`hosts/python`):** Target `>=3.10`, line length `100`, `ruff` (`E`, `F`, `I`, `UP`, `B`, `SIM`, `RUF`, `ASYNC`, `C4`, `PIE`; `ASYNC` ignored under `tests/`), and `pyright` in `"strict"` mode.
 - **Frontend (`frontend/`):** Use **`pnpm` exclusively** (`pnpm@12.29.0`, pinned by `packageManager` in the root `package.json`; workspace in `pnpm-workspace.yaml`; never create `package-lock.json` or `yarn.lock`). TypeScript `^7.0.2` strict mode + `@biomejs/biome` (`biome.json`: 2-space indent, single quotes in JS/TS, line width `100`).
 - **Editor defaults:** Follow `.editorconfig` (LF, UTF-8, trailing newline, 4 spaces for `.blood`/`.py`/`.toml`/`justfile`, 2 spaces for `.ts`/`.json`/`.yml`/`.md`).
@@ -54,7 +54,7 @@ Never weaken or bypass these invariants:
 - **Recovery journal:** write `state/recovery-journal.json` before the first mutation; a transaction is committed only when `state/last-committed` names its id. `zerodeck-recover` (`apps/recover`) canonicalizes the root, requires a canonical UUID transaction id, restores backups independently of the controller and never parses `UpdateState`.
 - **Qualification harness:** release qualification runs the protected `main` harness (record the harness commit as `harnessSha`) with the workflow run targeting the release tag, and consumes only the candidate archives. Never weaken the lifecycle tests in a PR to make a candidate qualify.
 - **Release selection:** planning and publish reconciliation consider only immutable `v<SemVer>` releases; preview tags and mutable releases are ignored. Channel signing runs only from protected `main`, and release metadata writes are atomic and replace symlinks rather than following them.
-- **Preview publisher:** only `preview.yml` publishes previews, manually, from an approved same-repository PR. It never checks out or executes PR code, uses the pinned dev image and `just` recipes, delivers the preview key to the container as a read-only mount outside the workspace, requires the exact successful CI run/attempt, matching PR/head branch, tested merge with the approved head parent, artifact id and a real 14-day retention window, binds every uploaded archive to the signed descriptor, serializes index updates with the other writers of the `channels` branch, creates an immutable prerelease, and updates the signed preview index last. Bundle qualification, when present, is bound into the signed descriptor. Full preview installs use the native host transaction and retain the anchor host/generation/selection for offline return.
+- **Preview publisher:** only `preview.yml` publishes previews, manually, from an approved same-repository PR. It never checks out or executes PR code, uses the pinned Blood image and `just` recipes, delivers the preview key to the container as a read-only mount outside the workspace, requires the exact successful CI run/attempt, matching PR/head branch, tested merge with the approved head parent, artifact id and a real 14-day retention window, binds every uploaded archive to the signed descriptor, serializes index updates with the other writers of the `channels` branch, creates an immutable prerelease, and updates the signed preview index last. Bundle qualification, when present, is bound into the signed descriptor. Full preview installs use the native host transaction and retain the anchor host/generation/selection for offline return.
 - **Public command semantics:** `zerodeck update` is advisory/read-only but authorized (it reads root-owned state); `zerodeck upgrade` is one-shot; `zerodeck repair` explicitly delegates to the pinned installer with the installed endpoints. `zerodeck qam status|off|auto|on` owns the native QAM mode; status is authorized because it reads root-owned state. `zerodeckctl` keeps administrative semantics. Preview environment variables are exactly `ZERODECK_PREVIEW_*`; `switch pr N --full` is the explicit full-preview opt-in, and the host installs `/etc/zerodeck/preview-root.json` when the manual archive carries one.
 - **QAM administration boundary:** privileged QAM actions use typed `AdminAction`/`AdminPlan` values, exact-target binding, expiry, single-slot storage and single-use consumption. A page token or React confirmation never authorizes them. `ZERODECK_ADMIN_AUTH` defaults to `cli-only`; plans bind the confirmed runtime generation (not `HostIdentity`), host digests and preview return anchors. Plan creation and the claim/operation reservation share a cross-process execution lock; the daemon refuses a live operation lease, probes the installed controller's admin capabilities before advertising them, validates the exact plan, writes a root-owned `state/admin-apply.env`, and `zerodeck-admin.service` runs `admin apply-env` so it consumes that id rather than re-reading the slot. The service requires `authorized_at` from an OS-mediated authorizer, and the Polkit action is restricted to the root-owned `zerodeck-authorize` wrapper. The daemon never runs the authorizer as root directly.
 
@@ -69,12 +69,12 @@ Never weaken or bypass these invariants:
 
 ## 6. Docker-First Workflow
 
-- The pinned Blood `dev` image (`tools/blood/Dockerfile`, `zerodeck-blood-dev:0.0.22`) is the canonical environment. `just <recipe>` runs inside it by default; `ZERODECK_NATIVE=1` opts into the host toolchain (Blood 0.0.22), and recipes run natively automatically inside the container (`ZERODECK_IN_CONTAINER=1`).
+- The pinned `dev` image (`Dockerfile` `dev` stage, `zerodeck-dev:local`) is the canonical environment for `just`; the Blood-only image (`tools/blood/Dockerfile`, `zerodeck-blood-dev:0.0.24`) runs the `blood` CI job and the Blood release helpers. `just <recipe>` runs inside the `dev` container by default; `ZERODECK_NATIVE=1` opts into the host toolchain (Blood 0.0.24), and recipes run natively automatically inside the container (`ZERODECK_IN_CONTAINER=1`).
 - Add new tasks as a public recipe that forwards to a private `_recipe` (see `justfile`), so the logic exists once and works in Docker, natively, and in CI.
-- CI jobs must call `just` recipes rather than inline tool commands. Keep the required check job ids `rust`, `deny`, `python`, `frontend`, `docker` stable for branch protection; the `rust` job runs the Blood verification.
-- Pin new tools in `tools/blood/Dockerfile` with a version `ARG` and, for downloaded binaries, a SHA-256 digest (fail closed). Pin GitHub Actions by full commit SHA (version in a trailing comment), declare `permissions` per job (workflow level stays read-only or `{}`), and check out with `persist-credentials: false`.
-- Versions duplicated across files must move together: Blood (`toolchain` in `workspace.blood`, `BLOOD_VERSION`/`BLOOD_SHA256_AMD64` in `tools/blood/Dockerfile`), pnpm (`package.json` `packageManager`, `Dockerfile`), just (`JUST_VERSION`, `just@` pins in `.github/`). `just lint-infra` and `tools/check-version.sh` enforce this.
-- Blood 0.0.22 has no line-coverage tool; use the per-package native test inventory, `pkg/verify` property/model tests, seeded `--fuzz` campaigns and ASan/TSan/UBSan builds instead.
+- CI jobs must call `just` recipes rather than inline tool commands. Keep the required check job ids `blood`, `infra`, `python`, `frontend`, `docker` stable for branch protection; the `blood` job runs the Blood verification (including the package graph, license and version policy) and `infra` runs `just lint-infra` (toolchain pins, compose config, actionlint, zizmor and hadolint).
+- Pin new tools in `Dockerfile` or `tools/blood/Dockerfile` with a version `ARG` and, for downloaded binaries, a SHA-256 digest (fail closed). Pin GitHub Actions by full commit SHA (version in a trailing comment), declare `permissions` per job (workflow level stays read-only or `{}`), and check out with `persist-credentials: false`.
+- Versions duplicated across files must move together: Blood (`toolchain` in `workspace.blood`, `BLOOD_VERSION`/`BLOOD_SHA256_AMD64` in `Dockerfile` and `tools/blood/Dockerfile`), pnpm (`package.json` `packageManager`, `Dockerfile`), just (`JUST_VERSION`, `just@` pins in `.github/`). `just lint-infra` and `tools/check-version.sh` enforce this.
+- Blood 0.0.24 has no line-coverage tool; use the per-package native test inventory, `pkg/verify` property/model tests, seeded `--fuzz` campaigns and ASan/TSan/UBSan builds instead.
 - The compose `privileged-test` service (`just test-privileged`, always run in Docker even with `ZERODECK_NATIVE=1`) is the only root container: it keeps `no-new-privileges`, adds back only the capabilities the privilege drop needs, and uses its own volumes. Root-only tests check `euid == 0` up front and drop to the user named by `ZERODECK_TEST_HOST_USER` (compose sets `dev`).
 
 ## 7. Required Verification Before Finishing
@@ -86,9 +86,11 @@ Always run after your final edit and verify all pass:
 ./tools/check-version.sh
 blood check
 blood test --engine native packages/runtime/ws_session
+just docs-links
 ```
 
-and, in Docker or natively with Blood 0.0.22:
+`just docs-links` is required after changing documentation or navigation. In Docker or natively with
+Blood 0.0.24:
 
 ```bash
 blood check

@@ -49,7 +49,7 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
     createElement(
       'details',
       { className: 'zerodeck-qam-manage' },
-      createElement('summary', null, 'Gerenciar'),
+      createElement('summary', null, 'Manage'),
       createElement(
         'div',
         { className: 'zerodeck-qam-manage-controls' },
@@ -104,7 +104,7 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
                 disabled: props.busy === selected.name,
                 onClick: () => props.onUninstall?.(selected.name),
               },
-              'Desinstalar',
+              'Uninstall',
             )
           : null,
       ),

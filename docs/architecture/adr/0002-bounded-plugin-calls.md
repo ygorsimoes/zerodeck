@@ -1,7 +1,5 @@
 # 0002 — Bound plugin calls without retrying them
 
-> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
-
 ## Context
 
 The supervisor awaited a worker reply without a deadline, so one stuck method occupied the caller
@@ -10,13 +8,12 @@ also grow memory and starve other work. A timeout does not prove the Python meth
 
 ## Decision
 
-Every call runs under an end-to-end deadline. `ServerConfig::rpc_timeout` (60 s, from
-`ZERODECK_RPC_TIMEOUT_SECS`) starts when a WebSocket call is admitted or a legacy HTTP call begins,
-and covers the per-connection slot, the global slot, worker readiness, the per-plugin slot, IPC byte
-reservation, queueing and the reply. `SupervisorConfig::call_timeout` applies the same budget from
-the supervisor's entry to the plugin slot, worker readiness, byte reservation, IPC write and reply.
-Install and uninstall administration calls use a separate 30-minute budget
-(`ServerConfig::install_timeout`): cancelling a large download/extraction at the plugin-call deadline
+Every call runs under an end-to-end deadline. `contracts.limits.RPC_TIMEOUT_NS` (60 s) starts when
+a WebSocket call is admitted or a legacy HTTP call begins, and covers the per-connection slot, the
+global slot, worker readiness, the per-plugin slot, IPC byte reservation, queueing and the reply.
+The supervisor applies the same 60 s budget (`plugins.RPC_TIMEOUT_SECS`) at its entry. Install and
+uninstall administration calls use a separate 30-minute budget
+(`contracts.limits.INSTALL_TIMEOUT_NS`): cancelling a large download/extraction at the plugin-call deadline
 could leave a running worker and in-memory inventory disagreeing with the restored tree. On expiry a
 plugin call receives `CallTimeoutError` (WebSocket) or `504` (legacy HTTP).
 
@@ -24,10 +21,10 @@ Admission and resource use are bounded at each layer:
 
 - One WebSocket connection runs at most 64 calls at once and queues at most 1024 more; beyond that,
   a call is rejected with `TooManyPendingCalls`. At most 256 calls run across all connections.
-- One plugin runs at most 16 calls at once by default (`SupervisorConfig::max_concurrent_calls`);
+- One plugin runs at most 16 calls at once by default (`contracts.limits.WORKER_MAX_CONCURRENT_CALLS`);
   extra calls wait for a slot inside the same deadline.
 - One plugin may have at most 8 MiB of caller IPC bytes waiting in its writer queue by default
-  (`SupervisorConfig::max_queued_call_bytes`). A call whose encoded IPC line exceeds 4 MiB is
+  (`contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES`). A call whose encoded IPC line exceeds 4 MiB is
   rejected with `CallTooLarge` before entering the queue.
 - Waiters are removed by an RAII guard on every exit path, including cancellation by an outer
   deadline. Byte reservations are released the same way, so a late reply is ignored rather than

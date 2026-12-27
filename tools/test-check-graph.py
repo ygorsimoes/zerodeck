@@ -100,7 +100,7 @@ def main() -> int:
     mutate_and_assert(
         "external test_only dep caps above lock",
         inject_test_only_caps,
-        "acima do lock",
+        "above the lock",
     )
 
     # (b1) Extern symbol in .blood missing from ffi.symbols.
@@ -157,7 +157,7 @@ def main() -> int:
     mutate_and_assert(
         "unauthorized Grant in workspace.blood",
         inject_workspace_grant,
-        "Grant nao autorizado",
+        "Grant not authorized",
     )
 
     print("test-check-graph: ok (6/6)")

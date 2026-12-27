@@ -70,7 +70,7 @@ def fd_count(pid: int) -> int:
 
 
 def main() -> int:
-    binary = sys.argv[1] if len(sys.argv) > 1 else "target/release/zerodeckd"
+    binary = sys.argv[1] if len(sys.argv) > 1 else ".blood/bin/zerodeckd"
     if not os.access(binary, os.X_OK):
         raise SystemExit(f"release binary not found: {binary}")
     home = tempfile.mkdtemp(prefix="zerodeck-perf-workload.")
@@ -86,7 +86,6 @@ def main() -> int:
             "UNPRIVILEGED_PATH": os.path.join(home, "homebrew"),
             "PRIVILEGED_PATH": os.path.join(home, "homebrew"),
             "ZERODECK_DISABLE_CEF": "1",
-            "RUST_LOG": "error",
             # The release binary does not fall back to the source tree or the working directory.
             "PYTHONPATH": os.path.join(os.getcwd(), "hosts", "python"),
         }

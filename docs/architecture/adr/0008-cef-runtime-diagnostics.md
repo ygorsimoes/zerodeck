@@ -1,7 +1,5 @@
 # 0008 — The page reports its runtime to the CEF supervisor
 
-> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
-
 ## Context
 
 The supervisor could only tell whether an injected page connected, timed out or crashed. A Steam
@@ -31,12 +29,11 @@ An `incompatible` report moves the machine to a distinct `incompatible` phase:
   top-level `reason_code` for discovery, attachment, confirmation and supervision outcomes.
   Discovery distinguishes a refused endpoint (`debugger_unavailable`) from a timeout
   (`debugger_timeout`) and a reachable endpoint with no eligible `GamepadUI` target
-  (`no_eligible_context`). `environment.cef_marker` reports the marker's existence separately from
-  the Steam PID and from the debugger connection, and reports `invalid` when the path exists but is
-  not a regular file rather than treating it as enabled.
-  `doctor` prints them under `steam integration`, including the top-level reason and a next action
-  derived from the code, so a reachable Steam client with an unreachable debugger is not reported
-  as merely `waiting_for_steam`.
+  (`no_eligible_context`). `doctor` reports the CEF marker's existence separately from the Steam
+  PID and the debugger connection, and reports `invalid` when the path exists but is not a regular
+  file rather than treating it as enabled. `doctor` also prints the Steam integration reason and a
+  next action derived from the code, so a reachable Steam client with an unreachable debugger is
+  not reported as merely `waiting_for_steam`.
 - Missing Steam, a missing marker, an unreachable debugger and a missing target are expected
   prerequisites: they never consume the injection failure budget or enter safe mode. The
   supervisor re-probes them on its normal discovery interval.

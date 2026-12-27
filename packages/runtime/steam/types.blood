@@ -205,7 +205,7 @@ pub struct CefStatus {
     pub last_failure: Option<CefFailure>,
 }
 
-/// Events fed into the pure CEF state machine (`docs/migration/zerodeck-blood-analysis.md` §5.4).
+/// Events fed into the pure CEF state machine.
 @derive(Eq)
 pub enum Event {
     /// Steam or its eligible GamepadUI tab is absent.

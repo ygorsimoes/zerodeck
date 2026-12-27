@@ -54,8 +54,8 @@ cd zerodeck
 ./scripts/dev-run.sh
 ```
 
-The script requires either Docker or Blood `0.0.22` on `PATH` plus `git`. It detects the host, uses
-host Blood or the pinned `zerodeck-blood-dev:0.0.22` Docker image, builds `daemon.main` and
+The script requires either Docker or Blood `0.0.24` on `PATH` plus `git`. It detects the host, uses
+host Blood or the pinned `zerodeck-blood-dev:0.0.24` Docker image, builds `daemon.main` and
 `zerodeck_cli.main`, and runs `zerodeckd` in the foreground on `http://127.0.0.1:1337` (`/healthz` is
 polled before the ready line). Plugins, settings, data, logs and binaries live in `./.dev-home`
 inside the checkout; no root is required and nothing is installed system-wide. Press `Ctrl-C` to
@@ -88,7 +88,8 @@ read-only root and never create a sudo password.
 
 ## The zerodeck command
 
-Use the public `zerodeck` command in Konsole. `zerodeckctl` remains the administrative interface at
+Use the public `zerodeck` command in Konsole (`/home/.zerodeck/bin/zerodeck` until you add that
+directory to `PATH`). `zerodeckctl` remains the administrative interface at
 `/home/.zerodeck/bin/zerodeckctl`. Mutating commands request `sudo`; read-only diagnostics never do.
 
 | Command | Needs `sudo`? | Effect |
@@ -111,14 +112,10 @@ Use the public `zerodeck` command in Konsole. `zerodeckctl` remains the administ
 | `zerodeck completions bash` | No | Prints a completion script for the public command. |
 | `zerodeck uninstall` | Yes | Removes managed files and preserves plugins, settings and data. |
 
-The installer publishes `/home/.zerodeck/bin/zerodeck` and a `~/.local/bin/zerodeck` link for the
-installing user. If `~/.local/bin` is missing from `PATH`, the installer may add one marked,
-reversible block to an existing `~/.bashrc` or `~/.zshrc` and records it in
-`~/.local/state/zerodeck/install-integration.json` for uninstall; it never creates a shell profile
-from scratch. The absolute `/home/.zerodeck/bin/zerodeckctl` path always works.
-
-`uninstall` removes the link only while it still resolves to the managed controller. A link or file
-you created yourself is left alone.
+The installer places the public command at `/home/.zerodeck/bin/zerodeck` and the controller at
+`/home/.zerodeck/bin/zerodeckctl`. It does not create a `~/.local/bin` link or edit shell profiles,
+so add `/home/.zerodeck/bin` to your `PATH` yourself if you want the short command. The absolute
+paths always work, and `uninstall` leaves user-created links or files alone.
 
 ### Terminal dashboard
 
@@ -178,25 +175,26 @@ token or React confirmation is never authorization.
 3. Use **Plugins** to manage plugins and **ZeroDeck** for updates, diagnostics and recovery.
 
 The panel's ZeroDeck area shows signed update status, channel/version/preview/rollback controls,
-collapsed plan details and diagnostics. A preview shows **Sair do preview**; a retained generation
-shows **Rollback offline**. The exact-version field accepts `0.1.8` or `v0.1.8`. Privileged actions
+collapsed plan details and diagnostics. A preview shows **Leave preview**; a retained generation
+shows **Offline rollback**. The exact-version field accepts `0.1.7` or `v0.1.7`. Privileged actions
 show the exact `admin authorize --plan <id>` command while in `cli-only` mode; after external
-approval, **Aplicar plano** applies that exact id. Closing the native panel reopens in the tab instead
+approval, **Apply plan** applies that exact id. Closing the native panel reopens in the tab instead
 of an empty surface; hiding the tab stops polling. Escape or the close button returns focus to Steam.
 
 ### Steam CEF debugging
 
 ZeroDeck attaches to Steam's loopback CEF endpoint. On native Steam clients that requires the
 user-owned `~/.steam/steam/.cef-enable-remote-debugging` marker. The installer never edits Steam's
-settings. Run `zerodeckctl steam-preflight` as the desktop user to inspect the marker; it creates or
-removes only a marker this tool recorded, after an explicit decision, and never exposes CDP outside
-loopback or replaces an existing marker. Restart Steam after changing the marker.
+settings. Run `zerodeckctl steam-preflight` as the desktop user to inspect the marker;
+`--enable-marker` and `--disable-marker` create or remove only a marker this tool recorded, and
+never expose CDP outside loopback or replace an existing marker. Restart Steam after changing the
+marker.
 
-A running daemon does not prove Steam loaded the panel. `/cef/status` reports the marker separately
-from the Steam PID and debugger, so `doctor` distinguishes "Steam is not running", "debugging is not
-enabled", "debugger refused or timed out" and "Steam is reachable but no GamepadUI target exists".
-Declining CEF debugging does not fail installation; the overlay stays unavailable until debugging is
-enabled and Steam restarts.
+A running daemon does not prove Steam loaded the panel. `zerodeckctl doctor` reports host OS, Steam
+marker and Steam integration checks separately, including the CEF state, so it distinguishes
+"Steam is not running", "debugging is not enabled", "debugger refused or timed out" and "Steam is
+reachable but no GamepadUI target exists". Declining CEF debugging does not fail installation; the
+overlay stays unavailable until debugging is enabled and Steam restarts.
 
 ### The panel did not appear
 
@@ -226,7 +224,7 @@ match the `steam integration` line:
 | `active` | The panel was confirmed. If hidden, open the ZeroDeck button or press `Ctrl+Shift+Z`. |
 | `waiting_for_steam` | Start Steam, wait for Gaming Mode UI, then open the panel again. |
 | `attaching`, `bootstrapping`, `backoff` | Wait a few seconds. Repeated failures enter safe mode; see [Diagnostics and recovery](#diagnostics-and-recovery). |
-| `safe_mode` | The supervisor stopped after repeated failures. Fix the cause, then call authenticated `POST /cef/reset` or stop the service, remove `~/homebrew/settings/cef-safe-mode.json` as the desktop user and start again. |
+| `safe_mode` | The supervisor stopped after repeated failures. Fix the cause, then call authenticated `POST /cef/reset` or restart the service (safe mode is in-memory per daemon process). |
 | `disabled` | `ZERODECK_DISABLE_CEF=1` is set in a drop-in. Remove it and restart the service. |
 | native ES modules reported | The loader detected Steam's ES module runtime but could not resolve React from its module scripts. Restart Steam and run `zerodeckctl doctor`; plugins and data are unaffected. |
 
@@ -253,7 +251,7 @@ zerodeck upgrade
 
 # Explicit channel and pin operations.
 zerodeck switch beta
-zerodeck switch v0.1.9
+zerodeck switch v0.1.7
 
 # Approved preview; switch back restores the anchor offline.
 zerodeck switch pr 123

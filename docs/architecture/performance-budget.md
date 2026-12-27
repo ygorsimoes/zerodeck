@@ -1,21 +1,39 @@
 # Performance budgets
 
-These are engineering budgets for the Phase 4 release candidate, not Steam Deck measurements. Any
+These are engineering budgets for the release candidate, not Steam Deck measurements. Any
 numbers observed on a physical device are optional context for a pull request or release note; they
 never gate a merge or a channel.
 
-> **Baseline at a glance:** `zerodeckd` release binary **9.5 MiB**, startup to first `/healthz`
-> **62 ms p95**, idle RSS **9.4 MiB** measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf`.
-> Treat these as a pre-Blood development baseline, not a device guarantee; Blood native
-> measurements are recorded in [`docs/migration/perf-review.md`](../migration/perf-review.md).
+> **Pre-Blood baseline measurements (macOS arm64):** `zerodeckd` release binary **9.5 MiB**,
+> startup to first `/healthz` **62 ms p95**, idle RSS **9.4 MiB**, measured on macOS arm64 with
+> `ZERODECK_NATIVE=1 just perf`. Treat these as historical development reference measurements, not
+> a device guarantee or a current-runtime result; re-run `just perf` on the target host to refresh
+> them.
 
-## Measured baseline
+## Pre-Blood baseline measurements (macOS arm64)
 
 | Metric | Measured | Context |
 |---|---:|---|
-| Release binary | **9.5 MiB** | release profile |
-| Launch to first `/healthz` reply | **62 ms p95** | p95 over 20 runs, empty plugin directory |
-| Idle memory (RSS) | **9.4 MiB** | no plugin workers, CEF disabled for isolation |
+| Release binary | **9.5 MiB** | pre-Blood baseline, release profile |
+| Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
+| Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
+
+## Current release binary sizes (Blood 0.0.24, Linux x86_64)
+
+All seven release binaries from the container build, measured on Linux x86_64 with Blood 0.0.24:
+
+| Binary | Size |
+|---|---:|
+| `zerodeckd` | **2.9 MiB** |
+| `zerodeckctl` | **2.5 MiB** |
+| `zerodeck-release` | **2.3 MiB** |
+| `zerodeck-install` | **1.6 MiB** |
+| `zerodeck` | **878 KiB** |
+| `zerodeck-recover` | **421 KiB** |
+| `zerodeck-signer` | **324 KiB** |
+
+Startup latency and idle RSS have not been re-measured for the Blood 0.0.24 Linux x86_64 build yet;
+re-run `just perf` on the target host to record them.
 
 ## Budgets
 
@@ -30,7 +48,7 @@ never gate a merge or a channel.
 | 100 CEF reinjections | **no unbounded attempts, connections, listeners or memory growth** | supervisor soak test |
 | QAM renderer discovery | **once per injection/context**, never per render | bridge budget and tests |
 | QAM tab patch | **one owned wrapper per renderer**, idempotent by tab id | adapter tests |
-| QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, `ControllerAdmin` status path |
+| QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, controller status path |
 | QAM open | the plugin tab polls CEF + system status; health/update are only fetched on the system tab | `QamApp` poll effect |
 | Admin call deadlines | check 180 s, plan 120 s, apply 30 s, status 15 s; controller operations never race the 30 s default | `wsrouter` route deadlines, controller timeouts |
 | Operation lease | a live operation blocks new plans for 15 min, then becomes a terminal failure instead of polling forever; `status` and `operation(id)` apply the same reconciliation | `AdminOperationStore::active` |
@@ -49,17 +67,16 @@ not a latency or throughput regression.
 
 | Guard | Default | Setting |
 |---|---:|---|
-| Calls per plugin | **16** concurrent; extra calls wait for a slot | `SupervisorConfig::max_concurrent_calls` |
-| Queued caller IPC bytes per plugin | **8 MiB** | `SupervisorConfig::max_queued_call_bytes`; released when the writer dequeues the line |
-| Calls per WebSocket connection | **64** in flight + **1024** queued | `ServerConfig::ws_max_in_flight_calls`, `ws_max_queued_calls` |
-| Calls across all WebSocket connections | **256** | `ServerConfig::ws_max_in_flight_calls_global` |
-| Inbound WebSocket message | **16 MiB** | `ServerConfig::ws_max_message_bytes` |
-| IPC newline-delimited JSON line or call | **4 MiB** | `MAX_IPC_LINE_BYTES`, `IPC_READER_LIMIT` |
-| Python worker concurrent dispatches | **32** | `DEFAULT_MAX_IN_FLIGHT`, `--max-in-flight` |
+| Calls per plugin | **16** concurrent; extra calls wait for a slot | `contracts.limits.WORKER_MAX_CONCURRENT_CALLS` |
+| Queued caller IPC bytes per plugin | **8 MiB** | `contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES`; released when the writer dequeues the line |
+| Calls per WebSocket connection | **64** in flight + **1024** queued | `contracts.limits.WS_MAX_IN_FLIGHT_CALLS`, `WS_MAX_QUEUED_CALLS` |
+| Calls across all WebSocket connections | **256** | `contracts.limits.WS_MAX_IN_FLIGHT_CALLS_GLOBAL` |
+| Inbound WebSocket message | **16 MiB** | `contracts.limits.WS_MAX_MESSAGE_BYTES` |
+| IPC newline-delimited JSON line or call | **4 MiB** | `contracts.limits.WORKER_MAX_IPC_LINE_BYTES` |
+| Python worker concurrent dispatches | **32** | `contracts.limits.WORKER_MAX_IN_FLIGHT`, `--max-in-flight` |
 
-The server deadline (`ServerConfig::rpc_timeout`) and supervisor deadline
-(`SupervisorConfig::call_timeout`) are both 60 s by default; they bound waiting and queueing, not
-plugin work. A timed-out Python method still runs.
+The shared server/supervisor deadline (`contracts.limits.RPC_TIMEOUT_NS`) is 60 s by default; it
+bounds waiting and queueing, not plugin work. A timed-out Python method still runs.
 
 ## Method
 

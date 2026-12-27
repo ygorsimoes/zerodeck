@@ -6,7 +6,7 @@ This release archive is self-contained for installation, recovery and measuremen
 |---|---|
 | [Steam Deck guide](guides/steamdeck.md) | Install, first use, Gaming Mode, update, previews, rollback, diagnostics and uninstall. |
 | [Release runbook](RELEASE.md) | Publication, signing, qualification, administrative bootstrap, conversion and recovery. |
-| [Performance method](PERFORMANCE.md) | Measured baseline, budgets, measurement commands and how to read the numbers. |
+| [Performance method](PERFORMANCE.md) | Reference measurements, budgets, measurement commands and how to read the numbers. |
 | [Archive README](../README.md) | Layout, install commands and download verification. |
 
 The complete documentation — including the compatibility matrix, architecture decisions, wire

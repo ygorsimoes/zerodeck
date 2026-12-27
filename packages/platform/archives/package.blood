@@ -1,7 +1,7 @@
 /// `archives`: incremental ZIP and TAR readers for plugin and release archives.
 ///
 /// ADR 0006 requires plugin archives to be read from their open descriptor instead of being
-/// buffered whole (the Blood 0.0.22 `pkg/zip` is whole-buffer). `zip_reader` locates the EOCD and
+/// buffered whole (the Blood 0.0.24 `pkg/zip` is whole-buffer). `zip_reader` locates the EOCD and
 /// central directory with bounded `pread`, validates every header, and streams entries through a
 /// resumable DEFLATE decoder while checking CRC-32 as bytes are copied. `tar_reader` streams
 /// USTAR/PAX/GNU metadata and content, optionally through `std.compress.gzip`, and applies the

@@ -150,15 +150,15 @@ export function formatCheckedAt(seconds: number | undefined | null): string | nu
 function describeFailure(code: string | null | undefined): string {
   switch (code) {
     case 'unreachable':
-      return 'canal inacessível';
+      return 'channel unreachable';
     case 'rejected':
-      return 'resposta rejeitada';
+      return 'response rejected';
     case 'expired':
-      return 'autorização vencida';
+      return 'authorization expired';
     case 'invalid':
-      return 'estado local inválido';
+      return 'invalid local state';
     default:
-      return 'falha desconhecida';
+      return 'unknown failure';
   }
 }
 
@@ -182,11 +182,11 @@ function checkValidity(update: QamUpdateStatus, nowMs: number): CheckValidity {
 function validityHint(validity: CheckValidity, action: string): string {
   switch (validity) {
     case 'expired':
-      return `O resultado está vencido; ${action} antes de instalar.`;
+      return `This result has expired; ${action} before installing.`;
     case 'unknown':
-      return `A validade desta consulta não está registrada; ${action} antes de instalar.`;
+      return `The validity of this check is not recorded; ${action} before installing.`;
     case 'clock':
-      return `O relógio do dispositivo está antes desta verificação; ${action} para obter um resultado confiável.`;
+      return `The device clock is behind this check; ${action} to obtain a trusted result.`;
     default:
       return '';
   }
@@ -202,9 +202,9 @@ export function describeUpdate(
 ): UpdateSummary {
   if (!update) {
     return {
-      headline: 'Status de atualização indisponível',
+      headline: 'Update status unavailable',
       detail:
-        'O daemon não respondeu à consulta de atualização. Os plugins continuam disponíveis; tente reabrir o painel.',
+        'The daemon did not answer the update check. Plugins remain available; try reopening the panel.',
       tone: 'warn',
     };
   }
@@ -213,48 +213,48 @@ export function describeUpdate(
   switch (update.outcome) {
     case 'available': {
       const release = update.available;
-      const channel = release?.channel ?? update.channel ?? 'desconhecido';
+      const channel = release?.channel ?? update.channel ?? 'unknown';
       return {
         headline: release
-          ? `Versão ${release.version} disponível no canal ${channel}`
-          : 'Atualização disponível',
+          ? `Version ${release.version} available on the ${channel} channel`
+          : 'Update available',
         detail:
-          `Verificado em ${checked ?? 'data desconhecida'}. Para instalar, prepare o plano no painel e autorize no Desktop Mode. ${validityHint(validity, 'Rode `zerodeckctl update --check-only` novamente')}`.trim(),
+          `Checked at ${checked ?? 'unknown date'}. To install, prepare the plan in the panel and authorize it in Desktop Mode. ${validityHint(validity, 'Run `zerodeckctl update --check-only` again')}`.trim(),
         tone: validity === 'valid' ? 'ok' : 'warn',
       };
     }
     case 'up_to_date':
       if (validity !== 'valid') {
         return {
-          headline: 'Não é possível confirmar que a versão está atualizada',
+          headline: 'Cannot confirm that the version is up to date',
           detail:
-            `Verificada em ${checked ?? 'data desconhecida'}, mas ${validityHint(validity, 'Rode `zerodeckctl update --check-only` novamente')}`.trim(),
+            `Checked at ${checked ?? 'unknown date'}, but ${validityHint(validity, 'run `zerodeckctl update --check-only` again')}`.trim(),
           tone: 'warn',
         };
       }
       return {
-        headline: `Você está na versão mais recente do canal ${update.channel ?? 'desconhecido'}`,
-        detail: `Verificado em ${checked ?? 'data desconhecida'}.`,
+        headline: `You are on the latest version of the ${update.channel ?? 'unknown'} channel`,
+        detail: `Checked at ${checked ?? 'unknown date'}.`,
         tone: 'ok',
       };
     case 'failed':
       return {
-        headline: `A última verificação falhou (${describeFailure(update.failure)})`,
-        detail: `Tentativa em ${checked ?? 'data desconhecida'}. Rode \`zerodeckctl update --check-only\` para registrar um resultado novo.`,
+        headline: `The last check failed (${describeFailure(update.failure)})`,
+        detail: `Attempt at ${checked ?? 'unknown date'}. Run \`zerodeckctl update --check-only\` to record a new result.`,
         tone: 'error',
       };
     case 'unreadable':
       return {
-        headline: 'Não foi possível ler a última verificação',
+        headline: 'Could not read the last check',
         detail:
-          'O arquivo de estado da atualização não pôde ser usado (ausente, sem permissão ou incompatível). Rode `zerodeckctl update --check-only` novamente.',
+          'The update state file could not be used (missing, unreadable, or incompatible). Run `zerodeckctl update --check-only` again.',
         tone: 'warn',
       };
     default:
       return {
-        headline: 'Nenhuma verificação registrada',
+        headline: 'No check recorded',
         detail:
-          'Este ZeroDeck ainda não registrou uma verificação de atualização. A verificação automática não é habilitada por padrão; rode `zerodeckctl update --check-only` no modo Desktop.',
+          'This ZeroDeck has not recorded an update check yet. Automatic checks are not enabled by default; run `zerodeckctl update --check-only` in Desktop Mode.',
         tone: 'warn',
       };
   }
@@ -323,8 +323,8 @@ function renderSystem(props: QamViewProps): ReactNode {
     }),
     createElement(
       'section',
-      { 'data-testid': 'zerodeck-updates', 'aria-label': 'Atualizações' },
-      createElement('h3', null, 'Atualizações'),
+      { 'data-testid': 'zerodeck-updates', 'aria-label': 'Updates' },
+      createElement('h3', null, 'Updates'),
       createElement(
         'p',
         {
@@ -334,12 +334,12 @@ function renderSystem(props: QamViewProps): ReactNode {
         summary.headline,
       ),
       createElement('p', { className: 'zerodeck-qam-hint' }, summary.detail),
-      fact('Em execução', installed?.version ?? 'desconhecida'),
+      fact('Running', installed?.version ?? 'unknown'),
       installed ? fact('Build', installed.build_id) : null,
       createElement(
         'p',
         { className: 'zerodeck-qam-hint' },
-        'Ações privilegiadas exigem autorização externa; o painel mostra o comando exato.',
+        'Privileged actions require external authorization; the panel shows the exact command.',
       ),
     ),
     createElement(DiagnosticsPanel, props),
@@ -432,7 +432,7 @@ export function QamView(props: QamViewProps): ReactNode {
                   PanelBoundary,
                   {
                     resetKey: 'system',
-                    label: 'Painel indisponível',
+                    label: 'Panel unavailable',
                     testId: 'zerodeck-system-error',
                   },
                   renderSystem(props),

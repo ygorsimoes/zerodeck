@@ -54,6 +54,7 @@ pub fn io_error_detail(err: std.sys.IoError) -> str {
     match err.kind {
         .NotFound => "not found",
         .Denied => "permission denied",
+        .NotPermitted => "operation not permitted",
         .Exists => "already exists",
         .NotDir => "not a directory",
         .IsDir => "is a directory",

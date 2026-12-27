@@ -12,18 +12,18 @@ Loader plugin compatibility. It is a technical reference; see the
 
 ### Authentication & CORS
 - `GET /auth/token` returns the daemon's ephemeral CSRF token (`text/plain`) plus
-  `X-ZeroDeck-Capabilities: full-sync-at-most-once` and a matching
-  `Access-Control-Expose-Headers`, so the Steam-origin frontend can negotiate safe replay before
-  reconnecting.
+  `X-ZeroDeck-Capabilities: full-sync-at-most-once,qam-status-v2` and a matching
+  `Access-Control-Expose-Headers`, so the Steam-origin frontend can negotiate safe replay and
+  structured QAM status before reconnecting.
 - Protected HTTP endpoints require header `X-Decky-Auth: <token>` (or `?auth=<token>` on `/ws` and `/fetch`).
 - `GET /readyz` requires `X-Decky-Auth` and returns `{"version", "build_id", "python_host_ready", "safe_mode", "invocation_id"}` without filesystem paths. `safe_mode` is `true` when the daemon was started with `--safe-mode` and does not execute plugins. It is the local activation readiness contract for the loader generation itself; unrelated plugin failures do not gate it. `GET /healthz` remains an unauthenticated liveness probe.
 - CORS origin allowlist: `https://steamloopback.host` with `allow_credentials = true`.
 - `Host` allowlist (DNS-rebinding defense): every request carrying a `Host` header must name a loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`, any port); anything else gets `403 Forbidden`.
-- Bind policy: the daemon refuses to start when `SERVER_HOST`/`--host` resolves to any non-loopback address (e.g. `0.0.0.0`, `::`, a LAN IP), because `/auth/token` would become reachable from that network and the `Host` check can be spoofed by a remote client. `--allow-non-loopback` / `ZERODECK_ALLOW_NON_LOOPBACK=1` opts in (a warning is logged); the runtime container image sets it and relies on a loopback-only port mapping (`127.0.0.1:1337:1337`).
+- Bind policy: `SERVER_HOST`/`--host` selects the bind address and defaults to `127.0.0.1`. The daemon does not reject a non-loopback bind itself, so exposing it makes `/auth/token` reachable to clients that can spoof the loopback `Host` header. The runtime container listens on `0.0.0.0` inside the container and relies on its loopback-only port mapping (`127.0.0.1:1337:1337`).
 - The `?auth=` token is redacted from HTTP request trace spans.
 - `/ws` and `/fetch` are **not** public. `/fetch` accepts the token as `?auth=<token>` or `X-Decky-Auth`; `/ws` requires `?auth=<token>` (browsers cannot set headers on a WebSocket upgrade).
 - Token comparison is constant-time, and `..` path segments (including percent-encoded `%2e%2e`), backslashes (`\` / `%5c`), and encoded null bytes (`%00`) are rejected with `403 Forbidden` and never treated as public.
-- Public/allowlisted paths (`GET`/`HEAD` only, except `/auth/token` and `/healthz`): `/auth/token`, `/healthz`, `/frontend/*`, `/static/*`, `/locales/*`, `/steam_resource/*` (CSRF-exempt; handler reserved for Phase 4), `/plugins/load_main/*`, `/plugins/{name}/frontend_bundle`, `/plugins/{name}/assets/*`, `/plugins/{name}/data/*`, `/plugins/{name}/dist/*`.
+- Public/allowlisted paths (`GET`/`HEAD` only, except `/auth/token` and `/healthz`): `/auth/token`, `/healthz`, `/frontend/*`, `/static/*`, `/locales/*`, `/steam_resource/*` (CSRF-exempt; routes are allowlisted but no handler is implemented yet), `/plugins/load_main/*`, `/plugins/{name}/frontend_bundle`, `/plugins/{name}/assets/*`, `/plugins/{name}/data/*`, `/plugins/{name}/dist/*`.
 
 ### Static, Plugin Asset & Frontend Bundle Routes
 All file routes percent-decode path segments, reject empty/`..`/backslash/null-byte segments, canonicalize against per-root `SafePath` jails, and stream bytes with extension-based `Content-Type` (`js`/`mjs` -> `text/javascript; charset=utf-8`, `css`, `json`, `html`, `svg`, `png`, `jpg`/`jpeg`, `webp`, `woff2`, `wasm`, `gif`, `ico`, `avif`, `ttf`, `otf`, `woff`, `map`, `txt`, `mp3`, `ogg`, `wav`, `mp4`, `webm`, fallback `application/octet-stream`):
@@ -38,7 +38,7 @@ All file routes percent-decode path segments, reject empty/`..`/backslash/null-b
   `dist/` first, then `assets/`, both behind the plugin `SafePath` jail, and returns `403 Forbidden`
   unless the plugin is loadable. It is public for `GET`/`HEAD`
   because plugin bundles load images and fonts by plain URL without custom headers.
-- `GET /plugins/{name}/data/{*path}`: serves from `<data_dir>/<dir>`. This route stays public (no auth token), a Phase 3 decision kept for Decky parity: plugin frontends load their own data files by plain URL. Files are served read-only and every path goes through the `SafePath` jail, so traversal and symlink escapes are rejected.
+- `GET /plugins/{name}/data/{*path}`: serves from `<data_dir>/<dir>`. This route stays public (no auth token), a compatibility decision kept for Decky parity: plugin frontends load their own data files by plain URL. Files are served read-only and every path goes through the `SafePath` jail, so traversal and symlink escapes are rejected.
 
 ### `/fetch` Streaming CORS Proxy
 - `ANY /fetch?fetch_url=<url>` (authenticated via `?auth=<token>` or `X-Decky-Auth`):
@@ -93,7 +93,7 @@ Server-to-client `EVENT` (`type: 5`) frames:
 
 If a plugin worker crashes or stops while a call is in flight (or is in `BackingOff`/`StartupTimeout`), the server responds with `DISCARD` (`2`) for that call ID.
 
-A call that does not finish within the daemon's call budget (`ZERODECK_RPC_TIMEOUT_SECS`, default `60 s`) is answered with `ERROR` `CallTimeoutError`. The waiter is dropped and the worker keeps running: the method may still be executing inside it, so the loader never retries the call on its own.
+A call that does not finish within the daemon's fixed call budget (`contracts.limits.RPC_TIMEOUT_NS`, `60 s`) is answered with `ERROR` `CallTimeoutError`. The waiter is dropped and the worker keeps running: the method may still be executing inside it, so the loader never retries the call on its own.
 
 `FULL_SYNC` and `RECEIVED_RESPONSE` semantics (`WsSyncCache`, default capacity `256`, TTL `300 s`):
 - Every inbound call is keyed by `(session, call.id, call.route, canonical_args_json)`.
@@ -119,9 +119,9 @@ A call that does not finish within the daemon's call budget (`ZERODECK_RPC_TIMEO
 - Each inbound `CALL` and replayed call runs in its own spawned task so slow plugin calls never starve WebSocket keepalive `pong` handling.
 
 Connection limits:
-- Inbound messages and frames above 16 MiB (`ServerConfig::ws_max_message_bytes`) close the connection.
-- The server sends a WebSocket `ping` every 30 s (`ServerConfig::ws_ping_interval`); a client that has not answered the previous ping with a `pong` by the next one is disconnected. Browsers answer pings automatically.
-- Each connection runs at most 64 calls at once (`ServerConfig::ws_max_in_flight_calls`); up to 1024 more wait for a free slot (`ServerConfig::ws_max_queued_calls`). A `CALL`, or a message inside `FULL_SYNC`, that arrives while in-flight + queued calls are at that limit is answered immediately with `ERROR (-1)` named `TooManyPendingCalls`; the rest of a `FULL_SYNC` batch is still processed. Waiting calls never block the connection, so keepalive pongs and other frames keep flowing.
+- Inbound messages and frames above 16 MiB (`contracts.limits.WS_MAX_MESSAGE_BYTES`) close the connection.
+- The server sends a WebSocket `ping` every 30 s (`ws_session.DEFAULT_PING_INTERVAL_NS`); a client that has not answered the previous ping with a `pong` by the next one is disconnected. Browsers answer pings automatically.
+- Each connection runs at most 64 calls at once (`contracts.limits.WS_MAX_IN_FLIGHT_CALLS`); up to 1024 more wait for a free slot (`contracts.limits.WS_MAX_QUEUED_CALLS`). A `CALL`, or a message inside `FULL_SYNC`, that arrives while in-flight + queued calls are at that limit is answered immediately with `ERROR (-1)` named `TooManyPendingCalls`; the rest of a `FULL_SYNC` batch is still processed. Waiting calls never block the connection, so keepalive pongs and other frames keep flowing.
 - Clients reconnect with exponential backoff (1 s doubling up to 30 s, reset after a successful open) and fetch a fresh token from `/auth/token` before each attempt.
 
 ### CEF Supervision
@@ -136,7 +136,7 @@ must also require a non-`unavailable` `admin_authorization`. The auth header nev
 support on its own.
 
 - `GET /cef/status` requires `X-Decky-Auth` and returns
-  `{state, reason, reason_code, attempt, context, qam_ready, qam, consecutive_failures, retry_in_ms, environment}`.
+  `{state, reason, reason_code, attempt, context, qam_ready, qam, consecutive_failures, retry_in_ms, client, last_failure?, environment?}`.
   `state` is one of `waiting_for_steam`, `attaching`, `bootstrapping`, `active`, `incompatible`,
   `backoff`, `safe_mode`, or `disabled`. `qam_ready` remains the compatibility boolean; `qam` carries
   `{surface, phase, registered, mounted, visible, reason?}` with `surface` in
@@ -146,15 +146,15 @@ support on its own.
   (`debugger_unavailable`, `debugger_timeout`, `no_eligible_context`, `context_gone`,
   `bootstrap_failed`, `confirmation_timeout`, `waiting_for_qam_mount`, `heartbeat_lost`,
   `runtime_incompatible`, `safe_mode`); clients branch on the code and only display the message.
-  It is absent on responses from older daemons, so absence means `unknown`. `environment` is
-  `{os, client_channel, client_running, cef_marker}`: `os` holds the `os-release` fields (`id`,
-  `version_id`, `build_id`, `variant_id`, `release_type`) when readable, `client_channel` is
-  `stable`, `beta`, a raw value or absent, and `cef_marker` is `present`, `absent`, `invalid` (the
-  path exists but is not a regular file) or `unknown`.
-  These fields explain the host; they never decide whether the panel can boot, and a refused
-  connection is never used to infer that the marker is absent. `/healthz` and `/readyz` keep their
-  existing meaning in every state.
-- `POST /cef/reset` requires `X-Decky-Auth`, clears safe mode and its persisted marker, and returns
+  It is absent on responses from older daemons, so absence means `unknown`. `client` carries
+  `{runtime, strategy?, reason?}` from the injected page bootstrap, and `last_failure` preserves a
+  bounded structured failure when one exists. The DTO reserves an optional `environment` object
+  (`os`, `client_channel`, `client_running`, `cef_marker`); the current Blood daemon omits it, and
+  `doctor` reports the host OS, Steam marker and Steam integration checks separately. These fields
+  explain the host; they never decide whether the panel can boot, and a refused connection is never
+  used to infer that the marker is absent. `/healthz` and `/readyz` keep their existing meaning in
+  every state.
+- `POST /cef/reset` requires `X-Decky-Auth`, clears the in-memory safe-mode state, and returns
   `{reset, status}`. `ZERODECK_DISABLE_CEF=1` keeps the supervisor in `disabled`.
 - The injected frontend confirms over `/ws` with `zerodeck/cef/confirm` and one object argument
   `{instance, context, attempt, qam_ready?, qam?}`. Only the current daemon instance, CEF target and
@@ -172,11 +172,13 @@ support on its own.
   context cancels the previous attempt and creates a fresh one. The CDP deadline includes TCP
   connect and the WebSocket handshake.
 - The injected `frontend/bootstrap.js` installs Steam's `SP_REACT`, `SP_REACTDOM` and `SP_JSX` from
-  `webpackChunksteamui` before importing `index.js`. Without those globals it loads the
-  dependency-free `fallback.js` banner and never reports the panel as ready.
+  preinstalled globals or `webpackChunksteamui` before importing `index.js`; on a native ES module
+  client it imports Steam's bounded, deduplicated module scripts and adopts their exports. If
+  neither path yields React it loads the dependency-free `fallback.js` banner and never reports the
+  panel as ready.
 - `bootstrapping` has a 10 s confirmation deadline. Failures use 1 s to 30 s exponential backoff;
-  three unexpected failures inside 60 s enter `safe_mode`, which is persisted in
-  `settings/cef-safe-mode.json` until `POST /cef/reset` or an operator removes the marker.
+  three unexpected failures inside 60 s enter `safe_mode`, which is in-memory for the daemon
+  process until `POST /cef/reset` or a service restart.
 
 ### QAM administration
 
@@ -191,7 +193,7 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
 - `zerodeck/system/check` performs or reports the signed update check and returns `AdminCheckResult`.
 - `zerodeck/system/plan` accepts one `AdminAction` object and returns a single-use `AdminPlan` bound
   to the exact target, digest, preview, creation time and expiry. `ReleaseTarget::ExactVersion` is
-  the internally tagged object `{"kind":"exact_version","version":"0.1.8"}`; the version may carry
+  the internally tagged object `{"kind":"exact_version","version":"0.1.7"}`; the version may carry
   a leading `v`. `Switch` is an explicit channel change and may select a lower version from the
   requested channel, subject to data-schema, controller, quarantine and signature checks; automatic
   upgrades never downgrade.
@@ -288,7 +290,7 @@ A compiled backend declared by `plugin.json` `backend` uses the same JSON lines 
 
 ### Root Plugin Ownership Check
 - When the daemon runs as root, every launch of a `"root"` plugin, including automatic restarts, checks that the plugin tree and all ancestors are owned by uid 0, are not group- or world-writable, and are not symlinks. Otherwise the plugin stays `Failed` with a `failure_reason` naming the path (`owned by uid N, not root`, `writable by group/others (mode 0oNNN)`, `symlink`, or `unreadable: ...`).
-- The daemon flag `--allow-unsafe-root-plugins` (env `ZERODECK_ALLOW_UNSAFE_ROOT_PLUGINS=1`, off by default) skips the check and logs a warning on each spawn. It is a development escape hatch that grants root to code a non-root user can edit, so it is read only from the daemon's own command line or environment, which only root controls. `loader.json` cannot enable it: `settings/` belongs to the unprivileged user.
+- The daemon enforces this ownership and ancestor check on every root-plugin spawn, including restarts; there is no command-line or environment bypass, and `loader.json` cannot disable it.
 
 ### Python Worker Modules & Environment
 - `zerodeck-py-host` injects `decky` (and `decky_plugin` alias), `settings` (`SettingsManager` with `read()`, `commit()`, `getSetting()`, `setSetting()`, atomic writes, and corrupt-file preservation), and `helpers` (`get_ssl_context()`, `get_homebrew_path()`, `get_user()`).

@@ -10,7 +10,7 @@ a branch, and there is no release pull request.
 
 | Asset | Contents |
 |---|---|
-| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
+| `zerodeck-<tag>-linux-x86_64.tar.gz` | one `zerodeck-<tag>-linux-x86_64/` wrapper with `bin/zerodeckd`, `bin/zerodeckctl`, `bin/zerodeck`, `bin/zerodeck-install`, `bin/zerodeck-recover`, `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, `trusted-root.json`, optional `preview-root.json`, `polkit/`, `release.json`, `python/`, `frontend/`, `systemd/`, `docs/`, `LICENSE`, `README.md` |
 | `zerodeck-<tag>-linux-x86_64.managed.tar.gz` | the managed generation root: `release.json`, `bin/zerodeckd`, `python/`, `frontend/` |
 | `zerodeck-install-linux-x86_64` | the Blood installer verified by the minimal `install.sh` |
 | `zerodeck-recover-linux-x86_64` | independent journal recovery binary |
@@ -70,9 +70,11 @@ just release -- --repo owner/repo verify --channel stable \
 ## Qualification (`release-qualification/v2`)
 
 The retired VM/QEMU/KVM gate is gone. Repository branch protection must require the CI job ids
-`rust` (the retained required check id, running the Blood verification), `deny`, `python`,
-`frontend`, `docker` **and** `lifecycle` (the packaged host/recovery run)
-for `main`; `coverage` remains informative. `.github/workflows/qualify-release.yml`:
+`blood` (running the Blood verification), `infra`, `python`, `frontend` and `docker` for `main`.
+The preview publisher additionally requires the `lifecycle` job (the packaged host/recovery run)
+from the same CI run; that is an extra preview requirement, not a branch-protection check on
+`main`.
+`.github/workflows/qualify-release.yml`:
 
 - checks out protected `main` and records its commit as `harnessSha`; the workflow run itself must
   target the release tag (`gh workflow run ... --ref <tag>`), so the attestation source ref is
@@ -109,7 +111,7 @@ Before renewing anything it verifies the existing detached signatures with `trus
 checks the document identity against the immutable release and uses only an authenticated
 `sequence`. A tampered or mismatched document fails closed instead of being re-signed. The workflow
 runs only from protected `main`; the private key is written to `RUNNER_TEMP` and mounted read-only
-into the pinned dev container, and it never enters the workspace.
+into the pinned Blood container, and it never enters the workspace.
 
 - **Stable** selects the newest published immutable non-prerelease with `full` qualification.
 - **Beta** walks published immutable prereleases in descending version order with `pr`
@@ -180,20 +182,20 @@ No Bash recovery shim exists. `zerodeck-recover` is a standalone binary that rea
 journal and commit marker, restores controller/units/recover/state backups unless the transaction
 committed, and never touches `state/trust.json`.
 
-The public command is `/home/.zerodeck/bin/zerodeck`; the host transaction also links it into the
-installing user's `~/.local/bin` when running through `sudo`. `zerodeck update` is advisory and does
-not write catalog/trust/update state (it is authorized because it reads root-owned state);
-`zerodeck upgrade` is the one-shot check+download+activate; `zerodeck repair` explicitly delegates
-to the pinned installer with the installed endpoints and the exact installed release.
-`zerodeckctl` keeps the administrative update/upgrade semantics.
+The public command is installed at `/home/.zerodeck/bin/zerodeck`; the installer does not create a
+`~/.local/bin` link or edit shell profiles, so add `/home/.zerodeck/bin` to `PATH` if you want the
+short command. `zerodeck update` is advisory and does not write catalog/trust/update state (it is
+authorized because it reads root-owned state); `zerodeck upgrade` is the one-shot
+check+download+activate; `zerodeck repair` explicitly delegates to the pinned installer with the
+installed endpoints and the exact installed release. `zerodeckctl` keeps the administrative
+update/upgrade semantics.
 
 Full previews use the same journaled host transaction and retain the anchor controller/units/update
 endpoints. `switch pr N --full` is the explicit opt-in; `switch back` and `preview leave --offline`
 restore the anchor host, generation and selection under one lock, with a daemon reload and readiness
 check. The host installs `/etc/zerodeck/preview-root.json` from the manual archive when it is present;
-release packaging writes it from `ZERODECK_PREVIEW_PUBLIC_KEY` or
-`deploy/update/preview-root.json` when configured. Development runs can set `ZERODECK_PREVIEW_ROOT` to a local
-keyring.
+release packaging writes it from `ZERODECK_PREVIEW_PUBLIC_KEY` or `deploy/update/preview-root.json`
+when configured. Development runs can set `ZERODECK_PREVIEW_ROOT` to a local keyring.
 
 ## Recovery and rollback
 
@@ -225,17 +227,17 @@ just preview 123 --full   # full host transaction
 - the artifact was created after the current attempt started, belongs to this run, and still has at
   least 14 days of retention.
 
-It downloads only that artifact, builds a schema 2 descriptor (`managed` for Managed; `managed`,
-`manual`, `installer`, `recover` and the deterministic `units` digest for Full), and signs it with the
-dedicated preview key in the `release-preview` environment. The key is written to `RUNNER_TEMP` and
-mounted read-only into the dev container; it never enters the workspace or `dist/`. The workflow
-derives the key's public half and requires it to equal `PREVIEW_PUBLIC_KEY`, and requires the
-`lifecycle` CI job as well as the core jobs. A tested merge commit must have the approved head as one
-parent, and the other parent becomes the descriptor's `base_sha`. A reused descriptor must match the
-requested PR, head, tested merge, base, run id, run attempt, artifact id, version, build id and
-scope, and the uploaded archives must match the signed descriptor digests. It creates one immutable
-prerelease tagged `preview-pr-<n>-run-<id>-attempt-<n>`, uploads the exact assets, and updates the
-signed index
+It downloads only that artifact, builds a schema 1 descriptor for Managed (`digest` and `size` only)
+or a schema 2 descriptor for Full (`managed`, `manual`, `installer`, `recover` and the deterministic
+`units` digest), and signs it with the dedicated preview key in the `release-preview` environment.
+The key is written to `RUNNER_TEMP` and mounted read-only into the pinned Blood container; it never
+enters the workspace or `dist/`. The workflow derives the key's public half and requires it to equal
+`PREVIEW_PUBLIC_KEY`, and requires the `lifecycle` CI job as well as the core jobs. A tested merge
+commit must have the approved head as one parent, and the other parent becomes the descriptor's
+`base_sha`. A reused descriptor must match the requested PR, head, tested merge, base, run id, run
+attempt, artifact id, version, build id and scope, and the uploaded archives must match the signed
+descriptor digests. It creates one immutable prerelease tagged
+`preview-pr-<pr>-run-<id>-attempt-<attempt>`, uploads the exact assets, and updates the signed index
 `previews.json`/`previews.json.sig` on the `channels` branch **last**. If the index update fails, the
 release exists but is not selectable. Re-running the same build is idempotent: it reuses the
 existing signed descriptor, matching assets and the same index entry; a digest mismatch fails rather
@@ -266,6 +268,9 @@ just test-qualification   # requires linux/x86_64 and expected digests
 just ci
 ```
 
-`just check-release` covers the Blood release tooling, archive identity, version markers, channel
-signing, install manifest and documentation links. `just ci` adds the Python matrix, infra lint,
-lifecycle/recovery, runtime smoke and root-only tests.
+`just check-release` runs the release entrypoint script checks, the git-cliff baseline and the
+`apps/release` suite (archive identity, qualification, channel signing, install manifest, preview
+publishing and release tooling). `just docs-links` checks the repository documentation links,
+`just check-policy` enforces the package graph, license and version-marker policy, and `just check`
+aggregates the Blood, Python, frontend, website and release checks. `just ci` adds the Python matrix,
+infra lint, lifecycle/recovery, runtime smoke and root-only tests.

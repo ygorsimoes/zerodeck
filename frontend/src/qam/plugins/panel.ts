@@ -20,13 +20,13 @@ function renderPluginList(props: QamViewProps): ReactNode {
                 {
                   type: 'button',
                   onClick: () => props.onSelect(plugin.name),
-                  'aria-label': `Open ${plugin.name}, ${plugin.disabled ? 'Desativado' : plugin.state}`,
+                  'aria-label': `Open ${plugin.name}, ${plugin.disabled ? 'Disabled' : plugin.state}`,
                 },
                 createElement('span', null, plugin.name),
                 createElement(
                   'span',
                   { className: 'zerodeck-qam-plugin-state' },
-                  plugin.disabled ? 'Desativado' : plugin.state,
+                  plugin.disabled ? 'Disabled' : plugin.state,
                 ),
               ),
             ),
@@ -41,7 +41,7 @@ function renderPluginList(props: QamViewProps): ReactNode {
             'data-testid': 'zerodeck-install-local',
             onClick: () => props.onInstallLocal?.(),
           },
-          'Instalar plugin local',
+          'Install local plugin',
         )
       : null,
   );

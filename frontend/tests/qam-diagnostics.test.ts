@@ -30,8 +30,8 @@ test('diagnostics separates daemon health from Steam integration', () => {
       },
     }),
   );
-  assert.match(html, /Daemon: conectado · v0\.1\.7/);
-  assert.match(html, /Sistema: SteamOS 3\.9\.5 \(20261023\.100\)/);
-  assert.match(html, /Cliente Steam: beta · em execução/);
-  assert.match(html, /Depuração CEF: desativada/);
+  assert.match(html, /Daemon: connected · v0\.1\.7/);
+  assert.match(html, /System: SteamOS 3\.9\.5 \(20261023\.100\)/);
+  assert.match(html, /Steam client: beta · running/);
+  assert.match(html, /CEF debugging: disabled/);
 });

@@ -1,7 +1,5 @@
 # 0013 — Qualify the draft, then publish and verify promotion
 
-> **Implementation note (2026):** runtime now lives in Blood — see [ADR 0023](0023-blood-migration-in-one-pull-request.md).
-
 ## Context
 
 Release v0.1.4 showed the release page before Stable qualification finished. A versioned Desktop
@@ -14,7 +12,7 @@ soon as Stable advanced to another tag.
 
 - The release workflow builds once, uploads and verifies the assets on the unpublished draft, and
   attests the exact bytes. It does not publish.
-- A reusable `Qualify Stable` workflow accepts a draft **release ID** and the exact source SHA. It
+- A reusable `Qualify a release candidate` workflow (`.github/workflows/qualify-release.yml`) accepts a draft **release ID** and the exact source SHA. It
   downloads draft assets by asset ID (never by tag), verifies the historical release provenance
   attestation, runs the same Docker lifecycle scenarios, and attests the
   `release-qualification/v2` predicate on the candidate digest. Historical baselines come from
@@ -35,12 +33,13 @@ soon as Stable advanced to another tag.
 - A `Channels` workflow performs signing and promotion after publication from protected `main`. The
   release workflow passes the expected Stable tag and fails unless the signed `stable.json` selects
   it, so a green release run means promotion was verified, not merely dispatched.
-- `zerodeck-release update-channels` writes a signed `releases/<tag>/install-release.json` beside the channel
-  documents. It binds tag, version, build ID, source SHA, expiry and the exact manual, managed,
-  installer, launcher and helper digests. The versioned launcher fetches and verifies it and installs
-  those bytes even after Stable advances; a universal installer without a descriptor keeps the
-  channel behaviour. The client also requires the descriptor tag to match the requested tag, so a
-  valid descriptor for another release cannot be replayed into the requested release path.
+- `zerodeck-release update-channels` writes a signed `channels/releases/<tag>/install-release.json`
+  beside the channel documents. It binds tag, version, build ID, source SHA, expiry and the exact
+  manual, managed, installer, launcher and helper digests. The exact-version install path
+  (`install.sh --version vX.Y.Z` / `zerodeck switch vX.Y.Z`) verifies it and installs those bytes
+  even after Stable advances; a channel install without an exact version keeps the channel
+  behaviour. The client also requires the descriptor tag to match the requested tag, so a valid
+  descriptor for another release cannot be replayed into the requested release path.
 - Descriptors expire. A fresh authorization for the same immutable digest can be written to the
   channels branch without changing the published release bytes. Renewal first verifies the previous
   detached signature with `deploy/update/trusted-root.json` and checks the document identity, expiry

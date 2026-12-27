@@ -31,7 +31,6 @@ WorkingDirectory=/
 Environment=UNPRIVILEGED_PATH=/home/deck/homebrew
 Environment=PRIVILEGED_PATH=/home/deck/homebrew
 Environment=DECKY_USER_HOME=/home/deck
-Environment=RUST_LOG=info
 
 [Install]
 WantedBy=multi-user.target

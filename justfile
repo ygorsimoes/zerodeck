@@ -2,7 +2,7 @@
 #
 # Docker is the default: each recipe below runs inside the pinned `dev` container (see compose.yaml
 # and the `dev` stage in the Dockerfile) or, for Blood-only checks, the pinned
-# `zerodeck-blood-dev:0.0.22` image (see tools/blood/Dockerfile). To run on this machine's own
+# `zerodeck-blood-dev:0.0.24` image (see tools/blood/Dockerfile). To run on this machine's own
 # toolchain instead, set ZERODECK_NATIVE=1 (e.g. `ZERODECK_NATIVE=1 just check`).
 #
 # Each public recipe forwards to a private `_recipe` that holds the actual commands, so the logic is
@@ -27,8 +27,8 @@ prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose r
 # Prefix that runs a Blood command in the pinned Blood dev image (`tools/blood/Dockerfile`).
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
-blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.22")
-blood := if native == "true" { "" } else { "docker run --rm --user 0:0 -e HOME=/root -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood\" -w /workspace " + blood_image }
+blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.24")
+blood := if native == "true" { "" } else { "docker run --rm --user \"${DEV_UID}:${DEV_GID}\" -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood\" -w /workspace " + blood_image }
 
 # Python versions the worker host supports: 3.10 is the `requires-python` floor; the rest cover
 # SteamOS and newer hosts.
@@ -44,7 +44,7 @@ default:
 [group('dev')]
 setup:
     {{ if native == "true" { "true" } else { "docker compose build dev" } }}
-    {{ if native == "true" { "true" } else { "docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood" } }}
+    {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${DEV_UID}\" --build-arg DEV_GID=\"${DEV_GID}\" -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
 # Core checks before a PR: Blood checks/tests/builds, lints, Python/frontend/website (CI jobs blood/python/frontend/website)
@@ -132,10 +132,10 @@ check-protocol:
 update-protocol:
     just _dto-update
 
-# Package graph, capabilities, FFI policy and declared version markers
+# Package graph, capabilities, FFI/license policy, declared version markers and badge check
 [group('checks')]
-deny:
-    {{ dev }} just _deny
+check-policy:
+    {{ dev }} just _check-policy
 
 # Python worker host: ruff, strict pyright, unit tests
 [group('checks')]
@@ -204,6 +204,12 @@ docs-links:
 check-release:
     {{ dev }} just _release-scripts
 
+# Release shell scripts: install/uninstall entrypoints and git-cliff baseline (CI python job; the
+# blood job already runs the Blood apps/release suite natively)
+[group('checks')]
+check-release-scripts:
+    {{ dev }} just _release-script-checks
+
 # Browser E2E: load the packaged frontend in headless Chrome against a running daemon. The daemon
 # must serve the production bundle plus `harness.js` and `e2e.html` (see docs/guides/steamdeck.md).
 # Exits 77 when no Chrome/Chromium is available; set CHROME_PATH to point at a specific build.
@@ -267,9 +273,10 @@ preview-prepare key *args:
     if [[ "{{ native }}" == "true" ]]; then
         exec ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${key_path}"
     fi
-    exec docker run --rm --user 0:0 -e HOME=/root \
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
+        -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -v "$PWD:/workspace" \
-        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${container_key}"
@@ -287,11 +294,12 @@ preview-publish key *args:
     if [[ "{{ native }}" == "true" ]]; then
         exec ./.blood/bin/zerodeck-release preview-publish "$@" --key "${key_path}"
     fi
-    exec docker run --rm --user 0:0 -e HOME=/root \
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
+        -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
         -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE \
         -v "$PWD:/workspace" \
-        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release preview-publish "$@" --key "${container_key}"
@@ -316,9 +324,10 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins in sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins and sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('checks')]
 lint-infra: _toolchain-sync
+    bash tools/check-sysroot-sync.sh
     docker compose config --quiet
     # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
     docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
@@ -440,11 +449,12 @@ update-channels repository channels_dir key:
         exec ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
             update-channels --directory "{{ channels_dir }}" --key "${key_path}"
     fi
-    exec docker run --rm --user 0:0 -e HOME=/root \
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
+        -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
         -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE \
         -v "$PWD:/workspace" \
-        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
@@ -697,7 +707,7 @@ _blood-test:
     {{ blood }} blood pkg fetch
     {{ blood }} python3 tools/test-harness.py --engine native
     # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
-    # 4 tests that hit Blood 0.0.22's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
+    # 4 tests that hit Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
     # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
     {{ blood }} env BLOOD_TEST_VM=1 python3 tools/test-harness.py
 
@@ -822,12 +832,15 @@ _test-privileged:
     blood test --engine native
 
 [private]
-_release-scripts:
+_release-scripts: _release-script-checks
+    {{ blood }} blood pkg fetch
+    {{ blood }} blood test --engine native apps/release
+
+[private]
+_release-script-checks:
     bash deploy/update/tests/entrypoints.sh
     bash deploy/update/tests/install-local-e2e.sh
     bash deploy/update/tests/git_cliff_baseline.sh
-    {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native apps/release
 
 [private]
 _docs-links: _blood-build-release
@@ -864,7 +877,7 @@ _py-lint:
     fi
 
 [private]
-_deny:
+_check-policy:
     {{ blood }} blood pkg fetch
     {{ blood }} ./tools/check-graph.sh
     {{ blood }} ./tools/check-license.sh

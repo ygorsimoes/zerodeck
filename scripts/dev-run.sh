@@ -13,7 +13,7 @@ PORT="${SERVER_PORT:-1337}"
 BUILD_ONLY=0
 CHECK_ONLY=0
 MODE="auto" # auto | native | docker
-BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:0.0.22}"
+BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:0.0.24}"
 DAEMON_PID=""
 
 usage() {
@@ -100,33 +100,44 @@ if [[ "${MODE}" == "auto" ]]; then
   elif command -v docker >/dev/null 2>&1; then
     MODE="docker"
   else
-    die "no Blood toolchain or Docker found" "install Blood 0.0.22 or Docker (see tools/blood/README.md), then rerun"
+    die "no Blood toolchain or Docker found" "install Blood 0.0.24 or Docker (see tools/blood/README.md), then rerun"
   fi
 fi
 
 if [[ "${MODE}" == "native" ]]; then
-  command -v blood >/dev/null 2>&1 || die "--native requires blood in PATH" "install Blood 0.0.22 or drop --native to use Docker"
+  command -v blood >/dev/null 2>&1 || die "--native requires blood in PATH" "install Blood 0.0.24 or drop --native to use Docker"
   BIN_DIR="${HOME_DIR}/bin"
   run_blood() { (cd "${ROOT}" && blood "$@"); }
 else
   command -v docker >/dev/null 2>&1 || die "--docker requires Docker" "install Docker or pass --native with Blood on PATH"
-  docker info >/dev/null 2>&1 || die "cannot reach the Docker daemon" "start Docker, or install Blood 0.0.22 and pass --native"
+  docker info >/dev/null 2>&1 || die "cannot reach the Docker daemon" "start Docker, or install Blood 0.0.24 and pass --native"
   if ! docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
     printf 'dev-run: building pinned Blood image %s from tools/blood/Dockerfile...\n' "${BLOOD_IMAGE}" >&2
     docker build -t "${BLOOD_IMAGE}" -f "${ROOT}/tools/blood/Dockerfile" "${ROOT}/tools/blood" \
       || die "failed to build Blood image ${BLOOD_IMAGE}" "check network access and tools/blood/Dockerfile, then rerun"
   fi
   # Reuse an existing host cache; never mount a missing path because Docker would create it as root.
-  CACHE_HOST="${HOME:-${HOME_DIR}}/.cache/blood"
-  if [[ ! -d "${CACHE_HOST}" ]]; then
-    CACHE_HOST="${HOME_DIR}/blood-cache"
-    mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache in ${CACHE_HOST}" "pass --home DIR pointing to a writable directory"
+  # Keep the fallback outside the checkout, matching CONTRIBUTING.md and tools/blood/README.md.
+  if [[ -n "${HOME:-}" && -d "${HOME}/.cache/blood" ]]; then
+    CACHE_HOST="${HOME}/.cache/blood"
+  else
+    if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+      cache_root="${XDG_CACHE_HOME}"
+    elif [[ -n "${HOME:-}" ]]; then
+      cache_root="${HOME}/.cache"
+    else
+      die "cannot locate the Blood cache" "set HOME or XDG_CACHE_HOME to a cache directory outside the checkout"
+    fi
+    CACHE_HOST="${cache_root}/zerodeck-blood"
+    mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache in ${CACHE_HOST}" "set HOME or XDG_CACHE_HOME to a writable directory"
   fi
   BIN_DIR="/dev-home/bin"
   run_blood() {
     (cd "${ROOT}" && docker run --rm --user "$(id -u):$(id -g)" \
-      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" -v "${CACHE_HOST}:/blood-cache" \
-      -w /workspace -e BLOOD_PKG_CACHE=/blood-cache "${BLOOD_IMAGE}" blood "$@")
+      -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" \
+      -v "${CACHE_HOST}:/home/dev/.cache/blood" \
+      -w /workspace "${BLOOD_IMAGE}" blood "$@")
   }
 fi
 

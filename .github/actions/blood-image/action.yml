@@ -1,0 +1,60 @@
+name: Blood image
+description: >-
+  Restores the Blood package cache, builds the pinned Blood toolchain image
+  (`tools/blood/Dockerfile`, tag `zerodeck-blood-dev:0.0.24`) into the local Docker daemon with the
+  shared GitHub Actions layer cache, and creates the `dev` user with the host UID/GID so the mounted
+  runner-owned package cache is accepted by Blood 0.0.24.
+
+inputs:
+  restore-only:
+    description: Restore the Blood package cache without saving new entries.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Restore Blood package cache (restore only)
+      if: inputs['restore-only'] == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood
+        key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+        restore-keys: |
+          blood-packages-${{ runner.arch }}-
+
+    - name: Restore Blood package cache
+      if: inputs['restore-only'] != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood
+        key: blood-packages-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+        restore-keys: |
+          blood-packages-${{ runner.arch }}-
+
+    - name: Prepare Blood package cache
+      id: prep
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.cache/blood"
+        {
+          echo "uid=$(id -u)"
+          echo "gid=$(id -g)"
+        } >>"${GITHUB_OUTPUT}"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+    - name: Build the pinned Blood dev image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      with:
+        context: tools/blood
+        file: tools/blood/Dockerfile
+        load: true
+        push: false
+        tags: zerodeck-blood-dev:0.0.24
+        build-args: |
+          DEV_UID=${{ steps.prep.outputs.uid }}
+          DEV_GID=${{ steps.prep.outputs.gid }}
+        cache-from: type=gha,scope=toolchain-blood
+        cache-to: type=gha,mode=max,scope=toolchain-blood,ignore-error=true

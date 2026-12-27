@@ -5,7 +5,7 @@
 ## Prerequisites
 
 - Linux on Steam Deck (SteamOS), Arch/Debian, or the pinned dev container.
-- Either Docker (the script builds `tools/blood/Dockerfile` if needed) or Blood `0.0.22` on `PATH`
+- Either Docker (the script builds `tools/blood/Dockerfile` if needed) or Blood `0.0.24` on `PATH`
   for `--native`.
 - `curl` or `wget` (for `/healthz`), `python3`, and `git` (Blood fetches pinned packages once).
 
@@ -46,7 +46,7 @@ cd zerodeck
 ./scripts/dev-run.sh
 ```
 
-`./scripts/dev-run.sh` uses Docker or host Blood `0.0.22`, builds the daemon and CLI, and runs the
+`./scripts/dev-run.sh` uses Docker or host Blood `0.0.24`, builds the daemon and CLI, and runs the
 daemon on `http://127.0.0.1:1337`; press `Ctrl-C` to stop. A main build is not installed
 system-wide, so there is nothing managed to uninstall. The release uninstall entry point is
 [`deploy/update/uninstall.sh`](../../deploy/update/uninstall.sh), but it applies only once a packaged
@@ -54,12 +54,13 @@ installation exists.
 
 ## Troubleshooting
 
-- **No Docker and no Blood:** install Blood `0.0.22` or Docker, or pass `--docker` / `--native`.
-  The first Docker run builds `zerodeck-blood-dev:0.0.22`.
-- **No internet:** the first run fetches lockfile packages from GitHub; reuse `~/.cache/blood` or
-  `.dev-home/blood-cache` from an online run.
+- **No Docker and no Blood:** install Blood `0.0.24` or Docker, or pass `--docker` / `--native`.
+  The first Docker run builds `zerodeck-blood-dev:0.0.24`.
+- **No internet:** the first run fetches lockfile packages from GitHub; reuse `~/.cache/blood`, or
+  the fallback `$XDG_CACHE_HOME/zerodeck-blood` (default `~/.cache/zerodeck-blood`), from an online
+  run.
 - **Port 1337 already in use:** stop Decky Loader or another `zerodeckd`, or pass `--port 1338`.
 - **CEF not found:** `dev-run.sh` only starts the daemon; QAM/CEF features need Steam running with
   remote debugging enabled. HTTP/WebSocket endpoints work without it.
-- **More details:** see [`docs/migration/final-report.md`](../migration/final-report.md) and
+- **More details:** see [`docs/README.md`](../README.md) and
   [`tools/blood/README.md`](../../tools/blood/README.md).

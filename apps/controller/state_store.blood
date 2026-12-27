@@ -46,6 +46,7 @@ pub fn StoreError.message(err: StoreError) -> str {
             let detail = match kind {
                 .NotFound => "not found",
                 .Denied => "permission denied",
+                .NotPermitted => "operation not permitted",
                 .Exists => "already exists",
                 .NotDir => "not a directory",
                 .IsDir => "is a directory",

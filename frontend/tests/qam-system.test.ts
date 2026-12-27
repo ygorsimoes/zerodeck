@@ -57,13 +57,13 @@ test('cli-only exposes channel controls and the exact external approval surface'
   assert.match(html, /Desktop Mode/);
   assert.match(html, /Stable/);
   assert.match(html, /Beta/);
-  assert.match(html, /Instalar versão/);
-  assert.match(html, /Instalar preview/);
-  assert.match(html, /Rollback offline/);
+  assert.match(html, /Install version/);
+  assert.match(html, /Install preview/);
+  assert.match(html, /Offline rollback/);
   assert.match(html, /admin authorize --plan plan-123/);
-  assert.match(html, /Digest do host/);
-  assert.match(html, /Aplicar plano/);
-  assert.match(html, /Cancelar plano/);
+  assert.match(html, /Host digest/);
+  assert.match(html, /Apply plan/);
+  assert.match(html, /Cancel plan/);
 });
 
 test('a pending plan is restored from SystemStatus after a frontend reinjection', () => {
@@ -76,9 +76,9 @@ test('a pending plan is restored from SystemStatus after a frontend reinjection'
       },
     }),
   );
-  assert.match(html, /Detalhes do plano/);
+  assert.match(html, /Plan details/);
   assert.match(html, /plan-123/);
-  assert.match(html, /Digest do host/);
+  assert.match(html, /Host digest/);
 });
 
 test('polkit exposes the same actions without the Desktop Mode hint', () => {
@@ -87,7 +87,7 @@ test('polkit exposes the same actions without the Desktop Mode hint', () => {
       status: { ...baseStatus, admin_authorization: 'polkit' },
     }),
   );
-  assert.match(html, /Atualizar canal/);
+  assert.match(html, /Update channel/);
   assert.match(html, /Stable/);
   assert.doesNotMatch(html, /Desktop Mode/);
 });
@@ -107,13 +107,13 @@ test('an active operation disables every mutating control', () => {
     }),
   );
   for (const label of [
-    'Verificar atualizações',
-    'Atualizar canal',
+    'Check for updates',
+    'Update channel',
     'Stable',
     'Beta',
-    'Rollback offline',
-    'Instalar versão',
-    'Instalar preview',
+    'Offline rollback',
+    'Install version',
+    'Install preview',
   ]) {
     assert.match(
       html,
@@ -140,8 +140,8 @@ test('an active operation restored from SystemStatus survives a frontend reinjec
       },
     }),
   );
-  assert.match(html, /Operação: reconnecting/);
-  assert.match(html, /<button[^>]*disabled[^>]*>Atualizar canal<\/button>/);
+  assert.match(html, /Operation: reconnecting/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Update channel<\/button>/);
 });
 
 test('an operation with known progress is rendered as a bounded percentage', () => {
@@ -172,7 +172,7 @@ test('a command for another plan is not rendered', () => {
     }),
   );
   assert.doesNotMatch(html, /zerodeck-authorization-command/);
-  assert.doesNotMatch(html, /Autorize no Desktop Mode/);
+  assert.doesNotMatch(html, /Authorize in Desktop Mode/);
 });
 
 test('a pending plan locks plan creation but keeps apply and cancel available', () => {
@@ -184,12 +184,12 @@ test('a pending plan locks plan creation but keeps apply and cancel available', 
     }),
   );
   for (const label of [
-    'Atualizar canal',
+    'Update channel',
     'Stable',
     'Beta',
-    'Instalar versão',
-    'Instalar preview',
-    'Desinstalar',
+    'Install version',
+    'Install preview',
+    'Uninstall',
   ]) {
     assert.match(
       html,
@@ -197,7 +197,7 @@ test('a pending plan locks plan creation but keeps apply and cancel available', 
       `${label} must be disabled while a plan is pending`,
     );
   }
-  for (const label of ['Aplicar plano', 'Cancelar plano']) {
+  for (const label of ['Apply plan', 'Cancel plan']) {
     assert.match(
       html,
       new RegExp(`<button(?![^>]*disabled)[^>]*>${label}</button>`),
@@ -213,8 +213,8 @@ test('an out-of-range plan timestamp does not blank the panel', () => {
       plan: { ...plan, expires_at: Number.MAX_VALUE },
     }),
   );
-  assert.match(html, /data inválida/);
-  assert.match(html, /Detalhes do plano/);
+  assert.match(html, /invalid date/);
+  assert.match(html, /Plan details/);
 });
 
 test('the authorization hint is hidden until a real command exists', () => {
@@ -223,7 +223,7 @@ test('the authorization hint is hidden until a real command exists', () => {
       status: { ...baseStatus, admin_authorization: 'cli-only' },
     }),
   );
-  assert.doesNotMatch(html, /Autorize no Desktop Mode/);
+  assert.doesNotMatch(html, /Authorize in Desktop Mode/);
   assert.doesNotMatch(html, /zerodeck-authorization-command/);
 });
 
@@ -244,19 +244,19 @@ test('stale and disconnected snapshots display a warning and disable every privi
       }),
     );
     assert.match(html, new RegExp(`data-state="${kind}"`));
-    assert.match(html, /desabilitadas/);
-    assert.match(html, /Detalhes do plano/);
+    assert.match(html, /disabled/);
+    assert.match(html, /Plan details/);
     for (const label of [
-      'Verificar atualizações',
-      'Atualizar canal',
+      'Check for updates',
+      'Update channel',
       'Stable',
       'Beta',
-      'Rollback offline',
-      'Instalar versão',
-      'Instalar preview',
-      'Aplicar plano',
-      'Cancelar plano',
-      'Desinstalar',
+      'Offline rollback',
+      'Install version',
+      'Install preview',
+      'Apply plan',
+      'Cancel plan',
+      'Uninstall',
     ]) {
       assert.match(
         html,
@@ -286,10 +286,10 @@ test('loading, incompatible and indeterminate states disable privileged actions'
   for (const state of states) {
     const html = renderToStaticMarkup(createElement(SystemPanel, { state }));
     assert.match(html, new RegExp(`data-state="${state.kind}"`));
-    assert.match(html, /<button[^>]*disabled[^>]*>Verificar atualizações<\/button>/);
+    assert.match(html, /<button[^>]*disabled[^>]*>Check for updates<\/button>/);
     if (state.kind === 'indeterminate') {
-      assert.match(html, /<button[^>]*disabled[^>]*>Aplicar plano<\/button>/);
-      assert.match(html, /<button[^>]*disabled[^>]*>Cancelar plano<\/button>/);
+      assert.match(html, /<button[^>]*disabled[^>]*>Apply plan<\/button>/);
+      assert.match(html, /<button[^>]*disabled[^>]*>Cancel plan<\/button>/);
     }
   }
 });
@@ -318,7 +318,7 @@ test('explicit null operations and plans are not revived from the status snapsho
     }),
   );
   assert.doesNotMatch(html, /zerodeck-operation/);
-  assert.doesNotMatch(html, /Detalhes do plano/);
-  assert.doesNotMatch(html, /Aplicar plano/);
-  assert.doesNotMatch(html, /Cancelar plano/);
+  assert.doesNotMatch(html, /Plan details/);
+  assert.doesNotMatch(html, /Apply plan/);
+  assert.doesNotMatch(html, /Cancel plan/);
 });

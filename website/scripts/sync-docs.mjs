@@ -9,7 +9,6 @@ export const defaultSources = [
   ['docs/README.md', 'index.md'],
   ['docs/meta.json', 'meta.json'],
   ['docs/guides/steamdeck.md', 'guides/steamdeck.md'],
-  ['docs/guides/lifecycle-stabilization.md', 'guides/lifecycle-stabilization.md'],
   ['docs/guides/meta.json', 'guides/meta.json'],
   ['docs/architecture', 'architecture'],
   ['SECURITY.md', 'security.md'],

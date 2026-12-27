@@ -286,7 +286,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       if (connected) {
         void systemController.setConnected(true);
       } else {
-        systemController.disconnect('conexão perdida');
+        systemController.disconnect('connection lost');
       }
     };
     // Align with the monitor's current state on mount or when the monitor instance changes.
@@ -507,7 +507,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   };
 
   const uninstall = async (name: string) => {
-    const message = `Remover o plugin ${name}?`;
+    const message = `Remove plugin ${name}?`;
     const confirm = props.confirm ?? ((text: string) => globalThis.confirm(text));
     let approved = false;
     try {

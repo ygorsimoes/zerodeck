@@ -37,13 +37,13 @@
 ## 🧪 Verification & Quality Checklist
 
 > [!TIP]
-> Run `just check` before pushing: it validates Blood, Python, the package graph and the frontend inside the same Docker image CI uses. Run `just ci` for the full CI set (Python matrix, infra lint, runtime smoke test, root-only `test-privileged`).
+> Run `just check` before pushing: it validates Blood, Python, the package graph, frontend, website and release checks inside the same Docker image CI uses. Run `just ci` for the full CI set (Python matrix, infra lint, lifecycle/recovery, runtime smoke test and root-only `test-privileged`).
 
-- [ ] 🩸 **Blood:** `blood check`, `blood lint`, and `blood test --engine native` pass (Blood `0.0.22`)
+- [ ] 🩸 **Blood:** `blood check` and `blood test --engine native` pass (Blood `0.0.24`; `blood lint` is advisory only and not a merge gate)
 - [ ] 🐍 **Python:** `unittest`, `ruff check hosts/python`, and `pyright --project hosts/python` (strict) pass
 - [ ] 🎮 **Frontend:** `pnpm --dir frontend exec biome check .`, `tsc --noEmit`, `build`, and `node --test` pass
 - [ ] 🐳 **Docker / CI:** `just ci` passes (when `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/` or `.github/**` changed)
-- [ ] 🛡️ **Safety & Licensing:** Any FFI/C shim is limited to `packages/platform/*` with explicit symbols and `allow_ffi`; clean-room **MIT** boundaries are strictly respected (no GPL code copied)
+- [ ] 🛡️ **Safety & Licensing:** Any FFI/C shim is limited to `packages/platform/*` or the audited `packages/lifecycle/trust_crypto` boundary with explicit symbols and `allow_ffi`; clean-room **MIT** boundaries are strictly respected (no GPL code copied)
 
 ## 📸 Optional on-device evidence
 

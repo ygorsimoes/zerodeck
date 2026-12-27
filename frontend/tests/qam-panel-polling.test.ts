@@ -292,17 +292,17 @@ test('QamApp follows the router connection monitor for disconnect and one reconn
       dom.window.dispatchEvent(new dom.window.Event('offline'));
       await flush();
     });
-    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Daemon desconectado/);
+    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Daemon disconnected/);
 
     await act(async () => {
       connected = false;
       for (const listener of connectionListeners) listener(false);
       await flush();
     });
-    assert.match(dom.window.document.body.textContent ?? '', /Daemon desconectado/);
+    assert.match(dom.window.document.body.textContent ?? '', /Daemon disconnected/);
     assert.match(
       dom.window.document.body.innerHTML,
-      /<button[^>]*disabled[^>]*>Verificar atualizações<\/button>/,
+      /<button[^>]*disabled[^>]*>Check for updates<\/button>/,
     );
 
     const beforeReconnect = statusCalls;
@@ -315,7 +315,7 @@ test('QamApp follows the router connection monitor for disconnect and one reconn
       await flush();
     });
     assert.equal(statusCalls, beforeReconnect + 1, 'reconnect reconciles exactly once');
-    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Daemon desconectado/);
+    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Daemon disconnected/);
   } finally {
     await act(async () => {
       root.unmount();

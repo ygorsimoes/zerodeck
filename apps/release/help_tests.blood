@@ -1,0 +1,94 @@
+/// Unit tests for root and per-subcommand help text (`DXC-10`).
+namespace release
+
+test "subcommand help returns specific usage distinct from root help" {
+    let root_help: str = help_text()
+    assert root_help.contains("Usage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]")
+    assert subcommand_help_text([]) == .Some(root_help.clone())
+
+    let cases: [str; 28] = [
+        "versions",
+        "archive",
+        "assets",
+        "body",
+        "package",
+        "manifest",
+        "plan",
+        "cut",
+        "candidate",
+        "tag",
+        "publish",
+        "attest",
+        "verify",
+        "verify-descriptor",
+        "qualify",
+        "verify-predicate",
+        "provenance",
+        "verify-channel",
+        "sign-channel",
+        "update-channels",
+        "preview-prepare",
+        "preview-publish",
+        "preview-revoke",
+        "sign-preview-index",
+        "verify-preview-index",
+        "promote-image-aliases",
+        "docs-links",
+        "doctor",
+    ]
+    for cmd in cases {
+        let argv: [str; 1] = [cmd.clone()]
+        match subcommand_help_text(argv) {
+            .Some(text) => {
+                assert text != root_help
+                assert text.contains("zerodeck-release ${cmd}")
+                assert text.contains("-h, --help")
+            }
+            .None => std.test.fail_msg("missing help for subcommand '${cmd}'"),
+        }
+    }
+
+    assert subcommand_help_text(["unknown-cmd"]) is .None
+}
+
+test "nested subcommand help covers versions check/sync/bump and archive/provenance/docs-links" {
+    let root_help: str = help_text()
+
+    match subcommand_help_text(["versions", "check"]) {
+        .Some(text) => {
+            assert text != root_help
+            assert text.contains("Usage: zerodeck-release versions check [ROOT]")
+            assert text.contains("check-version: ok (<VERSION>)")
+        }
+        .None => std.test.fail_msg("missing help for versions check"),
+    }
+
+    match subcommand_help_text(["versions", "sync"]) {
+        .Some(text) => {
+            assert text != root_help
+            assert text.contains("Usage: zerodeck-release versions sync [ROOT]")
+            assert text.contains("packages/contracts/version.blood")
+        }
+        .None => std.test.fail_msg("missing help for versions sync"),
+    }
+
+    match subcommand_help_text(["versions", "bump"]) {
+        .Some(text) => assert text.contains("Usage: zerodeck-release versions bump <ROOT> <VERSION>"),
+        .None => std.test.fail_msg("missing help for versions bump"),
+    }
+
+    assert subcommand_help_text(["versions", "bogus"]) is .None
+
+    match subcommand_help_text(["archive", "validate"]) {
+        .Some(text) => assert text.contains("--current"),
+        .None => std.test.fail_msg("missing help for archive validate"),
+    }
+    match subcommand_help_text(["provenance", "verify-build"]) {
+        .Some(text) => assert text.contains("--source-sha"),
+        .None => std.test.fail_msg("missing help for provenance verify-build"),
+    }
+    match subcommand_help_text(["docs-links", "check"]) {
+        .Some(text) => assert text.contains("--require"),
+        .None => std.test.fail_msg("missing help for docs-links check"),
+    }
+}

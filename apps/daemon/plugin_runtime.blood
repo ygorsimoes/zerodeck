@@ -926,7 +926,7 @@ fn reserve_plugin_install_directory(
     owner_ipc_id: str,
     directory: str,
 ) -> Result<(), (str, str)> {
-    let own_index: Option<u64> = .None
+    let owned_count = 0u64
     let n = coord.plugin_install_reservations.len()
     for i in 0u64..n {
         let r = coord.plugin_install_reservations[i].clone()
@@ -934,20 +934,24 @@ fn reserve_plugin_install_directory(
             return .Err(install_reservation_conflict(directory.clone()))
         }
         if r.owner_ipc_id == owner_ipc_id {
-            own_index = .Some(i)
+            owned_count = owned_count + 1u64
         }
     }
-    match own_index {
-        .Some(i) => {
-            coord.plugin_install_reservations[i].directory = directory.clone()
+    if owned_count > 0u64 {
+        // A single job can hold multiple name reservations (for example a rename upgrade); every
+        // reservation owned by that job must carry the directory so `install_reservation_blocks`
+        // and other scans see the target directory consistently.
+        for i in 0u64..n {
+            if coord.plugin_install_reservations[i].owner_ipc_id == owner_ipc_id {
+                coord.plugin_install_reservations[i].directory = directory.clone()
+            }
         }
-        .None => {
-            coord.plugin_install_reservations.push(PluginInstallReservation {
-                plugin_name: "".clone(),
-                directory: directory.clone(),
-                owner_ipc_id: owner_ipc_id.clone(),
-            })
-        }
+    } else {
+        coord.plugin_install_reservations.push(PluginInstallReservation {
+            plugin_name: "".clone(),
+            directory: directory.clone(),
+            owner_ipc_id: owner_ipc_id.clone(),
+        })
     }
     .Ok(())
 }
@@ -1752,6 +1756,11 @@ pub fn set_plugin_order_managed(
     mut coord: CallCoordinator,
     order: Vec<str>,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    for name in order.clone() {
+        if install_reservation_blocks(coord.clone(), name.clone()) {
+            return .Err(install_reservation_conflict(name))
+        }
+    }
     let next_json = match prepare_order_settings(coord.settings_json.clone(), order.clone()) {
         .Ok(json) => json,
         .Err(err) => return .Err(err),
@@ -1911,7 +1920,6 @@ pub fn uninstall_plugin_managed(
         .Ok(()) => {}
         .Err(_) => return .Err(("PluginAdministrationRequiredError", "plugin `${plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone())),
     }
-    coord.discard_and_queue_outputs(now_ns, plugin.name.clone())
     let plugins_dir = coord.plugins_dir.clone()
     let dir_name = plugin.directory.clone()
     let journal_path = "${plugins_dir}/${plugins.journal_file_name(dir_name.clone())}"
@@ -1986,6 +1994,9 @@ pub fn uninstall_plugin_managed(
     }
     commit_prepared_strip(mut coord, prepared)
     remove_plugin_entry(mut coord, dir_name.clone())
+    // In-flight RPCs are cancelled only after the durable purge, settings persistence, and catalog
+    // removal committed so a partial purge failure leaves the plugin installed and responsive.
+    coord.discard_and_queue_outputs(now_ns, plugin.name.clone())
     .Ok("true".clone())
 }
 

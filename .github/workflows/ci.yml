@@ -51,6 +51,30 @@ jobs:
         run: just check-blood
       - name: Benchmark smoke (smoke profile, ZeroDeck, no thresholds)
         run: just bench-smoke
+      - name: Write benchmark smoke summary (no thresholds)
+        if: always()
+        run: |
+          set -euo pipefail
+          report=""
+          if [[ -d bench/results ]]; then
+            report="$(find bench/results -mindepth 2 -maxdepth 2 -name report.md -type f | sort | tail -n 1 || true)"
+          fi
+          {
+            echo "### Benchmark smoke (no thresholds)"
+            if [[ -n "${report}" && -f "${report}" ]]; then
+              cat "${report}"
+            else
+              echo "No benchmark report was produced under \`bench/results/\`."
+            fi
+          } >>"${GITHUB_STEP_SUMMARY}"
+      - name: Upload benchmark smoke results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-smoke-results
+          path: bench/results/**
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Fast infrastructure/policy gate kept under the required `infra` id. It needs no dev image and no
   # Blood toolchain: `just lint-infra` syncs the toolchain pins and glibc-sysroot block and runs

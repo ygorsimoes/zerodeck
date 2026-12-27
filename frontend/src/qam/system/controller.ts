@@ -101,7 +101,7 @@ export class SystemController {
   }
 
   /** Marks the router connection as lost, preserving the last snapshot for display only. */
-  disconnect(reason = 'conexão perdida'): void {
+  disconnect(reason = 'connection lost'): void {
     if (this.disposed) return;
     const wasConnected = this.connected;
     this.connected = false;
@@ -115,7 +115,7 @@ export class SystemController {
   }
 
   /** Updates connection state from an external connection monitor. */
-  setConnected(connected: boolean, reason = 'conexão perdida'): Promise<void> {
+  setConnected(connected: boolean, reason = 'connection lost'): Promise<void> {
     if (!connected) {
       this.disconnect(reason);
       return Promise.resolve();
@@ -214,20 +214,20 @@ export class SystemController {
   async check(): Promise<void> {
     if (this.disposed || this.mutation !== null) return;
     if (!this.connected) {
-      this.blocked('Sem conexão com o daemon');
+      this.blocked('No connection to the daemon');
       return;
     }
     const snapshot = this.freshSnapshot();
     if (!snapshot) {
-      this.blocked('O estado do sistema não está atualizado');
+      this.blocked('System state is not up to date');
       return;
     }
     if (!isAdminAvailable(snapshot.status)) {
-      this.blocked('Contrato administrativo incompatível ou indisponível');
+      this.blocked('Administrative contract incompatible or unavailable');
       return;
     }
     if (isActiveOperation(snapshot.operation)) {
-      this.blocked('Há uma operação administrativa em andamento');
+      this.blocked('An administrative operation is in progress');
       return;
     }
     const intent: IndeterminateIntent = {
@@ -243,10 +243,7 @@ export class SystemController {
       const result = await this.api.check();
       if (this.disposed || epoch !== this.epoch) return;
       if (!isAdminCheckResult(result)) {
-        this.markIndeterminate(
-          invalidMutationResponse('resposta inválida de verificação de atualização'),
-          intent,
-        );
+        this.markIndeterminate(invalidMutationResponse('invalid update check response'), intent);
         return;
       }
       await this.reloadStatusForMutation(epoch, result.operation ?? undefined);
@@ -261,24 +258,24 @@ export class SystemController {
   async plan(action: AdminAction): Promise<void> {
     if (this.disposed || this.mutation !== null) return;
     if (!this.connected) {
-      this.blocked('Sem conexão com o daemon');
+      this.blocked('No connection to the daemon');
       return;
     }
     const snapshot = this.freshSnapshot();
     if (!snapshot) {
-      this.blocked('O estado do sistema não está atualizado');
+      this.blocked('System state is not up to date');
       return;
     }
     if (!isAdminAvailable(snapshot.status)) {
-      this.blocked('Contrato administrativo incompatível ou indisponível');
+      this.blocked('Administrative contract incompatible or unavailable');
       return;
     }
     if (isActiveOperation(snapshot.operation)) {
-      this.blocked('Há uma operação administrativa em andamento');
+      this.blocked('An administrative operation is in progress');
       return;
     }
     if (snapshot.plan !== null) {
-      this.blocked('Já existe um plano pendente');
+      this.blocked('A plan is already pending');
       return;
     }
     const installedGeneration = installedGenerationKey(snapshot.status);
@@ -290,7 +287,7 @@ export class SystemController {
       if (this.disposed || epoch !== this.epoch) return;
       if (!isAdminPlanShape(plan)) {
         this.markIndeterminate(
-          invalidMutationResponse('resposta inválida de plano administrativo'),
+          invalidMutationResponse('invalid administrative plan response'),
           intent,
         );
         return;
@@ -299,21 +296,21 @@ export class SystemController {
       const current = this.freshSnapshot();
       if (!current) {
         this.markIndeterminate(
-          invalidMutationResponse('estado do sistema não está mais atualizado'),
+          invalidMutationResponse('system state is no longer up to date'),
           planIntent,
         );
         return;
       }
       if (installedGenerationKey(current.status) !== installedGeneration) {
         this.markIndeterminate(
-          invalidMutationResponse('a geração instalada mudou durante a preparação do plano'),
+          invalidMutationResponse('installed generation changed while preparing the plan'),
           planIntent,
         );
         return;
       }
       if (!planMatchesInstalled(plan, current.status.installed)) {
         this.markIndeterminate(
-          invalidMutationResponse('o plano não corresponde à geração instalada confirmada'),
+          invalidMutationResponse('plan does not match the confirmed installed generation'),
           planIntent,
         );
         return;
@@ -341,25 +338,25 @@ export class SystemController {
   async authorize(): Promise<void> {
     if (this.disposed || this.mutation !== null) return;
     if (!this.connected) {
-      this.blocked('Sem conexão com o daemon');
+      this.blocked('No connection to the daemon');
       return;
     }
     const snapshot = this.freshSnapshot();
     if (!snapshot) {
-      this.blocked('O estado do sistema não está atualizado');
+      this.blocked('System state is not up to date');
       return;
     }
     if (!isAdminAvailable(snapshot.status)) {
-      this.blocked('Contrato administrativo incompatível ou indisponível');
+      this.blocked('Administrative contract incompatible or unavailable');
       return;
     }
     if (isActiveOperation(snapshot.operation)) {
-      this.blocked('Há uma operação administrativa em andamento');
+      this.blocked('An administrative operation is in progress');
       return;
     }
     const plan = snapshot.plan;
     if (!plan || !isCurrentPlanValid(snapshot, plan, this.now())) {
-      this.blocked('Plano inválido ou expirado');
+      this.blocked('Invalid or expired plan');
       return;
     }
     const intent = this.intentForPlanTransition('authorize', plan, snapshot.status);
@@ -381,25 +378,25 @@ export class SystemController {
   async apply(): Promise<void> {
     if (this.disposed || this.mutation !== null) return;
     if (!this.connected) {
-      this.blocked('Sem conexão com o daemon');
+      this.blocked('No connection to the daemon');
       return;
     }
     const snapshot = this.freshSnapshot();
     if (!snapshot) {
-      this.blocked('O estado do sistema não está atualizado');
+      this.blocked('System state is not up to date');
       return;
     }
     if (!isAdminAvailable(snapshot.status)) {
-      this.blocked('Contrato administrativo incompatível ou indisponível');
+      this.blocked('Administrative contract incompatible or unavailable');
       return;
     }
     if (isActiveOperation(snapshot.operation)) {
-      this.blocked('Há uma operação administrativa em andamento');
+      this.blocked('An administrative operation is in progress');
       return;
     }
     let plan = snapshot.plan;
     if (!plan || !isCurrentPlanValid(snapshot, plan, this.now())) {
-      this.blocked('Plano inválido ou expirado');
+      this.blocked('Invalid or expired plan');
       return;
     }
     const applyIntent = this.intentForPlanTransition('apply', plan, snapshot.status);
@@ -412,7 +409,7 @@ export class SystemController {
         plan = authorized;
       }
       if (plan.authorized_at == null) {
-        throw new Error('autorização externa ainda não registrada');
+        throw new Error('external authorization not yet recorded');
       }
       await this.applyCurrentPlan(plan, epoch);
     } catch (err: unknown) {
@@ -426,25 +423,25 @@ export class SystemController {
   async cancel(): Promise<void> {
     if (this.disposed || this.mutation !== null) return;
     if (!this.connected) {
-      this.blocked('Sem conexão com o daemon');
+      this.blocked('No connection to the daemon');
       return;
     }
     const snapshot = this.freshSnapshot();
     if (!snapshot) {
-      this.blocked('O estado do sistema não está atualizado');
+      this.blocked('System state is not up to date');
       return;
     }
     if (!isAdminAvailable(snapshot.status)) {
-      this.blocked('Contrato administrativo incompatível ou indisponível');
+      this.blocked('Administrative contract incompatible or unavailable');
       return;
     }
     if (isActiveOperation(snapshot.operation)) {
-      this.blocked('Há uma operação administrativa em andamento');
+      this.blocked('An administrative operation is in progress');
       return;
     }
     const plan = snapshot.plan;
     if (!plan || plan.id.length === 0 || plan.consumed) {
-      this.blocked('Nenhum plano válido para cancelar');
+      this.blocked('No valid plan to cancel');
       return;
     }
     const intent = this.intentForPlanTransition('cancel', plan, snapshot.status);
@@ -454,10 +451,7 @@ export class SystemController {
       const result = await this.api.cancel(plan.id);
       if (this.disposed || epoch !== this.epoch) return;
       if (!isAdminCancelResult(result)) {
-        this.markIndeterminate(
-          invalidMutationResponse('resposta inválida de cancelamento'),
-          intent,
-        );
+        this.markIndeterminate(invalidMutationResponse('invalid cancellation response'), intent);
         return;
       }
       if (result.cancelled) {
@@ -509,7 +503,7 @@ export class SystemController {
       if (!isSystemStatusCompatible(status)) {
         this.setRemote({
           kind: 'incompatible',
-          reason: 'schema ou capacidades não suportados',
+          reason: 'unsupported schema or capabilities',
           snapshot: snapshotOf(this.remote),
         });
         return;
@@ -589,7 +583,7 @@ export class SystemController {
     if (!isSystemStatusCompatible(status)) {
       this.setRemote({
         kind: 'incompatible',
-        reason: 'schema ou capacidades não suportados',
+        reason: 'unsupported schema or capabilities',
         snapshot: previous,
       });
       return false;
@@ -747,7 +741,7 @@ export class SystemController {
     if (!isSystemStatusCompatible(status)) {
       this.setRemote({
         kind: 'incompatible',
-        reason: 'schema ou capacidades não suportados',
+        reason: 'unsupported schema or capabilities',
         snapshot: previous,
       });
       return false;
@@ -804,7 +798,7 @@ export class SystemController {
       if (!isSystemStatusCompatible(status)) {
         this.setRemote({
           kind: 'incompatible',
-          reason: 'schema ou capacidades não suportados',
+          reason: 'unsupported schema or capabilities',
           snapshot: snapshotOf(this.remote),
         });
         return;
@@ -844,7 +838,7 @@ export class SystemController {
       snapshot.plan?.id !== plan.id ||
       !isCurrentPlanValid(snapshot, plan, this.now())
     ) {
-      throw new Error('plano inválido ou expirado');
+      throw new Error('invalid or expired plan');
     }
     const intent = this.intentForPlanTransition('authorize', plan, snapshot.status);
     try {
@@ -855,7 +849,7 @@ export class SystemController {
         authorized.id !== plan.id ||
         authorized.operation_id !== plan.operation_id
       ) {
-        this.markIndeterminate(invalidMutationResponse('resposta inválida de autorização'), intent);
+        this.markIndeterminate(invalidMutationResponse('invalid authorization response'), intent);
         return null;
       }
       const current = snapshotOf(this.remote);
@@ -899,10 +893,10 @@ export class SystemController {
       snapshot.plan?.id !== plan.id ||
       !isCurrentPlanValid(snapshot, plan, this.now())
     ) {
-      throw new Error('plano inválido ou expirado');
+      throw new Error('invalid or expired plan');
     }
     if (plan.authorized_at == null) {
-      throw new Error('autorização externa ainda não registrada');
+      throw new Error('external authorization not yet recorded');
     }
     const intent = this.intentForPlanTransition('apply', plan, snapshot.status);
     try {
@@ -913,7 +907,7 @@ export class SystemController {
         operation.plan_id !== plan.id ||
         operation.id !== plan.operation_id
       ) {
-        this.markIndeterminate(invalidMutationResponse('resposta inválida de operação'), intent);
+        this.markIndeterminate(invalidMutationResponse('invalid operation response'), intent);
         return;
       }
       const current = snapshotOf(this.remote);
@@ -1089,7 +1083,7 @@ export class SystemController {
         return {
           kind: 'indeterminate',
           snapshot,
-          reason: this.pendingReason ?? 'resultado desconhecido',
+          reason: this.pendingReason ?? 'unknown result',
           operationId: this.pendingIntent.operationId,
           intent: this.pendingIntent,
         };

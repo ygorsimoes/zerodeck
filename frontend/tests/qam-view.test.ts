@@ -190,10 +190,10 @@ test('the ZeroDeck area works without plugins and reports the last check', () =>
       now: 1_700_000_100_000,
     }),
   );
-  assert.match(html, /Atualizações/);
-  assert.match(html, /Você está na versão mais recente do canal stable/);
-  assert.match(html, /Diagnóstico/);
-  assert.match(html, /Host Python: pronto/);
+  assert.match(html, /Updates/);
+  assert.match(html, /You are on the latest version of the stable channel/);
+  assert.match(html, /Diagnostics/);
+  assert.match(html, /Python host: ready/);
   assert.doesNotMatch(html, /No plugins installed/);
 });
 
@@ -215,11 +215,11 @@ test('diagnostics report SteamOS, the Steam client and an ESM client without fal
       now: 1_700_000_100_000,
     }),
   );
-  assert.match(html, /Sistema: SteamOS 3\.9\.5 \(20261023\.100\)/);
-  assert.match(html, /Cliente Steam: beta · em execução/);
-  assert.match(html, /Depuração CEF: desativada/);
-  assert.match(html, /Integração Steam: active · esm/);
-  assert.match(html, /ES modules nativos/);
+  assert.match(html, /System: SteamOS 3\.9\.5 \(20261023\.100\)/);
+  assert.match(html, /Steam client: beta · running/);
+  assert.match(html, /CEF debugging: disabled/);
+  assert.match(html, /Steam integration: active · esm/);
+  assert.match(html, /native ES modules/);
   assert.doesNotMatch(html, /class="zerodeck-qam-error"/);
   assert.match(html, /button\[aria-selected="true"\]/);
   assert.doesNotMatch(html, /button\[aria-pressed="true"\]/);
@@ -248,7 +248,7 @@ test('an invalid CEF marker is reported as invalid, not unknown', () => {
       now: 1_700_000_100_000,
     }),
   );
-  assert.match(html, /Depuração CEF: inválida/);
+  assert.match(html, /CEF debugging: invalid/);
 });
 
 test('an expired update result is never presented as current', () => {
@@ -270,9 +270,9 @@ test('an expired update result is never presented as current', () => {
       now: 1_900_000_000_000,
     }),
   );
-  assert.match(html, /Não é possível confirmar que a versão está atualizada/);
-  assert.match(html, /vencido/i);
-  assert.doesNotMatch(html, /Você está na versão mais recente/);
+  assert.match(html, /Cannot confirm that the version is up to date/);
+  assert.match(html, /expired/i);
+  assert.doesNotMatch(html, /You are on the latest version/);
 });
 
 test('a missing check never claims the version is current', () => {
@@ -286,8 +286,8 @@ test('a missing check never claims the version is current', () => {
       update: { outcome: 'never' },
     }),
   );
-  assert.match(html, /Nenhuma verificação registrada/);
-  assert.doesNotMatch(html, /versão mais recente/);
+  assert.match(html, /No check recorded/);
+  assert.doesNotMatch(html, /latest version/);
 });
 
 test('an unreadable check is reported as unavailable', () => {
@@ -300,7 +300,7 @@ test('an unreadable check is reported as unavailable', () => {
       update: { outcome: 'unreadable' },
     }),
   );
-  assert.match(html, /Não foi possível ler a última verificação/);
+  assert.match(html, /Could not read the last check/);
 });
 
 test('the plugin list shows state and opens management on selection', () => {
@@ -316,7 +316,7 @@ test('the plugin list shows state and opens management on selection', () => {
     }),
   );
   assert.match(html, /data-testid="zerodeck-plugin-list"/);
-  assert.match(html, /Desativado/);
+  assert.match(html, /Disabled/);
   assert.doesNotMatch(html, /data-testid="zerodeck-qam-plugin"/);
 
   const detail = renderToStaticMarkup(
@@ -327,7 +327,7 @@ test('the plugin list shows state and opens management on selection', () => {
       plugins: [{ name: 'Demo', version: '1.0', state: 'Running', disabled: false }],
     }),
   );
-  assert.match(detail, /<summary>Gerenciar<\/summary>/);
+  assert.match(detail, /<summary>Manage<\/summary>/);
   assert.match(detail, /aria-label="Back to plugins"/);
 });
 
@@ -371,8 +371,8 @@ test('an available release names its version and channel', () => {
     available: { version: '0.3.0', digest: 'd'.repeat(64), channel: 'stable' },
     failure: null,
   });
-  assert.match(html, /Versão 0\.3\.0 disponível no canal stable/);
-  assert.match(html, /prepare o plano no painel e autorize/);
+  assert.match(html, /Version 0\.3\.0 available on the stable channel/);
+  assert.match(html, /prepare the plan in the panel and authorize/);
 });
 
 test('a failed check names the coarse reason', () => {
@@ -382,14 +382,14 @@ test('a failed check names the coarse reason', () => {
     channel: 'stable',
     failure: 'unreachable',
   });
-  assert.match(html, /A última verificação falhou \(canal inacessível\)/);
-  assert.doesNotMatch(html, /versão mais recente/);
+  assert.match(html, /The last check failed \(channel unreachable\)/);
+  assert.doesNotMatch(html, /latest version/);
 });
 
 test('an unreachable daemon is reported without claiming currency', () => {
   const html = systemHtml(null);
-  assert.match(html, /Status de atualização indisponível/);
-  assert.doesNotMatch(html, /versão mais recente/);
+  assert.match(html, /Update status unavailable/);
+  assert.doesNotMatch(html, /latest version/);
 });
 
 test('up to date without an expiry is not presented as confirmed', () => {
@@ -400,8 +400,8 @@ test('up to date without an expiry is not presented as confirmed', () => {
     valid_until: null,
     failure: null,
   });
-  assert.match(html, /validade/i);
-  assert.doesNotMatch(html, /Você está na versão mais recente/);
+  assert.match(html, /validity/i);
+  assert.doesNotMatch(html, /You are on the latest version/);
 });
 
 test('a device clock before the check cannot confirm currency', () => {
@@ -415,8 +415,8 @@ test('a device clock before the check cannot confirm currency', () => {
     },
     1_700_000_000_000,
   );
-  assert.match(html, /relógio/i);
-  assert.doesNotMatch(html, /Você está na versão mais recente/);
+  assert.match(html, /clock/i);
+  assert.doesNotMatch(html, /You are on the latest version/);
 });
 
 test('an out-of-range timestamp does not take down the panel', () => {
@@ -427,5 +427,5 @@ test('an out-of-range timestamp does not take down the panel', () => {
     valid_until: 1_900_000_000,
     failure: null,
   });
-  assert.match(html, /data desconhecida/);
+  assert.match(html, /unknown date/);
 });

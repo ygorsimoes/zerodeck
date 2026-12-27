@@ -283,10 +283,10 @@ test('a transient failure preserves the last snapshot as stale and disables acti
 
   const html = renderToStaticMarkup(createElement(SystemPanel, { state: state.remote }));
   assert.match(html, /data-state="stale"/);
-  assert.match(html, /desatualizado/);
-  assert.match(html, /<button[^>]*disabled[^>]*>Verificar atualizações<\/button>/);
-  assert.match(html, /<button[^>]*disabled[^>]*>Aplicar plano<\/button>/);
-  assert.match(html, /<button[^>]*disabled[^>]*>Cancelar plano<\/button>/);
+  assert.match(html, /stale/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Check for updates<\/button>/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Apply plan<\/button>/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Cancel plan<\/button>/);
 
   // A later successful poll restores freshness instead of staying latched stale.
   api.statusImpl = async () => baseStatus({ pending_plan: plan });
@@ -507,8 +507,8 @@ test('panel derives operation and plan solely from the consolidated state', () =
     }),
   );
   assert.doesNotMatch(html, /zerodeck-operation/);
-  assert.doesNotMatch(html, /Detalhes do plano/);
-  assert.doesNotMatch(html, /Aplicar plano/);
+  assert.doesNotMatch(html, /Plan details/);
+  assert.doesNotMatch(html, /Apply plan/);
 });
 
 test('projected view keeps explicit nulls instead of reviving status fields', () => {
@@ -543,7 +543,7 @@ test('projected view keeps explicit nulls instead of reviving status fields', ()
     }),
   );
   assert.doesNotMatch(html, /zerodeck-operation/);
-  assert.doesNotMatch(html, /Detalhes do plano/);
+  assert.doesNotMatch(html, /Plan details/);
   assert.match(html, /data-state="stale"/);
 });
 

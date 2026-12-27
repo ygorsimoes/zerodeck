@@ -8,7 +8,7 @@ function fact(label: string, value: string): ReactNode {
 
 function describeSteamOs(environment: QamSteamEnvironment | null | undefined): string {
   const release = environment?.os;
-  if (!release) return 'não detectado';
+  if (!release) return 'not detected';
   const name = release.id === 'steamos' ? 'SteamOS' : release.id;
   if (release.version_id && release.build_id)
     return `${name} ${release.version_id} (${release.build_id})`;
@@ -20,20 +20,20 @@ function describeSteamOs(environment: QamSteamEnvironment | null | undefined): s
 function describeCefMarker(environment: QamSteamEnvironment | null | undefined): string {
   switch (environment?.cef_marker) {
     case 'present':
-      return 'ativada';
+      return 'enabled';
     case 'absent':
-      return 'desativada';
+      return 'disabled';
     case 'invalid':
-      return 'inválida';
+      return 'invalid';
     default:
-      return 'desconhecida';
+      return 'unknown';
   }
 }
 
 function describeSteamClient(environment: QamSteamEnvironment | null | undefined): string {
-  if (!environment) return 'não detectado';
-  const channel = environment.client_channel ?? 'canal desconhecido';
-  const running = environment.client_running ? 'em execução' : 'parado';
+  if (!environment) return 'not detected';
+  const channel = environment.client_channel ?? 'unknown channel';
+  const running = environment.client_running ? 'running' : 'stopped';
   return `${channel} · ${running}`;
 }
 
@@ -48,22 +48,22 @@ export function DiagnosticsPanel(props: QamViewProps): ReactNode {
   ]);
   return createElement(
     'section',
-    { 'data-testid': 'zerodeck-diagnostics', 'aria-label': 'Diagnóstico' },
-    createElement('h3', null, 'Diagnóstico'),
-    fact('Daemon', installed ? `conectado · v${installed.version}` : 'indisponível'),
-    fact('Sistema', describeSteamOs(props.steamEnvironment)),
-    fact('Cliente Steam', describeSteamClient(props.steamEnvironment)),
-    fact('Depuração CEF', describeCefMarker(props.steamEnvironment)),
+    { 'data-testid': 'zerodeck-diagnostics', 'aria-label': 'Diagnostics' },
+    createElement('h3', null, 'Diagnostics'),
+    fact('Daemon', installed ? `connected · v${installed.version}` : 'unavailable'),
+    fact('System', describeSteamOs(props.steamEnvironment)),
+    fact('Steam client', describeSteamClient(props.steamEnvironment)),
+    fact('CEF debugging', describeCefMarker(props.steamEnvironment)),
     fact(
-      'Superfície',
+      'Surface',
       props.surface === 'native'
-        ? 'menu rápido da Steam'
+        ? 'Steam Quick Access Menu'
         : props.surface === 'overlay'
-          ? 'sobreposição na página'
-          : 'desconhecida',
+          ? 'page overlay'
+          : 'unknown',
     ),
     fact(
-      'Integração Steam',
+      'Steam integration',
       props.steamStrategy && props.steamStrategy !== 'unknown'
         ? `${props.cefState} · ${props.steamStrategy}`
         : props.cefState,
@@ -74,17 +74,14 @@ export function DiagnosticsPanel(props: QamViewProps): ReactNode {
         ? createElement(
             'p',
             { className: 'zerodeck-qam-hint' },
-            'Este cliente Steam usa ES modules nativos; suporte em validação experimental.',
+            'This Steam client uses native ES modules; support is under experimental validation.',
           )
         : null,
+    fact('Safe mode', installed ? (installed.safe_mode ? 'enabled' : 'disabled') : 'unknown'),
     fact(
-      'Modo seguro',
-      installed ? (installed.safe_mode ? 'ativado' : 'desativado') : 'desconhecido',
+      'Python host',
+      installed ? (installed.python_host_ready ? 'ready' : 'unavailable') : 'unknown',
     ),
-    fact(
-      'Host Python',
-      installed ? (installed.python_host_ready ? 'pronto' : 'indisponível') : 'desconhecido',
-    ),
-    fact('Falhas de plugin', String(failing.size)),
+    fact('Plugin failures', String(failing.size)),
   );
 }

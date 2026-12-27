@@ -72,7 +72,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+        run: docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Plan, cut and dispatch
         id: cut
         env:

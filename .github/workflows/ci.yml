@@ -52,7 +52,7 @@ jobs:
       - name: Prepare Blood package cache
         run: mkdir -p "$HOME/.cache/blood"
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+        run: docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Blood check, graph, version, license, tests, 7 app builds and 44 TS parity
         run: just check-blood
 
@@ -163,7 +163,7 @@ jobs:
       # `just check-runtime` packages the release archives with `zerodeck-release`, which runs in
       # the pinned Blood image; `dev-image` builds `zerodeck-dev:local`, not this tag.
       - name: Build the pinned Blood dev image
-        run: docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+        run: docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
       - name: Lint the infrastructure before packaging
         run: just lint-infra
       - name: Set up Docker Buildx

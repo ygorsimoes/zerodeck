@@ -28,7 +28,7 @@ prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose r
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
 blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.24")
-blood := if native == "true" { "" } else { "docker run --rm --user 0:0 -e HOME=/root -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood\" -w /workspace " + blood_image }
+blood := if native == "true" { "" } else { "docker run --rm --user \"${DEV_UID}:${DEV_GID}\" -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood\" -w /workspace " + blood_image }
 
 # Python versions the worker host supports: 3.10 is the `requires-python` floor; the rest cover
 # SteamOS and newer hosts.
@@ -44,7 +44,7 @@ default:
 [group('dev')]
 setup:
     {{ if native == "true" { "true" } else { "docker compose build dev" } }}
-    {{ if native == "true" { "true" } else { "docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood" } }}
+    {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${DEV_UID}\" --build-arg DEV_GID=\"${DEV_GID}\" -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
 # Core checks before a PR: Blood checks/tests/builds, lints, Python/frontend/website (CI jobs blood/python/frontend/website)
@@ -267,9 +267,10 @@ preview-prepare key *args:
     if [[ "{{ native }}" == "true" ]]; then
         exec ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${key_path}"
     fi
-    exec docker run --rm --user 0:0 -e HOME=/root \
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
+        -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -v "$PWD:/workspace" \
-        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${container_key}"
@@ -287,11 +288,12 @@ preview-publish key *args:
     if [[ "{{ native }}" == "true" ]]; then
         exec ./.blood/bin/zerodeck-release preview-publish "$@" --key "${key_path}"
     fi
-    exec docker run --rm --user 0:0 -e HOME=/root \
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
+        -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
         -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE \
         -v "$PWD:/workspace" \
-        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release preview-publish "$@" --key "${container_key}"
@@ -440,11 +442,12 @@ update-channels repository channels_dir key:
         exec ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
             update-channels --directory "{{ channels_dir }}" --key "${key_path}"
     fi
-    exec docker run --rm --user 0:0 -e HOME=/root \
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
+        -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
         -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE \
         -v "$PWD:/workspace" \
-        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/root/.cache/blood" \
+        -v "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood" \
         -v "${key_path}:${container_key}:ro" \
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release --repo "{{ repository }}" \

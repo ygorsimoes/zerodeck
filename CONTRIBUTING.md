@@ -51,12 +51,14 @@ That is all. Run `just` to list every recipe.
 Build the pinned image and run the workspace checks directly:
 
 ```bash
-docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
+  -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 
 docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood check'
 
-docker run --rm --user 0:0 -v "$PWD":/workspace -v "$HOME/.cache/blood:/root/.cache/blood" \
+docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
   -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood test --engine native'
 
 docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
@@ -64,9 +66,11 @@ docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
 ```
 
 The image does not bake fetched Blood packages (`package.lock`). Run `blood pkg fetch` once inside
-the container or mount the host cache (`$HOME/.cache/blood` as `/root/.cache/blood` with `--user
-0:0`). Pass `--user "$(id -u):$(id -g)"` if your host user differs from `1000:1000`; pass `--user
-0:0` for privileged tests or a root-owned checkout.
+the container or mount the host cache (`$HOME/.cache/blood` as `/home/dev/.cache/blood`, matching the
+`dev` user built with your host UID/GID). Blood 0.0.24 rejects a package cache inside the checkout
+and ignores a cache directory owned by another user; keep the mounted cache outside the checkout
+and owned by the container user. Privileged tests use their own root-owned cache (`just
+test-privileged` mounts a dedicated named volume at `/root/.cache/blood`).
 
 ### Everyday commands
 
@@ -131,8 +135,9 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 
 - Your checkout is bind-mounted at `/workspace`; `.blood/`, `node_modules/` and the pnpm store live
   in named Docker volumes, so host builds never mix with Linux ones and rebuilds stay incremental.
-  `just clean` drops those volumes. CI points the cache mounts at cached host directories under
-  `.ci-cache`; the shared `dev-image` action owns those paths.
+  `just clean` drops those volumes. CI points the cache mounts at cached host directories outside
+  the checkout, under `$HOME/.cache/zerodeck-ci`; the shared `dev-image` action owns those paths.
+  Root containers use a separate root-owned cache volume, never the dev cache.
 - The container user takes your UID/GID, so files it writes (formatting, `frontend/dist`) stay yours.
   Dev containers run without Linux capabilities and with `no-new-privileges`.
 - Each public recipe forwards to a private `_recipe`: in Docker by default, directly when
@@ -147,9 +152,9 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job inside the
 `dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml). The action
-owns the `.ci-cache` paths and exports them to later steps. Jobs marked **required** gate merges into
-`main`; the existing job ids stay stable for branch protection, with the `rust` job running the
-Blood verification.
+owns the `$HOME/.cache/zerodeck-ci` paths and exports them to later steps. Jobs marked **required**
+gate merges into `main`; the existing job ids stay stable for branch protection, with the `rust`
+job running the Blood verification.
 
 | Job | Recipe | Required |
 |---|---|:---:|

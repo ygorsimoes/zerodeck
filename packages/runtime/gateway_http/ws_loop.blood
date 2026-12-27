@@ -37,6 +37,7 @@ pub struct WsStepReport {
     pub pings_sent: u64,
     pub close_idle: u64,
     pub expired_awaiting: u64,
+    pub rejected_frames: u64,
 }
 
 priv fn WsStepReport.empty(polled_events: u64) -> WsStepReport {
@@ -49,6 +50,7 @@ priv fn WsStepReport.empty(polled_events: u64) -> WsStepReport {
         pings_sent: 0u64,
         close_idle: 0u64,
         expired_awaiting: 0u64,
+        rejected_frames: 0u64,
     }
 }
 
@@ -68,6 +70,9 @@ pub linear struct WsLoop {
     priv total_pings_sent: u64,
     priv total_close_idle: u64,
     priv total_expired_awaiting: u64,
+    priv total_rejected_frames: u64,
+    priv quota: WsQuota,
+    priv quota_bound: bool,
 }
 
 /// Opens a new `WsLoop` backed by the ambient `std.sys.Poll` provider.
@@ -88,7 +93,36 @@ pub fn WsLoop.open(session_cfg: ws_session.Config, max_read: u64) -> WsLoop need
         total_pings_sent: 0u64,
         total_close_idle: 0u64,
         total_expired_awaiting: 0u64,
+        total_rejected_frames: 0u64,
+        quota: ws_quota_new(),
+        quota_bound: false,
     }
+}
+
+priv fn ws_loop_has_bound_quota(l: WsLoop) -> bool {
+    l.quota_bound
+}
+
+priv fn ws_loop_bind_quota(mut l: WsLoop, move q: WsQuota) needs { std.sys.Net } {
+    if l.quota_bound {
+        ws_quota_release(move q)
+        return
+    }
+    let carried = ws_quota_active_count(l.quota)
+    let old = std.mem.replace<WsQuota>(mut l.quota, move q)
+    ws_quota_release(move old)
+    if carried > 0u64 {
+        ws_quota_add_active(l.quota, carried)
+    }
+    l.quota_bound = true
+}
+
+priv fn WsLoop.quota_open(mut l: WsLoop) {
+    ws_quota_conn_opened(l.quota)
+}
+
+priv fn WsLoop.quota_close(mut l: WsLoop) {
+    ws_quota_conn_closed(l.quota)
 }
 
 priv fn WsLoop.alloc_token(mut l: WsLoop) -> std.sys.Token {
@@ -105,6 +139,7 @@ priv fn WsLoop.record_report(mut l: WsLoop, report: WsStepReport) {
     l.total_pings_sent = l.total_pings_sent + report.pings_sent
     l.total_close_idle = l.total_close_idle + report.close_idle
     l.total_expired_awaiting = l.total_expired_awaiting + report.expired_awaiting
+    l.total_rejected_frames = l.total_rejected_frames + report.rejected_frames
 }
 
 priv fn close_conn(
@@ -212,6 +247,7 @@ pub fn WsLoop.adopt_duplex_with_session(
                 .Ok(()) => {
                     conn.watched = interest
                     l.conns.push_linear(move conn)
+                    l.quota_open()
                     l.record_report(report)
                     token
                 }
@@ -290,6 +326,7 @@ priv fn WsLoop.process_ready(mut l: WsLoop, now_ns: u64, ready_count: u64) -> Ws
             ConnTurnOutcome.Close { conn: dead_conn } => {
                 let rep = close_conn(mut l.poller, move dead_conn, .None, true)
                 report.closed.push(rep)
+                l.quota_close()
             }
             ConnTurnOutcome.Keep { conn: live_conn } => {
                 let has_write = tx_pending_len(live_conn.tx_buf, live_conn.tx_off) > 0u64 || live_conn.duplex.wants_write()
@@ -297,6 +334,7 @@ priv fn WsLoop.process_ready(mut l: WsLoop, now_ns: u64, ready_count: u64) -> Ws
                 if want.is_empty() {
                     let rep = close_conn(mut l.poller, move live_conn, .None, true)
                     report.closed.push(rep)
+                    l.quota_close()
                 } else if want != live_conn.watched {
                     let fd = live_conn.duplex.fd()
                     match (try std.sys.Poll.modify(mut l.poller, fd, live_conn.token, want)) {
@@ -307,6 +345,7 @@ priv fn WsLoop.process_ready(mut l: WsLoop, now_ns: u64, ready_count: u64) -> Ws
                         .Err(_) => {
                             let rep = close_conn(mut l.poller, move live_conn, .Some(.IoError), true)
                             report.closed.push(rep)
+                            l.quota_close()
                         }
                     }
                 } else {
@@ -345,6 +384,7 @@ pub fn WsLoop.enqueue_frame(mut l: WsLoop, token: std.sys.Token, frame: [u8]) ->
                     .Err(_) => {
                         let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
                         l.total_closed = l.total_closed + 1u64
+                        l.quota_close()
                     }
                 }
             } else {
@@ -450,6 +490,7 @@ pub fn WsLoop.broadcast_plugin_event(
                     .Err(_) => {
                         let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
                         l.total_closed = l.total_closed + 1u64
+                        l.quota_close()
                     }
                 }
             } else {
@@ -494,6 +535,7 @@ pub fn WsLoop.begin_shutdown(mut l: WsLoop, now_ns: u64, code: u16, reason: str)
                 .Err(_) => {
                     let _ = close_conn(mut l.poller, move conn, .Some(.IoError), true)
                     l.total_closed = l.total_closed + 1u64
+                    l.quota_close()
                 }
             }
         } else {
@@ -547,6 +589,9 @@ pub fn WsLoop.total_close_idle(l: WsLoop) -> u64 { l.total_close_idle }
 /// Total awaiting calls expired by `Session.poll`.
 pub fn WsLoop.total_expired_awaiting(l: WsLoop) -> u64 { l.total_expired_awaiting }
 
+/// Total WebSocket protocol-error events (rejected frames/messages) observed by active sessions.
+pub fn WsLoop.total_rejected_frames(l: WsLoop) -> u64 { l.total_rejected_frames }
+
 /// Deregisters and closes every active connection, then closes the underlying `std.sys.Poller`.
 pub fn WsLoop.close(move l: WsLoop) needs { std.sys.Net, std.sys.Poll } {
     let WsLoop {
@@ -563,9 +608,17 @@ pub fn WsLoop.close(move l: WsLoop) needs { std.sys.Net, std.sys.Poll } {
         total_pings_sent: _,
         total_close_idle: _,
         total_expired_awaiting: _,
+        total_rejected_frames: _,
+        quota,
+        quota_bound: _,
     } = move l
+    let active_closed = conns.len_linear()
     for conn in move conns {
         let _ = close_conn(mut poller, move conn, .Some(.Shutdown), true)
     }
+    if active_closed > 0u64 {
+        ws_quota_remove_active(quota, active_closed)
+    }
+    ws_quota_release(move quota)
     let _ = try std.sys.Poll.close(mut poller)
 }

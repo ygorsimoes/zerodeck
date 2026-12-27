@@ -1115,8 +1115,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
 
             // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
-            // global retained-byte budget across all WS sessions).
-            if ws_loop.total_retained_bytes() < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
+            // global retained-byte budget across active sessions and queued detached buffers).
+            let retained_ws_bytes = ws_loop.total_retained_bytes() + queue.queued_bytes()
+            if retained_ws_bytes < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
                 let _ = queue.drain_into(mut ws_loop, now_ns)
             }
 

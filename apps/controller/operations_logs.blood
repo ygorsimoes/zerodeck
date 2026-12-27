@@ -195,7 +195,7 @@ pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
             std.sys.arg(mut cmd, arg)
         }
         match ops_run_status(cmd) {
-            .Err(err) => .Err(op_fail("cannot run journalctl: ${err.path}")),
+            .Err(err) => .Err(op_fail("cannot run journalctl: ${err.kind}; for local dev runs check <home>/logs/daemon.log")),
             .Ok(out) => {
                 let code = match out.status {
                     .Code { code } => code,

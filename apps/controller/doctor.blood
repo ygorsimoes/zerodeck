@@ -948,11 +948,35 @@ fn doc_check_journal(root: str) -> Check needs { std.sys.Fs } {
     }
 }
 
+fn doc_flatten_systemctl_reason(reason: str) -> str {
+    let prefix = "systemctl `"
+    if !std.text.starts_with(reason.clone(), prefix) {
+        return reason.clone()
+    }
+    let marker = "failed: "
+    match ops_text_find(reason.clone(), marker.clone()) {
+        .Some(idx) => {
+            let inner = reason[idx + marker.len()..reason.len()].trim().clone()
+            if inner.len() > 0u64 { inner } else { reason.clone() }
+        }
+        .None => reason.clone(),
+    }
+}
+
 fn doc_check_service(systemctl: str) -> Check needs { std.sys.Process } {
     match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
         .Ok(true) => check_new("managed service", .Ok, "active"),
         .Ok(false) => check_new("managed service", .Warn, "inactive"),
-        .Err(err) => check_new("managed service", .Warn, "unavailable: ${host_fs.HostFsError.message(err)}"),
+        .Err(err) => {
+            let detail = match err {
+                .Systemctl { unit, operation, reason } => {
+                    let flat = doc_flatten_systemctl_reason(reason)
+                    "systemctl `${operation}` for `${unit}` failed: ${flat}"
+                }
+                _ => host_fs.HostFsError.message(err),
+            }
+            check_new("managed service", .Warn, "unavailable: ${detail}")
+        }
     }
 }
 

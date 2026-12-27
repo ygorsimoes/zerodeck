@@ -173,7 +173,7 @@ pub fn op_update_with_urls(
             }
         }
         if check_only {
-            let message = "network catalog check requires ZERODECK_UPDATE_METADATA_URL and ZERODECK_UPDATE_TARGETS_URL"
+            let message = "network catalog check requires ZERODECK_UPDATE_METADATA_URL and ZERODECK_UPDATE_TARGETS_URL (or pass --offline to stay offline)"
             if json {
                 return op_from_result(.Err(op_fail_with_stdout(
                     message,

@@ -3,15 +3,12 @@ description: >-
   Builds the ZeroDeck toolchain image (`Dockerfile`, target `dev` or `fuzz`) into the local Docker
   daemon with the GitHub Actions layer cache, installs `just`, and restores the Blood and pnpm
   caches the compose `dev` service mounts, so a job can run `just <recipe>` exactly as a developer
-  would.
+  would. Caches live under the runner home, outside the checkout, so Blood 0.0.24 accepts them.
 
 inputs:
   target:
     description: Dockerfile stage to build (`dev` or `fuzz`).
     default: dev
-  blood-cache:
-    description: Cache key suffix for the managed Blood/pnpm caches; empty disables the restore step.
-    default: ""
 
 runs:
   using: composite
@@ -26,12 +23,23 @@ runs:
       shell: bash
       run: |
         # Created here (owned by the runner user) before compose bind-mounts them; Docker would
-        # otherwise create them as root and the unprivileged dev user could not write. The action
-        # owns the paths so callers do not need to know how compose organizes the managed caches.
+        # otherwise create them as root and the unprivileged dev user could not write. They live
+        # under $HOME, never under $GITHUB_WORKSPACE: Blood 0.0.24 hard-fails when its package
+        # cache is inside the checkout, and the checkout bind mount would expose it at
+        # /workspace/.ci-cache. The action owns the paths so callers do not need to know how
+        # compose organizes the managed caches.
         set -euo pipefail
-        blood_cache="${GITHUB_WORKSPACE}/.ci-cache/blood-cache"
-        blood_build="${GITHUB_WORKSPACE}/.ci-cache/blood-build"
-        pnpm_store="${GITHUB_WORKSPACE}/.ci-cache/pnpm-store"
+        cache_root="${HOME}/.cache/zerodeck-ci"
+        workspace="${GITHUB_WORKSPACE:-$PWD}"
+        case "${cache_root}" in
+          "${workspace}"|"${workspace}"/*)
+            echo "dev-image: cache directory is inside the checkout: ${cache_root}" >&2
+            exit 1
+            ;;
+        esac
+        blood_cache="${cache_root}/blood-cache"
+        blood_build="${cache_root}/blood-build"
+        pnpm_store="${cache_root}/pnpm-store"
         mkdir -p "${blood_cache}" "${blood_build}" "${pnpm_store}"
         for directory in "${blood_cache}" "${blood_build}" "${pnpm_store}"; do
           [[ -d "${directory}" && -w "${directory}" ]] || {
@@ -68,16 +76,15 @@ runs:
         echo "${scopes}" >> "${GITHUB_OUTPUT}"
         echo "EOF" >> "${GITHUB_OUTPUT}"
 
-    - name: Restore build caches
-      if: inputs.blood-cache != ''
+    - name: Restore Blood build cache
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ${{ steps.prep.outputs.blood_cache }}
           ${{ steps.prep.outputs.blood_build }}
-        key: blood-${{ inputs.blood-cache }}-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood', 'Dockerfile', 'tools/blood/Dockerfile') }}
+        key: blood-ci-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood', 'Dockerfile', 'tools/blood/Dockerfile') }}
         restore-keys: |
-          blood-${{ inputs.blood-cache }}-${{ runner.arch }}-
+          blood-ci-${{ runner.arch }}-
 
     - name: Restore pnpm store
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

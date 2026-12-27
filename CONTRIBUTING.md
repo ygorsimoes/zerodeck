@@ -51,12 +51,14 @@ That is all. Run `just` to list every recipe.
 Build the pinned image and run the workspace checks directly:
 
 ```bash
-docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
+  -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 
 docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood check'
 
-docker run --rm --user 0:0 -v "$PWD":/workspace -v "$HOME/.cache/blood:/root/.cache/blood" \
+docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
   -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood test --engine native'
 
 docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
@@ -64,9 +66,11 @@ docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
 ```
 
 The image does not bake fetched Blood packages (`package.lock`). Run `blood pkg fetch` once inside
-the container or mount the host cache (`$HOME/.cache/blood` as `/root/.cache/blood` with `--user
-0:0`). Pass `--user "$(id -u):$(id -g)"` if your host user differs from `1000:1000`; pass `--user
-0:0` for privileged tests or a root-owned checkout.
+the container or mount the host cache (`$HOME/.cache/blood` as `/home/dev/.cache/blood`, matching the
+`dev` user built with your host UID/GID). Blood 0.0.24 rejects a package cache inside the checkout
+and ignores a cache directory owned by another user; keep the mounted cache outside the checkout
+and owned by the container user. Privileged tests use their own root-owned cache (`just
+test-privileged` mounts a dedicated named volume at `/root/.cache/blood`).
 
 ### Everyday commands
 
@@ -131,8 +135,9 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 
 - Your checkout is bind-mounted at `/workspace`; `.blood/`, `node_modules/` and the pnpm store live
   in named Docker volumes, so host builds never mix with Linux ones and rebuilds stay incremental.
-  `just clean` drops those volumes. CI points the cache mounts at cached host directories under
-  `.ci-cache`; the shared `dev-image` action owns those paths.
+  `just clean` drops those volumes. CI points the cache mounts at cached host directories outside
+  the checkout, under `$HOME/.cache/zerodeck-ci`; the shared `dev-image` action owns those paths.
+  Root containers use a separate root-owned cache volume, never the dev cache.
 - The container user takes your UID/GID, so files it writes (formatting, `frontend/dist`) stay yours.
   Dev containers run without Linux capabilities and with `no-new-privileges`.
 - Each public recipe forwards to a private `_recipe`: in Docker by default, directly when
@@ -145,20 +150,21 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 
 ### CI
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job inside the
-`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml). The action
-owns the `.ci-cache` paths and exports them to later steps. Jobs marked **required** gate merges into
-`main`; the existing job ids stay stable for branch protection, with the `rust` job running the
-Blood verification.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job. Jobs use the
+`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml) or the
+pinned Blood image built by [`.github/actions/blood-image`](.github/actions/blood-image/action.yml);
+`deny` needs no dev image. `dev-image` owns the `$HOME/.cache/zerodeck-ci` paths and exports them to
+later steps. Jobs marked **required** gate merges into `main`; the existing job ids stay stable for
+branch protection, with the `rust` job running the Blood verification.
 
 | Job | Recipe | Required |
 |---|---|:---:|
-| `rust` | Blood check/lint and native tests | ✅ |
-| `deny` | `just deny` — package graph, version markers and lock license/source policy | ✅ |
-| `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
+| `rust` | Blood check/lint and native tests, including package graph, version markers and lock license/source policy | ✅ |
+| `deny` | `just lint-infra` — toolchain pins, compose config, actionlint, zizmor and hadolint | ✅ |
+| `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `website` | `just check-website` | ✅ |
-| `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
+| `docker` | runtime image build, `just check-runtime <tag>` | ✅ |
 | `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
 | `qualify` | `just test-qualification` + `just qualify-release` on exact archives (release train) | |
 | `privileged` | `just test-privileged` | |
@@ -174,7 +180,10 @@ The CI `docker` job still does not export a `ci-package` artifact or invoke
 archives. The online `install.sh` channel/exact/preview selection is active and verifies signed
 metadata and bounded downloads before the host transaction.
 
-The `deny` job runs `tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`.
+The `deny` job runs `just lint-infra` (toolchain pin sync, compose config, actionlint, zizmor and
+hadolint) without building a dev image. The `rust` job runs the package graph, license and version
+policy through `just check-blood`, which calls `tools/check-graph.sh`, `tools/check-license.sh` and
+`tools/check-version.sh`; the local `just deny` recipe checks the same policy.
 Because `package.lock` (Blood 0.0.24) has no license field, `package-licenses.json` is the reviewed
 metadata snapshot for each locked dependency; `tools/check-license.sh` fails closed if a locked
 entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,

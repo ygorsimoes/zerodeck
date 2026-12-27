@@ -197,6 +197,15 @@ Order within this block by risk:
 
 ---
 
+## Follow-ups (not in this change)
+
+- **P2-2 — docs-only gating:** keep every required check reporting, but skip heavy steps for a conservative docs allowlist (never for `.github/**`, `justfile`, `tools/**`, manifests or source).
+- **P2-3 — privileged scope:** narrowing `privileged` to root-sensitive packages needs explicit owner approval; keep the mandatory root gate intact until then.
+- **P2-5 — Pages dedup:** reuse a CI-built `website/dist` artifact or build only in Pages instead of running full `check-website` twice on `main`.
+- **P1-3 — environment/secret scoping:** create/protect `release-preview`, move preview keys and `PAT_ADM_READ` into a protected environment (admin action, outside this change).
+- **P2-1 remainder — digest pins:** pin the `justfile`-used actionlint/zizmor/hadolint and Python test images by digest.
+- **P2-7 / P2-8 — cleanup:** remove the obsolete `fuzz/` directory and the unused `channels.yml` `workflow_call`, and replace the release-pipeline channel polling after branch-protection/coordination review.
+
 ## What Must Not Be Weakened
 
 - **Do not bypass the Blood pin/license policy** to make PR #139 green: no editing `package.lock` by hand, no ignoring `check-license.sh`, `check-graph.sh`, or `check-version.sh`, no relaxing `tools/check-license.sh` allowlists/source/revision checks, and no copying GPL code.

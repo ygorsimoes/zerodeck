@@ -15,7 +15,6 @@ if not root:
     root = os.environ.get("ZERODECK_UPDATE_ROOT", "/home/.zerodeck")
 root = pathlib.Path(root)
 state = root / "state"
-state.mkdir(parents=True, exist_ok=True)
 
 
 def fail(message):
@@ -96,6 +95,7 @@ if action == "plan":
         "authorized_at": None,
         "consumed": False,
     }
+    state.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(json.dumps(plan))
     sys.stdout.write(json.dumps(plan))
     raise SystemExit(0)

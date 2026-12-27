@@ -162,6 +162,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          restore-only: 'true'
       - name: Verify the checked-out commit
         env:
           EXPECTED_SHA: ${{ github.sha }}

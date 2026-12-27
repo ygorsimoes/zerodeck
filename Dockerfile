@@ -8,9 +8,11 @@
 #                     release build of the frontend bundle and all 7 Blood app binaries
 #   runtime           the hardened image that ships (5 runtime binaries; `docker compose up`, ghcr.io)
 #
-# Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 and gated by
-# `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
-# matching `debian:bookworm-slim` (glibc 2.36, OpenSSL 3.0.22) and SteamOS.
+# Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 but linked
+# through a pinned Debian bookworm sysroot (glibc 2.36, OpenSSL 3.0.22, libsodium 1.0.18) and gated
+# by `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
+# matching `debian:bookworm-slim` and SteamOS. Blood 0.0.24's std-store pulls
+# cfgetispeed/cfgetospeed, which the host glibc 2.43 would version at GLIBC_2.42.
 
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
 ARG PNPM_VERSION=12.29.0
@@ -18,6 +20,15 @@ ARG PNPM_VERSION=12.29.0
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS glibc-sysroot
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libc6-dev \
+        libgcc-12-dev \
+        libsodium-dev \
+        libssl-dev \
+        linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS blood
 ARG BLOOD_VERSION=0.0.24
@@ -35,6 +46,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
         lld \
     && rm -rf /var/lib/apt/lists/*
+
+# Pinned bookworm sysroot for linking: every absolute symlink is rewritten relative so no
+# lookup can escape to the Ubuntu host glibc/OpenSSL.
+COPY --from=glibc-sysroot /usr/include /opt/glibc-sysroot/usr/include
+COPY --from=glibc-sysroot /usr/lib/x86_64-linux-gnu /opt/glibc-sysroot/usr/lib/x86_64-linux-gnu
+COPY --from=glibc-sysroot /usr/lib/gcc /opt/glibc-sysroot/usr/lib/gcc
+COPY --from=glibc-sysroot /usr/lib64 /opt/glibc-sysroot/usr/lib64
+COPY tools/blood/glibc-sysroot-clang /opt/glibc-sysroot/bin/clang
+RUN ln -s usr/lib /opt/glibc-sysroot/lib \
+    && ln -s usr/lib64 /opt/glibc-sysroot/lib64 \
+    && find /opt/glibc-sysroot -type l | while IFS= read -r link; do \
+        target="$(readlink "$link")"; \
+        case "$target" in \
+            /*) resolved="$(realpath -m "/opt/glibc-sysroot$target")"; \
+                ln -sfn "$(realpath --relative-to="$(dirname "$link")" "$resolved")" "$link" ;; \
+        esac; \
+    done \
+    && test -z "$(find /opt/glibc-sysroot -type l -lname '/*' -print -quit)" \
+    && chmod 0755 /opt/glibc-sysroot/bin/clang \
+    && chmod -R a+rX /opt/glibc-sysroot
 
 # Download and install Blood 0.0.24 with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
 RUN arch="$(dpkg --print-architecture)" \
@@ -78,7 +109,9 @@ RUN printf '%s\n' \
     && chmod 0644 /etc/profile.d/blood.sh
 
 ENV PATH=/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    BLOOD_STD_STORE=/opt/blood/std-store
+    BLOOD_STD_STORE=/opt/blood/std-store \
+    BLOOD_CC=/opt/glibc-sysroot/bin/clang \
+    BLOOD_DIRECT_LD=0
 
 FROM blood AS toolchain
 ARG TARGETARCH

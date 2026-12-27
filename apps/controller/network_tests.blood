@@ -125,6 +125,17 @@ fn nt_resp(path: str, fixture_name: str) -> NtResponse needs { std.sys.Fs } {
     NtResponse { path: path.clone(), body: nt_fixture(fixture_name), status: 200u16, delay_ms: 0u64 }
 }
 
+/// Preview activation writes the root-owned journal/state, so these tests only run as root.
+priv fn nt_skip_unless_root() -> bool {
+    let euid = std.os.current_euid() ?? 1u32
+    if euid == 0u32 {
+        return false
+    }
+    let msg = "BLOOD_TEST_SKIP_V1 requires root privileges"
+    let _ = dbg(msg)
+    true
+}
+
 fn nt_write_file(path: str, text: str, mode: u32) needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(text)
     match host_fs.write_file_durable(path.clone(), bytes.view_of(), mode, false) {
@@ -502,6 +513,7 @@ test "network client enforces catalog and streaming limits and timeouts" {
 
 test "preview switch verifies signed index and descriptor, records anchor and switches back offline" {
     provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
+        if nt_skip_unless_root() { return }
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-preview")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -952,6 +964,7 @@ test "preview --full rejects a managed-only preview without mutation" {
 
 test "full preview verifies every asset, records the session and switches back offline" {
     provide { std.sys.Host, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls, trust_crypto.SodiumHost } {
+        if nt_skip_unless_root() { return }
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-net-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()

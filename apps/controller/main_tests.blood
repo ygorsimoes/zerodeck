@@ -231,8 +231,16 @@ test "systemd unit entry points and documented admin/steam commands dispatch wit
             let recover = run_cli(["--root".clone(), root.clone(), "recover".clone()])
             assert recover.exit_code == 0u8
             let steam = run_cli(["--root".clone(), root.clone(), "steam-preflight".clone(), "--home".clone(), base.clone(), "--json".clone()])
-            assert steam.exit_code == 1u8
-            assert std.text.contains(steam.stderr.clone(), "desktop user")
+            if (std.os.current_euid() ?? 1u32) == 0u32 {
+                assert steam.exit_code == 1u8
+                assert std.text.contains(steam.stderr.clone(), "desktop user")
+            } else {
+                // The desktop-user path must dispatch without usage errors; the fixture home
+                // has no native Steam root.
+                assert steam.exit_code == 0u8
+                assert std.text.contains(steam.stdout.clone(), "\"action\": \"observed\"")
+                assert std.text.contains(steam.stdout.clone(), "\"prerequisite\": \"unknown\"")
+            }
             let caps = run_cli(["--root".clone(), root.clone(), "admin".clone(), "capabilities".clone(), "--json".clone()])
             assert caps.exit_code == 0u8
             assert std.text.contains(caps.stdout.clone(), "\"admin\": true")

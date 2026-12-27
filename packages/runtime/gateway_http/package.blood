@@ -8,7 +8,7 @@
 /// The gateway source itself stays strictly limited to Net and Clock APIs: no Fs/Process calls,
 /// no TLS transport usage, and no secret-dependent std.crypto use.
 ///
-/// Documented exception in `tools/check-graph.sh`: only `packages/runtime/gateway*` may depend
+/// Documented exception in `zerodeck-policy graph`: only `packages/runtime/gateway*` may depend
 /// on `pkg/http`; direct `tls` dependencies and TLS usage inside gateway code remain forbidden.
 Package {
     name: "gateway_http"

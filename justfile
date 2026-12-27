@@ -698,12 +698,8 @@ _fmt: _deps
     pnpm exec biome format --write frontend website
 
 [private]
-_blood-lint:
-    {{ blood }} blood pkg fetch
+_blood-lint: _policy-check
     {{ blood }} blood check
-    {{ blood }} ./tools/check-graph.sh
-    {{ blood }} ./tools/check-license.sh
-    {{ blood }} ./tools/check-version.sh
 
 [private]
 _blood-test:
@@ -854,8 +850,8 @@ _sync-release-locks: _blood-build-release
     {{ blood }} ./.blood/bin/zerodeck-release versions sync
 
 [private]
-_check-release-versions:
-    {{ blood }} ./tools/check-version.sh
+_check-release-versions: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release versions check
 
 [private]
 _py-test:
@@ -880,11 +876,16 @@ _py-lint:
     fi
 
 [private]
-_check-policy:
+_policy-check: _blood-build-release
     {{ blood }} blood pkg fetch
-    {{ blood }} ./tools/check-graph.sh
-    {{ blood }} ./tools/check-license.sh
-    {{ blood }} ./tools/check-version.sh
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy graph
+    {{ blood }} ./.blood/bin/zerodeck-policy license
+    {{ blood }} ./.blood/bin/zerodeck-release versions check
+
+[private]
+_check-policy: _policy-check
     node website/scripts/generate-badge.mjs --check
 
 [private]

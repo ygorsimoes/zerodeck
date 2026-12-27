@@ -1,7 +1,7 @@
 /// Live `http.Reactor` + `http.SignalCycle` server wrapper for `zerodeckd`.
 ///
 /// Keeps all `pkg/http` types inside `gateway_http` so `apps/daemon` never depends on `pkg/http`
-/// directly (preserving the `tools/check-graph.sh` invariant). Strictly limited to plain HTTP/1.1
+/// directly (preserving the `zerodeck-policy graph` invariant). Strictly limited to plain HTTP/1.1
 /// loopback and WebSocket upgrade; no TLS, no `Fs`, no `Process`.
 namespace gateway_http
 

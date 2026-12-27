@@ -1,7 +1,7 @@
 /// `tls_native`: narrow OpenSSL 3 client TLS boundary over caller-owned OS socket descriptors.
 ///
 /// Why this package exists: `pkg/tls` and `std.crypto` are forbidden in the production graph
-/// (`tools/check-graph.sh`) because Blood's bundled cryptography is early pre-alpha and unaudited.
+/// (`zerodeck-policy graph`) because Blood's bundled cryptography is early pre-alpha and unaudited.
 /// `gateway_fetch` opens the TCP socket through `std.sys.Net.connect` strictly against a
 /// `network_policy`-pinned IP address, verifies it is a real host descriptor via
 /// `std.sys.Net.native_fd`, and hands that descriptor to `tls_native` with the original hostname

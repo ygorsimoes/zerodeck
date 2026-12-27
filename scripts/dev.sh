@@ -242,6 +242,18 @@ run_blood() {
   fi
 }
 
+run_tool() {
+  if [[ "${RUNTIME}" == "native" ]]; then
+    (cd "${ROOT}" && "$@")
+  else
+    docker run --rm --user "$(id -u):$(id -g)" \
+      -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" \
+      -v "${CACHE_HOST}:/home/dev/.cache/blood" \
+      -w /workspace "${BLOOD_IMAGE}" "$@"
+  fi
+}
+
 needs_blood_build() {
   local out="$1"
   if [[ ! -f "${out}" ]]; then return 0; fi
@@ -448,19 +460,15 @@ run_check() {
   printf 'dev: running blood check (%s)...\n' "${RUNTIME}"
   run_blood pkg fetch || die "blood pkg fetch failed" "check network access or seed ~/.cache/blood"
   run_blood check || die "blood check failed" "fix the reported diagnostics and rerun"
-  local gate
-  for gate in tools/check-graph.sh tools/check-license.sh tools/check-version.sh; do
-    if [[ ! -f "${ROOT}/${gate}" ]]; then continue; fi
-    printf 'dev: running %s...\n' "${gate}"
-    if [[ "${RUNTIME}" == "native" ]]; then
-      (cd "${ROOT}" && bash "${gate}") || die "${gate} failed" "inspect the output above"
-    else
-      docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
-        -v "${ROOT}:/workspace" -v "${CACHE_HOST}:/home/dev/.cache/blood" \
-        -w /workspace "${BLOOD_IMAGE}" bash "${gate}" \
-        || die "${gate} failed" "inspect the output above"
-    fi
-  done
+  mkdir -p "${ROOT}/.blood/bin"
+  run_blood build policy.main -o .blood/bin/zerodeck-policy || die "policy build failed" "inspect the output above"
+  run_blood build release.main -o .blood/bin/zerodeck-release || die "release build failed" "inspect the output above"
+  printf 'dev: running zerodeck-policy graph...\n'
+  run_tool ./.blood/bin/zerodeck-policy graph || die "zerodeck-policy graph failed" "inspect the output above"
+  printf 'dev: running zerodeck-policy license...\n'
+  run_tool ./.blood/bin/zerodeck-policy license || die "zerodeck-policy license failed" "inspect the output above"
+  printf 'dev: running zerodeck-release versions check...\n'
+  run_tool ./.blood/bin/zerodeck-release versions check || die "zerodeck-release versions check failed" "inspect the output above"
   release_lock
   printf 'dev: check passed (%s).\n' "${RUNTIME}"
 }

@@ -70,7 +70,7 @@ just release -- --repo owner/repo verify --channel stable \
 ## Qualification (`release-qualification/v2`)
 
 The retired VM/QEMU/KVM gate is gone. Repository branch protection must require the CI job ids
-`rust` (the retained required check id, running the Blood verification), `deny`, `python`,
+`blood` (running the Blood verification), `infra`, `python`,
 `frontend`, `docker` **and** `lifecycle` (the packaged host/recovery run)
 for `main`; `coverage` remains informative. `.github/workflows/qualify-release.yml`:
 

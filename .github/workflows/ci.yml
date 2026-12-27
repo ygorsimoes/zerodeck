@@ -3,9 +3,9 @@ name: CI
 # Every job runs the same `just` recipe a developer runs locally. Blood verification runs inside
 # the pinned `tools/blood/Dockerfile` image (`zerodeck-blood-dev:0.0.24`); the remaining jobs use
 # the `dev` image built by .github/actions/dev-image or their own pinned tools. Branch protection
-# keeps the required ids `rust`, `deny`, `python`, `frontend` and `docker` stable: `rust` is the
+# keeps the required ids `blood`, `infra`, `python`, `frontend` and `docker` stable: `blood` is the
 # Blood verification (including the package graph, version and lock license/source policy), and
-# `deny` is the fast infrastructure policy gate (`just lint-infra`: toolchain pins, compose
+# `infra` is the fast infrastructure policy gate (`just lint-infra`: toolchain pins, compose
 # config, actionlint, zizmor and hadolint).
 
 on:
@@ -34,8 +34,8 @@ defaults:
     shell: bash
 
 jobs:
-  rust:
-    name: rust
+  blood:
+    name: blood
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -49,12 +49,12 @@ jobs:
       - name: Blood check, graph, version, license, tests, 7 app builds and 44 TS parity
         run: just check-blood
 
-  # Fast infrastructure/policy gate kept under the required `deny` id. It needs no dev image and no
+  # Fast infrastructure/policy gate kept under the required `infra` id. It needs no dev image and no
   # Blood toolchain: `just lint-infra` syncs the toolchain pins and runs compose config, actionlint,
-  # zizmor and hadolint. The package graph, license and version policy runs in `rust` via
+  # zizmor and hadolint. The package graph, license and version policy runs in `blood` via
   # `just check-blood`.
-  deny:
-    name: deny
+  infra:
+    name: infra
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

@@ -132,10 +132,10 @@ check-protocol:
 update-protocol:
     just _dto-update
 
-# Package graph, capabilities, FFI policy and declared version markers
+# Package graph, capabilities, FFI/license policy, declared version markers and badge check
 [group('checks')]
-deny:
-    {{ dev }} just _deny
+check-policy:
+    {{ dev }} just _check-policy
 
 # Python worker host: ruff, strict pyright, unit tests
 [group('checks')]
@@ -205,7 +205,7 @@ check-release:
     {{ dev }} just _release-scripts
 
 # Release shell scripts: install/uninstall entrypoints and git-cliff baseline (CI python job; the
-# rust job already runs the Blood apps/release suite natively)
+# blood job already runs the Blood apps/release suite natively)
 [group('checks')]
 check-release-scripts:
     {{ dev }} just _release-script-checks
@@ -876,7 +876,7 @@ _py-lint:
     fi
 
 [private]
-_deny:
+_check-policy:
     {{ blood }} blood pkg fetch
     {{ blood }} ./tools/check-graph.sh
     {{ blood }} ./tools/check-license.sh

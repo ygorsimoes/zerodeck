@@ -3,51 +3,34 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="ZeroDeck — Native. Fast. Built in Blood. The next-generation plugin loader for Steam Deck." src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="ZeroDeck — Native. Fast. Built in Blood." src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
-<br />
+**A native, Blood-powered Decky plugin loader for Steam Deck.**
 
-**A native, Blood-powered plugin loader for Steam Deck.**<br />
-Runs Decky plugins on a smaller, faster, security-first core.
+[![CI](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml/badge.svg)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
+[![Blood 0.0.22](docs/assets/badge-blood.svg)](workspace.blood)
+[![License: MIT](https://img.shields.io/badge/license-MIT-c1121f?style=flat-square&labelColor=0a0507)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-website-c1121f?style=flat-square&labelColor=0a0507)](https://ygorsimoes.github.io/zerodeck/)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
-[![Blood](docs/assets/badge-blood.svg)](workspace.blood)
-[![License: MIT](https://img.shields.io/badge/license-MIT-111111?style=flat-square)](LICENSE)
+[Why](#-why-zerodeck) · [Install](#-install) · [Features](#-features)
 
-[Install](#install-on-steam-deck) · [Commands](#essential-commands) · [Gaming Mode](#gaming-mode) · [Compatibility](#compatibility) · [Performance](#performance) · [Development](#development) · [Docs](docs/README.md)
+[Commands](#-everyday-commands) · [Docs](docs/README.md) · [Contributing](#-contributing)
 
 </div>
 
-> [!IMPORTANT]
-> **Pre-release.** No ZeroDeck version has been published yet. The daemon, plugin host, installer
-> and panel build from `main`, and the native QAM adapter is implemented. Physical Steam client
-> verification is still pending, so the visible overlay remains the fallback. If you need a verified
-> native tab today, keep [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader). The
-> [compatibility matrix](docs/architecture/compatibility-matrix.md) records exactly what is tested.
+> **Pre-release:** no version published yet. Build from `main`; see [Steam guide](docs/guides/steamdeck.md).
 
-## Why ZeroDeck
+## 🌟 Why ZeroDeck
 
-- **Native core.** One Blood daemon built on `std` and `pkg/http`; no bundled interpreter in the core.
-- **Decky compatibility.** Loads existing plugin manifests, ESM and legacy frontend bundles, and
-  Python backends with the `decky` module.
-- **Hardened by default.** Path jails, atomic writes, verified downloads, signed updates, privilege
-  drop and supervised plugin workers are part of the design.
-- **Fast and small.** Millisecond startup, single-digit MiB idle memory and a compact release binary.
-- **MIT, clean-room.** Built from public protocols and plugin contracts; no Decky Loader code is
-  copied, and the required `deny` CI job blocks copyleft or unpinned dependencies by checking every
-  `package.lock` entry against the SPDX allowlist and pinned source/commit/hash metadata.
-- **Migration complete (runtime & core).** All 43 Blood packages (7 apps, 35 packages,
-  `tools/dto-gen`) pass `blood check` and the native test suite; see the
-  [final migration report](docs/migration/final-report.md). Release tooling (cutting, signed
-  channels, previews, qualification, provenance verification and the online `install.sh` channel
-  flow) is implemented, but no version has been published yet.
+- **Native core:** one Blood `0.0.22` daemon on `std` and `pkg/http`, with no bundled interpreter.
+- **Decky compatibility:** existing manifests, ESM/legacy bundles and Python `decky` backends.
+- **Hardened by default:** path jails, atomic writes, verified archives, privilege drop and signed updates.
+- **Fast and small:** millisecond startup, single-digit MiB idle memory and a compact binary.
 
-## Install on Steam Deck
+## 📦 Install
 
-**Pre-release:** no ZeroDeck version has been published yet, so there are no release archives,
-signed channels or one-line installer downloads. Install by building the `main` branch in
-**Konsole** on Desktop Mode as your normal desktop user:
+Build and run `main` as your desktop user in Konsole (Desktop Mode):
 
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
@@ -55,140 +38,53 @@ cd zerodeck
 ./scripts/dev-run.sh
 ```
 
-The script needs either Docker or Blood `0.0.22` on `PATH` plus `git`. It detects the host, builds
-`daemon.main` and `zerodeck_cli.main` with the pinned Blood toolchain (or the pinned Docker image),
-and runs `zerodeckd` in the foreground on `http://127.0.0.1:1337`. No root is needed and nothing is
-installed system-wide: plugins, settings, data, logs and binaries live in `./.dev-home` inside the
-checkout, and `Ctrl-C` stops the daemon. Add `--check` to run the Blood checks instead, or
-`--port 1338` if port `1337` is busy. See the
-[Developer quickstart](docs/guides/developer-quickstart.md) for all flags and troubleshooting.
+Stop Decky Loader first; both use `127.0.0.1:1337`.
 
-Stop Decky Loader before running ZeroDeck: both use `127.0.0.1:1337`, and ZeroDeck refuses to bind
-while another process owns the port. The build script never modifies Decky's files.
+Flags and troubleshooting: [developer quickstart](docs/guides/developer-quickstart.md).
+Release status and install details: [Steam Deck guide](docs/guides/steamdeck.md#install).
 
-The release train still owns `install.sh`, `uninstall.sh`, `ZeroDeck-Install.desktop`, local archive
-verification and signed channel updates, but no release has been published yet. Those artifacts are
-not downloadable today; see the [Steam Deck guide](docs/guides/steamdeck.md) and
-[`deploy/update/RELEASE.md`](deploy/update/RELEASE.md) for the maintainer workflow.
+## 🧩 Features
 
-## Essential commands
+| Area | Highlights | Details |
+|---|---|---|
+| Plugins | Decky manifests, ESM/legacy bundles, Python `decky` backends | [Compatibility](docs/architecture/compatibility-matrix.md) |
+| Core | Blood `0.0.22` daemon; 9.5 MiB binary, 62 ms p95 launch, 9.4 MiB idle RSS | [Performance](docs/architecture/performance-budget.md) |
+| Steam UI | CEF panel with overlay fallback; native QAM awaits physical verification | [Steam guide](docs/guides/steamdeck.md#open-it-in-gaming-mode) |
+| Safety | Path jails, atomic writes, verified archives, signed updates, privilege drop | [Threat model](docs/architecture/threat-model.md) |
 
-These commands describe a managed installation produced by the release installer; no release has
-been published yet. For a main build, use `./scripts/dev-run.sh` (the CLI binary is built into
-`./.dev-home/bin/zerodeck`). Mutating commands ask for your desktop password through `sudo` unless
-noted.
+## 🎮 Everyday commands
 
-| Command | What it does |
-|---|---|
-| `zerodeck status` | Shows the installed version, channel, active preview and recovery state. |
-| `zerodeck update --check` | Advisory signed-channel check; changes nothing. |
-| `zerodeck upgrade` | Checks, downloads, verifies and activates the selected channel. |
-| `zerodeck switch beta` | Opts into the Beta prerelease channel. |
-| `zerodeck switch back` | Returns to the retained generation or preview anchor. |
-| `zerodeck doctor` | Read-only diagnostics for the service, Steam integration, plugins and stores. |
-| `zerodeck dashboard` | Interactive terminal dashboard for status, diagnostics, QAM, logs and actions (alias `zerodeck tui`). |
-| `zerodeck rollback` | Offline return to the previous confirmed generation. |
-| `zerodeck uninstall` | Removes managed files; plugins, settings and data stay untouched. |
-
-`zerodeck dashboard` (alias `zerodeck tui`) opens a full-screen terminal dashboard. It requires an
-interactive terminal. Status, diagnostics and logs load without `sudo`; the QAM tab only queries
-root-owned QAM state through `sudo` after you press `Enter` on that tab, and every action opens a
-confirmation modal showing the exact command (including `sudo` and `--root`) before running through
-the same controller path as the commands above.
-
-See the [full command table](docs/guides/steamdeck.md#the-zerodeck-command) for authorization and
-advanced commands, including previews, QAM mode and administrative plans.
-
-## Gaming Mode
-
-Return to Gaming Mode, press **STEAM**, and open **ZeroDeck**. The panel provides **Plugins** for
-plugin management and **ZeroDeck** for updates and diagnostics.
-
-ZeroDeck attempts the native Quick Access Menu tab and falls back to the visible page overlay when
-the Steam runtime cannot be patched. Native QAM is implemented but still awaiting physical client
-verification; the overlay is the supported surface. If the panel is missing, run `zerodeck doctor`
-and follow the [panel troubleshooting steps](docs/guides/steamdeck.md#the-panel-did-not-appear).
-
-## Compatibility
-
-Three independent layers determine whether everything works: SteamOS, the Steam client UI runtime
-and the ZeroDeck release channel. A change in one does not imply a change in the others.
-
-| Layer | Status |
-|---|---|
-| **SteamOS** | Version and update channel are detected and reported by the installer and `doctor`. |
-| **Steam client** | Tested with Webpack and preinstalled React globals. Native ES modules are implemented and awaiting physical verification. |
-| **ZeroDeck** | Signed Stable/Beta channels, monotonic sequences, explicit upgrades, version pinning and offline rollback. |
-
-| Capability | Status |
-|---|---|
-| Decky plugin discovery, ESM and legacy frontend bundles | ✅ |
-| Python backends with `decky`, `settings` and `helpers` | ✅ |
-| Panel with Plugins, updates and diagnostics | ✅ |
-| Path jail, atomic writes, verified archives, privilege drop and private IPC | ✅ |
-| Native Steam QAM tab | 🚧 adapter implemented; physical verification pending; overlay fallback |
-| Every published Decky plugin | Not promised; plugins needing unsupported Steam internals receive a diagnostic |
-
-The [compatibility matrix](docs/architecture/compatibility-matrix.md) lists the tested contracts,
-evidence and known gaps.
-
-## Performance
-
-| Metric | `zerodeckd` |
-|---|---:|
-| Release binary | **9.5 MiB** |
-| Launch to first `/healthz` reply | **62 ms p95** |
-| Idle memory (RSS) | **9.4 MiB** |
-
-The release baseline was measured on the pre-migration runtime with `just perf` on macOS arm64:
-release build, empty plugin directory, p95 over 20 runs. This is a daemon baseline, not a Steam Deck
-measurement. Method and budgets are in
-[`docs/architecture/performance-budget.md`](docs/architecture/performance-budget.md); Blood native
-results are recorded in [`docs/migration/perf-review.md`](docs/migration/perf-review.md).
-
-## Development
-
-Docker and [`just`](https://just.systems) are the only requirements. The pinned Blood dev image
-(`zerodeck-blood-dev:0.0.22`) is built from [`tools/blood/Dockerfile`](tools/blood/Dockerfile) and
-matches the `Blood 0.0.22` toolchain pinned in [`workspace.blood`](workspace.blood).
+Managed installs only; a `main` build runs `./.dev-home/bin/zerodeck <command>`.
 
 ```bash
-git clone https://github.com/ygorsimoes/zerodeck.git
-cd zerodeck
-docker build -t zerodeck-blood-dev:0.0.22 -f tools/blood/Dockerfile tools/blood
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.22 \
-  sh -lc 'blood check'
-docker run --rm --user 0:0 -v "$PWD":/workspace -v "$HOME/.cache/blood:/root/.cache/blood" \
-  -w /workspace zerodeck-blood-dev:0.0.22 sh -lc 'blood test --engine native'
+zerodeck status          # version, channel, preview and recovery state
+zerodeck doctor          # read-only diagnostics
+zerodeck dashboard       # interactive TUI (alias: zerodeck tui)
+zerodeck update --check  # advisory channel check
+zerodeck upgrade         # verify and activate the selected channel
+zerodeck rollback        # offline return to the previous generation
 ```
 
-Build the daemon with `blood build daemon.main -o /tmp/zd-daemon`. `just setup`, `just check` and
-`just dev` wrap the same pinned image and toolchain; mount `$HOME/.cache/blood` or run
-`blood pkg fetch` once when packages are not cached. See [`tools/blood/README.md`](tools/blood/README.md)
-for the image, cache and privileged-test details.
+Full command table: [Steam Deck guide](docs/guides/steamdeck.md#the-zerodeck-command).
 
-Useful next steps:
+## 📚 Documentation
 
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — development workflow, CI jobs, commit conventions and PRs.
-- [`docs/README.md`](docs/README.md) — complete documentation map.
-- [`docs/migration/final-report.md`](docs/migration/final-report.md) — Rust → Blood `0.0.22` migration close-out report.
-- [`docs/architecture/`](docs/architecture) — wire protocol, ABI, threat model and ADRs.
-- [`deploy/update/RELEASE.md`](deploy/update/RELEASE.md) — release train, signing and qualification.
-- [`AGENTS.md`](AGENTS.md) — rules for AI coding agents.
+- [Documentation map](docs/README.md) — canonical index for every guide and reference.
+- [Steam Deck guide](docs/guides/steamdeck.md) — install, Gaming Mode, commands, updates, recovery, help.
+- [Developer quickstart](docs/guides/developer-quickstart.md) — build from `main`, checks and troubleshooting.
+- [Architecture overview](docs/architecture/overview.md) — layout, boundaries and [ADR 0023][adr23].
+- [Final migration report](docs/migration/final-report.md) — Rust → Blood close-out and numbers.
+- [Compatibility matrix](docs/architecture/compatibility-matrix.md) — tested contracts, evidence and gaps.
+- [Performance budget](docs/architecture/performance-budget.md) — budgets, method and baseline.
+- [Security policy](SECURITY.md) — reporting, protections and residual risks.
+- [Release runbook](deploy/update/RELEASE.md) — release train, signing and qualification.
 
-## Help and security
+## 🤝 Contributing
 
-- Start with the [Steam Deck guide](docs/guides/steamdeck.md) and its troubleshooting sections.
-- Run `zerodeck doctor` (read-only) and include its output in a
-  [GitHub issue](https://github.com/ygorsimoes/zerodeck/issues), along with your SteamOS version,
-  Steam client channel and ZeroDeck version. Never include the `X-Decky-Auth` token or a URL carrying
-  `?auth=`.
-- Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new), never in a public issue. See [`SECURITY.md`](SECURITY.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md), run `just check`, and keep clean-room MIT ([AGENTS.md](AGENTS.md)).
 
-## License
+## 📄 License
 
-ZeroDeck is released under the [MIT License](LICENSE). Steam, Steam Deck and SteamOS are trademarks
-of Valve Corporation. ZeroDeck is an independent project, not affiliated with Valve or Decky Loader.
+MIT — see [LICENSE](LICENSE). Not affiliated with Valve or Decky Loader; thanks to the Decky team.
 
-Thanks to the [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) team and every plugin
-author who built the ecosystem ZeroDeck carries forward.
+[adr23]: docs/architecture/adr/0023-blood-migration-in-one-pull-request.md

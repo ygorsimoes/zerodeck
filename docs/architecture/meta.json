@@ -3,6 +3,7 @@
   "icon": "layers",
   "defaultOpen": false,
   "pages": [
+    "overview",
     "compatibility-matrix",
     "performance-budget",
     "wire-protocol",

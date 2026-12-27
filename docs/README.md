@@ -37,6 +37,7 @@ link to it instead of repeating procedures.**
 
 | Page | What it defines |
 |---|---|
+| [Architecture overview](architecture/overview.md) | Workspace layout, decisions versus I/O adapters, trust boundaries and recovery. |
 | [Wire and plugin protocol](architecture/wire-protocol.md) | HTTP/WebSocket routes, authentication, plugin IPC, manifests and worker environment. |
 | [Plugin frontend ABI](architecture/plugin-frontend-abi.md) | Browser contract for Decky plugin bundles and the clean-room `@decky/ui` subset. |
 | [Threat model](architecture/threat-model.md) | Assets, actors, trust boundaries, mitigations and residual risks. |

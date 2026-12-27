@@ -471,6 +471,97 @@ test "zip reader never returns an entry path outside the jail for fuzzed names" 
     }
 }
 
+priv fn zip_entry_jail_safe(path: str) -> bool {
+    let n: u64 = path.len
+    if n == 0u64 || n > PATH_MAX {
+        return false
+    }
+    if path.byte(0u64) == 47u8 {
+        return false
+    }
+    if std.bytes.find_byte(path, 0u64, n, 0u8) < n {
+        return false
+    }
+    if std.bytes.find_byte(path, 0u64, n, 92u8) < n {
+        return false
+    }
+    let b0 = path.byte(0u64)
+    if n >= 2u64
+        && ((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8))
+        && path.byte(1u64) == 58u8
+    {
+        return false
+    }
+    let segments: u64 = 0u64
+    for segment in std.text.split(path, "/") {
+        if segment.len == 0u64 || segment == "." || segment == ".." {
+            return false
+        }
+        if segment.len > NAME_MAX {
+            return false
+        }
+        segments = segments + 1u64
+    }
+    segments > 0u64
+}
+
+priv fn tape_entry_name(mut t: std.Tape) -> str {
+    let base = if t.bool() { t.ascii(64u64) } else { t.utf8(48u64) }
+    match t.pick(10u64) {
+        0u64 => base,
+        1u64 => "/${base}",
+        2u64 => "../${base}",
+        3u64 => "a/../${base}",
+        4u64 => "${base}/../../${base}",
+        5u64 => "C:${base}",
+        6u64 => "${base}\\${base}",
+        7u64 => "./${base}//${base}",
+        8u64 => {
+            let nul = std.bytes.Bytes.new()
+            nul.push_str(base)
+            nul.push_byte(0u8)
+            nul.push_str(base)
+            std.bytes.Bytes.into_str(move nul) ?? ""
+        },
+        _ => "",
+    }
+}
+
+test "zip central-directory parser never exposes an entry outside the jail for tape-fuzzed names" (seed: u64, word: u64) {
+    let t: std.Tape = std.tape.fresh(seed ^ word)
+    let count = t.uint_span(1u64, 4u64)
+    let items: Vec<FixtureEntry> = Vec.with_capacity<FixtureEntry>(count)
+    for _ in 0u64..count {
+        let name = tape_entry_name(mut t)
+        items.push(stored_fixture(name, std.bytes.of_str("x")))
+    }
+    let bytes = build_zip(items, "")
+    let safe = try {
+        let eocd = parse_eocd(bytes.view_of(), bytes.len(), ZipLimits.default())?
+        let cd = bytes[eocd.central_offset..eocd.central_offset + eocd.central_size]
+        let entries = parse_central_directory(cd, eocd, ZipLimits.default())?
+        let all_ok: bool = entries.len() == count
+        for entry in entries {
+            match normalize_entry_path(entry.raw_name) {
+                .Ok(canonical) => {
+                    if canonical != entry.path || !zip_entry_jail_safe(entry.path) {
+                        all_ok = false
+                    }
+                },
+                .Err(_) => all_ok = false,
+            }
+        }
+        all_ok
+    } catch {
+        ZipError.UnsafePath { name } => match normalize_entry_path(name) {
+            .Err(_) => true,
+            .Ok(_) => false,
+        },
+        _ => false,
+    }
+    assert safe
+}
+
 test "zip open refuses symlinks to valid archives" {
     provide { std.sys.SystemFs } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-nofollow")?

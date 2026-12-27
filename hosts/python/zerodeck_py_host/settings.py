@@ -1,15 +1,65 @@
+"""Decky-compatible JSON settings persistence.
+
+Multiple ``SettingsManager`` instances and processes that share a settings path
+coordinate through a per-path in-process lock plus an exclusive POSIX file lock
+on a sidecar ``.<name>.json.lock`` latch file. ``commit()`` performs a
+delta-based read-modify-write: only keys changed or deleted since this
+instance's last synced snapshot are applied to the freshly read disk state, so
+concurrent writers do not lose each other's updates and deletions stay deleted.
+
+Corrupt settings files are never discarded silently. ``read()`` still logs the
+error and returns defaults, but the next write atomically preserves the
+original corrupt bytes in ``<path>.corrupt-<timestamp>.bak`` before replacing
+the file.
+"""
+
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
 import threading
+import time
 import uuid
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
 _LOG = logging.getLogger("zerodeck.settings")
+
+_PATH_LOCKS: dict[str, Any] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _in_process_lock(path: Path) -> Any:
+    """Returns the process-wide lock shared by every manager for this path."""
+    key = os.path.realpath(path)
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _lock_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.lock")
+
+
+@contextmanager
+def _file_lock(path: Path) -> Generator[None, None, None]:
+    """Holds a blocking exclusive OS file lock on the sidecar latch file."""
+    fd = os.open(_lock_path(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 class SettingsManager:
@@ -30,15 +80,16 @@ class SettingsManager:
         self.settings_directory = base_dir
         self.path = base_dir / f"{name}.json"
         self._defaults: dict[str, Any] = dict(default_settings) if default_settings else {}
-        self._lock = threading.Lock()
         self.settings: dict[str, Any] = {}
+        self._baseline: dict[str, Any] = {}
         self.read()
 
     def read(self) -> dict[str, Any]:
         """Reads settings from disk, preserving corrupt files without overwriting them."""
-        with self._lock:
+        with _in_process_lock(self.path):
             if not self.path.exists():
                 self.settings = dict(self._defaults)
+                self._baseline = deepcopy(self.settings)
                 return self.settings
 
             try:
@@ -47,44 +98,107 @@ class SettingsManager:
             except (OSError, ValueError) as exc:
                 _LOG.error("failed to read settings file %s: %s", self.path, exc)
                 self.settings = dict(self._defaults)
+                self._baseline = deepcopy(self.settings)
                 return self.settings
 
             if not isinstance(parsed, dict):
                 _LOG.error("settings file %s must contain a JSON object", self.path)
                 self.settings = dict(self._defaults)
+                self._baseline = deepcopy(self.settings)
                 return self.settings
 
             merged = dict(self._defaults)
             merged.update(cast(dict[str, Any], parsed))
             self.settings = merged
+            self._baseline = deepcopy(self.settings)
             return self.settings
 
     def commit(self) -> None:
-        """Atomically writes current settings to disk via sibling temp file, fsync, and replace."""
-        with self._lock:
+        """Merges local deltas into the current disk state and writes it atomically."""
+        with _in_process_lock(self.path):
             self.settings_directory.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self.settings, indent=2, ensure_ascii=False) + "\n"
-            tmp_path = self.settings_directory / f".{self.path.name}.tmp.{uuid.uuid4()}"
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_path, self.path)
-                _fsync_directory(self.settings_directory)
-            except BaseException:
-                with suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            with _file_lock(self.path):
+                self._commit_locked()
+
+    def _commit_locked(self) -> None:
+        disk_state, corrupt_bytes = self._read_for_merge()
+        current = self.settings
+        baseline = self._baseline
+
+        removed = [key for key in baseline if key not in current]
+        changed = {
+            key: value
+            for key, value in current.items()
+            if key not in baseline or baseline[key] != value
+        }
+
+        merged = disk_state
+        for key in removed:
+            merged.pop(key, None)
+        for key, value in changed.items():
+            merged[key] = deepcopy(value)
+
+        payload = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        if corrupt_bytes is not None:
+            self._backup_corrupt(corrupt_bytes)
+        _write_atomic_bytes(self.path, payload)
+
+        # Only advance the synced snapshot after the atomic replace succeeds, so a failed
+        # write keeps this delta pending for the next commit and never invents disk state.
+        self.settings = deepcopy(merged)
+        self._baseline = deepcopy(merged)
+
+    def _read_for_merge(self) -> tuple[dict[str, Any], bytes | None]:
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return dict(self._defaults), None
+
+        try:
+            parsed: Any = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return dict(self._defaults), raw
+        if not isinstance(parsed, dict):
+            return dict(self._defaults), raw
+
+        merged = dict(self._defaults)
+        merged.update(cast(dict[str, Any], parsed))
+        return merged, None
+
+    def _backup_corrupt(self, raw: bytes) -> None:
+        stamp = time.time_ns()
+        backup_path = Path(f"{self.path}.corrupt-{stamp}.bak")
+        while backup_path.exists():
+            stamp += 1
+            backup_path = Path(f"{self.path}.corrupt-{stamp}.bak")
+        _write_atomic_bytes(backup_path, raw)
 
     def getSetting(self, key: str, default: Any = None) -> Any:
-        with self._lock:
+        with _in_process_lock(self.path):
             return self.settings.get(key, default)
 
     def setSetting(self, key: str, value: Any) -> None:
-        with self._lock:
-            self.settings[key] = value
-        self.commit()
+        with _in_process_lock(self.path):
+            self.settings_directory.mkdir(parents=True, exist_ok=True)
+            with _file_lock(self.path):
+                self.settings[key] = value
+                self._commit_locked()
+
+
+def _write_atomic_bytes(target: Path, payload: bytes) -> None:
+    """Writes bytes via sibling temp file, fsync, replace, and best-effort directory fsync."""
+    tmp_path = target.parent / f".{target.name}.tmp.{uuid.uuid4().hex}"
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        _fsync_directory(target.parent)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _fsync_directory(directory: Path) -> None:

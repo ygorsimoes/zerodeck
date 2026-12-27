@@ -944,6 +944,46 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
     }
 }
 
+test "busy port fails before plugin discovery spawns workers" {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-portbusy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins = "${root}/plugins"
+        let plugin_dir = "${plugins}/marker-plugin"
+        std.sys.Fs.make_dir_all(plugin_dir)?
+        let marker = "${root}/worker-started"
+        let source = "from pathlib import Path\nPath(\"${marker}\").write_text(\"1\")\nclass Plugin:\n    async def echo(self, value):\n        return value\n"
+        std.sys.Fs.write("${plugin_dir}/plugin.json", std.bytes.of_str("{\"name\":\"marker-plugin\",\"author\":\"test\",\"flags\":[],\"api_version\":1}"))?
+        std.sys.Fs.write("${plugin_dir}/main.py", std.bytes.of_str(source))?
+        prepare_worker_dirs(root)?
+        chmod_path(plugins, 0o755u32)
+        chmod_path(plugin_dir, 0o755u32)
+        chmod_path("${plugin_dir}/plugin.json", 0o644u32)
+        chmod_path("${plugin_dir}/main.py", 0o644u32)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+        let port = match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        let cfg = integration_config(root.clone())
+        cfg.port = port
+        let start = std.sys.Clock.now()
+        let exit_code = run_daemon_with_ready(cfg, -1i32)
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        std.sys.Net.close_quiet(move listener)
+        assert exit_code == 1i32
+        assert elapsed_ms < 2000u64
+        if (try std.sys.Fs.exists(marker)) is .Ok(true) {
+            std.test.fail_msg("plugin worker started before the busy-port check")
+        }
+    }
+}
+
 priv fn http_once_test(
     mut server: gateway_http.GatewayServer,
     mut ws_loop: gateway_http.WsLoop,

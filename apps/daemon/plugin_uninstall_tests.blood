@@ -1,0 +1,574 @@
+/// F03 uninstall truth tests (failure-injection matrix) with an in-test wrapping `std.sys.Fs`.
+///
+/// The failing filesystem layer is test-only: it wraps an in-memory base layer and injects
+/// `IoError`s for matched operations without adding any production failpoint hook.
+namespace daemon
+
+priv struct FailFsRule {
+    op: str,
+    path_contains: str,
+    remaining: u64,
+    errno: i32,
+}
+
+priv struct FailFsState {
+    rules: Vec<FailFsRule>,
+    failures: u64,
+}
+
+pub struct FailFsHandle {
+    inner: std.sync.Shared<std.sync.Mutex<FailFsState>>,
+}
+
+pub fn FailFsHandle.new() -> FailFsHandle {
+    FailFsHandle {
+        inner: std.sync.Shared.new<std.sync.Mutex<FailFsState>>(
+            std.sync.Mutex.new<FailFsState>(FailFsState {
+                rules: Vec.new<FailFsRule>(),
+                failures: 0u64,
+            }),
+        ),
+    }
+}
+
+pub fn FailFsHandle.share(f: FailFsHandle) -> FailFsHandle {
+    FailFsHandle { inner: std.sync.Shared.share<std.sync.Mutex<FailFsState>>(f.inner) }
+}
+
+pub fn FailFsHandle.add_rule(f: FailFsHandle, op: str, path_contains: str, count: u64, errno: i32) {
+    std.sync.Shared.with<std.sync.Mutex<FailFsState>, ()>(
+        f.inner,
+        |m: std.sync.Mutex<FailFsState>| {
+            std.sync.Mutex.with<FailFsState, ()>(m, |mut st: FailFsState| {
+                st.rules.push(FailFsRule {
+                    op: op.clone(),
+                    path_contains: path_contains.clone(),
+                    remaining: count,
+                    errno,
+                })
+            })
+        },
+    )
+}
+
+pub fn FailFsHandle.failures(f: FailFsHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<FailFsState>, u64>(
+        f.inner,
+        |m: std.sync.Mutex<FailFsState>| -> u64 {
+            std.sync.Mutex.with<FailFsState, u64>(m, |mut st: FailFsState| -> u64 { st.failures })
+        },
+    )
+}
+
+pub fn FailFsHandle.take_failure(f: FailFsHandle, op: str, path: str) -> Option<i32> {
+    std.sync.Shared.with<std.sync.Mutex<FailFsState>, Option<i32>>(
+        f.inner,
+        |m: std.sync.Mutex<FailFsState>| -> Option<i32> {
+            std.sync.Mutex.with<FailFsState, Option<i32>>(m, |mut st: FailFsState| -> Option<i32> {
+                let i = 0u64
+                while i < st.rules.len() {
+                    if st.rules[i].op == op && st.rules[i].remaining > 0u64 && path.contains(st.rules[i].path_contains.clone()) {
+                        st.rules[i].remaining = st.rules[i].remaining - 1u64
+                        st.failures = st.failures + 1u64
+                        let code = st.rules[i].errno
+                        return .Some(code)
+                    }
+                    i = i + 1u64
+                }
+                .None
+            })
+        },
+    )
+}
+
+pub fn FailFsHandle.release(move f: FailFsHandle) {
+    let FailFsHandle { inner } = move f
+    std.sync.Shared.release_with<std.sync.Mutex<FailFsState>>(
+        move inner,
+        |move m: std.sync.Mutex<FailFsState>| {
+            let _st = std.sync.Mutex.into_inner<FailFsState>(move m)
+        },
+    )
+}
+
+priv layer FailFs(st: FailFsHandle): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        if st.take_failure("read", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if st.take_failure("read_into", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if st.take_failure("read_text", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.read_text(path)?
+    }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if st.take_failure("write", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if st.take_failure("list", dir.clone()) is .Some(code) { fail std.sys.io_of(code, dir.clone()) }
+        std.sys.Fs.list(dir)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if st.take_failure("stat", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if st.take_failure("remove", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.remove(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if st.take_failure("rename", to.clone()) is .Some(code) { fail std.sys.io_of(code, from.clone()) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if st.take_failure("create_dir_mode", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if st.take_failure("exists", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.exists(path)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if st.take_failure("make_dir_all", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if st.take_failure("remove_tree", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if st.take_failure("open", path.clone()) is .Some(code) { fail std.sys.io_of(code, path.clone()) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if st.take_failure("write_all", "".clone()) is .Some(code) { fail std.sys.io_of(code, "".clone()) }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if st.take_failure("sync", "".clone()) is .Some(code) { fail std.sys.io_of(code, "".clone()) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let key = std.sys.os_path_vkey(path)?
+        if st.take_failure("open_mode_os", key.clone()) is .Some(code) { fail std.sys.io_of(code, key.clone()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let key = std.sys.os_path_vkey(path)?
+        if st.take_failure("remove_os", key.clone()) is .Some(code) { fail std.sys.io_of(code, key.clone()) }
+        std.sys.Fs.remove_os(path)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let from_key = std.sys.os_path_vkey(from)?
+        let to_key = std.sys.os_path_vkey(to)?
+        if st.take_failure("rename_os", to_key.clone()) is .Some(code) { fail std.sys.io_of(code, from_key.clone()) }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let key = std.sys.os_path_vkey(dir)?
+        if st.take_failure("sync_dir_os", key.clone()) is .Some(code) { fail std.sys.io_of(code, key.clone()) }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(dir)? }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some_max(fd, mut into, max_bytes)? }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.exchange(from, to)? }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times(path, atime, mtime)? }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_nofollow(path, atime, mtime)? }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_fd(fd, atime, mtime)? }
+}
+
+pub fn pu_plugin(name: str, directory: str) -> DiscoveredPlugin {
+    DiscoveredPlugin {
+        name: name.clone(),
+        dir: "/plugins/${directory}".clone(),
+        entrypoint: "/plugins/${directory}/main.py".clone(),
+        version: .Some("1.0.0".clone()),
+        api_version: 1i64,
+        passive: false,
+        root_flag: false,
+        directory: directory.clone(),
+        revision: .Some("rev-1".clone()),
+    }
+}
+
+pub fn pu_seed(mut coord: CallCoordinator, name: str, directory: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = "/plugins".clone()
+    coord.settings_dir = "/settings".clone()
+    coord.data_dir = "/data".clone()
+    coord.plugins.push(pu_plugin(name.clone(), directory.clone()))
+    coord.settings_json = "{\"disabledPlugins\":[\"${name}\"],\"pluginOrder\":[\"${name}\"],\"demo\":{\"theme\":\"dark\"}}".clone()
+    apply_loader_settings(mut coord)
+    coord.settings_dirty = false
+
+    std.sys.Fs.make_dir_all("/plugins/${directory}")?
+    std.sys.Fs.write("/plugins/${directory}/plugin.json", std.bytes.of_str("{\"name\":\"${name}\",\"author\":\"Test\",\"api_version\":1,\"flags\":[]}"))?
+    std.sys.Fs.write("/plugins/${directory}/package.json", std.bytes.of_str("{\"version\":\"1.0.0\",\"type\":\"module\"}"))?
+    std.sys.Fs.write("/plugins/${directory}/${plugins.INSTALL_ID_FILE}", std.bytes.of_str("inst-1\n"))?
+    std.sys.Fs.make_dir_all("/plugins/.${directory}.previous-old")?
+    std.sys.Fs.write("/plugins/.${directory}.previous-old/package.json", std.bytes.of_str("{\"version\":\"0.9.0\",\"type\":\"module\"}"))?
+    let journal = match plugins.begin(
+        directory.clone(),
+        "rev-1".clone(),
+        "inst-1".clone(),
+        .Some(".${directory}.previous-old".clone()),
+        true,
+    ) {
+        .Ok(j) => j,
+        .Err(_) => fail std.sys.io_of(std.os.EIO, "journal"),
+    }
+    let journal_path = "/plugins/${plugins.journal_file_name(directory.clone())}"
+    std.sys.Fs.write(journal_path, plugins.journal_to_bytes(journal))?
+    std.sys.Fs.make_dir_all("/settings/${directory}")?
+    std.sys.Fs.write("/settings/${directory}/prefs.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.make_dir_all("/data/${directory}")?
+    std.sys.Fs.write("/data/${directory}/cache.bin", std.bytes.of_str("cache"))?
+    std.sys.Fs.make_dir_all("/settings")?
+    std.sys.Fs.write("/settings/loader.json", std.bytes.of_str(coord.settings_json.clone()))?
+}
+
+test "F03 uninstall reports partial purge on tree removal failure and retry converges" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        let settings_before = coord.settings_json.clone()
+        fs.add_rule("remove_tree", "/plugins/Demo".clone(), 1u64, std.os.EIO)
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite tree removal failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+                assert emsg.contains("/plugins/Demo")
+            }
+        }
+        assert fs.failures() == 1u64
+        assert std.sys.Fs.exists("/plugins/Demo")? is true
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+        assert coord.inventory_revision == rev0
+        assert coord.disabled_plugins.len() == 1u64
+        assert coord.settings_json == settings_before
+        assert !coord.settings_dirty
+
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert std.sys.Fs.exists("/plugins/Demo")? is false
+        assert std.sys.Fs.exists("/plugins/${plugins.journal_file_name("Demo".clone())}")? is false
+        assert std.sys.Fs.exists("/plugins/.Demo.previous-old")? is false
+        assert std.sys.Fs.exists("/settings/Demo")? is false
+        assert std.sys.Fs.exists("/data/Demo")? is false
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+        assert coord.inventory_revision == rev0 + 1u64
+        assert coord.disabled_plugins.len() == 0u64
+        assert coord.plugin_order.len() == 0u64
+        let loader = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert !loader.contains("Demo")
+    }
+}
+
+test "F03 uninstall reports journal backup removal failure and retry converges" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        fs.add_rule("remove_tree", "/plugins/.Demo.previous-old".clone(), 1u64, std.os.EACCES)
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite backup removal failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+                assert emsg.contains(".Demo.previous-old")
+            }
+        }
+        assert fs.failures() == 1u64
+        assert std.sys.Fs.exists("/plugins/Demo")? is true
+        assert std.sys.Fs.exists("/plugins/.Demo.previous-old")? is true
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+        assert coord.inventory_revision == rev0
+
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert std.sys.Fs.exists("/plugins/Demo")? is false
+        assert std.sys.Fs.exists("/plugins/.Demo.previous-old")? is false
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+        assert coord.inventory_revision == rev0 + 1u64
+    }
+}
+
+test "F03 uninstall reports data purge failure and retry converges" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        let settings_before = coord.settings_json.clone()
+        fs.add_rule("remove_tree", "/data/Demo".clone(), 1u64, std.os.EIO)
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite data purge failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+                assert emsg.contains("/data/Demo")
+            }
+        }
+        assert fs.failures() == 1u64
+        assert std.sys.Fs.exists("/data/Demo")? is true
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+        assert coord.inventory_revision == rev0
+        assert coord.settings_json == settings_before
+
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert std.sys.Fs.exists("/data/Demo")? is false
+        assert std.sys.Fs.exists("/settings/Demo")? is false
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+        assert coord.inventory_revision == rev0 + 1u64
+    }
+}
+
+test "F03 uninstall reports loader persist failure after tree removal and retry converges" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        let settings_before = coord.settings_json.clone()
+        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), false, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite loader.json persist failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_SETTINGS_PERSIST_FAILED)
+            }
+        }
+        assert fs.failures() == 1u64
+        assert std.sys.Fs.exists("/plugins/Demo")? is false
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+        assert coord.inventory_revision == rev0
+        assert coord.settings_json == settings_before
+        assert coord.disabled_plugins.len() == 1u64
+        assert !coord.settings_dirty
+
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), false, 2000u64) is .Ok("true")
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+        assert coord.inventory_revision == rev0 + 1u64
+        assert coord.disabled_plugins.len() == 0u64
+        let loader = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert !loader.contains("Demo")
+    }
+}
+
+test "F03 uninstall treats ENOENT as success and preserves foreign journal" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        coord.plugin_manager_ready = true
+        coord.plugins_dir = "/plugins".clone()
+        coord.settings_dir = "/settings".clone()
+        coord.data_dir = "/data".clone()
+        coord.plugins.push(pu_plugin("Demo".clone(), "Demo".clone()))
+        coord.settings_json = "{\"disabledPlugins\":[\"Demo\"],\"pluginOrder\":[\"Demo\"]}".clone()
+        apply_loader_settings(mut coord)
+        std.sys.Fs.make_dir_all("/plugins")?
+        std.sys.Fs.make_dir_all("/settings")?
+        std.sys.Fs.write("/settings/loader.json", std.bytes.of_str(coord.settings_json.clone()))?
+
+        let foreign = match plugins.begin(
+            "OtherPlugin".clone(),
+            "rev-other".clone(),
+            "other-inst".clone(),
+            .None,
+            false,
+        ) {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let foreign_path = "/plugins/${plugins.journal_file_name("Demo".clone())}"
+        let foreign_bytes = plugins.journal_to_bytes(foreign)
+        std.sys.Fs.write(foreign_path.clone(), foreign_bytes.clone())?
+
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) is .Ok("true")
+        assert fs.failures() == 0u64
+        assert std.sys.Fs.exists(foreign_path.clone())? is true
+        assert std.sys.Fs.read(foreign_path)?.view_of() == foreign_bytes.view_of()
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+        let loader = std.sys.Fs.read_text("/settings/loader.json")?.clone()
+        assert !loader.contains("Demo")
+    }
+}
+
+test "F03 uninstall RPC returns an error frame instead of true on failure" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        fs.add_rule("remove_tree", "/plugins/Demo".clone(), 1u64, std.os.EACCES)
+        let act = coord.handle_call(
+            1000u64,
+            1u64,
+            replay.SyncScope.Session("uninstall-rpc"),
+            replay.WS_CODE_CALL,
+            ParsedCall { id: 9u64, route: "loader/uninstall_plugin".clone(), args_json: "[\"Demo\",true]".clone() },
+            "[]",
+            "[]",
+        )
+        match act {
+            .SendNow { frame: .Error { name, message, .. } } => {
+                assert name == "BackendError"
+                assert message.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+            }
+            .SendNow { frame: .Reply { result_json, .. } } => {
+                std.test.fail_msg("uninstall RPC replied success `${result_json}` despite removal failure")
+                return
+            }
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert coord.inventory_revision == rev0
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+    }
+}
+
+test "F03 uninstall treats non-ENOENT lstat errors as failures, not absence" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let rev0 = coord.inventory_revision
+        fs.add_rule("stat", "/plugins/.zerodeck-install-Demo.json".clone(), 1u64, std.os.EACCES)
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite lstat EACCES")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+                assert emsg.contains("cannot inspect install journal")
+            }
+        }
+        assert fs.failures() == 1u64
+        assert std.sys.Fs.exists("/plugins/Demo")? is true
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+        assert coord.inventory_revision == rev0
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+    }
+}
+
+test "F03 uninstall refuses to delete a journal belonging to another install identity" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        let other = match plugins.begin(
+            "Demo".clone(),
+            "rev-2".clone(),
+            "other-install".clone(),
+            .Some(".Demo.previous-old".clone()),
+            true,
+        ) {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let journal_path = "/plugins/${plugins.journal_file_name("Demo".clone())}"
+        let other_bytes = plugins.journal_to_bytes(other)
+        std.sys.Fs.write(journal_path.clone(), other_bytes.clone())?
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite foreign install identity")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+                assert emsg.contains("another install identity")
+            }
+        }
+        assert std.sys.Fs.exists(journal_path.clone())? is true
+        assert std.sys.Fs.read(journal_path)?.view_of() == other_bytes.view_of()
+        assert std.sys.Fs.exists("/plugins/Demo")? is true
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+    }
+}

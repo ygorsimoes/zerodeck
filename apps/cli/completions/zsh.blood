@@ -18,14 +18,14 @@ _zerodeck() {
 
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '-V[Print version]' \
@@ -41,14 +41,14 @@ _zerodeck() {
         case $line[1] in
             (qam)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':action -- `status`, `off`, `auto` or `on`:(status off auto on)' \
@@ -56,42 +56,42 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (status)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (restart)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (reset-cef)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -99,15 +99,15 @@ _arguments "${_arguments_options[@]}" : \
 (update)
 _arguments "${_arguments_options[@]}" : \
 '--channel=[]:CHANNEL:(stable beta testing)' \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
 '--check-only[Accepted for symmetry with \`zerodeckctl update --check-only\`; public \`update\` is always advisory]' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -115,29 +115,29 @@ _arguments "${_arguments_options[@]}" : \
 (upgrade)
 _arguments "${_arguments_options[@]}" : \
 '--channel=[]:CHANNEL:(stable beta testing)' \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (switch)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
 '--full[Require a PR preview to have full scope]' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::target:_default' \
@@ -145,56 +145,56 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (rollback)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (repair)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (doctor)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (dashboard)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -202,16 +202,16 @@ _arguments "${_arguments_options[@]}" : \
 (logs)
 _arguments "${_arguments_options[@]}" : \
 '--lines=[]:LINES:_default' \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
 '(--follow)--install[Show the last desktop installation report]' \
 '--follow[]' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -220,14 +220,14 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--output=[Output archive path; must not already exist (existing files, symlinks and directories are refused)]:OUTPUT:_files' \
 '--homebrew=[]:HOMEBREW:_files' \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -237,42 +237,42 @@ _arguments "${_arguments_options[@]}" : \
 '--archive=[]:ARCHIVE:_files' \
 '--sha256=[]:SHA256:_default' \
 '--homebrew=[]:HOMEBREW:_files' \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (uninstall)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
 ;;
 (completions)
 _arguments "${_arguments_options[@]}" : \
-'--root=[Root-owned update root]:ROOT:_files' \
-'--controller=[Controller executable]:CONTROLLER:_files' \
-'--json[Print machine-readable JSON where supported (\`status\`, \`doctor\`, \`update\`, \`upgrade --check\`, \`qam\`)]' \
-'--quiet[Suppress human-oriented status lines; JSON output is preserved]' \
+'--root=[Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]]:ROOT:_files' \
+'--controller=[Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]]:CONTROLLER:_files' \
+'--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
+'--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
-'--check[Verify only (supported by \`update\`, \`upgrade\` and \`repair\`)]' \
-'--yes[Assume yes for confirmations]' \
-'--offline[Stay offline (supported by \`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\` and \`switch back\`)]' \
+'--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
+'--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
+'--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::shell:(bash elvish fish powershell zsh)' \

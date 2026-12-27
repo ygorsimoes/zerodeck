@@ -347,8 +347,16 @@ test "execute_command repair enforces pin/confirmation and propagates installer 
         let recorded: str = std.path.join(dir, "installer.args")
         write_exec_file(controller, "#!/bin/sh\nexit 0\n")?
 
-        // Missing pinned installer fails before invoking anything.
-        let missing = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
+        // Missing consent is a usage error even when the pinned installer is also absent.
+        let no_consent_missing = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
+        let no_consent_missing_out: ExecOutcome = execute_command(no_consent_missing, test_paths(), test_env(0u32))
+        assert no_consent_missing_out.exit_code == 2u8
+        let no_consent_missing_msg: str = no_consent_missing_out.error_message ?? ""
+        assert no_consent_missing_msg.contains("--yes")
+        assert !no_consent_missing_msg.contains("pinned installer")
+
+        // With --yes, a missing pinned installer fails before invoking anything.
+        let missing = cmd_of(["--yes", "--controller", controller.clone(), "--root", "/r", "repair"])
         let missing_out: ExecOutcome = execute_command(missing, test_paths(), test_env(0u32))
         assert missing_out.exit_code == 1u8
         let missing_msg: str = missing_out.error_message ?? ""
@@ -453,7 +461,7 @@ test "execute_command logs install reads the newest report and formats JSON" {
 test "execute_command completions emits the exact captured scripts" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let cases: [Shell] = [.Bash, .Zsh, .Fish, .Elvish, .PowerShell]
-        let lengths: [u64] = [27742u64, 24578u64, 29683u64, 17660u64, 34592u64]
+        let lengths: [u64] = [27742u64, 26482u64, 31655u64, 19632u64, 36564u64]
         let default_cmd = cmd_of(["completions"])
         let default_out: ExecOutcome = execute_command(default_cmd, test_paths(), test_env(1000u32))
         assert default_out.exit_code == 0u8

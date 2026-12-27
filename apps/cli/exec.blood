@@ -417,7 +417,7 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
             if err.kind == std.sys.IoKind.NotFound {
                 Vec.new()
             } else {
-                return failure("cannot read installation reports at ${logs_dir}: ${err}")
+                return failure("cannot read installation reports at ${logs_dir}: ${io_kind_detail(err.kind)}")
             }
         }
     }
@@ -478,12 +478,9 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
         .External { invocation, role, suppress_stdout, no_color_env } => {
             let flags: GlobalFlags = cmd.flags()
             if role == .Installer {
-                let installer: str = repair_installer_path(flags)
-                if !is_regular_file(installer) {
-                    return failure(
-                        "repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)",
-                    )
-                }
+                // Consent is a usage error and is checked before probing the pinned installer, so
+                // `zerodeck repair` without `--yes` never reports a missing helper as a runtime
+                // failure. `--check` remains allowed and still requires the helper to exist.
                 match repair_allowed(flags) {
                     .Ok(_) => {}
                     .Err(err) => return ExecOutcome {
@@ -492,6 +489,12 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
                         stderr: "",
                         error_message: .Some(err.message),
                     },
+                }
+                let installer: str = repair_installer_path(flags)
+                if !is_regular_file(installer) {
+                    return failure(
+                        "repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)",
+                    )
                 }
             }
             let effective_invocation: Invocation = if role == .Controller {

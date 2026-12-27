@@ -869,6 +869,7 @@ _deny:
     {{ blood }} ./tools/check-graph.sh
     {{ blood }} ./tools/check-license.sh
     {{ blood }} ./tools/check-version.sh
+    node website/scripts/generate-badge.mjs --check
 
 [private]
 [positional-arguments]

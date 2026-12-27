@@ -512,7 +512,11 @@ fn run_install_local(
         (.None, .None) => Option.None,
     };
     if !cli.quiet && !cli.json {
-        let plan_line = "plan: local verified archives ${package_sha} / ${generation_sha} -> ${expected_version ?? "unknown"}"
+        let target_label: str = match expected_version.clone() {
+            .Some(v) => v,
+            .None => "(version from archive)".clone(),
+        }
+        let plan_line = "plan: local verified archives ${package_sha} / ${generation_sha} -> ${target_label}"
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${plan_line}\n").view_of())?; 0u64 } catch { _ => 0u64 }
     }
     match install_confirm(cli.yes, "Install this verified local plan? [y/N]".clone()) {
@@ -563,7 +567,18 @@ fn run_install_local(
                 exit_code: EXIT_OK,
             })
         }
-        .Err(mapped) => {
+        .Err(mapped_in) => {
+            let mapped = if cli.no_sudo && mapped_in.code == "AUTHORIZATION_FAILED" {
+                MappedError {
+                    stage: mapped_in.stage.clone(),
+                    code: mapped_in.code.clone(),
+                    title: mapped_in.title.clone(),
+                    detail: mapped_in.detail.clone(),
+                    next_step: "--no-sudo was set and this operation requires root privileges; rerun as root or omit --no-sudo to elevate.".clone(),
+                }
+            } else {
+                mapped_in
+            }
             let report = Report.empty(.Failure)
             report = report.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
             report.version = host_cli.expected_version.clone()
@@ -939,7 +954,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                     std.sys.Process.exit(EXIT_OK)
                 }
                 _ => {
-                    write_stderr("error: ${err.message}")
+                    write_stderr("zerodeck-install: error: ${err.message}")
                     write_stderr("${err.usage}")
                     std.sys.Process.exit(EXIT_USAGE)
                 }

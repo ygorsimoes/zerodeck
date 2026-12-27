@@ -221,7 +221,17 @@ pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
 }
 
 pub fn help_text() -> str {
-    "Verify and plan a signed ZeroDeck install\n\nCommands:\n  verify  Verify the detached signature and print the normalized manifest\n  plan    Verify and plan downloads/disk use without changing anything\n  install Download, verify and install a signed release\n  host    Install the host transaction (controller, units, recovery binary and one generation)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version"
+    "Verify, plan, and install a signed ZeroDeck release\n\nUsage: zerodeck-install <COMMAND> [OPTIONS]\n\nCommands:\n  verify   Verify the detached signature and print the normalized manifest\n  plan     Verify and plan downloads/disk use without changing anything\n  install  Download, verify and install a signed release (or local verified archives)\n  host     Install the host transaction (controller, units, recovery binary and one generation)\n\nNote:\n  Administrative commands (`admin`, `bootstrap`, `adopt-plugin`) live in `zerodeckctl`.\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Success\n  1  Installation, verification, or authorization failure\n  2  Usage error\n\nRun `zerodeck-install <COMMAND> --help` for command-specific options."
+}
+
+pub fn subcommand_help_text(cmd: str) -> str {
+    match cmd {
+        "verify" => "Verify the detached signature and print the normalized manifest\n\nUsage: zerodeck-install verify --manifest <PATH> --signature <PATH> --keys <PATH> [OPTIONS]\n\nOptions:\n      --manifest <PATH>       Signed manifest path [required]\n      --signature <PATH>      Detached signature path [required]\n      --keys <PATH>           Trusted root JSON path [required]\n      --channel <CHANNEL>     Channel name [default: stable]\n      --min-sequence <N>      Minimum accepted metadata sequence\n      --json                  Print machine-readable JSON\n      --report-to-stderr      Emit structured report sentinel to stderr\n  -h, --help                  Print help",
+        "plan" => "Verify and plan downloads/disk use without changing anything\n\nUsage: zerodeck-install plan --manifest <PATH> --signature <PATH> --keys <PATH> --free-bytes <N> [OPTIONS]\n\nOptions:\n      --manifest <PATH>            Signed manifest path [required]\n      --signature <PATH>           Detached signature path [required]\n      --keys <PATH>                Trusted root JSON path [required]\n      --free-bytes <N>             Available free disk space in bytes [required]\n      --channel <CHANNEL>          Channel name [default: stable]\n      --installed-version <VER>    Currently installed version\n      --min-sequence <N>           Minimum accepted metadata sequence\n      --json                       Print machine-readable JSON\n      --report-to-stderr           Emit structured report sentinel to stderr\n  -h, --help                       Print help",
+        "install" => "Download, verify and install a signed release (or local verified archives)\n\nUsage: zerodeck-install install --keys <PATH> [OPTIONS]\n\nOptions:\n      --keys <PATH>                   Trusted root JSON path [required]\n      --channel <CHANNEL>             Channel (stable, beta, testing) [default: stable]\n      --beta                          Shorthand for --channel beta\n      --version <VERSION>             Install an exact release version\n      --pr <N>                        Install a signed PR preview\n      --full                          Require full preview scope (requires --pr)\n      --metadata-url <URL>            Signed channel metadata base URL\n      --targets-url <URL>             Release archive base URL\n      --check, --dry-run              Verify and plan without changing the host\n      --json                          Print JSON (requires --check; cannot be used with --pr)\n      --yes                           Assume yes for confirmations\n      --quiet                         Suppress output (requires --yes; conflicts with --verbose/--check)\n      --verbose                       Verbose output\n      --no-color                      Disable color output\n      --force-reinstall               Reinstall and convert existing layout\n      --root <PATH>                   Update root [default: /home/.zerodeck]\n      --controller-root <PATH>        Controller root [default: --root]\n      --systemd-dir <PATH>            Systemd unit directory [default: /etc/systemd/system]\n      --config-dir <PATH>             Config directory [default: /etc/zerodeck]\n      --keep-list-dir <PATH>          Atomic-update keep-list directory\n      --data-dir <PATH>               Plugin data/homebrew directory [default: /home/deck/homebrew]\n      --ready-url <URL>               Daemon readiness URL [default: http://127.0.0.1:1337]\n      --systemctl <PATH>              systemctl executable [default: systemctl]\n      --allow-http                    Allow HTTP URLs (local tests only)\n      --no-sudo                       Do not elevate via sudo\n      --report-to-stderr              Emit structured report sentinel to stderr\n      --package <PATH>                Local manual archive\n      --sha256 <HEX>                  Local manual archive SHA-256\n      --generation <PATH>             Local managed generation archive\n      --generation-sha256 <HEX>       Local managed generation archive SHA-256\n      --manifest <PATH>               Local signed manifest\n      --signature <PATH>              Local detached manifest signature\n      --expected-version <VER>        Expected archive version\n      --expected-build-id <ID>        Expected archive build id\n      --start                         Start service after local install\n      --convert-existing-zerodeck     Convert existing ZeroDeck layout\n  -h, --help                          Print help",
+        "host" => "Install the host transaction (controller, units, recovery binary and one generation)\n\nUsage: zerodeck-install host --package <PATH> --sha256 <HEX> --generation <PATH> --generation-sha256 <HEX> [OPTIONS]\n\nOptions:\n      --package <PATH>                Manual archive path [required]\n      --sha256 <HEX>                  Manual archive SHA-256 [required]\n      --generation <PATH>             Managed generation archive path [required]\n      --generation-sha256 <HEX>       Managed generation archive SHA-256 [required]\n      --root <PATH>                   Update root [default: /home/.zerodeck]\n      --controller-root <PATH>        Controller root [default: --root]\n      --systemd-dir <PATH>            Systemd unit directory [default: /etc/systemd/system]\n      --config-dir <PATH>             Config directory [default: /etc/zerodeck]\n      --keep-list-dir <PATH>          Atomic-update keep-list directory\n      --data-dir <PATH>               Plugin data/homebrew directory [default: /home/deck/homebrew]\n      --ready-url <URL>               Daemon readiness URL [default: http://127.0.0.1:1337]\n      --systemctl <PATH>              systemctl executable [default: systemctl]\n      --start                         Start service after install\n      --convert-existing-zerodeck     Convert existing ZeroDeck layout\n      --expected-version <VER>        Expected archive version\n      --expected-build-id <ID>        Expected archive build id\n      --check                         Verify without changing the host\n      --json                          Print machine-readable JSON\n      --report-to-stderr              Emit structured report sentinel to stderr\n  -h, --help                          Print help",
+        _ => help_text(),
+    }
 }
 
 fn parse_verify(args: Vec<str>) -> Result<ParsedCli, CliError> {
@@ -241,7 +251,7 @@ fn parse_verify(args: Vec<str>) -> Result<ParsedCli, CliError> {
         }
         let name = raw
         if name == "--help" || name == "-h" {
-            return .Err(cli_error(.Help, help_text()))
+            return .Err(cli_error(.Help, subcommand_help_text("verify")))
         }
         if name == "--json" {
             json = true
@@ -307,7 +317,7 @@ fn parse_plan(args: Vec<str>) -> Result<ParsedCli, CliError> {
     while i < args.len() {
         let (name, inline) = split_flag(args[i])
         if name == "--help" || name == "-h" {
-            return .Err(cli_error(.Help, help_text()))
+            return .Err(cli_error(.Help, subcommand_help_text("plan")))
         }
         if name == "--json" {
             json = true
@@ -416,7 +426,7 @@ fn parse_install(args: Vec<str>) -> Result<ParsedCli, CliError> {
     while i < args.len() {
         let (name, inline) = split_flag(args[i])
         if name == "--help" || name == "-h" {
-            return .Err(cli_error(.Help, help_text()))
+            return .Err(cli_error(.Help, subcommand_help_text("install")))
         }
         match name {
             "--channel" => {
@@ -644,7 +654,7 @@ fn parse_host(args: Vec<str>) -> Result<ParsedCli, CliError> {
     while i < args.len() {
         let (name, inline) = split_flag(args[i])
         if name == "--help" || name == "-h" {
-            return .Err(cli_error(.Help, help_text()))
+            return .Err(cli_error(.Help, subcommand_help_text("host")))
         }
         match name {
             "--package" => {

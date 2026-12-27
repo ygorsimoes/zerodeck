@@ -19,7 +19,9 @@ link to it instead of repeating procedures.**
 | Check whether a Decky plugin or Steam client feature is supported | [Compatibility matrix](architecture/compatibility-matrix.md) |
 | Understand performance numbers and how to reproduce them | [Performance budgets](architecture/performance-budget.md) |
 | Set up the development environment or open a PR | [CONTRIBUTING.md](../CONTRIBUTING.md) |
-| Build and run ZeroDeck locally with one command | [Developer quickstart](guides/developer-quickstart.md) |
+| Build and run ZeroDeck locally with one command | [Contributor quickstart](guides/quickstart.md) |
+| Run checks, use Blood policy tools, probe CEF, or test plugins | [Development guide](guides/development.md) |
+| Fix port, frontend, CEF, Blood cache, or SteamOS setup issues | [Troubleshooting](guides/troubleshooting.md) |
 | Report a security issue | [SECURITY.md](../SECURITY.md) |
 | Publish a release, sign a channel or qualify a candidate | [Release and channel runbook](../deploy/update/RELEASE.md) |
 
@@ -59,7 +61,9 @@ link to it instead of repeating procedures.**
 | Page | What it covers |
 |---|---|
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Development environment, `just` recipes, CI jobs, commit conventions and pull requests. |
-| [Developer quickstart](guides/developer-quickstart.md) | Build-from-main quickstart (`scripts/dev-run.sh`), checks and troubleshooting. |
+| [Contributor quickstart](guides/quickstart.md) | Linear clone, run, verify, and stop guide (Steam Deck first, then Docker). |
+| [Development guide](guides/development.md) | Runtime matrix, `scripts/dev.sh` reference, `just` recipes, policy tools, DTO regen, QAM probe, and plugins. |
+| [Troubleshooting](guides/troubleshooting.md) | Symptom-to-fix table for port 1337, frontend 404s, CEF states, Blood cache, SteamOS, and `docs-links`. |
 | [AGENTS.md](../AGENTS.md) | Mandatory rules and invariants for AI coding agents and automated contributors. |
 | [Code of Conduct](../CODE_OF_CONDUCT.md) | Community expectations. |
 | [Architecture decisions](architecture/adr/README.md) | Context, decision and consequences for accepted designs. |

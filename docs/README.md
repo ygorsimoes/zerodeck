@@ -40,7 +40,7 @@ link to it instead of repeating procedures.**
 | [Wire and plugin protocol](architecture/wire-protocol.md) | HTTP/WebSocket routes, authentication, plugin IPC, manifests and worker environment. |
 | [Plugin frontend ABI](architecture/plugin-frontend-abi.md) | Browser contract for Decky plugin bundles and the clean-room `@decky/ui` subset. |
 | [Threat model](architecture/threat-model.md) | Assets, actors, trust boundaries, mitigations and residual risks. |
-| [Preview descriptors](architecture/preview-descriptors.md) | Descriptor, signed index, bundle import, activation and offline return. |
+| [Preview descriptors](architecture/preview-descriptors.md) | Descriptor, signed index, selection, activation and offline return. |
 | [Steam UI bridge](architecture/steam-ui-bridge.md) | Runtime discovery, QAM renderer contract, patch ownership and fallback. |
 | [QAM probe](architecture/qam-probe.md) | Development-only CDP capture, sanitization and fixtures. |
 | [QAM physical QA](architecture/qam-qa.md) | Acceptance matrix for a physical Steam Deck and Polkit prompt. |
@@ -71,5 +71,6 @@ link to it instead of repeating procedures.**
 - The README is the landing page; the Steam Deck guide owns user procedures; the release runbook owns
   maintainer operations. Link to a canonical page instead of duplicating it.
 - Accepted ADRs are not rewritten. Add a new ADR when a design changes and update the reference page.
-- `just docs-links` checks relative paths, local anchors and required pages, including the
-  documentation packaged inside a release archive.
+- `just docs-links` checks relative paths, local anchors and required pages. The manual archive is
+  checked separately by `just test-release-package <archive>`, which runs the same link check on
+  the packaged documentation.

@@ -1,7 +1,8 @@
 # ZeroDeck Blood Development Image
 
-This directory defines the pinned Blood `0.0.24` development image (`zerodeck-blood-dev:0.0.24`)
-used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's Blood workspace.
+This directory defines the pinned Blood `0.0.24` image (`zerodeck-blood-dev:0.0.24`) used to
+typecheck, test (native and VM lanes), and build ZeroDeck's Blood workspace. `blood lint` is advisory
+only on Blood 0.0.24 and is not part of the gate.
 
 ## Base & Toolchain
 
@@ -24,7 +25,8 @@ used to typecheck, test (both VM and native engines), lint, and build ZeroDeck's
 ## Build
 
 ```sh
-docker build -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
+  -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 ```
 
 ## Usage
@@ -48,24 +50,40 @@ docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
 ### Privileged tests / root-owned checkouts
 
 The image runs as `dev` (`1000:1000`) by default. Pass `--user 0:0` for privileged tests (or
-when running inside a root-owned worktree where `dev` cannot create `.blood/`):
+when running inside a root-owned worktree where `dev` cannot write `.blood/`), and give root its own
+cache volume rather than reusing the dev cache:
 
 ```sh
-docker run --rm --user 0:0 -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
+docker run --rm --user 0:0 -e HOME=/root -e BLOOD_CACHE_DIR=/root/.cache/blood \
+  -v zerodeck-priv-blood-cache:/root/.cache/blood \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood test --engine native'
 ```
 
 If your host user has a different UID/GID than `1000:1000`, pass `--user "$(id -u):$(id -g)"`.
+`just test-privileged` does the same with a dedicated compose volume
+(`privileged-root-blood-cache:/root/.cache/blood`, `HOME=/root`,
+`BLOOD_CACHE_DIR=/root/.cache/blood`).
 
 ## Build Cache (`$HOME/.cache/blood`)
 
 Blood `0.0.24` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
 in `v1/ws/<key>/f37/`, and fetched packages with their provenance receipts in `v1/pkgs/` (the old
 in-checkout `.blood/` cache was removed in `0.0.23`; `just` still uses `.blood/bin/` for built
-scratch binaries). Mount the cache volume — for example
-`-v "$HOME/.cache/blood:/root/.cache/blood"` with `--user 0:0`, or
-`-v "$HOME/.cache/blood:/home/dev/.cache/blood"` as the default `dev` user — so repeated checks,
-tests, builds and offline `blood check`/`blood map` reuse cached artifacts.
+scratch binaries). Keep the cache outside the checkout, and never share the dev cache with root:
+Blood rejects a cache owned by another user. For the default `dev` user (built with your host
+UID/GID), mount a host cache at `/home/dev/.cache/blood`:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
+  -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood check'
+```
+
+For `--user 0:0`, use a separate root-owned named volume at `/root/.cache/blood` as shown above.
+This lets repeated checks, tests, builds and offline `blood check`/`blood map` reuse cached
+artifacts.
 
 Run `blood pkg fetch` once inside the container (online) to populate `v1/pkgs/` for the locked
 packages; afterwards `BLOOD_OFFLINE=1 blood pkg fetch`, `blood check` and the native suite work from
@@ -75,8 +93,8 @@ the mounted cache.
 
 When bumping `toolchain` in `workspace.blood`:
 
-1. Update `BLOOD_VERSION` and `BLOOD_SHA256_AMD64` in `tools/blood/Dockerfile` and the tag
-   examples in this README.
+1. Update `BLOOD_VERSION` and `BLOOD_SHA256_AMD64` in `Dockerfile` and
+   `tools/blood/Dockerfile`, plus the tag examples in this README.
 2. Rebuild `zerodeck-blood-dev:<version>` and verify `blood --version`.
 3. Run `blood pkg update` (updating `blood pkg lock` once packages are declared), update the
    reviewed license/source metadata in `package-licenses.json`, and review the diff across the

@@ -15,6 +15,8 @@ This directory contains templates and pinned inputs for the Blood release train 
 | `uninstall.sh` | Minimal removal entry point; delegates to the installed `zerodeck uninstall` command. |
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
+| `ARCHIVE-DOCS-README.md.in` | Documentation index placed at `docs/README.md` inside every manual archive. |
+| `release-notes/body.md.tera` | Release-note body template rendered by `git-cliff`. |
 | `RELEASE.md` | The full release, signing, qualification and recovery runbook. |
 | `tests/` | Fixture and archive tests for the Blood release tooling. |
 
@@ -23,10 +25,12 @@ This directory contains templates and pinned inputs for the Blood release train 
 ```bash
 just dist v0.1.7                 # package both release archives into dist/
 just test-release-package dist/<archive>
-just check-release                     # Blood release tests, version markers and documentation links
-just test-lifecycle                    # packaged fixture with the real daemon and controller
-just test-recovery                     # recovery journal and independent binary
-just test-qualification                # packaged qualification harness on exact archives
+just check-release               # release entrypoint scripts, git-cliff baseline and apps/release tests
+just docs-links                  # relative links, anchors and required documentation
+just check-policy                # package graph, lock license policy, version markers and badge
+just test-lifecycle              # packaged fixture with the real daemon and controller
+just test-recovery               # recovery journal and independent binary
+just test-qualification          # packaged qualification harness on exact archives
 ```
 
 `just release -- …` dispatches the Blood `apps/release` subcommands (`versions`, `archive`,
@@ -41,8 +45,8 @@ delegating to the authenticated host transaction.
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
 signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable
 releases are ignored, and signing runs only from protected `main`. Metadata writes are atomic and
-replace symlinks rather than following them. The private key is delivered to the pinned dev container
-as a read-only mount and never enters the workspace.
+replace symlinks rather than following them. The private key is delivered to the pinned Blood
+container as a read-only mount and never enters the workspace.
 
 ## Documentation ownership
 

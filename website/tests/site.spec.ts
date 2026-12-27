@@ -2,7 +2,9 @@ import { expect, test } from '@playwright/test';
 
 test('landing page loads', async ({ page }) => {
   await page.goto('/zerodeck/');
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('Your Steam Deck');
+  await expect(page.getByRole('heading', { level: 1 })).toContainText(
+    'A stupidly fast plugin loader for Steam Deck.',
+  );
 });
 
 test('landing page shows the build-from-main command, copy control and feature grid', async ({
@@ -245,7 +247,9 @@ test.describe('without JavaScript', () => {
 
   test('landing page keeps the command and a manual copy fallback', async ({ page }) => {
     await page.goto('/zerodeck/');
-    await expect(page.getByRole('heading', { level: 1 })).toContainText('Your Steam Deck');
+    await expect(page.getByRole('heading', { level: 1 })).toContainText(
+      'A stupidly fast plugin loader for Steam Deck.',
+    );
     await expect(page.getByTestId('install-command')).toContainText('./scripts/dev-run.sh');
     await expect(page.locator('body')).toContainText('Select the command');
   });

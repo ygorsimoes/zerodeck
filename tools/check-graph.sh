@@ -25,7 +25,7 @@
 #      may only contain explicitly audited `Grant`s.
 #  10. The graph is acyclic (local DFS + `blood map` when available).
 #
-# The table covers the seven apps (daemon, cli, controller, installer, recover, release, signer),
+# The table covers the eight apps (daemon, cli, controller, installer, policy, recover, release, signer),
 # the domain/platform/runtime packages and the tools/dto-gen tool.
 #
 # Usage: tools/check-graph.sh [workspace-root]
@@ -394,13 +394,14 @@ EXPECTED_APPS = {
     "apps/cli",
     "apps/controller",
     "apps/installer",
+    "apps/policy",
     "apps/recover",
     "apps/release",
     "apps/signer",
 }
 
 ALLOWED_DEPS: dict[str, set[str]] = {
-    # as sete apps
+    # the eight apps
     "apps/daemon": {
         "contracts",
         "dns_native",
@@ -469,6 +470,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "trust",
         "trust_crypto",
     },
+    "apps/policy": {"contracts"},
     "apps/recover": {"recover_reader"},
     "apps/release": {"archives", "contracts", "dns_native", "hash", "gateway_fetch", "host", "network_policy", "tls_native", "trust_crypto"},
     "apps/signer": {"contracts", "trust_crypto"},
@@ -540,6 +542,7 @@ CAP_CEILING: dict[str, set[str]] = {
     "apps/cli": {"Stdio", "Env", "Fs", "Process", "Clock", "Tty"},
     "apps/controller": {"Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random", "Scheduler", "Tty"},
     "apps/installer": {"Stdio", "Env", "Fs", "Process", "Clock", "Random", "Net", "Scheduler"},
+    "apps/policy": {"Fs", "Stdio", "Env", "Process"},
     "apps/recover": {"Fs", "Stdio", "Env", "Process", "Clock"},
     "apps/release": {"Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random", "Scheduler"},
     "apps/signer": {"Stdio", "Fs", "Env", "Process", "Random"},

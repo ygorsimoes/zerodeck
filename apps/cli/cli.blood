@@ -11,8 +11,60 @@ pub fn supports_json(cmd: Command) -> bool {
         | .Doctor { .. }
         | .Update { .. }
         | .Upgrade { .. }
-        | .Qam { .. } => true,
+        | .Qam { .. }
+        | .Switch { .. }
+        | .Rollback { .. }
+        | .Backup { .. }
+        | .Restore { .. }
+        | .Uninstall { .. }
+        | .Logs { .. }
+        | .ResetCef { .. }
+        | .Dashboard { .. } => true,
+        .Restart { .. }
+        | .Repair { .. }
+        | .Completions { .. }
+        | .Help { .. }
+        | .Version { .. } => false,
+    }
+}
+
+/// True if the command accepts `--quiet`.
+pub fn supports_quiet(cmd: Command) -> bool {
+    match cmd {
+        .Qam { .. }
+        | .Status { .. }
+        | .ResetCef { .. }
+        | .Update { .. }
+        | .Upgrade { .. }
+        | .Switch { .. }
+        | .Rollback { .. }
+        | .Repair { .. }
+        | .Doctor { .. }
+        | .Logs { .. }
+        | .Backup { .. }
+        | .Restore { .. }
+        | .Uninstall { .. } => true,
+        .Restart { .. }
+        | .Dashboard { .. }
+        | .Completions { .. }
+        | .Help { .. }
+        | .Version { .. } => false,
+    }
+}
+
+/// True if the command accepts `--yes`.
+pub fn supports_yes(cmd: Command) -> bool {
+    match cmd {
+        .Repair { .. } | .Uninstall { .. } => true,
         _ => false,
+    }
+}
+
+/// True if the command accepts `--no-color`.
+pub fn supports_no_color(cmd: Command) -> bool {
+    match cmd {
+        .Restart { .. } | .Completions { .. } => false,
+        _ => true,
     }
 }
 
@@ -83,7 +135,7 @@ pub fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
         return .Err(CliError.new(
             .RepairRequiresYes,
             "repair reinstalls the currently installed build; rerun with --yes after reviewing `zerodeck repair --check`",
-            .Error,
+            .Usage,
         ))
     }
     .Ok(())
@@ -98,7 +150,7 @@ pub fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
 }
 
 /// Returns the argument vector forwarded to `zerodeckctl`, or `None` for commands handled
-/// directly by `zerodeck` (`dashboard`, `completions`, `restart`, `reset-cef`, `repair`,
+/// directly by `zerodeck` (`dashboard`, `completions`, `restart`, `repair`,
 /// `logs --install`, `help`, `version`).
 pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
     let args = Vec.new<str>()
@@ -107,7 +159,6 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
         .Dashboard { .. }
         | .Completions { .. }
         | .Restart { .. }
-        | .ResetCef { .. }
         | .Repair { .. }
         | .Help { .. }
         | .Version { .. } => return .None,
@@ -120,6 +171,18 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
         }
         .Status { .. } => {
             args.push("status")
+            if flags.offline {
+                args.push("--offline")
+            }
+            if flags.json {
+                args.push("--json")
+            }
+        }
+        .ResetCef { .. } => {
+            args.push("reset-cef")
+            if flags.quiet {
+                args.push("--quiet")
+            }
             if flags.json {
                 args.push("--json")
             }
@@ -179,12 +242,27 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
             if full {
                 args.push("--full")
             }
+            if flags.offline {
+                args.push("--offline")
+            }
+            if flags.json {
+                args.push("--json")
+            }
         }
         .Rollback { .. } => {
             args.push("rollback")
+            if flags.offline {
+                args.push("--offline")
+            }
+            if flags.json {
+                args.push("--json")
+            }
         }
         .Doctor { .. } => {
             args.push("doctor")
+            if flags.offline {
+                args.push("--offline")
+            }
             if flags.json {
                 args.push("--json")
             }
@@ -199,6 +277,12 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
             if follow {
                 args.push("--follow")
             }
+            if flags.offline {
+                args.push("--offline")
+            }
+            if flags.json {
+                args.push("--json")
+            }
         }
         .Backup { output, homebrew, .. } => {
             args.push("backup")
@@ -206,6 +290,9 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
             args.push(output.clone())
             args.push("--homebrew")
             args.push(homebrew.clone())
+            if flags.json {
+                args.push("--json")
+            }
         }
         .Restore { archive, sha256, homebrew, .. } => {
             args.push("restore")
@@ -215,11 +302,17 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
             args.push(sha256.clone())
             args.push("--homebrew")
             args.push(homebrew.clone())
+            if flags.json {
+                args.push("--json")
+            }
         }
         .Uninstall { .. } => {
             args.push("uninstall")
             if flags.yes {
                 args.push("--yes")
+            }
+            if flags.json {
+                args.push("--json")
             }
         }
     }

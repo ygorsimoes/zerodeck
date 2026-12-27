@@ -93,29 +93,37 @@ fn validate_command(cmd: Command) -> Result<(), CliError> {
         _ => {}
     }
     if flags.json && !supports_json(cmd) {
-        let allowed_after = match cmd {
-            .Dashboard { flags: f } => !f.json_before,
-            _ => false,
-        }
-        if !allowed_after {
-            return .Err(CliError.new(
-                .UnsupportedFlag,
-                "--json is not supported by this command",
-                .Error,
-            ))
-        }
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--json is not supported by this command",
+            .Usage,
+        ))
+    }
+    if flags.quiet && !supports_quiet(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--quiet is not supported by this command",
+            .Usage,
+        ))
+    }
+    if flags.no_color && !supports_no_color(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--no-color is not supported by this command",
+            .Usage,
+        ))
     }
     if flags.check && !supports_check(cmd) {
         match cmd {
             .Backup { .. } => return .Err(CliError.new(
                 .UnsupportedFlag,
                 "--check is not supported by `backup`; export always writes a new archive",
-                .Error,
+                .Usage,
             )),
             _ => return .Err(CliError.new(
                 .UnsupportedFlag,
                 "--check is not supported by this command; use `--help`",
-                .Error,
+                .Usage,
             )),
         }
     }
@@ -123,17 +131,21 @@ fn validate_command(cmd: Command) -> Result<(), CliError> {
         return .Err(CliError.new(
             .UnsupportedFlag,
             "--offline is not supported by this command",
-            .Error,
+            .Usage,
         ))
     }
-    if flags.yes {
+    if flags.yes && !supports_yes(cmd) {
         match cmd {
             .Backup { .. } => return .Err(CliError.new(
                 .UnsupportedFlag,
                 "--yes is not supported by `backup`; export always writes a new archive",
-                .Error,
+                .Usage,
             )),
-            _ => {}
+            _ => return .Err(CliError.new(
+                .UnsupportedFlag,
+                "--yes is not supported by this command",
+                .Usage,
+            )),
         }
     }
     match cmd {
@@ -142,7 +154,7 @@ fn validate_command(cmd: Command) -> Result<(), CliError> {
                 return .Err(CliError.new(
                     .UpgradeJsonRequiresCheck,
                     "--json with `upgrade` requires --check",
-                    .Error,
+                    .Usage,
                 ))
             }
         }

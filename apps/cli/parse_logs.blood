@@ -40,6 +40,13 @@ fn parse_logs(tokens: [str], flags: GlobalFlags) -> Result<Command, CliError> {
                     i = next_i
                     seen_lines = true
                     lines = parse_u16_strict(v, "--lines <LINES>")?
+                    if lines < 1u16 || lines > 1000u16 {
+                        return .Err(CliError.new(
+                            .InvalidValue,
+                            "invalid value '${v}' for '--lines <LINES>': expected 1..=1000",
+                            .Usage,
+                        ))
+                    }
                 }
                 _ => {
                     return .Err(CliError.new(.UnknownFlag, "unexpected argument '${name}' found", .Usage))

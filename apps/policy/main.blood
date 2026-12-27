@@ -1,0 +1,61 @@
+/// `zerodeck-policy` entry point.
+namespace policy
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let cmd = match parse_cli(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("zerodeck-policy: ${err.message}\n\nRun 'zerodeck-policy --help' for usage.")
+            return EXIT_USAGE
+        }
+    }
+    match cmd {
+        .Help => {
+            write_stdout_line(help_text())
+            EXIT_OK
+        }
+        .SubcommandHelp { command } => {
+            write_stdout_line(subcommand_help_text(command))
+            EXIT_OK
+        }
+        .Version => {
+            write_stdout_line(version_text())
+            EXIT_OK
+        }
+        .License { opts } => {
+            let use_json: bool = opts.json
+            let report: LicenseReport = check_license_opts(opts)
+            if use_json {
+                write_stdout_line(format_license_json(report))
+                if report.is_ok() { EXIT_OK } else { EXIT_POLICY }
+            } else if report.is_ok() {
+                write_stdout_line(format_license_human_ok(report.checked))
+                EXIT_OK
+            } else {
+                for line in format_license_human_errors(report.errors.view_of()) {
+                    std.sys.Stdio.eprintln(line)
+                }
+                EXIT_POLICY
+            }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let code: u8 = run(args.view_of())
+    if code != EXIT_OK {
+        std.sys.Process.exit(code)
+    }
+}

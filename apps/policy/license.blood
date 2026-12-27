@@ -1,0 +1,386 @@
+/// License and origin policy checker (`package.lock` + `package-licenses.json`).
+///
+/// Mirrors the fail-closed rules and diagnostics of `tools/check-license.sh`.
+namespace policy
+
+@derive(Eq)
+pub struct LicenseReport {
+    pub checked: u64,
+    pub errors: Vec<str>,
+}
+
+pub fn LicenseReport.is_ok(r: LicenseReport) -> bool {
+    r.errors.len() == 0u64
+}
+
+pub fn format_license_human_ok(count: u64) -> str {
+    "check-license: ok (${count} locked dependencies, licenses and origins verified)"
+}
+
+pub fn format_license_human_errors(errors: [str]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for err in errors {
+        lines.push("check-license: ${err}")
+    }
+    lines.push("check-license: ${errors.len()} problem(s)")
+    lines
+}
+
+pub fn format_license_json(report: LicenseReport) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("ok")
+    w.bool(report.is_ok())
+    w.key("checked")
+    w.u64(report.checked)
+    w.key("errors")
+    w.begin_array()
+    for err in report.errors {
+        w.str(err)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    if rel.len > 0u64 && rel.byte(0u64) == 47u8 {
+        return rel.clone()
+    }
+    if base.len == 0u64 || base == "." {
+        rel.clone()
+    } else if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+priv fn is_regular_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => return .Err("cannot stat ${path}: ${e.kind}"),
+    }
+    if !exists {
+        return .Ok(false)
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => return .Err("cannot stat ${path}: ${e.kind}"),
+    }
+    .Ok(st.kind is .File)
+}
+
+priv fn read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => .Err("${path} is not valid UTF-8"),
+    }
+}
+
+priv fn find_locked(locked: [LockedDep], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < locked.len() {
+        if locked[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_key_index(keys: [str], target: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn check_duplicate_keys(keys: [str], context: str, mut errors: Vec<str>) {
+    let seen: Vec<str> = []
+    for k in keys {
+        if find_key_index(seen.view_of(), k.clone()) is .Some(_) {
+            errors.push("${context}: duplicate key '${k}'")
+        } else {
+            seen.push(k.clone())
+        }
+    }
+}
+
+priv fn json_field_display(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "None".clone(),
+        std.json.Value.Bool { value } => if value { "true".clone() } else { "false".clone() },
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Str { value } => value.clone(),
+        _ => "<non-string>".clone(),
+    }
+}
+
+priv fn locked_dep_field(dep: LockedDep, key: str) -> str {
+    if key == "version" {
+        dep.version.clone()
+    } else if key == "url" {
+        dep.url.clone()
+    } else if key == "commit" {
+        dep.commit.clone()
+    } else if key == "hash" {
+        dep.hash.clone()
+    } else {
+        dep.path.clone()
+    }
+}
+
+priv fn validate_metadata(
+    meta_text: str,
+    locked: [LockedDep],
+    mut errors: Vec<str>,
+) {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(meta_text)?
+    } catch {
+        std.json.Bad { .. } => {
+            errors.push("package-licenses.json is invalid: malformed JSON")
+            return
+        }
+    }
+
+    let top_keys: Vec<str> = []
+    let top_values: Vec<std.json.Value> = []
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                top_keys.push(keys[i].clone())
+                top_values.push(values[i].clone())
+                i = i + 1u64
+            }
+        }
+        _ => {
+            errors.push("package-licenses.json is invalid: top-level value must be an object")
+            return
+        }
+    }
+
+    check_duplicate_keys(top_keys.view_of(), "package-licenses.json", mut errors)
+
+    // schema must be integer 1 (not string, bool, float, or missing).
+    let schema_ok: bool = match find_key_index(top_keys.view_of(), "schema") {
+        .Some(idx) => match top_values[idx] {
+            std.json.Value.Number { value } => value.text == "1",
+            _ => false,
+        },
+        .None => false,
+    }
+    if !schema_ok {
+        errors.push("package-licenses.json: schema must be 1")
+    }
+
+    // license_source must be a non-blank string.
+    let source_ok: bool = match find_key_index(top_keys.view_of(), "license_source") {
+        .Some(idx) => match top_values[idx] {
+            std.json.Value.Str { value } => value.trim().len > 0u64,
+            _ => false,
+        },
+        .None => false,
+    }
+    if !source_ok {
+        errors.push("package-licenses.json: license_source is required (license metadata source)")
+    }
+
+    // packages must be a non-empty JSON object.
+    let pkg_keys: Vec<str> = []
+    let pkg_values: Vec<std.json.Value> = []
+    let has_packages_obj: bool = match find_key_index(top_keys.view_of(), "packages") {
+        .Some(idx) => match top_values[idx] {
+            std.json.Value.Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    pkg_keys.push(keys[i].clone())
+                    pkg_values.push(values[i].clone())
+                    i = i + 1u64
+                }
+                keys.len() > 0u64
+            }
+            _ => false,
+        },
+        .None => false,
+    }
+    if !has_packages_obj {
+        errors.push("package-licenses.json: packages block is missing or empty")
+    } else {
+        check_duplicate_keys(pkg_keys.view_of(), "package-licenses.json.packages", mut errors)
+    }
+
+    let sorted_pkg_names: Vec<str> = sorted_strings(mut pkg_keys.clone())
+    let seen_checked: Vec<str> = []
+    let compare_keys: [str; 5] = ["version", "url", "commit", "hash", "path"]
+    for name in sorted_pkg_names {
+        if find_key_index(seen_checked.view_of(), name.clone()) is .Some(_) {
+            continue
+        }
+        seen_checked.push(name.clone())
+        let lock_idx: Option<u64> = find_locked(locked, name.clone())
+        let .Some(dep_idx) = lock_idx else {
+            errors.push("package-licenses.json: entry '${name}' does not exist in package.lock")
+            continue
+        }
+        let dep: LockedDep = locked[dep_idx]
+        let .Some(meta_idx) = find_key_index(pkg_keys.view_of(), name.clone()) else {
+            continue
+        }
+        let entry_keys: Vec<str> = []
+        let entry_values: Vec<std.json.Value> = []
+        let is_obj: bool = match pkg_values[meta_idx] {
+            std.json.Value.Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    entry_keys.push(keys[i].clone())
+                    entry_values.push(values[i].clone())
+                    i = i + 1u64
+                }
+                true
+            }
+            _ => false,
+        }
+        let context: str = "package-licenses.json.${name}"
+        if !is_obj {
+            errors.push("${context}: entry must be an object")
+            continue
+        }
+        check_duplicate_keys(entry_keys.view_of(), context.clone(), mut errors)
+
+        match find_key_index(entry_keys.view_of(), "license") {
+            .Some(lic_idx) => match entry_values[lic_idx] {
+                std.json.Value.Str { value } => {
+                    if value.len == 0u64 {
+                        errors.push("${context}: missing SPDX license")
+                    } else if !is_allowed_license(value.clone()) {
+                        errors.push("${context}: license '${value}' outside the allowlist ${ALLOWED_LICENSES_DISPLAY}")
+                    }
+                }
+                _ => errors.push("${context}: missing SPDX license"),
+            },
+            .None => errors.push("${context}: missing SPDX license"),
+        }
+
+        for key in compare_keys {
+            let expected: str = locked_dep_field(dep, key.clone())
+            match find_key_index(entry_keys.view_of(), key.clone()) {
+                .Some(val_idx) => {
+                    let val: std.json.Value = entry_values[val_idx]
+                    match val {
+                        std.json.Value.Str { value } => {
+                            if value != expected {
+                                errors.push("${context}: ${key} '${value}' diverges from package.lock '${expected}'")
+                            }
+                        }
+                        _ => {
+                            let shown: str = json_field_display(val)
+                            errors.push("${context}: ${key} '${shown}' diverges from package.lock '${expected}'")
+                        }
+                    }
+                }
+                .None => {
+                    errors.push("${context}: ${key} 'None' diverges from package.lock '${expected}'")
+                }
+            }
+        }
+    }
+
+    let lock_names: Vec<str> = []
+    for dep in locked {
+        lock_names.push(dep.name.clone())
+    }
+    let sorted_lock_names: Vec<str> = sorted_strings(mut lock_names)
+    for name in sorted_lock_names {
+        if find_key_index(pkg_keys.view_of(), name.clone()) is .None {
+            errors.push("package-licenses.json: missing license for dependency '${name}'")
+        }
+    }
+}
+
+/// Pure policy check operating on loaded `package.lock` and optional `package-licenses.json` texts.
+pub fn check_license_texts(lock_text: str, metadata_text: Option<str>) -> LicenseReport {
+    let errors: Vec<str> = []
+    let locked: Vec<LockedDep> = parse_and_validate_lock(lock_text, mut errors)
+    match metadata_text {
+        .None => {
+            errors.push("package-licenses.json is missing (required license/metadata source for the lock)")
+        }
+        .Some(meta_text) => {
+            validate_metadata(meta_text, locked.view_of(), mut errors)
+        }
+    }
+    LicenseReport {
+        checked: locked.len(),
+        errors,
+    }
+}
+
+/// Resolves default/explicit paths relative to `opts.root` and verifies the license policy on disk.
+pub fn check_license_opts(opts: LicenseOpts) -> LicenseReport needs { std.sys.Fs } {
+    let lock_path: str = match opts.lock_path {
+        .Some(p) => join_path(opts.root.clone(), p),
+        .None => join_path(opts.root.clone(), "package.lock"),
+    }
+    let meta_path: str = match opts.licenses_path {
+        .Some(p) => join_path(opts.root.clone(), p),
+        .None => join_path(opts.root.clone(), "package-licenses.json"),
+    }
+    check_license_files(lock_path, meta_path)
+}
+
+/// Verifies the license policy for explicit `lock_path` and `meta_path`.
+pub fn check_license_files(lock_path: str, meta_path: str) -> LicenseReport needs { std.sys.Fs } {
+    let lock_exists: bool = match is_regular_file(lock_path.clone()) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let errs: Vec<str> = []
+            errs.push(err)
+            return LicenseReport { checked: 0u64, errors: errs }
+        }
+    }
+    if !lock_exists {
+        let errs: Vec<str> = []
+        errs.push("package.lock is missing")
+        return LicenseReport { checked: 0u64, errors: errs }
+    }
+    let lock_text: str = match read_text_file(lock_path) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let errs: Vec<str> = []
+            errs.push(err)
+            return LicenseReport { checked: 0u64, errors: errs }
+        }
+    }
+
+    let meta_exists: bool = match is_regular_file(meta_path.clone()) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let errs: Vec<str> = []
+            errs.push(err)
+            return LicenseReport { checked: 0u64, errors: errs }
+        }
+    }
+    if !meta_exists {
+        return check_license_texts(lock_text, .None)
+    }
+    let meta_text: str = match read_text_file(meta_path) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let errs: Vec<str> = []
+            errs.push(err)
+            return LicenseReport { checked: 0u64, errors: errs }
+        }
+    }
+    check_license_texts(lock_text, .Some(meta_text))
+}

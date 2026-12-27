@@ -1,0 +1,175 @@
+/// Pure CLI parser for `zerodeck-policy`.
+///
+/// Exit codes:
+/// - `0`: success, help, or version
+/// - `1`: policy violation or runtime/I/O error
+/// - `2`: CLI usage error
+namespace policy
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_POLICY: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+@derive(Eq)
+pub struct LicenseOpts {
+    pub root: str,
+    pub lock_path: Option<str>,
+    pub licenses_path: Option<str>,
+    pub json: bool,
+}
+
+@derive(Eq)
+pub enum PolicyCommand {
+    Help,
+    SubcommandHelp { command: str },
+    Version,
+    License { opts: LicenseOpts },
+}
+
+@derive(Eq)
+pub struct CliError {
+    pub message: str,
+}
+
+pub fn help_text() -> str {
+    "ZeroDeck workspace policy verifier\n\nUsage: zerodeck-policy <COMMAND> [OPTIONS]\n\nCommands:\n  license  Verify package.lock and package-licenses.json against license/origin policy\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or I/O failure\n  2  Usage error\n\nRun 'zerodeck-policy <COMMAND> --help' for command-specific options."
+}
+
+pub fn subcommand_help_text(command: str) -> str {
+    if command == "license" {
+        return "Verify package.lock and package-licenses.json against license/origin policy\n\nUsage: zerodeck-policy license [OPTIONS]\n\nOptions:\n      --root <DIR>       Workspace root directory [default: .]\n      --lock <PATH>      Path to package.lock [default: <root>/package.lock]\n      --licenses <PATH>  Path to package-licenses.json [default: <root>/package-licenses.json]\n      --json             Emit machine-readable JSON result on stdout\n  -h, --help             Print help\n  -V, --version          Print version\n\nExit codes:\n  0  All locked dependencies verified\n  1  Policy violation or missing/invalid input\n  2  Usage error"
+    }
+    help_text()
+}
+
+pub fn version_text() -> str {
+    "zerodeck-policy ${contracts.version.DECLARED_VERSION}"
+}
+
+priv fn usage_err(msg: str) -> CliError {
+    CliError { message: msg.clone() }
+}
+
+/// Parses CLI arguments excluding argv[0].
+pub fn parse_cli(args: [str]) -> Result<PolicyCommand, CliError> {
+    if args.len() == 0u64 {
+        return .Err(usage_err("missing subcommand (expected 'license')"))
+    }
+    let first: str = args[0u64]
+    if first == "-h" || first == "--help" {
+        return .Ok(.Help)
+    }
+    if first == "-V" || first == "--version" {
+        return .Ok(.Version)
+    }
+    if first.starts_with("-") {
+        return .Err(usage_err("unknown flag '${first}'"))
+    }
+    if first != "license" {
+        return .Err(usage_err("unknown subcommand '${first}' (expected 'license')"))
+    }
+    parse_license_args(args, 1u64)
+}
+
+priv fn take_flag_value(
+    args: [str],
+    idx: u64,
+    flag: str,
+    already_set: bool,
+) -> Result<(str, u64), CliError> {
+    if already_set {
+        return .Err(usage_err("duplicate flag '${flag}'"))
+    }
+    if idx + 1u64 >= args.len() || args[idx + 1u64].len == 0u64 {
+        return .Err(usage_err("a non-empty value is required for '${flag}'"))
+    }
+    .Ok((args[idx + 1u64].clone(), idx + 2u64))
+}
+
+priv fn parse_inline_flag_value(
+    arg: str,
+    flag: str,
+    already_set: bool,
+) -> Result<str, CliError> {
+    if already_set {
+        return .Err(usage_err("duplicate flag '${flag}'"))
+    }
+    let prefix_len: u64 = flag.len + 1u64
+    let value: str = arg[prefix_len..arg.len].clone()
+    if value.len == 0u64 {
+        return .Err(usage_err("a non-empty value is required for '${flag}'"))
+    }
+    .Ok(value)
+}
+
+priv fn parse_license_args(args: [str], start: u64) -> Result<PolicyCommand, CliError> {
+    let root: str = ".".clone()
+    let root_set: bool = false
+    let lock_path: Option<str> = .None
+    let licenses_path: Option<str> = .None
+    let json: bool = false
+
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Ok(.SubcommandHelp { command: "license".clone() })
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Ok(.Version)
+        }
+        if arg == "--json" {
+            json = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--root" {
+            let (val, next) = take_flag_value(args, i, "--root", root_set)?
+            root = val
+            root_set = true
+            i = next
+            continue
+        }
+        if arg.starts_with("--root=") {
+            root = parse_inline_flag_value(arg, "--root", root_set)?
+            root_set = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--lock" {
+            let (val, next) = take_flag_value(args, i, "--lock", lock_path is .Some(_))?
+            lock_path = .Some(val)
+            i = next
+            continue
+        }
+        if arg.starts_with("--lock=") {
+            lock_path = .Some(parse_inline_flag_value(arg, "--lock", lock_path is .Some(_))?)
+            i = i + 1u64
+            continue
+        }
+        if arg == "--licenses" {
+            let (val, next) = take_flag_value(args, i, "--licenses", licenses_path is .Some(_))?
+            licenses_path = .Some(val)
+            i = next
+            continue
+        }
+        if arg.starts_with("--licenses=") {
+            licenses_path = .Some(parse_inline_flag_value(arg, "--licenses", licenses_path is .Some(_))?)
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            return .Err(usage_err("unknown flag '${arg}' for subcommand 'license'"))
+        }
+        return .Err(usage_err("unexpected argument '${arg}' for subcommand 'license'"))
+    }
+
+    .Ok(.License {
+        opts: LicenseOpts {
+            root,
+            lock_path,
+            licenses_path,
+            json,
+        },
+    })
+}

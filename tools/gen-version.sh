@@ -45,11 +45,11 @@ check = sys.argv[2] == "1"
 
 version_path = root / "VERSION"
 if not version_path.is_file():
-    print(f"gen-version: VERSION ausente em {root}", file=sys.stderr)
+    print(f"gen-version: VERSION is missing in {root}", file=sys.stderr)
     raise SystemExit(1)
 version = version_path.read_text(encoding="utf-8").strip()
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", version):
-    print(f"gen-version: VERSION invalida: '{version}'", file=sys.stderr)
+    print(f"gen-version: invalid VERSION: '{version}'", file=sys.stderr)
     raise SystemExit(1)
 
 # Mirrors apps/release/version.blood (PEP 440 pre-release translation).

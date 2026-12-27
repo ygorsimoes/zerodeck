@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
-# Verifica o grafo de pacotes Blood contra as permissoes declaradas em AGENTS.md.
+# Verifies the Blood package graph against the permissions declared in AGENTS.md.
 #
-# Regras verificadas (falha fechado):
-#   1. Todo package.blood declara `caps:`; capacidades declaradas sao subconjunto do teto
-#      do seu papel; pacotes de dominio/neutros exigem exatamente `caps: []`.
-#   2. Dependencias diretas permitidas por app/pacote (tabela abaixo, inclusive test_deps).
-#      `test_deps` externos so aceitam provedores `test_only: true` do package.lock.
-#   3. Arestas de `Dep { caps }` nao excedem as capacidades do pacote alvo ou do lock.
-#   4. `pkg/http` so pode ser dependencia direta de `packages/runtime/gateway*`, com
-#      `allow_ffi: false`; nenhum codigo pode referenciar TLS (`http.Tls`, `tls.`,
+# Verified rules (fail closed):
+#   1. Every package.blood declares `caps:`; declared capabilities are a subset of its role
+#      ceiling; domain/neutral packages require exactly `caps: []`.
+#   2. Direct dependencies allowed per app/package (table below, including test_deps).
+#      External `test_deps` only accept `test_only: true` providers from package.lock.
+#   3. `Dep { caps }` edges do not exceed the capabilities of the target package or the lock.
+#   4. `pkg/http` may only be a direct dependency of `packages/runtime/gateway*`, with
+#      `allow_ffi: false`; no code may reference TLS (`http.Tls`, `tls.`,
 #      `TlsTransport`).
-#   5. Bloqueio transitivo de cripto nao auditada (`tls`, `tls.io`, `jwt`, `bls`,
-#      `secp256k1`), inclusive quando alcancada via `pkg/http` fora da excecao dos gateways.
-#   6. `apps/recover` e independente: so pode depender de `recover_reader`, sem nenhuma
-#      dependencia transitiva interna adicional, rede ou cripto.
-#   7. `std.crypto` e proibido em todo o grafo (sem excecoes). `trust_crypto` usa libsodium
-#      auditado via shim C estreito `sodium_ed25519.c`.
-#   8. `ffi` so em packages/platform/* ou na fronteira auditada `packages/lifecycle/trust_crypto`;
-#      `allow_ffi: true` apenas em apps/*, packages/platform/*, `gateway_fetch->{tls,dns}_native` ou
-#      `host_fs->storage`, apontando para um provedor ffi permitido; todo simbolo `extern` em
-#      `.blood` deve constar em `ffi.symbols`; os unicos shims C em disco/manifest sao
-#      `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c` e `sodium_ed25519.c`.
-#   9. `test_caps` respeita o teto declarado (`TEST_CAP_CEILING` / `CAP_CEILING`) e `workspace.blood`
-#      so pode conter `Grant`s explicitamente auditados.
-#  10. O grafo e aciclico (DFS local + `blood map` quando disponivel).
+#   5. Transitive block of unaudited crypto (`tls`, `tls.io`, `jwt`, `bls`,
+#      `secp256k1`), including when reached via `pkg/http` outside the gateway exception.
+#   6. `apps/recover` is independent: it may only depend on `recover_reader`, with no
+#      additional internal transitive dependency, network or crypto.
+#   7. `std.crypto` is forbidden across the whole graph (no exceptions). `trust_crypto` uses
+#      audited libsodium via the narrow C shim `sodium_ed25519.c`.
+#   8. `ffi` only in packages/platform/* or the audited boundary `packages/lifecycle/trust_crypto`;
+#      `allow_ffi: true` only in apps/*, packages/platform/*, `gateway_fetch->{tls,dns}_native` or
+#      `host_fs->storage`, pointing to an allowed ffi provider; every `extern` symbol in
+#      `.blood` must be listed in `ffi.symbols`; the only C shims on disk/manifest are
+#      `spawn.c`, `safe_open.c`, `tls_native.c`, `dns_native.c` and `sodium_ed25519.c`.
+#   9. `test_caps` respects the declared ceiling (`TEST_CAP_CEILING` / `CAP_CEILING`) and `workspace.blood`
+#      may only contain explicitly audited `Grant`s.
+#  10. The graph is acyclic (local DFS + `blood map` when available).
 #
-# A tabela cobre as sete apps (daemon, cli, controller, installer, recover, release, signer),
-# as packages de dominio/plataforma/runtime e a ferramenta tools/dto-gen.
+# The table covers the seven apps (daemon, cli, controller, installer, recover, release, signer),
+# the domain/platform/runtime packages and the tools/dto-gen tool.
 #
-# Uso: tools/check-graph.sh [workspace-root]
+# Usage: tools/check-graph.sh [workspace-root]
 
 set -euo pipefail
 ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -129,7 +129,7 @@ def parse_fields(
         if i >= n:
             break
         if not (body[i].isalpha() or body[i] == "_"):
-            fail(f"{context}: token inesperado em package.blood/manifest")
+            fail(f"{context}: unexpected token in package.blood/manifest")
             break
         start = i
         while i < n and (body[i].isalnum() or body[i] == "_"):
@@ -138,25 +138,25 @@ def parse_fields(
         while i < n and body[i].isspace():
             i += 1
         if i >= n or body[i] != ":":
-            fail(f"{context}: campo '{key}' sem ':'")
+            fail(f"{context}: field '{key}' missing ':'")
             break
         i += 1
         while i < n and body[i].isspace():
             i += 1
         if i >= n:
-            fail(f"{context}: campo '{key}' sem valor")
+            fail(f"{context}: field '{key}' has no value")
             break
         if body[i] == "[":
             end = find_matching(body, i, "[", "]")
             if end < 0:
-                fail(f"{context}: lista '{key}' sem fechamento")
+                fail(f"{context}: unclosed list '{key}'")
                 break
             value: tuple[str, str] = ("list", body[i + 1 : end])
             i = end + 1
         elif body[i] == "{":
             end = find_matching(body, i, "{", "}")
             if end < 0:
-                fail(f"{context}: bloco '{key}' sem fechamento")
+                fail(f"{context}: unclosed block '{key}'")
                 break
             value = ("block", body[i + 1 : end])
             i = end + 1
@@ -173,7 +173,7 @@ def parse_fields(
                 i += 1
             token = body[token_start:i]
             if not token:
-                fail(f"{context}: valor vazio para '{key}'")
+                fail(f"{context}: empty value for '{key}'")
                 break
             probe = i
             while probe < n and body[probe].isspace():
@@ -181,21 +181,21 @@ def parse_fields(
             if probe < n and body[probe] == "{":
                 end = find_matching(body, probe, "{", "}")
                 if end < 0:
-                    fail(f"{context}: bloco de '{key}' sem fechamento")
+                    fail(f"{context}: unclosed block for '{key}'")
                     break
                 value = ("block", body[probe + 1 : end])
                 i = end + 1
             elif probe < n and body[probe] == "[":
                 end = find_matching(body, probe, "[", "]")
                 if end < 0:
-                    fail(f"{context}: lista de '{key}' sem fechamento")
+                    fail(f"{context}: unclosed list for '{key}'")
                     break
                 value = ("list", body[probe + 1 : end])
                 i = end + 1
             else:
                 value = ("scalar", token)
         if key in fields:
-            fail(f"{context}: campo duplicado '{key}'")
+            fail(f"{context}: duplicate field '{key}'")
         fields[key] = value
     return fields
 
@@ -203,10 +203,10 @@ def parse_fields(
 def as_string(fields: dict[str, tuple[str, str]], key: str, context: str) -> str:
     value = fields.get(key)
     if value is None:
-        fail(f"{context}: campo obrigatorio '{key}' ausente")
+        fail(f"{context}: required field '{key}' is missing")
         return ""
     if value[0] != "string":
-        fail(f"{context}: campo '{key}' deve ser string")
+        fail(f"{context}: field '{key}' must be a string")
         return ""
     return value[1]
 
@@ -216,7 +216,7 @@ def parse_caps(raw: str, context: str) -> set[str]:
     leftover = re.sub(r"\.([A-Za-z][A-Za-z0-9_]*)", "", raw)
     leftover = leftover.replace(",", "").strip()
     if leftover:
-        fail(f"{context}: lista de caps malformada")
+        fail(f"{context}: malformed caps list")
     return caps
 
 
@@ -229,7 +229,7 @@ def parse_caps_field(
     if value is None:
         return set()
     if value[0] != "list":
-        fail(f"{context}: '{key}' deve ser lista")
+        fail(f"{context}: '{key}' must be a list")
         return set()
     return parse_caps(value[1], f"{context}.{key}")
 
@@ -244,7 +244,7 @@ def parse_bool_field(
     if value is None:
         return default
     if value[0] != "scalar" or value[1] not in {"true", "false"}:
-        fail(f"{context}: '{key}' deve ser true ou false")
+        fail(f"{context}: '{key}' must be true or false")
         return default
     return value[1] == "true"
 
@@ -264,17 +264,17 @@ def parse_dep_blocks(
         if not raw_list.startswith("Dep", i) or (
             i + 3 < n and (raw_list[i + 3].isalnum() or raw_list[i + 3] == "_")
         ):
-            fail(f"{context}: item inesperado na lista de dependencias")
+            fail(f"{context}: unexpected item in dependency list")
             break
         j = i + 3
         while j < n and raw_list[j].isspace():
             j += 1
         if j >= n or raw_list[j] != "{":
-            fail(f"{context}: Dep sem bloco '{{'")
+            fail(f"{context}: Dep without '{{' block")
             break
         end = find_matching(raw_list, j, "{", "}")
         if end < 0:
-            fail(f"{context}: Dep sem fechamento")
+            fail(f"{context}: unclosed Dep")
             break
         dep_body = raw_list[j + 1 : end]
         dep_fields = parse_fields(dep_body, f"{context}.Dep")
@@ -283,7 +283,7 @@ def parse_dep_blocks(
         if dep_caps_value is None:
             dep_caps: set[str] | None = None
         elif dep_caps_value[0] != "list":
-            fail(f"{context}.Dep({dep_name}): 'caps' deve ser lista")
+            fail(f"{context}.Dep({dep_name}): 'caps' must be a list")
             dep_caps = None
         else:
             dep_caps = parse_caps(dep_caps_value[1], f"{context}.Dep({dep_name}).caps")
@@ -308,12 +308,12 @@ def parse_manifest(path: Path) -> dict[str, object] | None:
     raw = strip_comments(path.read_text(encoding="utf-8"))
     m = re.search(r"\bPackage\s*\{", raw)
     if m is None:
-        fail(f"{rel}: bloco Package ausente")
+        fail(f"{rel}: missing Package block")
         return None
     open_index = raw.find("{", m.start())
     close_index = find_matching(raw, open_index, "{", "}")
     if close_index < 0:
-        fail(f"{rel}: bloco Package sem fechamento")
+        fail(f"{rel}: unclosed Package block")
         return None
     body = raw[open_index + 1 : close_index]
     fields = parse_fields(body, rel)
@@ -324,8 +324,8 @@ def parse_manifest(path: Path) -> dict[str, object] | None:
     caps_value = fields.get("caps")
     if caps_value is None:
         fail(
-            f"{rel} ({name}) nao declara caps: (sem caps o teto e tudo); "
-            "declare caps: [] ou a lista exata"
+            f"{rel} ({name}) does not declare caps: (without caps the ceiling is everything); "
+            "declare caps: [] or the exact list"
         )
         caps: set[str] = set()
     else:
@@ -339,7 +339,7 @@ def parse_manifest(path: Path) -> dict[str, object] | None:
         if value is None:
             return []
         if value[0] != "list":
-            fail(f"{rel} ({name}): '{key}' deve ser lista")
+            fail(f"{rel} ({name}): '{key}' must be a list")
             return []
         return parse_dep_blocks(value[1], f"{rel} ({name}).{key}")
 
@@ -363,7 +363,7 @@ def parse_lock(path: Path) -> dict[str, dict[str, object]]:
         open_index = text.find("{", m.start())
         close_index = find_matching(text, open_index, "{", "}")
         if close_index < 0:
-            fail("package.lock: LockedDep sem fechamento")
+            fail("package.lock: unclosed LockedDep")
             continue
         body = text[open_index + 1 : close_index]
         fields = parse_fields(body, "package.lock.LockedDep")
@@ -375,7 +375,7 @@ def parse_lock(path: Path) -> dict[str, dict[str, object]]:
         deps_value = fields.get("deps")
         if deps_value is not None:
             if deps_value[0] != "list":
-                fail(f"package.lock.{name}: 'deps' deve ser lista")
+                fail(f"package.lock.{name}: 'deps' must be a list")
             else:
                 deps = re.findall(r'"([^"]+)"', deps_value[1])
         external[name] = {
@@ -472,9 +472,9 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "apps/recover": {"recover_reader"},
     "apps/release": {"archives", "contracts", "dns_native", "hash", "gateway_fetch", "host", "network_policy", "tls_native", "trust_crypto"},
     "apps/signer": {"contracts", "trust_crypto"},
-    # ferramenta de geracao
+    # generation tool
     "tools/dto-gen": set(),
-    # dominio neutro / lifecycle puro
+    # neutral domain / pure lifecycle
     "packages/contracts": set(),
     "packages/lifecycle/activation": {"state", "contracts", "journal", "selection", "trust"},
     "packages/lifecycle/admin": {"contracts"},
@@ -587,7 +587,7 @@ manifest_paths = sorted(
     + ([root / "tools/dto-gen/package.blood"] if (root / "tools/dto-gen/package.blood").is_file() else [])
 )
 if not manifest_paths:
-    print("check-graph: nenhum package.blood encontrado", file=sys.stderr)
+    print("check-graph: no package.blood found", file=sys.stderr)
     raise SystemExit(1)
 
 packages: dict[str, dict[str, object]] = {}
@@ -599,8 +599,8 @@ for path in manifest_paths:
     name = str(pkg["name"])
     if name in packages:
         fail(
-            f"{path.relative_to(root)}: nome duplicado '{name}' "
-            f"(ja em {packages[name]['dir']})"
+            f"{path.relative_to(root)}: duplicate name '{name}' "
+            f"(already in {packages[name]['dir']})"
         )
         continue
     packages[name] = pkg
@@ -611,7 +611,7 @@ external = parse_lock(lock_path) if lock_path.is_file() else {}
 
 for app_dir in sorted(EXPECTED_APPS):
     if app_dir not in by_dir:
-        fail(f"app ausente: {app_dir}/package.blood")
+        fail(f"missing app: {app_dir}/package.blood")
 
 # --- Per-package matrix, caps, ffi and dependency checks ---------------------
 
@@ -619,7 +619,7 @@ for name, pkg in sorted(packages.items()):
     rel = str(pkg["dir"])
     display = f"{rel} ({name})"
     if rel not in ALLOWED_DEPS:
-        fail(f"{display} nao esta na matriz de permissoes do §5.2")
+        fail(f"{display} is not in the §5.2 permissions matrix")
         allowed: set[str] = set()
     else:
         allowed = ALLOWED_DEPS[rel]
@@ -628,20 +628,20 @@ for name, pkg in sorted(packages.items()):
     assert isinstance(caps, set)
     unknown_caps = caps - KNOWN_CAPS
     if unknown_caps:
-        fail(f"{display} declara caps desconhecidas: {sorted(unknown_caps)}")
+        fail(f"{display} declares unknown caps: {sorted(unknown_caps)}")
     ceiling = CAP_CEILING.get(rel, set())
     if not caps <= ceiling:
-        fail(f"{display} caps {sorted(caps)} excedem o teto {sorted(ceiling)}")
+        fail(f"{display} caps {sorted(caps)} exceed the ceiling {sorted(ceiling)}")
     if rel not in CAP_CEILING and len(caps) != 0:
-        fail(f"{display} e pacote puro e deve declarar caps: []")
+        fail(f"{display} is a pure package and must declare caps: []")
     test_caps = pkg["test_caps"]
     assert isinstance(test_caps, set)
     unknown_test = test_caps - KNOWN_CAPS
     if unknown_test:
-        fail(f"{display} declara test_caps desconhecidas: {sorted(unknown_test)}")
+        fail(f"{display} declares unknown test_caps: {sorted(unknown_test)}")
     test_ceiling = TEST_CAP_CEILING.get(rel, ceiling)
     if not test_caps <= test_ceiling:
-        fail(f"{display} test_caps {sorted(test_caps)} excedem o teto {sorted(test_ceiling)}")
+        fail(f"{display} test_caps {sorted(test_caps)} exceed the ceiling {sorted(test_ceiling)}")
 
     # ffi declarations are reserved to packages/platform/* and trust_crypto (libsodium).
     declared_ffi_symbols: set[str] = set()
@@ -649,22 +649,22 @@ for name, pkg in sorted(packages.items()):
     ffi_value = pkg["ffi"]
     if ffi_value is not None:
         if not (rel.startswith("packages/platform/") or rel in FFI_ALLOWED_NON_PLATFORM):
-            fail(f"{display} declara ffi fora de packages/platform/* ou trust_crypto")
+            fail(f"{display} declares ffi outside packages/platform/* or trust_crypto")
         raw_ffi = ffi_value[1] if isinstance(ffi_value, tuple) else ""
         symbols_match = re.search(r"\bsymbols\s*:\s*\[([^\]]*)\]", raw_ffi, re.S)
         if symbols_match is None:
-            fail(f"{display} declara ffi sem lista `symbols` explicita")
+            fail(f"{display} declares ffi without an explicit `symbols` list")
         else:
             declared_ffi_symbols = set(re.findall(r'"([^"]+)"', symbols_match.group(1)))
             if not declared_ffi_symbols:
-                fail(f"{display} declara ffi sem lista `symbols` explicita")
+                fail(f"{display} declares ffi without an explicit `symbols` list")
         c_sources = re.search(r"\bc_sources\s*:\s*\[([^\]]*)\]", raw_ffi, re.S)
         if c_sources is not None:
             shims = re.findall(r'"([^"]+)"', c_sources.group(1))
             declared_c_shims = set(shims)
             for shim in shims:
                 if shim not in ALLOWED_C_SHIMS:
-                    fail(f"{display} declara C shim nao permitido '{shim}' (so {sorted(ALLOWED_C_SHIMS)})")
+                    fail(f"{display} declares disallowed C shim '{shim}' (only {sorted(ALLOWED_C_SHIMS)})")
 
     pkg["declared_ffi_symbols"] = declared_ffi_symbols
     pkg["declared_c_shims"] = declared_c_shims
@@ -674,7 +674,7 @@ for name, pkg in sorted(packages.items()):
         for dep in dep_list:
             dep_name = str(dep["name"])
             if not dep_name:
-                fail(f"{display} declara Dep sem nome em {dep_key}")
+                fail(f"{display} declares a Dep without a name in {dep_key}")
                 continue
             is_external = dep_name not in packages
             is_external_test_only = (
@@ -682,31 +682,31 @@ for name, pkg in sorted(packages.items()):
             )
             if is_external_test_only:
                 if dep_key == "deps":
-                    fail(f"{display} depende do provedor test-only '{dep_name}' em producao")
+                    fail(f"{display} depends on test-only provider '{dep_name}' in production")
             elif dep_key == "deps":
                 if dep_name not in allowed:
                     fail(
-                        f"{display} depende de '{dep_name}' "
-                        "fora das dependencias permitidas do §5.2"
+                        f"{display} depends on '{dep_name}' "
+                        "outside the §5.2 allowed dependencies"
                     )
             else:
                 if dep_name not in allowed and dep_name not in EXTRA_TEST_DEPS.get(rel, set()):
                     fail(
-                        f"{display} declara test_dep '{dep_name}' "
-                        "fora das dependencias permitidas do §5.2"
+                        f"{display} declares test_dep '{dep_name}' "
+                        "outside the §5.2 allowed dependencies"
                     )
             if is_external and dep_name not in external:
-                fail(f"{display} depende de pacote desconhecido '{dep_name}'")
+                fail(f"{display} depends on unknown package '{dep_name}'")
                 continue
             if dep_name == "http" and not rel.startswith("packages/runtime/gateway"):
                 fail(
-                    f"{display} depende de http: "
-                    "pkg/http so e permitido em packages/runtime/gateway*"
+                    f"{display} depends on http: "
+                    "pkg/http is only allowed in packages/runtime/gateway*"
                 )
             if dep_name == "http" and dep.get("allow_ffi") is True:
-                fail(f"{display} usa allow_ffi em pkg/http")
+                fail(f"{display} uses allow_ffi on pkg/http")
             if dep_name in CRYPTO_PACKAGES:
-                fail(f"{display} depende de cripto nao auditada '{dep_name}'")
+                fail(f"{display} depends on unaudited crypto '{dep_name}'")
             dep_caps = dep.get("caps")
             if dep_caps is None:
                 dep_caps = set()
@@ -714,8 +714,8 @@ for name, pkg in sorted(packages.items()):
             unknown_dep_caps = dep_caps - KNOWN_CAPS
             if unknown_dep_caps:
                 fail(
-                    f"{display} concede caps desconhecidas {sorted(unknown_dep_caps)} "
-                    f"a '{dep_name}'"
+                    f"{display} grants unknown caps {sorted(unknown_dep_caps)} "
+                    f"to '{dep_name}'"
                 )
             target = packages.get(dep_name)
             target_has_ffi = target is not None and target.get("ffi") is not None
@@ -724,43 +724,43 @@ for name, pkg in sorted(packages.items()):
                 assert isinstance(target_caps, set)
                 if not dep_caps <= target_caps:
                     fail(
-                        f"{display} concede caps {sorted(dep_caps)} a '{dep_name}' acima do teto "
+                        f"{display} grants caps {sorted(dep_caps)} to '{dep_name}' above the ceiling "
                         f"{sorted(target_caps)}"
                     )
                 if target_has_ffi and dep_key == "deps" and not (
                     str(target["dir"]).startswith("packages/platform/")
                     or str(target["dir"]) in FFI_ALLOWED_NON_PLATFORM
                 ):
-                    fail(f"{display} usa provedor ffi '{dep_name}' fora de packages/platform/* ou trust_crypto")
+                    fail(f"{display} uses ffi provider '{dep_name}' outside packages/platform/* or trust_crypto")
             elif dep_name in external:
                 lock_caps = external[dep_name]["caps"]
                 assert isinstance(lock_caps, set)
                 if not dep_caps <= lock_caps:
                     fail(
-                        f"{display} concede caps {sorted(dep_caps)} a '{dep_name}' acima do lock "
+                        f"{display} grants caps {sorted(dep_caps)} to '{dep_name}' above the lock "
                         f"{sorted(lock_caps)}"
                     )
             if is_external_test_only:
                 if dep.get("allow_ffi") is True:
-                    fail(f"{display} usa allow_ffi em provedor test-only '{dep_name}'")
+                    fail(f"{display} uses allow_ffi on test-only provider '{dep_name}'")
                 continue
             if dep.get("allow_ffi") is True:
                 gateway_tls_exception = rel == "packages/runtime/gateway_fetch" and dep_name in {"tls_native", "dns_native"}
                 host_fs_storage_exception = rel == "packages/lifecycle/host_fs" and dep_name == "storage"
                 if not (rel.startswith("apps/") or rel.startswith("packages/platform/") or gateway_tls_exception or host_fs_storage_exception):
-                    fail(f"{display} usa allow_ffi em '{dep_name}' fora de apps/platform")
+                    fail(f"{display} uses allow_ffi on '{dep_name}' outside apps/platform")
                 if target is None or target.get("ffi") is None:
                     fail(
-                        f"{display} usa allow_ffi em '{dep_name}', "
-                        "que nao declara ffi em packages/platform/* ou trust_crypto"
+                        f"{display} uses allow_ffi on '{dep_name}', "
+                        "which does not declare ffi in packages/platform/* or trust_crypto"
                     )
                 elif not (
                     str(target["dir"]).startswith("packages/platform/")
                     or str(target["dir"]) in FFI_ALLOWED_NON_PLATFORM
                 ):
-                    fail(f"{display} usa allow_ffi em '{dep_name}' fora de packages/platform/* ou trust_crypto")
+                    fail(f"{display} uses allow_ffi on '{dep_name}' outside packages/platform/* or trust_crypto")
             elif dep_key == "deps" and target is not None and target.get("ffi") is not None:
-                fail(f"{display} depende do provedor ffi '{dep_name}' sem allow_ffi: true")
+                fail(f"{display} depends on ffi provider '{dep_name}' without allow_ffi: true")
 
 # --- Internal dependency graph, cycles, crypto reachability, recover --------
 
@@ -814,7 +814,7 @@ def visit(name: str, stack: list[str]) -> None:
             continue
         if state.get(dep, 0) == 1:
             cycle = " -> ".join(stack + [dep])
-            fail(f"ciclo de dependencias Blood: {cycle}")
+            fail(f"Blood dependency cycle: {cycle}")
         elif state.get(dep, 0) == 0:
             visit(dep, stack)
     stack.pop()
@@ -829,8 +829,8 @@ for name, pkg in sorted(packages.items()):
     bad_crypto, _via_http = reachable_crypto(name)
     if bad_crypto:
         fail(
-            f"{pkg['dir']} ({name}) alcanca cripto nao auditada transitivamente "
-            "(fora da excecao gateway->http)"
+            f"{pkg['dir']} ({name}) reaches unaudited crypto transitively "
+            "(outside the gateway->http exception)"
         )
 
 # Recover must know only recover_reader and nothing transitively beyond it.
@@ -839,13 +839,13 @@ if recover is not None:
     recover_deps = {str(d["name"]) for d in recover["deps"]}
     if recover_deps - {"recover_reader"}:
         fail(
-            "apps/recover deve depender somente de recover_reader; "
-            f"encontrado {sorted(recover_deps)}"
+            "apps/recover must depend only on recover_reader; "
+            f"found {sorted(recover_deps)}"
         )
     recover_test_deps = {str(d["name"]) for d in recover["test_deps"]}
     if recover_test_deps:
         fail(
-            "apps/recover nao pode declarar test_deps internos: "
+            "apps/recover must not declare internal test_deps: "
             f"{sorted(recover_test_deps)}"
         )
     seen_recover: set[str] = set()
@@ -856,13 +856,13 @@ if recover is not None:
             continue
         seen_recover.add(node)
         if node not in {"recover_reader"}:
-            fail(f"apps/recover alcanca pacote interno proibido '{node}' transitivamente")
+            fail(f"apps/recover reaches forbidden internal package '{node}' transitively")
         for dep in adjacency.get(node, set()):
             queue.append(dep)
     if any(node in CRYPTO_PACKAGES for node in seen_recover):
-        fail("apps/recover alcanca cripto nao auditada")
+        fail("apps/recover reaches unaudited crypto")
     if "http" in seen_recover:
-        fail("apps/recover alcanca pkg/http")
+        fail("apps/recover reaches pkg/http")
 
 # --- Source-level gates: std.crypto, TLS refs, extern symbols, C shims -------
 
@@ -884,7 +884,7 @@ def extract_extern_symbols(raw_text: str) -> list[str]:
         open_idx = stripped.find("{", m.start())
         close_idx = find_matching(stripped, open_idx, "{", "}")
         if close_idx < 0:
-            fail("bloco extern service sem fechamento")
+            fail("unclosed extern service block")
             continue
         body = stripped[open_idx + 1 : close_idx]
         for fn_m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", body):
@@ -908,34 +908,34 @@ for src in source_files:
     try:
         text = src.read_text(encoding="utf-8")
     except UnicodeDecodeError:
-        fail(f"{rel}: fonte Blood nao e UTF-8 valido")
+        fail(f"{rel}: Blood source is not valid UTF-8")
         continue
     for lineno, line in enumerate(text.splitlines(), 1):
         code = strip_comment(line)
         if "std.crypto" in code:
             fail(
-                f"{rel}:{lineno} referencia std.crypto (banido em todo o grafo; "
-                "use packages/lifecycle/trust_crypto com libsodium)"
+                f"{rel}:{lineno} references std.crypto (banned across the graph; "
+                "use packages/lifecycle/trust_crypto with libsodium)"
             )
         if re.search(r"http\.Tls|\btls\.|TlsTransport", code):
-            fail(f"{rel}:{lineno} referencia TLS nao auditado (http.Tls, tls. ou TlsTransport)")
+            fail(f"{rel}:{lineno} references unaudited TLS (http.Tls, tls., or TlsTransport)")
     extern_syms = extract_extern_symbols(text)
     if extern_syms:
         owner_dir = owner_package_dir(src)
         if owner_dir is None:
-            fail(f"{rel} declara simbolos extern fora de um pacote conhecido")
+            fail(f"{rel} declares extern symbols outside a known package")
         else:
             owner_pkg = by_dir[owner_dir]
             if not (owner_dir.startswith("packages/platform/") or owner_dir in FFI_ALLOWED_NON_PLATFORM):
-                fail(f"{rel} declara extern service fora de packages/platform/* ou trust_crypto")
+                fail(f"{rel} declares extern service outside packages/platform/* or trust_crypto")
             if owner_pkg.get("ffi") is None:
-                fail(f"{rel} declara extern service sem bloco `ffi` em {owner_dir}/package.blood")
+                fail(f"{rel} declares extern service without an `ffi` block in {owner_dir}/package.blood")
             declared = owner_pkg.get("declared_ffi_symbols", set())
             assert isinstance(declared, set)
             for sym in extern_syms:
                 if sym not in declared:
                     fail(
-                        f"{rel} declara simbolo extern '{sym}' nao listado em "
+                        f"{rel} declares extern symbol '{sym}' not listed in "
                         f"{owner_dir}/package.blood ffi.symbols"
                     )
 
@@ -948,51 +948,51 @@ for cpath in c_files:
     rel_c = cpath.relative_to(root).as_posix()
     cname = cpath.name
     if cname not in ALLOWED_C_SHIMS:
-        fail(f"{rel_c}: arquivo C em disco fora de ALLOWED_C_SHIMS ({sorted(ALLOWED_C_SHIMS)})")
+        fail(f"{rel_c}: C file on disk outside ALLOWED_C_SHIMS ({sorted(ALLOWED_C_SHIMS)})")
         continue
     owner_dir = owner_package_dir(cpath)
     if owner_dir is None:
-        fail(f"{rel_c}: arquivo C em disco sem package.blood proprietario")
+        fail(f"{rel_c}: C file on disk without an owning package.blood")
         continue
     owner_pkg = by_dir[owner_dir]
     if not (owner_dir.startswith("packages/platform/") or owner_dir in FFI_ALLOWED_NON_PLATFORM):
-        fail(f"{rel_c}: arquivo C fora de packages/platform/* ou trust_crypto")
+        fail(f"{rel_c}: C file outside packages/platform/* or trust_crypto")
     declared_shims = owner_pkg.get("declared_c_shims", set())
     assert isinstance(declared_shims, set)
     if cname not in declared_shims:
-        fail(f"{rel_c}: arquivo C em disco nao declarado em {owner_dir}/package.blood ffi.linux.c_sources")
+        fail(f"{rel_c}: C file on disk not declared in {owner_dir}/package.blood ffi.linux.c_sources")
 
 # --- workspace.blood audit ---------------------------------------------------
 
 ws_path = root / "workspace.blood"
 if not ws_path.is_file():
-    fail("workspace.blood ausente")
+    fail("workspace.blood is missing")
 else:
     ws_raw = strip_comments(ws_path.read_text(encoding="utf-8"))
     ws_m = re.search(r"\bWorkspace\s*\{", ws_raw)
     if ws_m is None:
-        fail("workspace.blood: bloco Workspace ausente")
+        fail("workspace.blood: missing Workspace block")
     else:
         ws_open = ws_raw.find("{", ws_m.start())
         ws_close = find_matching(ws_raw, ws_open, "{", "}")
         if ws_close < 0:
-            fail("workspace.blood: bloco Workspace sem fechamento")
+            fail("workspace.blood: unclosed Workspace block")
         else:
             ws_fields = parse_fields(ws_raw[ws_open + 1 : ws_close], "workspace.blood")
             members_val = ws_fields.get("members")
             if members_val is None or members_val[0] != "list":
-                fail("workspace.blood: campo 'members' ausente ou nao e lista")
+                fail("workspace.blood: field 'members' is missing or not a list")
             else:
                 members = re.findall(r'"([^"]+)"', members_val[1])
                 if members != ALLOWED_WORKSPACE_MEMBERS:
                     fail(
-                        f"workspace.blood: members {members} diverge do esperado "
+                        f"workspace.blood: members {members} diverge from expected "
                         f"{ALLOWED_WORKSPACE_MEMBERS}"
                     )
             grants_val = ws_fields.get("grants")
             if grants_val is not None:
                 if grants_val[0] != "list":
-                    fail("workspace.blood: campo 'grants' deve ser lista")
+                    fail("workspace.blood: field 'grants' must be a list")
                 else:
                     graw = grants_val[1]
                     gi = 0
@@ -1006,22 +1006,22 @@ else:
                         if not graw.startswith("Grant", gi) or (
                             gi + 5 < gn and (graw[gi + 5].isalnum() or graw[gi + 5] == "_")
                         ):
-                            fail("workspace.blood: item inesperado em grants")
+                            fail("workspace.blood: unexpected item in grants")
                             break
                         gj = gi + 5
                         while gj < gn and graw[gj].isspace():
                             gj += 1
                         if gj >= gn or graw[gj] != "{":
-                            fail("workspace.blood: Grant sem bloco '{'")
+                            fail("workspace.blood: Grant without a '{' block")
                             break
                         gend = find_matching(graw, gj, "{", "}")
                         if gend < 0:
-                            fail("workspace.blood: Grant sem fechamento")
+                            fail("workspace.blood: unclosed Grant")
                             break
                         gfields = parse_fields(graw[gj + 1 : gend], "workspace.blood.Grant")
                         via_val = gfields.get("via")
                         if via_val is None or via_val[0] != "list":
-                            fail("workspace.blood.Grant: campo 'via' ausente ou nao e lista")
+                            fail("workspace.blood.Grant: field 'via' is missing or not a list")
                             gi = gend + 1
                             continue
                         via = tuple(re.findall(r'"([^"]+)"', via_val[1]))
@@ -1029,22 +1029,22 @@ else:
                         unknown_gcaps = gcaps - KNOWN_CAPS
                         if unknown_gcaps:
                             fail(
-                                f"workspace.blood.Grant({list(via)}): caps desconhecidas "
+                                f"workspace.blood.Grant({list(via)}): unknown caps "
                                 f"{sorted(unknown_gcaps)}"
                             )
                         if via in seen_grants:
-                            fail(f"workspace.blood.Grant duplicado para via {list(via)}")
+                            fail(f"workspace.blood.Grant duplicate for via {list(via)}")
                         seen_grants.add(via)
                         allowed_gcaps = ALLOWED_WORKSPACE_GRANTS.get(via)
                         if allowed_gcaps is None:
                             fail(
-                                f"workspace.blood.Grant nao autorizado para via {list(via)} "
-                                f"com caps {sorted(gcaps)}"
+                                f"workspace.blood.Grant not authorized for via {list(via)} "
+                                f"with caps {sorted(gcaps)}"
                             )
                         elif not gcaps <= allowed_gcaps:
                             fail(
-                                f"workspace.blood.Grant({list(via)}) concede caps {sorted(gcaps)} "
-                                f"acima do auditado {sorted(allowed_gcaps)}"
+                                f"workspace.blood.Grant({list(via)}) grants caps {sorted(gcaps)} "
+                                f"above the audited {sorted(allowed_gcaps)}"
                             )
                         gi = gend + 1
 
@@ -1054,13 +1054,13 @@ if shutil.which("blood") is not None:
     result = subprocess.run(["blood", "map"], cwd=root, text=True, capture_output=True)
     if result.returncode != 0:
         tail = " ".join((result.stderr or result.stdout).splitlines()[:3])
-        fail(f"blood map recusou o grafo: {tail}")
+        fail(f"blood map rejected the graph: {tail}")
 
 if errors:
     for error in errors:
         print(f"check-graph: {error}", file=sys.stderr)
-    print(f"check-graph: {len(errors)} problema(s)", file=sys.stderr)
+    print(f"check-graph: {len(errors)} problem(s)", file=sys.stderr)
     raise SystemExit(1)
 
-print(f"check-graph: ok ({len(packages)} pacotes)")
+print(f"check-graph: ok ({len(packages)} packages)")
 PY

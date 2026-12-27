@@ -43,6 +43,30 @@ test "load_config handles help/version meta flags and rejects unknown flags" {
     }
 }
 
+test "preflight_bind rejects invalid hosts and non-address-in-use failures accurately" {
+    provide { std.sys.Host } {
+        match preflight_bind("not-a-host".clone(), 1337u16) {
+            .Err(msg) => {
+                assert std.text.contains(msg, "invalid bind host 'not-a-host'")
+                assert std.text.contains(msg, "cannot bind not-a-host:1337")
+                assert !std.text.contains(msg, "already in use")
+            }
+            .Ok(_) => std.test.fail_msg("expected invalid host to fail preflight"),
+        }
+        // 192.0.2.1 is TEST-NET-1 and not assigned locally, so bind fails with EADDRNOTAVAIL
+        // rather than EADDRINUSE.
+        match preflight_bind("192.0.2.1".clone(), 0u16) {
+            .Err(msg) => {
+                assert std.text.contains(msg, "cannot bind 192.0.2.1:0")
+                assert !std.text.contains(msg, "already in use")
+                assert !std.text.contains(msg, "Decky Loader")
+                assert msg.len > "cannot bind 192.0.2.1:0: ".len
+            }
+            .Ok(_) => std.test.fail_msg("expected non-local bind address to fail preflight"),
+        }
+    }
+}
+
 test "preflight_bind rejects a busy loopback port with a clear hint" {
     provide { std.sys.Host } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?

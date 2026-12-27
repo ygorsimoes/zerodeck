@@ -543,14 +543,14 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
 }
 
 /// Probes the configured bind address before plugin discovery/worker startup so a busy port
-/// fails fast instead of leaving orphaned workers behind (DXB-07).
+/// fails fast instead of leaving orphaned workers behind.
 pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.Net } {
     let addr: std.sys.SocketAddr = if host == "localhost" {
         std.sys.SocketAddr.localhost(port)
     } else {
         match (try std.sys.SocketAddr.parse_ip(host.clone(), port)) {
             .Ok(a) => a,
-            .Err(_) => return .Ok(()),
+            .Err(_) => return .Err("cannot bind ${host}:${port}: invalid bind host '${host}' (expected an IP address or localhost)"),
         }
     };
     match (try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })) {
@@ -558,7 +558,16 @@ pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.N
             std.sys.Net.close_quiet(move listener);
             .Ok(())
         }
-        .Err(_) => .Err("port ${host}:${port} is already in use (stop Decky Loader or another zerodeckd, or pass --port <N>)"),
+        .Err(err) => {
+            let in_use: bool = match err.kind {
+                .Other { code } => code == std.os.EADDRINUSE,
+                _ => false,
+            };
+            if in_use {
+                return .Err("port ${host}:${port} is already in use (stop Decky Loader or another zerodeckd, or pass --port <N>)")
+            }
+            .Err("cannot bind ${host}:${port}: ${err.kind}")
+        }
     }
 }
 

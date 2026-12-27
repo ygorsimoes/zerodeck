@@ -14,8 +14,7 @@ const HEX_PATH =
   'M76.00,6.00 L134.00,39.00 L134.00,113.00 L76.00,146.00 L18.00,113.00 L18.00,39.00 L76.00,6.00 Z';
 const Z_PATH =
   'M122.00,34.00 L51.00,34.00 L30.00,57.00 L81.99,57.00 L44.04,85.84 L51.00,95.00 L30.00,118.00 L101.00,118.00 L122.00,95.00 L70.01,95.00 L107.96,66.16 L101.00,57.00 L122.00,34.00 Z';
-const BANNER_TEXT =
-  'ZeroDeck — Native. Fast. Built in Blood. The next-generation plugin loader for Steam Deck.';
+const BANNER_TEXT = 'ZeroDeck — A stupidly fast plugin loader for Steam Deck.';
 
 test('logo uses the emblem hexagon and Z without gradients or masks', () => {
   const logo = readAsset('logo.svg');

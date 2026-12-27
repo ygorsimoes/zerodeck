@@ -3,10 +3,10 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="ZeroDeck: Native. Fast. Built in Blood." src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="ZeroDeck: A stupidly fast plugin loader for Steam Deck." src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
-**A native, security-first Decky plugin loader for Steam Deck, written in Blood.**
+**A stupidly fast plugin loader for Steam Deck.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=f4e9ea&label=CI&labelColor=0a0507)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
 [![Blood 0.0.24](https://img.shields.io/badge/Blood-0.0.24-c1121f?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZD0iTTEyIDIuMkMxMiAyLjIgNSAxMC4xIDUgMTQuOGE3IDcgMCAwIDAgMTQgMEMxOSAxMC4xIDEyIDIuMiAxMiAyLjJ6IiBmaWxsPSIjZjRlOWVhIi8%2BPC9zdmc%2B&logoColor=f4e9ea&labelColor=0a0507)](workspace.blood)
@@ -28,14 +28,16 @@
 
 ## ✨ Why ZeroDeck
 
-ZeroDeck is a clean-room Decky plugin loader built as one native Blood `0.0.24` daemon. It serves
+ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.24` daemon. It serves
 the authenticated gateway on `127.0.0.1:1337`, renders a React panel in Steam CEF and supervises
 plugin workers without embedding an interpreter in the core.
 
-- 🩸 One native Blood `0.0.24` daemon on `std` and `pkg/http`, with no embedded interpreter in the core.
-- 🧩 Compatible with Decky manifests, ESM and legacy frontend bundles, and Python `decky` backends.
-- 🛡️ Path jails, atomic writes, verified archives, privilege drop and monotonic signed updates.
-- 📜 Clean-room MIT, built from public wire and plugin contracts with no Decky Loader code copied.
+- 🩸 **One native daemon.** One Blood `0.0.24` binary on `std` and `pkg/http`; no interpreter embedded in the core.
+- 🧱 **Explicit capabilities.** Pure domain packages declare `caps: []`; file, clock and network access live in adapters at the edge.
+- 🛡️ **Least privilege by default.** `SafePath` jails around plugin static, asset and data routes; workers drop root when the plugin does not need it.
+- 🔐 **Verified or refused.** Archives must match SHA-256 (unless developer opt-in); updates are signed and monotonic; rollback works offline.
+- 🧩 **Decky-compatible subset.** Manifests, ESM/legacy bundles and Python `decky` backends that pass the compatibility matrix run unchanged.
+- 📜 **Clean-room MIT.** Built from public wire and plugin contracts; no Decky Loader code copied.
 
 ## 🚀 Quick Start
 

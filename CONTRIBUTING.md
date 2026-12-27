@@ -150,20 +150,21 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 
 ### CI
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job inside the
-`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml). The action
-owns the `$HOME/.cache/zerodeck-ci` paths and exports them to later steps. Jobs marked **required**
-gate merges into `main`; the existing job ids stay stable for branch protection, with the `rust`
-job running the Blood verification.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job. Jobs use the
+`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml) or the
+pinned Blood image built by [`.github/actions/blood-image`](.github/actions/blood-image/action.yml);
+`deny` needs no dev image. `dev-image` owns the `$HOME/.cache/zerodeck-ci` paths and exports them to
+later steps. Jobs marked **required** gate merges into `main`; the existing job ids stay stable for
+branch protection, with the `rust` job running the Blood verification.
 
 | Job | Recipe | Required |
 |---|---|:---:|
-| `rust` | Blood check/lint and native tests | ✅ |
-| `deny` | `just deny` — package graph, version markers and lock license/source policy | ✅ |
+| `rust` | Blood check/lint and native tests, including package graph, version markers and lock license/source policy | ✅ |
+| `deny` | `just lint-infra` — toolchain pins, compose config, actionlint, zizmor and hadolint | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `website` | `just check-website` | ✅ |
-| `docker` | `just lint-infra`, runtime image build, `just check-runtime <tag>` | ✅ |
+| `docker` | runtime image build, `just check-runtime <tag>` | ✅ |
 | `lifecycle` | `just test-lifecycle` + `just test-recovery` in the Docker dev image | |
 | `qualify` | `just test-qualification` + `just qualify-release` on exact archives (release train) | |
 | `privileged` | `just test-privileged` | |
@@ -179,7 +180,10 @@ The CI `docker` job still does not export a `ci-package` artifact or invoke
 archives. The online `install.sh` channel/exact/preview selection is active and verifies signed
 metadata and bounded downloads before the host transaction.
 
-The `deny` job runs `tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`.
+The `deny` job runs `just lint-infra` (toolchain pin sync, compose config, actionlint, zizmor and
+hadolint) without building a dev image. The `rust` job runs the package graph, license and version
+policy through `just check-blood`, which calls `tools/check-graph.sh`, `tools/check-license.sh` and
+`tools/check-version.sh`; the local `just deny` recipe checks the same policy.
 Because `package.lock` (Blood 0.0.24) has no license field, `package-licenses.json` is the reviewed
 metadata snapshot for each locked dependency; `tools/check-license.sh` fails closed if a locked
 entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,

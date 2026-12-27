@@ -20,7 +20,7 @@ link to it instead of repeating procedures.**
 | Understand performance numbers and how to reproduce them | [Performance budgets](architecture/performance-budget.md) |
 | Set up the development environment or open a PR | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 | Build and run ZeroDeck locally with one command | [Developer quickstart](guides/developer-quickstart.md) |
-| Review the completed Rust → Blood `0.0.22` migration | [Final migration report](migration/final-report.md) |
+| Review the completed Blood `0.0.22` migration | [Final migration report](migration/final-report.md) |
 | Report a security issue | [SECURITY.md](../SECURITY.md) |
 | Publish a release, sign a channel or qualify a candidate | [Release and channel runbook](../deploy/update/RELEASE.md) |
 
@@ -62,7 +62,7 @@ link to it instead of repeating procedures.**
 |---|---|
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Development environment, `just` recipes, CI jobs, commit conventions and pull requests. |
 | [Developer quickstart](guides/developer-quickstart.md) | Build-from-main quickstart (`scripts/dev-run.sh`), checks and troubleshooting. |
-| [Final migration report](migration/final-report.md) | Rust → Blood `0.0.22` migration summary, verified numbers, accepted risks and CI handoff. |
+| [Final migration report](migration/final-report.md) | Blood `0.0.22` migration summary, verified numbers, accepted risks and CI handoff. |
 | [CI status](migration/ci-status.md) | Pinned Blood image toolchain, `just check-blood` pipeline and per-package test status. |
 | [Repository layout map](migration/layout.md) | Directory-to-package map, capabilities, C shims and open TODOs. |
 | [AGENTS.md](../AGENTS.md) | Mandatory rules and invariants for AI coding agents and automated contributors. |

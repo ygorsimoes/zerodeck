@@ -2,7 +2,7 @@ name: Fuzz (nightly)
 
 # Runs every seeded Blood fuzz target (`packages/platform/archives`, `packages/runtime/ws_session`)
 # for 5 minutes each via `blood test --fuzz`, once a night. Crashes fail the job and upload the log
-# (including `--replay` tokens). The legacy Rust `fuzz/` crate and `fuzz/corpus` cache are unused.
+# (including `--replay` tokens).
 
 on:
   schedule:
@@ -22,7 +22,7 @@ defaults:
 jobs:
   fuzz-nightly:
     name: fuzz-nightly
-    # Scheduled runs only make sense on the upstream repository (forks have no corpus cache).
+    # Scheduled runs only make sense on the upstream repository.
     if: github.repository == 'ygorsimoes/zerodeck'
     runs-on: ubuntu-latest
     timeout-minutes: 60

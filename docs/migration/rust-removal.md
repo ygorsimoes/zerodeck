@@ -17,7 +17,7 @@ migration.
 | --- | ---: | --- |
 | `crates/**` files | 178 | **(a) Removed** (11 crates: 165 `.rs`, 11 `Cargo.toml`, 1 `bootstrap-page.js`, 1 `found04_fault.c`) |
 | Root Rust manifests & config | 5 | **(a) Removed** (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `deny.toml`) |
-| `fuzz/` Rust files | 7 | **(a) Removed** (`fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `fuzz/.gitignore`, 4 `fuzz/fuzz_targets/*.rs`) and replaced by `fuzz/README.md` |
+| `fuzz/` Rust files | 7 | **(a) Removed** (`fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `fuzz/.gitignore`, 4 `fuzz/fuzz_targets/*.rs`) and replaced by `docs/migration/fuzz-mapping.md` |
 | Total `.rs` files removed | 169 | 165 under `crates/` + 4 under `fuzz/fuzz_targets/` |
 | Total deleted files | 190 | 178 + 5 + 7 |
 | Replaced/updated consumers | 13 | 5 `frontend/`, 2 `tools/`, 2 `deploy/`, 1 `justfile`, 1 `.gitignore`, 1 `.dockerignore`, 1 `biome.json` (plus `packages/terminal/package.blood` version sync) |
@@ -57,7 +57,7 @@ migration.
 | `rust-toolchain.toml` | Removed | `toolchain: "0.0.22"` in `workspace.blood` and `tools/blood/Dockerfile` |
 | `rustfmt.toml` | Removed | `.editorconfig` (4-space indent for `.blood`/`.py`/`.toml`/`justfile`) |
 | `deny.toml` | Removed | `tools/check-graph.sh` (package graph, caps, crypto, FFI policy) + `tools/check-license.sh` with the `package-licenses.json` metadata sidecar (SPDX allowlist and pinned source/commit/hash policy) |
-| `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `fuzz/.gitignore` | Removed | Replaced by [`fuzz/README.md`](../../fuzz/README.md) pointing to `blood test --fuzz` |
+| `fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `fuzz/.gitignore` | Removed | Replaced by [`fuzz-mapping.md`](fuzz-mapping.md) pointing to `blood test --fuzz` |
 | `fuzz/fuzz_targets/ws_client_message.rs` | Removed | `packages/runtime/ws_session` (`properties_tests.blood` seeded fuzz) + `packages/contracts` |
 | `fuzz/fuzz_targets/ipc_from_worker.rs` | Removed | `packages/contracts` (`contracts_property_tests.blood`) |
 | `fuzz/fuzz_targets/manifests.rs` | Removed | `packages/runtime/plugins` + `packages/contracts` tests |

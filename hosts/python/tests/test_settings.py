@@ -296,5 +296,126 @@ class SettingsIoErrorTests(unittest.TestCase):
             )
 
 
+class SettingsDeltaTests(unittest.TestCase):
+    def test_cached_settings_dict_reference_survives_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir = Path(tmp)
+            path = settings_dir / "settings.json"
+            manager = SettingsManager("settings", settings_directory=settings_dir)
+            cached = manager.settings
+            self.assertIs(cached, manager.settings)
+
+            cached["a"] = 1
+            manager.commit()
+            cached["b"] = 2
+            manager.commit()
+
+            self.assertIs(cached, manager.settings)
+            self.assertEqual(cached, {"a": 1, "b": 2})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"a": 1, "b": 2})
+
+    def test_bool_int_delta_is_written_nested_and_top_level(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir = Path(tmp)
+            path = settings_dir / "settings.json"
+            manager = SettingsManager("settings", settings_directory=settings_dir)
+
+            manager.setSetting("flag", 0)
+            manager.setSetting("flag", False)
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIs(on_disk["flag"], False)
+
+            manager.setSetting("nested", {"count": 1, "items": [0, True]})
+            manager.setSetting("nested", {"count": True, "items": [False, 1]})
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIs(on_disk["nested"]["count"], True)
+            self.assertIs(type(on_disk["nested"]["count"]), bool)
+            self.assertIs(on_disk["nested"]["items"][0], False)
+            self.assertIs(type(on_disk["nested"]["items"][0]), bool)
+            self.assertIs(type(on_disk["nested"]["items"][1]), int)
+
+
+class SettingsSymlinkAliasTests(unittest.TestCase):
+    def test_symlink_alias_shares_canonical_lock_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            alias_dir = root / "alias"
+            real_dir.mkdir()
+            alias_dir.mkdir()
+            real_path = real_dir / "settings.json"
+            real_path.write_text(json.dumps({"seed": 1}), encoding="utf-8")
+            alias_path = alias_dir / "alias.json"
+            alias_path.symlink_to(real_path)
+
+            lock_path = real_dir / ".settings.json.lock"
+            context = multiprocessing.get_context("spawn")
+            ready = context.Event()
+            proc = context.Process(
+                target=_write_key_after_ready,
+                args=(str(alias_dir), "alias", "from_alias", ready),
+            )
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                proc.start()
+                self.assertTrue(ready.wait(10))
+                proc.join(1.0)
+                self.assertTrue(
+                    proc.is_alive(),
+                    "alias manager did not block on the canonical file lock",
+                )
+                self.assertEqual(json.loads(real_path.read_text(encoding="utf-8")), {"seed": 1})
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            try:
+                proc.join(20)
+                self.assertEqual(proc.exitcode, 0)
+            finally:
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(5)
+
+            self.assertFalse((alias_dir / ".alias.json.lock").exists())
+            self.assertEqual(
+                json.loads(alias_path.read_text(encoding="utf-8")),
+                {"seed": 1, "from_alias": "from_alias"},
+            )
+
+
+class SettingsCorruptBackupDedupeTests(unittest.TestCase):
+    def test_retry_after_failed_write_reuses_identical_corrupt_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir = Path(tmp)
+            path = settings_dir / "settings.json"
+            original = b"{broken json"
+            path.write_bytes(original)
+            manager = SettingsManager("settings", settings_directory=settings_dir)
+            real_replace = os.replace
+
+            def fail_main_replace(src: object, dst: object) -> None:
+                if Path(str(dst)) == path:
+                    raise OSError("disk full")
+                real_replace(src, dst)
+
+            with (
+                patch("os.replace", side_effect=fail_main_replace),
+                self.assertRaises(OSError),
+            ):
+                manager.setSetting("written", 1)
+
+            backups = list(settings_dir.glob("settings.json.corrupt-*.bak"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), original)
+            self.assertEqual(path.read_bytes(), original)
+
+            manager.commit()
+            backups = list(settings_dir.glob("settings.json.corrupt-*.bak"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), original)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"written": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

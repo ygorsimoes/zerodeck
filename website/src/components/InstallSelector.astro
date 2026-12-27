@@ -1,5 +1,5 @@
 ---
-import { BUILD_FROM_MAIN_COMMAND, DEV_RUN_URL } from '@/lib/install';
+import { BUILD_FROM_MAIN_COMMAND, DEV_SCRIPT_URL } from '@/lib/install';
 ---
 
 <div
@@ -9,8 +9,9 @@ import { BUILD_FROM_MAIN_COMMAND, DEV_RUN_URL } from '@/lib/install';
   <p class="text-sm font-semibold uppercase tracking-[0.12em] text-fd-primary">Pre-release</p>
   <h2 class="mt-2 text-xl font-semibold">Build from main</h2>
   <p class="mt-2 text-base leading-7 text-fd-muted-foreground">
-    No ZeroDeck version has been published yet. Clone <code>main</code>, then build and run ZeroDeck
-    locally with the checked-in development script:
+    No Blood-era ZeroDeck release has been published yet; legacy pre-Blood
+    <code>v0.1.x</code> builds are historical only. Clone <code>main</code>, then build and run
+    ZeroDeck locally with the checked-in development script:
   </p>
 
   <div class="mt-6 rounded-xl border border-fd-border bg-fd-background p-4">
@@ -31,10 +32,11 @@ import { BUILD_FROM_MAIN_COMMAND, DEV_RUN_URL } from '@/lib/install';
     <p role="status" aria-live="polite" class="mt-2 min-h-6 text-sm text-fd-muted-foreground" data-install-status></p>
   </div>
   <p class="mt-3 text-sm leading-6 text-fd-muted-foreground">
-    Requires Docker or Blood 0.0.24, <code>git</code> and a Linux host. The script builds the daemon
-    and CLI, keeps its state in <code>./.dev-home</code> and runs on
-    <code>127.0.0.1:1337</code>. See
-    <a class="underline" href={DEV_RUN_URL}>scripts/dev-run.sh</a> for details.
+    Requires Docker or Blood <code>0.0.24</code>, <code>git</code>, <code>curl</code> or
+    <code>wget</code>, and Python <code>3.10+</code> on Linux. The script builds the daemon, CLI,
+    controller and frontend (host <code>pnpm@12.29.0</code> with Node <code>26+</code>, or Docker),
+    keeps its state in <code>./.dev-home</code> and runs on <code>127.0.0.1:1337</code> without
+    root. See <a class="underline" href={DEV_SCRIPT_URL}>scripts/dev.sh</a> for details.
   </p>
 </div>
 

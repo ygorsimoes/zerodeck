@@ -28,7 +28,9 @@ prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose r
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
 blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.24")
-blood := if native == "true" { "" } else { "docker run --rm --user \"${DEV_UID}:${DEV_GID}\" -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood\" -w /workspace " + blood_image }
+# The wrapper creates the host cache directory (owned by the invoking user) before Docker binds
+# it; otherwise Docker creates a missing bind source as root and Blood rejects it for `--user`.
+blood := if native == "true" { "" } else { "bash -c 'mkdir -p \"$0\" && exec docker run --rm --user \"${DEV_UID}:${DEV_GID}\" -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood\" -w /workspace " + blood_image + " \"$@\"' \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}\"" }
 
 # Python versions the worker host supports: 3.10 is the `requires-python` floor; the rest cover
 # SteamOS and newer hosts.
@@ -38,23 +40,42 @@ python_versions := "3.10 3.11 3.12 3.13"
 default:
     @just --list --unsorted
 
-# ─── Everyday ────────────────────────────────────────────────────────────────────────────────────
+# ─── Contributor workflow ────────────────────────────────────────────────────────────────────────
 
-# Build the dev images and install workspace dependencies (rerun after toolchain changes)
+# Build the pinned dev and Blood images and install workspace dependencies (run once per toolchain change)
 [group('dev')]
 setup:
+    mkdir -p "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     {{ if native == "true" { "true" } else { "docker compose build dev" } }}
-    {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${DEV_UID}\" --build-arg DEV_GID=\"${DEV_GID}\" -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood" } }}
+    {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${DEV_UID}\" --build-arg DEV_GID=\"${DEV_GID}\" -t " + blood_image + " -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
-# Core checks before a PR: Blood checks/tests/builds, lints, Python/frontend/website (CI jobs blood/python/frontend/website)
+# Core checks before a PR: Blood checks/tests/builds, policy tools, Python, frontend, website and release checks
 [group('dev')]
 check:
     {{ dev }} just _check
-# Everything CI runs except fuzzing and coverage: check + Python matrix + infra lint + smoke +
-# root-only tests
+
+# Build and run zerodeckd via scripts/dev.sh (dev home ./.dev-home; extra args pass to dev.sh, e.g. --port 1400)
 [group('dev')]
-ci: check py-matrix lint-infra test-lifecycle test-recovery smoke test-privileged
+dev *args:
+    ./scripts/dev.sh run {{ args }}
+
+# Smoke-test scripts/dev.sh end to end: build, startup, /healthz, /readyz/frontend and zd status/doctor
+[group('dev')]
+dev-smoke:
+    {{ dev }} just _dev-smoke
+
+# Stop the dev daemon and remove local dev state, containers, volumes and build outputs
+[group('dev')]
+clean:
+    ./scripts/dev.sh clean --yes
+    docker compose --profile dev --profile fuzz --profile privileged down --volumes --remove-orphans
+    rm -rf .blood .dev-homebrew
+
+# Check documentation links, local anchors and required pages
+[group('dev')]
+docs-links:
+    {{ dev }} just _docs-links
 
 # Format frontend code
 [group('dev')]
@@ -71,32 +92,6 @@ lint:
 test:
     {{ dev }} just _blood-test _py-test _fe-test
 
-# QAM unit and contract tests
-[group('checks')]
-test-qam:
-    {{ dev }} just _test-qam
-
-# Lifecycle: installer, host transaction, recovery journal and activation Blood suites
-[group('checks')]
-test-lifecycle:
-    {{ dev }} just _test-lifecycle
-
-# Qualify exact packaged archives (set ZERODECK_LIFECYCLE_MANUAL/MANAGED to /workspace paths).
-# The packaged lifecycle harness requires root, so it runs in the compose privileged-test service.
-[group('checks')]
-test-qualification:
-    {{ prv }} just _test-qualification
-
-# Independent recovery journal and zerodeck-recover tests
-[group('checks')]
-test-recovery:
-    {{ dev }} just _test-recovery
-
-# Run zerodeckd from source on 127.0.0.1:1337, using ./.dev-homebrew as its home
-[group('dev')]
-dev:
-    {{ if native == "true" { "UNPRIVILEGED_PATH=\"$PWD/.dev-homebrew\" PYTHONPATH=hosts/python ZERODECK_FRONTEND_DIR=\"$PWD/frontend/dist\" blood run daemon.main" } else { "docker compose run --rm --service-ports daemon" } }}
-
 # Probe Steam's loopback CEF targets (development only; not part of the release)
 [group('dev')]
 qam-probe *args:
@@ -107,53 +102,68 @@ qam-probe *args:
 shell:
     docker compose run --rm dev bash
 
-# Remove dev containers and their cached volumes (Blood, node_modules)
-[group('dev')]
-clean:
-    docker compose --profile dev --profile fuzz --profile privileged down --volumes --remove-orphans
+# ─── CI and maintainer lanes ─────────────────────────────────────────────────────────────────────
 
-# ─── Focused checks (one per CI job) ─────────────────────────────────────────────────────────────
+# Run the full local CI gate: check + Python matrix + infra lint + smoke + root-only tests
+[group('ci')]
+ci: check py-matrix lint-infra smoke test-privileged
 
-# Blood: workspace check, graph/version policy, DTO parity, native/VM tests and 7 app builds
-[group('checks')]
+# Lifecycle: installer, host transaction, recovery journal and activation Blood suites
+[group('ci')]
+test-lifecycle:
+    {{ dev }} just _test-lifecycle
+
+# Qualify exact packaged archives (requires root; set ZERODECK_LIFECYCLE_MANUAL/MANAGED and digests)
+[group('ci')]
+test-qualification:
+    {{ prv }} just _test-qualification
+
+# Independent recovery journal and zerodeck-recover tests
+[group('ci')]
+test-recovery:
+    {{ dev }} just _test-recovery
+
+# Blood: workspace check, policy tools, DTO parity, native/VM tests, 7 shipped app builds (+ apps/policy in _policy-check) and release security check
+[group('ci')]
 check-blood:
     just _blood-lint
     just _blood-test
     just _dto-check
     just _blood-build
+    just _release-security-check
 
 # Protocol DTO bindings: regenerate 44 TS files and compare byte-for-byte with the committed goldens
-[group('checks')]
+[group('ci')]
 check-protocol:
     just _dto-check
 
 # Regenerate committed TypeScript bindings from contracts/dto/*.json
-[group('checks')]
+[group('ci')]
 update-protocol:
     just _dto-update
 
 # Package graph, capabilities, FFI/license policy, declared version markers and badge check
-[group('checks')]
+[group('ci')]
 check-policy:
     {{ dev }} just _check-policy
 
 # Python worker host: ruff, strict pyright, unit tests
-[group('checks')]
+[group('ci')]
 check-python:
     {{ dev }} just _py-lint _py-test
 
 # Frontend: biome, tsc, build, tests (isolated install for CI jobs)
-[group('checks')]
+[group('ci')]
 check-frontend:
     {{ dev }} just _fe-deps-filtered _fe-lint _fe-build _fe-build-e2e _fe-test
 
 # Website: typecheck, build, unit/E2E tests (isolated install for CI jobs)
-[group('checks')]
+[group('ci')]
 check-website:
     {{ dev }} just _website-deps _website-lint _website-check _website-build _website-test
 
 # Run the official website dev server
-[group('dev')]
+[group('website')]
 website:
     {{ if native == "true" { "pnpm --dir website dev" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_PORT:-4321}:4321 dev just _website-dev" } }}
 
@@ -162,12 +172,12 @@ _website-dev:
     pnpm --dir website dev
 
 # Build the static website
-[group('portal')]
+[group('website')]
 website-build:
     {{ dev }} just _website-deps _website-build
 
 # Preview the built website
-[group('portal')]
+[group('website')]
 website-preview:
     {{ dev }} just _website-preview
 
@@ -176,12 +186,12 @@ _website-preview:
     pnpm --dir website preview --port 4321
 
 # Run website unit and browser tests against the static build
-[group('portal')]
+[group('website')]
 test-website:
     {{ dev }} just _website-deps _website-build _website-test
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
-[group('checks')]
+[group('ci')]
 py-test-on version:
     docker run --rm --read-only --tmpfs /tmp --user "$DEV_UID:$DEV_GID" \
         -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/src/hosts/python \
@@ -190,57 +200,42 @@ py-test-on version:
         python -m unittest discover -s hosts/python/tests -v
 
 # Python worker host tests on every supported interpreter
-[group('checks')]
+[group('ci')]
 py-matrix:
     for v in {{ python_versions }}; do just py-test-on "$v"; done
 
-# Documentation links: relative paths, local anchors and required pages (also checks the archive set)
-[group('checks')]
-docs-links:
-    {{ dev }} just _docs-links
-
 # Release tooling: install/uninstall entrypoints, git-cliff baseline and Blood apps/release tests
-[group('checks')]
+[group('ci')]
 check-release:
     {{ dev }} just _release-scripts
 
-# Release shell scripts: install/uninstall entrypoints and git-cliff baseline (CI python job; the
-# blood job already runs the Blood apps/release suite natively)
-[group('checks')]
+# Release entrypoint, local-install, git-cliff baseline and archive-doc self-test checks
+[group('ci')]
 check-release-scripts:
     {{ dev }} just _release-script-checks
 
-# Browser E2E: load the packaged frontend in headless Chrome against a running daemon. The daemon
-# must serve the production bundle plus `harness.js` and `e2e.html` (see docs/guides/steamdeck.md).
-# Exits 77 when no Chrome/Chromium is available; set CHROME_PATH to point at a specific build.
-[group('checks')]
+# Browser smoke against a running daemon in the dev container (exits 77 when Chrome is absent)
+[group('ci')]
 browser-smoke base="http://127.0.0.1:1337":
-    just _browser-smoke "{{ base }}"
+    {{ dev }} just _browser-smoke "{{ base }}"
 
-# Packaged Playwright suite: exercises the production bundle and a real worker RPC through the daemon
-# serving `e2e.html`/`harness.js`. Requires a running daemon and `playwright install chromium`.
-[group('checks')]
+# Packaged Playwright suite against a running daemon, run in the dev container
+[group('ci')]
 browser-e2e base="http://127.0.0.1:1337":
-    ZERODECK_E2E_URL="{{ base }}" pnpm --dir frontend exec playwright test
+    {{ dev }} env ZERODECK_E2E_URL="{{ base }}" pnpm --dir frontend exec playwright test
 
 # Declared version markers across VERSION, Blood manifests, Python and frontend
-[group('checks')]
+[group('ci')]
 check-release-versions:
     {{ dev }} just _check-release-versions
 
-# After a manual version change: rewrite the declared version markers via Blood `apps/release`.
-[group('checks')]
+# Rewrite declared version markers after a manual VERSION change (Blood `zerodeck-release versions sync`)
+[group('release')]
 sync-release-locks:
     just _sync-release-locks
 
-# Run the Blood release tool (`apps/release`, `.blood/bin/zerodeck-release`) in the pinned Blood dev image.
-# Implemented commands: `versions check|sync|bump`, `archive validate|identity|mutate|pack`,
-# `assets`, `body`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`,
-# `attest`, `verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`,
-# `provenance verify-build|verify-qualification`, `qualify`, `verify-predicate`,
-# `preview-prepare|preview-publish|preview-revoke|sign-preview-index|verify-preview-index`,
-# `promote-image-aliases`, `docs-links`, `doctor`.
-[group('runtime')]
+# Run the Blood release tool (`zerodeck-release --help` lists commands) in the pinned Blood dev image
+[group('release')]
 [positional-arguments]
 release *args:
     #!/usr/bin/env bash
@@ -248,8 +243,8 @@ release *args:
     just _blood-build-release
     exec {{ blood }} ./.blood/bin/zerodeck-release "$@"
 
-# Publish a Managed (or `--full`) preview for one approved same-repository PR.
-[group('checks')]
+# Publish a Managed (or `--full`) preview for one approved same-repository PR (maintainer-only)
+[group('release')]
 preview pr *flags:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -258,9 +253,8 @@ preview pr *flags:
     gh workflow run preview.yml -f pr="{{ pr }}" -f scope="${scope}"
     gh run list --workflow preview.yml --limit 1
 
-# Prepare/sign a preview descriptor or publish it (runs in the pinned Blood dev image). The private
-# key is mounted read-only at a fixed container path; it never enters the workspace.
-[group('runtime')]
+# Prepare/sign a preview descriptor in the pinned Blood dev image (private key mounted read-only)
+[group('release')]
 [positional-arguments]
 preview-prepare key *args:
     #!/usr/bin/env bash
@@ -273,6 +267,7 @@ preview-prepare key *args:
     if [[ "{{ native }}" == "true" ]]; then
         exec ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${key_path}"
     fi
+    mkdir -p "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
         -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -v "$PWD:/workspace" \
@@ -281,7 +276,8 @@ preview-prepare key *args:
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release preview-prepare "$@" --key "${container_key}"
 
-[group('runtime')]
+# Publish a prepared preview descriptor (private key mounted read-only; never enters the workspace)
+[group('release')]
 [positional-arguments]
 preview-publish key *args:
     #!/usr/bin/env bash
@@ -294,6 +290,7 @@ preview-publish key *args:
     if [[ "{{ native }}" == "true" ]]; then
         exec ./.blood/bin/zerodeck-release preview-publish "$@" --key "${key_path}"
     fi
+    mkdir -p "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
         -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
@@ -304,9 +301,8 @@ preview-publish key *args:
         -w /workspace "{{ blood_image }}" \
         ./.blood/bin/zerodeck-release preview-publish "$@" --key "${container_key}"
 
-# Build release-qualification/v2 evidence from exact archives. The lifecycle harness must run from
-# protected main and write the scenarios file; never pass arbitrary caller strings.
-[group('checks')]
+# Build release-qualification/v2 evidence from exact archives (protected main only; never pass caller strings)
+[group('release')]
 [positional-arguments]
 qualify-release dist tag profile source_sha source_ref release_id run_id run_attempt harness_sha manual_sha256 managed_sha256 scenarios_file:
     just _qualify-release "$@"
@@ -325,7 +321,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --output "{{ dist }}/release-qualification.json"
 
 # Lint the infrastructure: version pins and sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
-[group('checks')]
+[group('ci')]
 lint-infra: _toolchain-sync
     bash tools/check-sysroot-sync.sh
     docker compose config --quiet
@@ -336,46 +332,45 @@ lint-infra: _toolchain-sync
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" hadolint/hadolint:v2.15.1 \
         hadolint --config /hadolint.yaml - < Dockerfile
 
-# Root-only tests (`privileged_*`: privilege drop, parent-death signal) in the root container
-# (always Docker, even with ZERODECK_NATIVE=1; inside a container it runs directly and needs root)
-[group('checks')]
+# Root-only tests (privilege drop, parent-death signal, root cwd probe) in the privileged container
+[group('ci')]
 test-privileged:
     {{ prv }} just _test-privileged
 
 # Fuzz one package's seeded roots, e.g. `just fuzz packages/runtime/ws_session 120`
-[group('checks')]
+[group('ci')]
 fuzz target="packages/runtime/ws_session" seconds="60":
     just _fuzz {{ target }} {{ seconds }}
 
 # Fuzz every seeded package for the given number of seconds each
-[group('checks')]
+[group('ci')]
 fuzz-all seconds="30":
     just _fuzz-all {{ seconds }}
 
 # ─── Runtime image (what ships) ──────────────────────────────────────────────────────────────────
 
 # Build the hardened runtime image (zerodeck:runtime)
-[group('runtime')]
+[group('release')]
 build:
     docker compose build zerodeckd
 
 # Start the runtime container in the background on 127.0.0.1:1337
-[group('runtime')]
+[group('release')]
 up:
     mkdir -p .dev-homebrew
     docker compose up -d --build --wait zerodeckd
 
 # Stop the runtime container
-[group('runtime')]
+[group('release')]
 down:
     docker compose down
 
 # Follow the runtime container's logs
-[group('runtime')]
+[group('release')]
 logs:
     docker compose logs -f zerodeckd
-# Start the runtime image, wait until healthy, probe /healthz from the host, stop it
-[group('runtime')]
+# Start the runtime image, wait until healthy, probe /healthz and stop it
+[group('release')]
 smoke *flags="--build":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -390,37 +385,32 @@ smoke *flags="--build":
     echo
     echo "smoke: zerodeckd is healthy"
 
-# Package the manual/diagnostic tarball, the managed generation archive and SHA256SUMS from one
-# runtime image into dist/. Set ZERODECK_BUILD_ID for a real release. Host-native: packaging pulls
-# and inspects the runtime image through the host Docker daemon.
-[group('runtime')]
+# Package manual/managed archives and SHA256SUMS into dist/ from a runtime image (host-native)
+[group('release')]
 dist tag image="zerodeck:runtime":
     just _dist all "{{ tag }}" "{{ image }}"
 
-# Measure release startup, idle RSS/CPU and binary size against the documented budgets.
-# Run with ZERODECK_NATIVE=1 for host-representative numbers.
-[group('runtime')]
+# Measure release startup, idle RSS/CPU and binary size against the documented budgets
+[group('release')]
 perf:
     just _perf
 
-# Measure a controlled workload: one Python worker under repeated RPCs (latency, RSS, descriptors).
-# Run with ZERODECK_NATIVE=1 for host-representative numbers.
-[group('runtime')]
+# Measure one Python worker under repeated RPCs (latency, RSS, descriptors)
+[group('release')]
 perf-workload:
     just _perf-workload
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
-[group('runtime')]
+[group('release')]
 dist-managed tag image="zerodeck:runtime":
     just _dist managed "{{ tag }}" "{{ image }}"
 
-# Smoke the packaged runtime image (frontend, Python worker, authenticated endpoints) and validate
-# the release archives built from that same image
-[group('runtime')]
+# Smoke the packaged runtime image and validate the release archives built from that same image
+[group('release')]
 check-runtime tag image="zerodeck:runtime":
     just _check-runtime "{{ tag }}" "{{ image }}"
 
-# Export only the browser test assets using the runtime build's pinned frontend dependencies.
-[group('runtime')]
+# Export the browser test harness built with the runtime image's pinned frontend dependencies
+[group('release')]
 [positional-arguments]
 build-browser-harness out_dir:
     just _build-browser-harness "$1"
@@ -431,13 +421,12 @@ _build-browser-harness out_dir:
     docker buildx build --target browser-harness --output "type=local,dest=$1" .
 
 # Validate the exact bytes of a release archive, its checksums and the failure/retry boundaries
-[group('runtime')]
+[group('release')]
 test-release-package archive:
     just _test-release-package "{{ archive }}"
 
-# Re-sign the stable/beta/testing channel documents when a release changed or one is close to
-# expiry. Runs in the pinned Blood dev image; the private key is mounted read-only at a fixed path.
-[group('runtime')]
+# Re-sign stable/beta/testing channels in the pinned Blood image (private key mounted read-only)
+[group('release')]
 update-channels repository channels_dir key:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -449,6 +438,7 @@ update-channels repository channels_dir key:
         exec ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
             update-channels --directory "{{ channels_dir }}" --key "${key_path}"
     fi
+    mkdir -p "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     exec docker run --rm --user "${DEV_UID}:${DEV_GID}" -e HOME=/home/dev \
         -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
         -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL \
@@ -460,9 +450,8 @@ update-channels repository channels_dir key:
         ./.blood/bin/zerodeck-release --repo "{{ repository }}" \
         update-channels --directory "{{ channels_dir }}" --key "${container_key}"
 
-# Tag the image after the release workflow publishes it. Host-native on purpose: the command calls
-# `docker buildx imagetools`, and the unprivileged dev container has no Docker socket.
-[group('runtime')]
+# Tag the published runtime image with buildx imagetools (host-native; the dev container has no Docker socket)
+[group('release')]
 [positional-arguments]
 promote-image-aliases repository tag digest image_version:
     just _promote-image-aliases "$@"
@@ -472,9 +461,8 @@ promote-image-aliases repository tag digest image_version:
 _promote-image-aliases repository tag digest image_version: _blood-build-release
     ./.blood/bin/zerodeck-release --repo "{{ repository }}" promote-image-aliases --tag "{{ tag }}" --digest "{{ digest }}" --image-version "{{ image_version }}"
 
-# Unpack a managed archive and require the packaged daemon to accept its embedded identity and
-# importable Python worker host
-[group('runtime')]
+# Unpack a managed archive and verify the packaged daemon accepts its identity and Python host
+[group('release')]
 verify-managed-image image archive:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -688,19 +676,19 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _blood-lint _blood-test _dto-check _blood-build _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-scripts _check-release-versions
+_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-script-checks
 
 [private]
 _fmt: _deps
     pnpm exec biome format --write frontend website
 
 [private]
-_blood-lint:
-    {{ blood }} blood pkg fetch
+_dev-smoke:
+    bash scripts/tests/dev-smoke.sh
+
+[private]
+_blood-lint: _policy-check
     {{ blood }} blood check
-    {{ blood }} ./tools/check-graph.sh
-    {{ blood }} ./tools/check-license.sh
-    {{ blood }} ./tools/check-version.sh
 
 [private]
 _blood-test:
@@ -752,10 +740,6 @@ _dto-update:
     {{ blood }} blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
     {{ blood }} ./.blood/bin/zerodeck-dto-gen
     {{ blood }} bash -lc 'set -euo pipefail; find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" -delete; cp .blood/dto-gen-out/*.ts frontend/src/protocol/generated/'
-
-[private]
-_test-qam:
-    node --test frontend/tests/qam-*.test.ts frontend/tests/steam-*.test.ts
 
 [private]
 _test-lifecycle:
@@ -829,6 +813,9 @@ _test-privileged:
         exit 1
     fi
     blood pkg fetch
+    mkdir -p .blood/bin
+    blood build daemon.main -o .blood/bin/zerodeckd
+    bash deploy/update/tests/security_w4_p0_02_cwd_probe.sh
     blood test --engine native
 
 [private]
@@ -837,10 +824,15 @@ _release-scripts: _release-script-checks
     {{ blood }} blood test --engine native apps/release
 
 [private]
+_release-security-check:
+    {{ blood }} bash deploy/update/tests/security_w4_install_manifest_binding.sh
+
+[private]
 _release-script-checks:
     bash deploy/update/tests/entrypoints.sh
     bash deploy/update/tests/install-local-e2e.sh
     bash deploy/update/tests/git_cliff_baseline.sh
+    bash deploy/update/tests/release.sh --self-test
 
 [private]
 _docs-links: _blood-build-release
@@ -851,8 +843,8 @@ _sync-release-locks: _blood-build-release
     {{ blood }} ./.blood/bin/zerodeck-release versions sync
 
 [private]
-_check-release-versions:
-    {{ blood }} ./tools/check-version.sh
+_check-release-versions: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release versions check
 
 [private]
 _py-test:
@@ -877,11 +869,16 @@ _py-lint:
     fi
 
 [private]
-_check-policy:
-    {{ blood }} blood pkg fetch
-    {{ blood }} ./tools/check-graph.sh
-    {{ blood }} ./tools/check-license.sh
-    {{ blood }} ./tools/check-version.sh
+_policy-check: _blood-build-release
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy graph
+    {{ blood }} ./.blood/bin/zerodeck-policy license
+    {{ blood }} ./.blood/bin/zerodeck-release versions check
+    {{ blood }} python3 tools/test-check-symbol-floor.py
+
+[private]
+_check-policy: _policy-check
     node website/scripts/generate-badge.mjs --check
 
 [private]
@@ -988,6 +985,7 @@ _fe-build-e2e:
 
 [private]
 _browser-smoke base:
+    if [[ -z "${CHROME_PATH:-}" && -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then chrome="$(find "${PLAYWRIGHT_BROWSERS_PATH}" -type f \( -name chrome -o -name headless_shell \) -print -quit 2>/dev/null || true)"; [[ -z "${chrome}" ]] || export CHROME_PATH="${chrome}"; fi
     node deploy/update/tests/browser-smoke.mjs "{{ base }}"
 
 [private]

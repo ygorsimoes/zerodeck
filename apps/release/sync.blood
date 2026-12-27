@@ -39,7 +39,8 @@ priv fn write_text_durable(path: str, text: str) -> Result<(), str> needs { std.
     }
 }
 
-priv fn collect_package_manifests(base: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn collect_package_manifests_rel(root: str, base_rel: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let base: str = join_path(root, base_rel)
     let exists: bool = try {
         std.sys.Fs.exists(base)?
     } catch {
@@ -62,31 +63,215 @@ priv fn collect_package_manifests(base: str, mut out: Vec<str>) -> Result<(), st
         e => return .Err("cannot list ${base}: ${e.kind}"),
     }
     for entry in entries {
-        let child: str = join_path(base.clone(), entry.name.clone())
+        let rel: str = join_path(base_rel.clone(), entry.name.clone())
         if entry.kind is .Dir {
-            collect_package_manifests(child, mut out)?
+            collect_package_manifests_rel(root, rel, mut out)?
         } else if entry.kind is .File && entry.name == "package.blood" {
-            out.push(child)
+            out.push(rel)
         }
     }
     .Ok(())
 }
 
-priv fn package_manifest_version(text: str) -> Option<str> {
+priv fn collect_blood_files_rel(root: str, base_rel: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let base: str = join_path(root, base_rel)
+    let exists: bool = try {
+        std.sys.Fs.exists(base)?
+    } catch {
+        e => return .Err("cannot stat ${base}: ${e.kind}"),
+    }
+    if !exists {
+        return .Ok(())
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(base)?
+    } catch {
+        e => return .Err("cannot stat ${base}: ${e.kind}"),
+    }
+    if !(st.kind is .Dir) {
+        return .Ok(())
+    }
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        e => return .Err("cannot list ${base}: ${e.kind}"),
+    }
+    for entry in entries {
+        let rel: str = join_path(base_rel.clone(), entry.name.clone())
+        if entry.kind is .Dir {
+            collect_blood_files_rel(root, rel, mut out)?
+        } else if entry.kind is .File && entry.name.ends_with(".blood") {
+            out.push(rel)
+        }
+    }
+    .Ok(())
+}
+
+priv fn base_filename(rel: str) -> str {
+    let last_slash: u64 = rel.len
+    let i: u64 = 0u64
+    while i < rel.len {
+        if rel.byte(i) == 47u8 {
+            last_slash = i
+        }
+        i += 1u64
+    }
+    if last_slash >= rel.len {
+        rel.clone()
+    } else {
+        rel[last_slash + 1u64..rel.len].clone()
+    }
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    // Quote-aware, like `policy/lock_parse.blood`: `//` inside a string literal (for example a
+    // URL) is not a comment and must not hide code that follows on the same line.
+    let in_string: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if b == 34u8 && !escaped {
+            in_string = !in_string
+        }
+        if !in_string && b == 47u8 && i + 1u64 < line.len && line.byte(i + 1u64) == 47u8 {
+            return line[0u64..i].clone()
+        }
+        escaped = (b == 92u8) && !escaped
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn strip_all_line_comments(text: str) -> str {
+    let out: Vec<str> = []
     for line in split_lines(text) {
-        if line.trim().starts_with("version:") {
-            let open: u64 = std.bytes.find_byte(line, 0u64, line.len, 34u8)
-            if open >= line.len {
-                return .None
-            }
-            let close: u64 = std.bytes.find_byte(line, open + 1u64, line.len, 34u8)
-            if close >= line.len {
-                return .None
-            }
-            return .Some(line[open + 1u64..close].clone())
+        out.push(strip_line_comment(line))
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn skip_ws(s: str, pos: u64) -> u64 {
+    let cur: u64 = pos
+    while cur < s.len && is_ws(s.byte(cur)) {
+        cur += 1u64
+    }
+    cur
+}
+
+priv fn starts_at(s: str, pos: u64, prefix: str) -> bool {
+    if pos > s.len || prefix.len > s.len - pos {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Matches `^\s*(?:pub\s+)?const\s+[A-Za-z0-9_]*VERSION[A-Za-z0-9_]*\s*:\s*str\s*=`.
+priv fn line_declares_version_const(code_line: str) -> bool {
+    let pos: u64 = skip_ws(code_line, 0u64)
+    if starts_at(code_line, pos, "pub") && pos + 3u64 < code_line.len && is_ws(code_line.byte(pos + 3u64)) {
+        pos = skip_ws(code_line, pos + 3u64)
+    }
+    if !starts_at(code_line, pos, "const") || pos + 5u64 >= code_line.len || !is_ws(code_line.byte(pos + 5u64)) {
+        return false
+    }
+    pos = skip_ws(code_line, pos + 5u64)
+    let id_start: u64 = pos
+    while pos < code_line.len && is_ident_char(code_line.byte(pos)) {
+        pos += 1u64
+    }
+    if pos == id_start {
+        return false
+    }
+    let ident: str = code_line[id_start..pos]
+    if !std.text.contains(ident, "VERSION") {
+        return false
+    }
+    pos = skip_ws(code_line, pos)
+    if pos >= code_line.len || code_line.byte(pos) != 58u8 {
+        return false
+    }
+    pos = skip_ws(code_line, pos + 1u64)
+    if !starts_at(code_line, pos, "str") {
+        return false
+    }
+    pos = skip_ws(code_line, pos + 3u64)
+    pos < code_line.len && code_line.byte(pos) == 61u8
+}
+
+/// Matches `VERSION_TEXT|DEFAULT_VERSION|INSTALLER_VERSION|read_text\("(\.\./\.\./)?VERSION"\)`.
+/// Patterns are assembled from pieces so this rule table does not match itself when scanning `apps/`.
+priv fn line_has_forbidden_version_pattern(code_line: str) -> Option<str> {
+    let tok: str = "VER"
+    let tok2: str = "SION"
+    let word: str = "${tok}${tok2}"
+    let patterns: [str; 5] = [
+        "${word}_TEXT",
+        "DEFAULT_${word}",
+        "INSTALLER_${word}",
+        "read_text(\"${word}\")",
+        "read_text(\"../../${word}\")",
+    ]
+    for pat in patterns {
+        if std.text.contains(code_line.clone(), pat.clone()) {
+            return .Some(pat.clone())
         }
     }
     .None
+}
+
+priv fn extract_const_str_value(text: str, name: str) -> Option<str> {
+    let needle: str = "pub const ${name}: str = \""
+    for line in split_lines(text) {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with(needle.clone()) {
+            let start: u64 = needle.len
+            let close: u64 = std.bytes.find_byte(trimmed, start, trimmed.len, 34u8)
+            if close < trimmed.len {
+                return .Some(trimmed[start..close].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn package_manifest_version_checked(text: str) -> Result<str, str> {
+    let found: Option<str> = .None
+    for line in split_lines(text) {
+        if line.trim().starts_with("version:") {
+            if found is .Some(_) {
+                return .Err("duplicate top-level version fields")
+            }
+            let open: u64 = std.bytes.find_byte(line, 0u64, line.len, 34u8)
+            if open >= line.len {
+                return .Err("version field has no quoted value")
+            }
+            let close: u64 = std.bytes.find_byte(line, open + 1u64, line.len, 34u8)
+            if close >= line.len {
+                return .Err("version field has an unterminated string")
+            }
+            found = .Some(line[open + 1u64..close].clone())
+        }
+    }
+    match found {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing top-level version field"),
+    }
 }
 
 priv fn rewrite_package_manifest_text(text: str, version: str) -> Result<(str, bool), str> {
@@ -125,7 +310,8 @@ priv fn rewrite_package_manifest_text(text: str, version: str) -> Result<(str, b
     }
     let rebuilt: str = std.text.join(out, "\n")
     rebuilt.push("\n")
-    .Ok((rebuilt, true))
+    let changed: bool = rebuilt != text
+    .Ok((rebuilt, changed))
 }
 
 priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str) -> Result<str, str> {
@@ -171,7 +357,7 @@ priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str)
 }
 
 priv fn generated_recover_version(version: str) -> str {
-    "/// Generated by `tools/gen-version.sh` from the root `VERSION` file. Do not edit.\nnamespace recover\n\npub const DECLARED_VERSION: str = \"${version}\"\n"
+    "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\npub const DECLARED_VERSION: str = \"${version}\"\n"
 }
 
 priv fn local_crate_names(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
@@ -225,141 +411,380 @@ pub fn resolve_authoritative_version(root: str) -> Result<str, str> needs { std.
         }
         (.Some(vtext), .None) => parse_version_file(vtext),
         (.None, .Some(ctext)) => parse_cargo_workspace_version(ctext),
-        (.None, .None) => .Err("neither VERSION nor Cargo.toml exists at ${root}"),
+        (.None, .None) => .Err("VERSION is missing at ${root}"),
     }
 }
 
-/// Cross-checks `VERSION`, `Cargo.toml`, `hosts/python/pyproject.toml`, `frontend/package.json`,
-/// `Dockerfile`, `crates/*/Cargo.toml`, `Cargo.lock`, and `fuzz/Cargo.lock` purely as text.
-pub fn check_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
-    let version: str = resolve_authoritative_version(root)?
-    let py_expected: str = python_version(version)
-    let problems: Vec<str> = []
+priv fn check_app_sources_and_consumption(root: str, version: str, mut problems: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let apps_dir: str = join_path(root, "apps")
+    let has_apps: bool = try {
+        std.sys.Fs.exists(apps_dir)?
+    } catch {
+        e => return .Err("cannot stat ${apps_dir}: ${e.kind}"),
+    }
+    if !has_apps {
+        return .Ok(())
+    }
+    let apps_st: std.sys.Stat = try {
+        std.sys.Fs.lstat(apps_dir)?
+    } catch {
+        e => return .Err("cannot stat ${apps_dir}: ${e.kind}"),
+    }
+    if !(apps_st.kind is .Dir) {
+        return .Ok(())
+    }
 
-    if read_text_opt(join_path(root, "Cargo.toml"))? is .Some(cargo_text) {
-        for p in check_cargo_workspace_deps(cargo_text, version) {
-            problems.push(p.clone())
+    let app_sources: Vec<str> = []
+    collect_blood_files_rel(root, "apps", mut app_sources)?
+    let app_sources = sorted_strings(mut app_sources)
+    let quoted_version: str = "\"${version}\""
+
+    for rel in app_sources {
+        let name: str = base_filename(rel.clone())
+        if name.ends_with("_tests.blood") {
+            continue
+        }
+        let text_opt = read_text_opt(join_path(root, rel.clone()))?
+        let .Some(text) = text_opt else {
+            problems.push("cannot read ${rel}")
+            continue
+        }
+        let is_pkg: bool = name == "package.blood"
+        let is_recover_gen: bool = rel == "apps/recover/version.blood"
+        let saw_const: bool = false
+        let saw_literal: bool = false
+        let saw_forbidden: Option<str> = .None
+        for line in split_lines(text) {
+            let code: str = strip_line_comment(line)
+            if saw_forbidden is .None {
+                saw_forbidden = line_has_forbidden_version_pattern(code.clone())
+            }
+            if !is_pkg && !is_recover_gen {
+                if !saw_const && line_declares_version_const(code.clone()) {
+                    saw_const = true
+                }
+                if !saw_literal && std.text.contains(code, quoted_version.clone()) {
+                    saw_literal = true
+                }
+            }
+        }
+        if saw_forbidden is .Some(pat) {
+            problems.push("${rel}: forbidden version reference '${pat}'; import contracts.version.DECLARED_VERSION")
+        }
+        if saw_const {
+            problems.push("${rel}: declares its own version constant; import contracts.version.DECLARED_VERSION")
+        }
+        if saw_literal {
+            problems.push("${rel}: hardcodes version '${version}'; import contracts.version.DECLARED_VERSION")
         }
     }
 
-    if read_text_opt(join_path(root, "hosts/python/pyproject.toml"))? is .Some(py_text) {
-        match parse_pyproject_version(py_text) {
+    let entries = try {
+        std.sys.Fs.list(apps_dir)?
+    } catch {
+        e => return .Err("cannot list ${apps_dir}: ${e.kind}"),
+    }
+    let app_names: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .Dir {
+            app_names.push(entry.name.clone())
+        }
+    }
+    let app_names = sorted_strings(mut app_names)
+    if app_names.len() == 0u64 {
+        problems.push("no app found in apps/")
+        return .Ok(())
+    }
+    for app in app_names {
+        if app == "recover" {
+            let rv_opt = read_text_opt(join_path(root, "apps/recover/version.blood"))?
+            let rv_ok: bool = match rv_opt {
+                .Some(t) => std.text.contains(strip_all_line_comments(t), "DECLARED_VERSION"),
+                .None => false,
+            }
+            if !rv_ok {
+                problems.push("apps/recover/version.blood does not declare the generated DECLARED_VERSION constant")
+            }
+            let rc_opt = read_text_opt(join_path(root, "apps/recover/cli.blood"))?
+            let rc_ok: bool = match rc_opt {
+                .Some(t) => std.text.contains(strip_all_line_comments(t), "DECLARED_VERSION"),
+                .None => false,
+            }
+            if !rc_ok {
+                problems.push("apps/recover/cli.blood does not use the generated DECLARED_VERSION constant")
+            }
+        } else {
+            let files: Vec<str> = []
+            collect_blood_files_rel(root, join_path("apps", app.clone()), mut files)?
+            let consumes: bool = false
+            for rel in files {
+                if base_filename(rel.clone()).ends_with("_tests.blood") {
+                    continue
+                }
+                if read_text_opt(join_path(root, rel))? is .Some(t) {
+                    if std.text.contains(strip_all_line_comments(t), "contracts.version.DECLARED_VERSION") {
+                        consumes = true
+                        break
+                    }
+                }
+            }
+            if !consumes {
+                problems.push("apps/${app} does not consume contracts.version.DECLARED_VERSION")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Cross-checks `VERSION`, Blood manifests/generated constants/app sources, `Cargo.toml`,
+/// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile`, `crates/*/Cargo.toml`,
+/// `Cargo.lock`, and `fuzz/Cargo.lock`, returning every mismatch found.
+pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
+    let version: str = match resolve_authoritative_version(root) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let errs: Vec<str> = []
+            errs.push(err)
+            return .Err(errs)
+        }
+    }
+    let py_expected: str = python_version(version)
+    let problems: Vec<str> = []
+
+    match read_text_opt(join_path(root, "Cargo.toml")) {
+        .Ok(.Some(cargo_text)) => {
+            for p in check_cargo_workspace_deps(cargo_text, version) {
+                problems.push(p.clone())
+            }
+        }
+        .Ok(.None) => {}
+        .Err(err) => problems.push(err),
+    }
+
+    match read_text_opt(join_path(root, "hosts/python/pyproject.toml")) {
+        .Ok(.Some(py_text)) => match parse_pyproject_version(py_text) {
             .Ok(py_actual) => {
                 if py_actual != py_expected {
                     problems.push("hosts/python/pyproject.toml version '${py_actual}' disagrees with expected PEP 440 '${py_expected}'")
                 }
             }
             .Err(err) => problems.push(err),
-        }
+        },
+        .Ok(.None) => {}
+        .Err(err) => problems.push(err),
     }
 
-    if read_text_opt(join_path(root, "frontend/package.json"))? is .Some(pkg_text) {
-        match parse_package_json_version(pkg_text) {
+    match read_text_opt(join_path(root, "frontend/package.json")) {
+        .Ok(.Some(pkg_text)) => match parse_package_json_version(pkg_text) {
             .Ok(pkg_actual) => {
                 if pkg_actual != version {
                     problems.push("frontend/package.json version '${pkg_actual}' disagrees with '${version}'")
                 }
             }
             .Err(err) => problems.push(err),
-        }
+        },
+        .Ok(.None) => {}
+        .Err(err) => problems.push(err),
     }
 
-    if read_text_opt(join_path(root, "Dockerfile"))? is .Some(df_text) {
-        match parse_dockerfile_version(df_text) {
+    match read_text_opt(join_path(root, "Dockerfile")) {
+        .Ok(.Some(df_text)) => match parse_dockerfile_version(df_text) {
             .Some(df_actual) => {
                 if df_actual != version {
                     problems.push("Dockerfile ARG VERSION '${df_actual}' disagrees with '${version}'")
                 }
             }
             .None => problems.push("Dockerfile has no ARG VERSION= marker"),
-        }
+        },
+        .Ok(.None) => {}
+        .Err(err) => problems.push(err),
     }
 
     let crates_dir: str = join_path(root, "crates")
     let has_crates: bool = try { std.sys.Fs.exists(crates_dir)? } catch { _ => false }
     let local_names: Vec<str> = []
     if has_crates {
-        let entries = try {
-            std.sys.Fs.list(crates_dir)?
+        let entries_res: Result<Vec<std.sys.DirEntry>, str> = try {
+            .Ok(std.sys.Fs.list(crates_dir)?)
         } catch {
-            e => return .Err("cannot list ${crates_dir}: ${e.kind}"),
+            e => .Err("cannot list ${crates_dir}: ${e.kind}"),
         }
-        for entry in entries {
-            if !(entry.kind is .Dir) {
-                continue
-            }
-            let manifest: str = join_path(join_path(crates_dir, entry.name), "Cargo.toml")
-            if read_text_opt(manifest)? is .Some(text) {
-                let info = parse_crate_manifest(text)
-                if info.name is .Some(name) {
-                    local_names.push(name)
-                }
-                if !info.version_workspace {
-                    match info.version {
-                        .Some(cv) => {
-                            if cv != version {
-                                problems.push("crates/${entry.name}/Cargo.toml version '${cv}' disagrees with '${version}'")
+        match entries_res {
+            .Ok(entries) => {
+                for entry in entries {
+                    if !(entry.kind is .Dir) {
+                        continue
+                    }
+                    let manifest: str = join_path(join_path(crates_dir, entry.name), "Cargo.toml")
+                    match read_text_opt(manifest) {
+                        .Ok(.Some(text)) => {
+                            let info = parse_crate_manifest(text)
+                            if info.name is .Some(name) {
+                                local_names.push(name)
+                            }
+                            if !info.version_workspace {
+                                match info.version {
+                                    .Some(cv) => {
+                                        if cv != version {
+                                            problems.push("crates/${entry.name}/Cargo.toml version '${cv}' disagrees with '${version}'")
+                                        }
+                                    }
+                                    .None => {}
+                                }
                             }
                         }
-                        .None => {}
+                        .Ok(.None) => {}
+                        .Err(err) => problems.push(err),
                     }
                 }
             }
+            .Err(err) => problems.push(err),
         }
     }
 
     if local_names.len() > 0u64 {
         let locks: [str; 2] = ["Cargo.lock", "fuzz/Cargo.lock"]
         for rel in locks {
-            if read_text_opt(join_path(root, rel))? is .Some(lock_text) {
-                for p in check_lockfile_text(rel, lock_text, local_names.view_of(), version) {
-                    problems.push(p.clone())
+            match read_text_opt(join_path(root, rel)) {
+                .Ok(.Some(lock_text)) => {
+                    for p in check_lockfile_text(rel, lock_text, local_names.view_of(), version) {
+                        problems.push(p.clone())
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(err) => problems.push(err),
+            }
+        }
+    }
+
+    // Blood declarations: every package.blood, generated contracts constants, recover constant,
+    // and app source rules must agree with VERSION.
+    let manifests: Vec<str> = []
+    for base in ["apps", "packages", "tools/dto-gen"] {
+        match collect_package_manifests_rel(root, base, mut manifests) {
+            .Ok(()) => {}
+            .Err(err) => problems.push(err),
+        }
+    }
+    let manifests = sorted_strings(mut manifests)
+
+    let contracts_rel: str = "packages/contracts/version.blood"
+    let contracts_opt: Option<str> = match read_text_opt(join_path(root, contracts_rel)) {
+        .Ok(v) => v,
+        .Err(err) => {
+            problems.push(err)
+            .None
+        }
+    }
+    let recover_rel: str = "apps/recover/version.blood"
+    let recover_opt: Option<str> = match read_text_opt(join_path(root, recover_rel)) {
+        .Ok(v) => v,
+        .Err(err) => {
+            problems.push(err)
+            .None
+        }
+    }
+
+    let blood_present: bool = manifests.len() > 0u64 || contracts_opt is .Some(_) || recover_opt is .Some(_)
+    if blood_present {
+        if manifests.len() == 0u64 {
+            problems.push("no Blood package.blood found")
+        }
+        for rel in manifests {
+            match read_text_opt(join_path(root, rel.clone())) {
+                .Ok(.Some(text)) => match package_manifest_version_checked(text) {
+                    .Ok(declared) => {
+                        if declared != version {
+                            problems.push("${rel} version '${declared}' disagrees with '${version}'")
+                        }
+                    }
+                    .Err(err) => problems.push("${rel}: ${err}"),
+                },
+                .Ok(.None) => problems.push("cannot read ${rel}"),
+                .Err(err) => problems.push(err),
+            }
+        }
+
+        match contracts_opt {
+            .None => problems.push("packages/contracts/version.blood missing"),
+            .Some(contracts_text) => {
+                match rewrite_contracts_version_text(contracts_text.clone(), version, py_expected) {
+                    .Err(err) => problems.push(err),
+                    .Ok(expected) => {
+                        if expected != contracts_text {
+                            let reported: bool = false
+                            match extract_const_str_value(contracts_text.clone(), "DECLARED_VERSION") {
+                                .Some(actual) => {
+                                    if actual != version {
+                                        problems.push("packages/contracts/version.blood DECLARED_VERSION '${actual}' disagrees with '${version}'")
+                                        reported = true
+                                    }
+                                }
+                                .None => {
+                                    problems.push("packages/contracts/version.blood is missing DECLARED_VERSION (expected '${version}')")
+                                    reported = true
+                                }
+                            }
+                            match extract_const_str_value(contracts_text.clone(), "DECLARED_PYTHON_VERSION") {
+                                .Some(actual) => {
+                                    if actual != py_expected {
+                                        problems.push("packages/contracts/version.blood DECLARED_PYTHON_VERSION '${actual}' disagrees with '${py_expected}'")
+                                        reported = true
+                                    }
+                                }
+                                .None => {
+                                    problems.push("packages/contracts/version.blood is missing DECLARED_PYTHON_VERSION (expected '${py_expected}')")
+                                    reported = true
+                                }
+                            }
+                            if !reported {
+                                problems.push("packages/contracts/version.blood generated version block disagrees with expected '${version}' / '${py_expected}'")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let recover_expected: str = generated_recover_version(version)
+        match recover_opt {
+            .None => problems.push("apps/recover/version.blood missing (expected '${version}')"),
+            .Some(recover_text) => {
+                if recover_text != recover_expected {
+                    match extract_const_str_value(recover_text, "DECLARED_VERSION") {
+                        .Some(actual) => {
+                            if actual != version {
+                                problems.push("apps/recover/version.blood DECLARED_VERSION '${actual}' disagrees with '${version}'")
+                            } else {
+                                problems.push("apps/recover/version.blood content disagrees with generated template for '${version}'")
+                            }
+                        }
+                        .None => problems.push("apps/recover/version.blood DECLARED_VERSION disagrees with '${version}'"),
+                    }
                 }
             }
         }
     }
 
-    // Blood declarations: every package.blood, the generated contracts constants and the
-    // independent recover constant must agree with VERSION.
-    let manifests: Vec<str> = []
-    for base in ["apps", "packages", "tools/dto-gen"] {
-        collect_package_manifests(join_path(root, base), mut manifests)?
-    }
-    for manifest in manifests {
-        match read_text_opt(manifest.clone())? {
-            .Some(text) => match package_manifest_version(text) {
-                .Some(declared) => {
-                    if declared != version {
-                        problems.push("${manifest} version '${declared}' disagrees with '${version}'")
-                    }
-                }
-                .None => problems.push("${manifest} has no top-level version field"),
-            },
-            .None => problems.push("cannot read ${manifest}"),
-        }
-    }
-
-    let contracts_path: str = join_path(root, "packages/contracts/version.blood")
-    if read_text_opt(contracts_path)? is .Some(contracts_text) {
-        if !std.text.contains(contracts_text.clone(), "pub const DECLARED_VERSION: str = \"${version}\"") {
-            problems.push("packages/contracts/version.blood DECLARED_VERSION disagrees with '${version}'")
-        }
-        if !std.text.contains(contracts_text.clone(), "pub const DECLARED_PYTHON_VERSION: str = \"${py_expected}\"") {
-            problems.push("packages/contracts/version.blood DECLARED_PYTHON_VERSION disagrees with '${py_expected}'")
-        }
-    }
-
-    let recover_path: str = join_path(root, "apps/recover/version.blood")
-    if read_text_opt(recover_path)? is .Some(recover_text) {
-        if recover_text != generated_recover_version(version) {
-            problems.push("apps/recover/version.blood DECLARED_VERSION disagrees with '${version}'")
-        }
+    match check_app_sources_and_consumption(root, version, mut problems) {
+        .Ok(()) => {}
+        .Err(err) => problems.push(err),
     }
 
     if problems.len() == 0u64 {
         .Ok(version)
     } else {
-        .Err(std.text.join(problems, "; "))
+        .Err(problems)
+    }
+}
+
+/// Cross-checks `VERSION`, Blood manifests/generated constants/app sources, `Cargo.toml`,
+/// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile`, `crates/*/Cargo.toml`,
+/// `Cargo.lock`, and `fuzz/Cargo.lock` purely as text.
+pub fn check_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    match check_versions_all(root) {
+        .Ok(v) => .Ok(v),
+        .Err(problems) => .Err(std.text.join(problems, "; ")),
     }
 }
 
@@ -372,55 +797,75 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
 
     let manifests: Vec<str> = []
     for base in ["apps", "packages", "tools/dto-gen"] {
-        collect_package_manifests(join_path(root, base), mut manifests)?
+        collect_package_manifests_rel(root, base, mut manifests)?
     }
-    for manifest in manifests {
-        match read_text_opt(manifest.clone())? {
+    let manifests = sorted_strings(mut manifests)
+
+    let contracts_path: str = join_path(root, "packages/contracts/version.blood")
+    let contracts_opt: Option<str> = read_text_opt(contracts_path.clone())?
+    let recover_path: str = join_path(root, "apps/recover/version.blood")
+    let recover_opt: Option<str> = read_text_opt(recover_path.clone())?
+    let blood_present: bool = manifests.len() > 0u64 || contracts_opt is .Some(_) || recover_opt is .Some(_)
+
+    // Validate all Blood targets before mutating disk so partial writes never occur.
+    let pending_manifests: Vec<(str, str)> = []
+    if blood_present && manifests.len() == 0u64 {
+        return .Err("no Blood package.blood found")
+    }
+    for rel in manifests {
+        let full: str = join_path(root, rel.clone())
+        match read_text_opt(full.clone())? {
             .Some(text) => {
                 let res = rewrite_package_manifest_text(text, version)?
                 if res.1 {
-                    write_text_durable(manifest, res.0)?
+                    pending_manifests.push((full, res.0))
                 }
             }
-            .None => return .Err("cannot read ${manifest}"),
+            .None => return .Err("cannot read ${rel}"),
         }
     }
 
-    let contracts_path: str = join_path(root, "packages/contracts/version.blood")
-    match read_text_opt(contracts_path.clone())? {
+    let pending_contracts: Option<str> = match contracts_opt {
         .Some(text) => {
             let updated: str = rewrite_contracts_version_text(text.clone(), version, py_version)?
             if updated != text {
-                write_text_durable(contracts_path, updated)?
-            }
-        }
-        .None => {}
-    }
-
-    let recover_path: str = join_path(root, "apps/recover/version.blood")
-    match read_text_opt(recover_path.clone())? {
-        .Some(text) => {
-            let updated: str = generated_recover_version(version)
-            if updated != text {
-                write_text_durable(recover_path, updated)?
+                .Some(updated)
+            } else {
+                .None
             }
         }
         .None => {
-            let recover_dir: str = join_path(root, "apps/recover")
-            let has_recover: bool = try {
-                std.sys.Fs.exists(recover_dir.clone())?
-            } catch {
-                e => return .Err("cannot stat ${recover_dir}: ${e.kind}"),
+            if blood_present {
+                return .Err("packages/contracts/version.blood missing")
             }
-            if has_recover {
-                try {
-                    std.sys.Fs.make_dir_all(recover_dir)?
-                } catch {
-                    e => return .Err("cannot create ${recover_dir}: ${e.kind}"),
-                }
-                write_text_durable(recover_path, generated_recover_version(version))?
-            }
+            .None
         }
+    }
+
+    let recover_expected: str = generated_recover_version(version)
+    let write_recover: bool = if blood_present {
+        match recover_opt {
+            .Some(text) => text != recover_expected,
+            .None => true,
+        }
+    } else {
+        false
+    }
+
+    for item in pending_manifests {
+        write_text_durable(item.0, item.1)?
+    }
+    if pending_contracts is .Some(updated) {
+        write_text_durable(contracts_path, updated)?
+    }
+    if write_recover {
+        let recover_dir: str = join_path(root, "apps/recover")
+        try {
+            std.sys.Fs.make_dir_all(recover_dir)?
+        } catch {
+            e => return .Err("cannot create ${recover_dir}: ${e.kind}"),
+        }
+        write_text_durable(recover_path, recover_expected)?
     }
 
     let local_names: Vec<str> = local_crate_names(root)?

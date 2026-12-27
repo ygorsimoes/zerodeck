@@ -65,8 +65,6 @@ pub enum ResolvedTarget {
     LogsInstall { logs_dir: str },
     /// Interactive terminal dashboard (guarded by the terminal check).
     Dashboard { stdin_tty: bool, stdout_tty: bool },
-    /// Reset CEF safe mode through the local daemon HTTP endpoint.
-    ResetCef { ready_url: str, quiet: bool },
     /// Help and version output handled directly by `main`.
     InProcess,
 }
@@ -185,10 +183,6 @@ pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Resol
         },
         .Completions { shell, .. } => .Completions { shell },
         .Logs { install: true, .. } => .LogsInstall { logs_dir: paths.logs_dir.clone() },
-        .ResetCef { .. } => .ResetCef {
-            ready_url: env.ready_url.clone(),
-            quiet: flags.quiet,
-        },
         .Repair { .. } => .External {
             invocation: repair_invocation(cmd, paths, env),
             role: .Installer,
@@ -247,11 +241,103 @@ priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+fn io_kind_detail(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        _ => "${kind}",
+    }
+}
+
+priv fn format_spawn_error(program: str, err: std.sys.IoError, controller: str, root: str) -> str {
+    let detail: str = io_kind_detail(err.kind)
+    let base: str = "cannot run ${program}: ${detail}"
+    if program == "sudo" {
+        return "${base}\n  hint: for a user-writable dev root, run `${controller} ... --root ${root}` directly (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
+    }
+    if err.kind == .NotFound && program == DEFAULT_CONTROLLER {
+        return "${base}\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
+    }
+    base
+}
+
+priv fn is_readable_dev_root(root: str, check_qam_state: bool) -> bool needs { std.sys.Fs } {
+    if root == DEFAULT_ROOT || root.len == 0u64 {
+        return false
+    }
+    let root_stat: Result<std.sys.Stat, std.sys.IoError> = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root.clone()))?
+    }
+    match root_stat {
+        .Ok(st) => if st.kind != std.sys.FileKind.Dir { return false },
+        .Err(_) => return false,
+    }
+    match (try std.sys.Fs.list(root.clone())) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    let state_dir: str = std.path.join(root.clone(), "state")
+    let state_stat: Result<std.sys.Stat, std.sys.IoError> = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(state_dir.clone()))?
+    }
+    match state_stat {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                match (try std.sys.Fs.list(state_dir.clone())) {
+                    .Ok(_) => {}
+                    .Err(_) => return false,
+                }
+                if check_qam_state {
+                    let qam_path: str = std.path.join(state_dir, "qam.json")
+                    let qam_open: Result<std.os.Fd, std.sys.IoError> = try {
+                        std.sys.Fs.open(qam_path, .Read)?
+                    }
+                    match qam_open {
+                        .Ok(fd) => {
+                            std.sys.Fs.close_quiet(move fd)
+                        }
+                        .Err(err) => if err.kind != std.sys.IoKind.NotFound {
+                            return false
+                        },
+                    }
+                }
+            }
+        }
+        .Err(err) => if err.kind != std.sys.IoKind.NotFound {
+            return false
+        },
+    }
+    true
+}
+
+priv fn strip_sudo_for_dev_root(cmd: Command, invocation: Invocation, euid: u32) -> Invocation needs { std.sys.Fs } {
+    if euid == 0u32 || invocation.program != "sudo" {
+        return invocation.clone()
+    }
+    let is_qam_status: bool = match cmd {
+        .Qam { action: .Status, .. } => true,
+        _ => false,
+    }
+    if !is_qam_status {
+        return invocation.clone()
+    }
+    let flags: GlobalFlags = cmd.flags()
+    if !is_readable_dev_root(flags.root.clone(), true) {
+        return invocation.clone()
+    }
+    match controller_args(cmd) {
+        .Some(cargs) => Invocation { program: flags.controller.clone(), args: move cargs },
+        .None => invocation.clone(),
+    }
+}
+
 priv fn run_invocation(
     invocation: Invocation,
     role: TargetRole,
     suppress_stdout: bool,
     no_color_env: bool,
+    controller: str,
+    root: str,
 ) -> ExecOutcome needs { std.sys.Process, std.sys.Env } {
     let c: std.sys.Command = std.sys.command(invocation.program)
     let i: u64 = 0u64
@@ -266,7 +352,7 @@ priv fn run_invocation(
     let run: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
     let output: std.sys.Output = match run {
         .Ok(value) => value,
-        .Err(err) => return failure("cannot run ${invocation.program}: ${err}"),
+        .Err(err) => return failure(format_spawn_error(invocation.program, err, controller, root)),
     }
     let code: u8 = match output.status {
         std.sys.Exit.Code { code } => code,
@@ -331,7 +417,7 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
             if err.kind == std.sys.IoKind.NotFound {
                 Vec.new()
             } else {
-                return failure("cannot read installation reports at ${logs_dir}: ${err}")
+                return failure("cannot read installation reports at ${logs_dir}: ${io_kind_detail(err.kind)}")
             }
         }
     }
@@ -390,20 +476,40 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
     needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     match resolve_target(cmd, paths, env) {
         .External { invocation, role, suppress_stdout, no_color_env } => {
+            let flags: GlobalFlags = cmd.flags()
             if role == .Installer {
-                let flags: GlobalFlags = cmd.flags()
+                // Consent is a usage error and is checked before probing the pinned installer, so
+                // `zerodeck repair` without `--yes` never reports a missing helper as a runtime
+                // failure. `--check` remains allowed and still requires the helper to exist.
+                match repair_allowed(flags) {
+                    .Ok(_) => {}
+                    .Err(err) => return ExecOutcome {
+                        exit_code: err.exit_code.code(),
+                        stdout: "",
+                        stderr: "",
+                        error_message: .Some(err.message),
+                    },
+                }
                 let installer: str = repair_installer_path(flags)
                 if !is_regular_file(installer) {
                     return failure(
                         "repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)",
                     )
                 }
-                match repair_allowed(flags) {
-                    .Ok(_) => {}
-                    .Err(err) => return failure(err.message),
-                }
             }
-            run_invocation(invocation, role, suppress_stdout, no_color_env)
+            let effective_invocation: Invocation = if role == .Controller {
+                strip_sudo_for_dev_root(cmd, invocation, env.euid)
+            } else {
+                invocation
+            }
+            run_invocation(
+                effective_invocation,
+                role,
+                suppress_stdout,
+                no_color_env,
+                flags.controller.clone(),
+                flags.root.clone(),
+            )
         }
         .Completions { shell } => ExecOutcome {
             exit_code: 0u8,
@@ -414,7 +520,7 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
         .LogsInstall { logs_dir } => read_latest_install_report(logs_dir),
         .Dashboard { stdin_tty, stdout_tty } => {
             let flags: GlobalFlags = cmd.flags()
-            if flags.json && !flags.json_before {
+            if flags.json {
                 return execute_command(.Status { flags }, paths, env)
             }
             if !stdin_tty || !stdout_tty {
@@ -422,9 +528,6 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
             }
             failure("dashboard interactive UI runs through the public zerodeck entry point")
         }
-        .ResetCef { ready_url: _, quiet: _ } => failure(
-            "reset-cef requires daemon HTTP access, which is not enabled for the Blood CLI yet",
-        ),
         .InProcess => ExecOutcome {
             exit_code: 0u8,
             stdout: "",

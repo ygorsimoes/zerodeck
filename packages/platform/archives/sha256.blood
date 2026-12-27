@@ -1,6 +1,6 @@
 /// Local RFC 6234 / FIPS 180-4 SHA-256 used by release and host-install digests.
 ///
-/// Production packages must not depend on `std.crypto` (see `tools/check-graph.sh`); this
+/// Production packages must not depend on `std.crypto` (see `zerodeck-policy graph`); this
 /// self-contained implementation keeps hashing inside the audited dependency graph with no
 /// cryptography provider or FFI dependency.
 namespace archives

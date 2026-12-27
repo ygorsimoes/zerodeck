@@ -26,8 +26,30 @@ test "help and version print the public contract" {
         assert std.text.contains(help.stdout.clone(), "steam-preflight")
         let backup_help = run_cli(["backup".clone(), "--help".clone()])
         assert backup_help.exit_code == 0u8
+        assert std.text.contains(backup_help.stdout.clone(), "Usage: zerodeckctl backup")
         assert std.text.contains(backup_help.stdout.clone(), "new verified archive")
         assert std.text.contains(backup_help.stdout.clone(), "0600")
+        assert backup_help.stdout != help.stdout
+
+        let admin_help = run_cli(["admin".clone(), "--help".clone()])
+        assert admin_help.exit_code == 0u8
+        assert std.text.contains(admin_help.stdout.clone(), "Usage: zerodeckctl admin")
+        assert std.text.contains(admin_help.stdout.clone(), "apply-env")
+
+        let adopt_help = run_cli(["adopt-plugin".clone(), "--help".clone()])
+        assert adopt_help.exit_code == 0u8
+        assert std.text.contains(adopt_help.stdout.clone(), "--plugin-root")
+        assert std.text.contains(adopt_help.stdout.clone(), "--expected-name")
+
+        let bootstrap_help = run_cli(["bootstrap".clone(), "--help".clone()])
+        assert bootstrap_help.exit_code == 0u8
+        assert std.text.contains(bootstrap_help.stdout.clone(), "--generation")
+
+        let status_help = run_cli(["status".clone(), "--help".clone()])
+        assert status_help.exit_code == 0u8
+        assert std.text.contains(status_help.stdout.clone(), "Usage: zerodeckctl status")
+        assert status_help.stdout != help.stdout
+
         let version = run_cli(["-V".clone()])
         assert version.exit_code == 0u8
         assert version.stdout == "zerodeckctl 0.1.7\n"
@@ -267,5 +289,58 @@ test "systemd unit entry points and documented admin/steam commands dispatch wit
             assert plan.exit_code == 1u8
             assert std.text.contains(plan.stderr.clone(), "not installed")
         }
+    }
+}
+
+test "DXB-11/16/17/21 doctor env fallback, systemctl flatten, logs reason, update offline hint" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dxb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let root = host.path_join(base.clone(), "root")
+        let hb = host.path_join(base.clone(), "unpriv-hb")
+        let plugins = host.path_join(hb.clone(), "plugins")
+        match host_fs.create_dir_mode(root.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        match host_fs.create_dir_mode(hb.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+        match host_fs.create_dir_mode(plugins.clone(), 0o755u32) {
+            .Ok(()) => {}
+            .Err(_) => assert false,
+        }
+
+        // DXB-11: UNPRIVILEGED_PATH used when PRIVILEGED_PATH unset; HOME used when DECKY_USER_HOME unset.
+        let env_map = std.sys.EnvMap.from([
+            ("UNPRIVILEGED_PATH", hb.clone()),
+            ("HOME", base.clone()),
+            ("PATH", "".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let doc = run_cli(["--root".clone(), root.clone(), "doctor".clone(), "--json".clone()])
+            assert std.text.contains(doc.stdout.clone(), plugins) || std.text.contains(doc.stdout.clone(), "\"plugin store\"")
+            assert !std.text.contains(doc.stdout.clone(), "failed: systemctl `")
+
+            // DXB-21: update --check without catalog URLs mentions --offline.
+            let upd = run_cli(["--root".clone(), root.clone(), "update".clone(), "--check-only".clone()])
+            assert upd.exit_code == 1u8
+            assert std.text.contains(upd.stderr.clone(), "--offline")
+
+            // DXB-17: missing journalctl includes error kind and mentions <home>/logs.
+            let logs = run_cli(["--root".clone(), root.clone(), "logs".clone()])
+            assert logs.exit_code == 1u8
+            assert std.text.contains(logs.stderr.clone(), "cannot run journalctl:")
+            assert std.text.contains(logs.stderr.clone(), "<home>/logs")
+        }
+
+        // DXB-16 unit check for flattening helper.
+        let nested = "systemctl `systemctl` for `` failed: not found".clone()
+        assert doc_flatten_systemctl_reason(nested) == "not found"
     }
 }

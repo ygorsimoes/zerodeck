@@ -41,28 +41,39 @@ priv fn fixture_manual_entries(excluded: [str]) -> Vec<TarWriteEntry> {
     push_dir(mut e, "${FIXTURE_WRAPPER}/systemd")
     push_dir(mut e, "${FIXTURE_WRAPPER}/docs")
     push_dir(mut e, "${FIXTURE_WRAPPER}/docs/guides")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/docs/architecture")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/docs/architecture/adr")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/deploy")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/deploy/update")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/tools")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/tools/blood")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/frontend/src")
+    push_dir(mut e, "${FIXTURE_WRAPPER}/frontend/src/protocol")
     for bin_name in MANUAL_BINARIES {
         let rel = "bin/${bin_name}"
         if !is_excluded(excluded, rel) {
             push_file(mut e, "${FIXTURE_WRAPPER}/${rel}", 0o755u32, "#!/usr/bin/env bash\nexit 0\n")
         }
     }
-    let files: [[str; 2]; 10] = [
+    let files: [[str; 2]; 7] = [
         ["install.sh", "#!/bin/sh\n"],
+        ["uninstall.sh", "#!/bin/sh\n"],
         ["trusted-root.json", "{}\n"],
         ["LICENSE", "MIT\n"],
         ["README.md", "# fixture\n"],
-        ["docs/RELEASE.md", "# release\n"],
-        ["docs/README.md", "# docs\n"],
-        ["docs/guides/steamdeck.md", "# steam deck\n"],
-        ["docs/PERFORMANCE.md", "# performance\n"],
         ["ZeroDeck-Install.desktop", "[Desktop Entry]\n"],
         ["release.json", FIXTURE_RELEASE_JSON],
     ]
     for pair in files {
         if !is_excluded(excluded, pair[0]) {
-            let mode: u32 = if pair[0] == "install.sh" { 0o755u32 } else { 0o644u32 }
+            let mode: u32 = if pair[0] == "install.sh" || pair[0] == "uninstall.sh" { 0o755u32 } else { 0o644u32 }
             push_file(mut e, "${FIXTURE_WRAPPER}/${pair[0]}", mode, pair[1])
+        }
+    }
+    for rel in CURRENT_MANUAL_DOCS {
+        if !is_excluded(excluded, rel.clone()) {
+            let mode: u32 = if rel == "deploy/update/uninstall.sh" { 0o755u32 } else { 0o644u32 }
+            push_file(mut e, "${FIXTURE_WRAPPER}/${rel}", mode, "# fixture\n")
         }
     }
     if !is_excluded(excluded, "python/zerodeck_py_host/__init__.py") {
@@ -415,14 +426,13 @@ test "package_from_stages creates valid deterministic manual and managed layout"
             "trusted-root.json",
             "LICENSE",
             "README.md",
-            "docs/RELEASE.md",
-            "docs/README.md",
-            "docs/guides/steamdeck.md",
-            "docs/PERFORMANCE.md",
             "ZeroDeck-Install.desktop",
             "python/zerodeck_py_host/__init__.py",
             "frontend/index.js",
         ] {
+            write_bytes_file(path_join(manual_stage, rel), doc_bytes)
+        }
+        for rel in CURRENT_MANUAL_DOCS {
             write_bytes_file(path_join(manual_stage, rel), doc_bytes)
         }
         for unit in REQUIRED_UNITS {

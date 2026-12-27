@@ -1,0 +1,223 @@
+/// Unit and integration tests for `zerodeck-policy` (`cli.blood`, `lock_parse.blood`, `license.blood`).
+namespace policy
+
+priv const VALID_COMMIT: str = "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+priv const VALID_HASH: str = "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
+priv const VALID_URL: str = "https://github.com/anomalyco/blood.git"
+
+priv fn valid_lock() -> str {
+    "Lock {\n  deps: [\n    LockedDep {\n      name: \"html\"\n      url: \"${VALID_URL}\"\n      version: \"0.1.0\"\n      ref: \"refs/tags/v0.0.24\"\n      commit: \"${VALID_COMMIT}\"\n      hash: \"${VALID_HASH}\"\n      path: \"pkg/html\"\n    }\n  ]\n}\n"
+}
+
+priv fn valid_meta() -> str {
+    "{\n  \"schema\": 1,\n  \"license_source\": \"Upstream Blood repository\",\n  \"packages\": {\n    \"html\": {\n      \"version\": \"0.1.0\",\n      \"url\": \"${VALID_URL}\",\n      \"commit\": \"${VALID_COMMIT}\",\n      \"hash\": \"${VALID_HASH}\",\n      \"path\": \"pkg/html\",\n      \"license\": \"MIT\"\n    }\n  }\n}\n"
+}
+
+priv fn errors_contain(errors: [str], needle: str) -> bool {
+    for e in errors {
+        if std.text.contains(e, needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_fixture(path: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+test "cli parses help, version, license flags and rejects invalid usage" {
+    assert parse_cli(["-h"]) is .Ok(.Help)
+    assert parse_cli(["--help"]) is .Ok(.Help)
+    assert parse_cli(["-V"]) is .Ok(.Version)
+    assert parse_cli(["--version"]) is .Ok(.Version)
+    assert parse_cli(["license", "--help"]) is .Ok(.SubcommandHelp { command: "license" })
+    assert version_text() == "zerodeck-policy ${contracts.version.DECLARED_VERSION}"
+
+    match parse_cli(["license"]) {
+        .Ok(.License { opts }) => {
+            assert opts.root == "."
+            assert opts.lock_path is .None
+            assert opts.licenses_path is .None
+            assert !opts.json
+        }
+        _ => std.test.fail_msg("expected default license opts"),
+    }
+
+    match parse_cli(["license", "--root", "/ws", "--lock=a.lock", "--licenses", "b.json", "--json"]) {
+        .Ok(.License { opts }) => {
+            assert opts.root == "/ws"
+            assert opts.lock_path is .Some("a.lock")
+            assert opts.licenses_path is .Some("b.json")
+            assert opts.json
+        }
+        _ => std.test.fail_msg("expected parsed license opts"),
+    }
+
+    match parse_cli([]) {
+        .Err(err) => assert err.message == "missing subcommand (expected 'graph' or 'license')",
+        .Ok(_) => std.test.fail_msg("expected missing-subcommand usage error"),
+    }
+    match parse_cli(["unknown"]) {
+        .Err(err) => assert err.message == "unknown subcommand 'unknown' (expected 'graph' or 'license')",
+        .Ok(_) => std.test.fail_msg("expected unknown-subcommand usage error"),
+    }
+    assert parse_cli(["--unknown"]) is .Err(_)
+    assert parse_cli(["license", "--nope"]) is .Err(_)
+    assert parse_cli(["license", "--root"]) is .Err(_)
+    assert parse_cli(["license", "--root", "a", "--root", "b"]) is .Err(_)
+    assert parse_cli(["license", "--lock="]) is .Err(_)
+    assert parse_cli(["license", "extra"]) is .Err(_)
+}
+
+test "valid lock and metadata pass with exact success line and json" {
+    let report: LicenseReport = check_license_texts(valid_lock(), .Some(valid_meta()))
+    assert report.is_ok()
+    assert report.checked == 1u64
+    assert format_license_human_ok(report.checked) == "check-license: ok (1 locked dependencies, licenses and origins verified)"
+    let js: str = format_license_json(report)
+    assert std.text.contains(js, "\"ok\":true")
+    assert std.text.contains(js, "\"checked\":1")
+    assert std.text.contains(js, "\"errors\":[]")
+}
+
+test "rejects empty lock, unclosed block, and duplicate dep" {
+    let empty: LicenseReport = check_license_texts("Lock { deps: [] }\n", .Some(valid_meta()))
+    assert !empty.is_ok()
+    assert errors_contain(empty.errors.view_of(), "no LockedDep dependency found")
+
+    let unclosed: LicenseReport = check_license_texts("Lock { deps: [ LockedDep { name: \"html\" ", .Some(valid_meta()))
+    assert !unclosed.is_ok()
+    assert errors_contain(unclosed.errors.view_of(), "unclosed LockedDep")
+
+    let dup_lock: str = "Lock {\n  deps: [\n    LockedDep { name: \"html\" url: \"${VALID_URL}\" version: \"0.1.0\" commit: \"${VALID_COMMIT}\" hash: \"${VALID_HASH}\" path: \"pkg/html\" }\n    LockedDep { name: \"html\" url: \"${VALID_URL}\" version: \"0.1.0\" commit: \"${VALID_COMMIT}\" hash: \"${VALID_HASH}\" path: \"pkg/html\" }\n  ]\n}\n"
+    let dup: LicenseReport = check_license_texts(dup_lock, .Some(valid_meta()))
+    assert !dup.is_ok()
+    assert errors_contain(dup.errors.view_of(), "duplicate dependency in lock")
+}
+
+test "rejects wrong origin, version, commit, hash, path, and ref" {
+    let bad_lock: str = "Lock {\n  deps: [\n    LockedDep {\n      name: \"bad\"\n      url: \"https://evil.example/repo.git\"\n      version: \"not-semver\"\n      ref: \"refs/tags/v0.1.*\"\n      commit: \"41B020DE0F8213CCCFBD1D538D937CA0EB4B9C1A\"\n      hash: \"sha256:abcd\"\n      path: \"../escape\"\n    }\n  ]\n}\n"
+    let meta: str = "{\n  \"schema\": 1,\n  \"license_source\": \"test\",\n  \"packages\": {\n    \"bad\": {\n      \"version\": \"not-semver\",\n      \"url\": \"https://evil.example/repo.git\",\n      \"commit\": \"41B020DE0F8213CCCFBD1D538D937CA0EB4B9C1A\",\n      \"hash\": \"sha256:abcd\",\n      \"path\": \"../escape\",\n      \"license\": \"MIT\"\n    }\n  }\n}\n"
+    let report: LicenseReport = check_license_texts(bad_lock, .Some(meta))
+    assert !report.is_ok()
+    assert errors_contain(report.errors.view_of(), "disallowed origin")
+    assert errors_contain(report.errors.view_of(), "invalid version")
+    assert errors_contain(report.errors.view_of(), "commit must be 40 lowercase hex")
+    assert errors_contain(report.errors.view_of(), "hash must be blake3:<64 hex>")
+    assert errors_contain(report.errors.view_of(), "invalid path")
+    assert errors_contain(report.errors.view_of(), "ref must be an exact v<SemVer> tag")
+    assert is_valid_rel_path("pkg/html")
+    assert !is_valid_rel_path("/abs")
+    assert !is_valid_rel_path("pkg\\html")
+    assert !is_valid_rel_path("")
+    assert is_valid_tag_ref("refs/tags/v0.0.24")
+    assert is_valid_tag_ref("refs/tags/v1.2.3-beta.1")
+    assert !is_valid_tag_ref("refs/heads/main")
+    assert !is_valid_tag_ref("refs/tags/0.0.24")
+}
+
+test "rejects duplicate field and missing field in lock" {
+    let lock: str = "Lock {\n  deps: [\n    LockedDep {\n      name: \"html\"\n      url: \"${VALID_URL}\"\n      url: \"${VALID_URL}\"\n      version: \"0.1.0\"\n      commit: \"${VALID_COMMIT}\"\n      hash: 123\n    }\n  ]\n}\n"
+    let report: LicenseReport = check_license_texts(lock, .Some(valid_meta()))
+    assert !report.is_ok()
+    assert errors_contain(report.errors.view_of(), "duplicate field 'url'")
+    assert errors_contain(report.errors.view_of(), "field 'hash' must be a string")
+    assert errors_contain(report.errors.view_of(), "required field 'path' is missing")
+}
+
+test "rejects malformed json, empty object, bad schema, missing source, disallowed license and divergences" {
+    let malformed: LicenseReport = check_license_texts(valid_lock(), .Some("{bad json"))
+    assert !malformed.is_ok()
+    assert errors_contain(malformed.errors.view_of(), "package-licenses.json is invalid")
+
+    let arr: LicenseReport = check_license_texts(valid_lock(), .Some("[]"))
+    assert !arr.is_ok()
+    assert errors_contain(arr.errors.view_of(), "top-level value must be an object")
+
+    let empty_obj: LicenseReport = check_license_texts(valid_lock(), .Some("{}"))
+    assert !empty_obj.is_ok()
+    assert errors_contain(empty_obj.errors.view_of(), "schema must be 1")
+    assert errors_contain(empty_obj.errors.view_of(), "license_source is required")
+    assert errors_contain(empty_obj.errors.view_of(), "packages block is missing or empty")
+
+    let bad_schema: str = "{\n  \"schema\": 1.0,\n  \"license_source\": \"  \",\n  \"packages\": {\n    \"html\": {\n      \"version\": \"9.9.9\",\n      \"url\": \"https://other.example/x.git\",\n      \"commit\": \"0000000000000000000000000000000000000000\",\n      \"hash\": \"blake3:0000000000000000000000000000000000000000000000000000000000000000\",\n      \"license\": \"GPL-3.0-only\"\n    },\n    \"extra\": {}\n  }\n}\n"
+    let r: LicenseReport = check_license_texts(valid_lock(), .Some(bad_schema))
+    assert !r.is_ok()
+    assert errors_contain(r.errors.view_of(), "schema must be 1")
+    assert errors_contain(r.errors.view_of(), "license_source is required")
+    assert errors_contain(r.errors.view_of(), "entry 'extra' does not exist in package.lock")
+    assert errors_contain(r.errors.view_of(), "license 'GPL-3.0-only' outside the allowlist")
+    assert errors_contain(r.errors.view_of(), "version '9.9.9' diverges from package.lock '0.1.0'")
+    assert errors_contain(r.errors.view_of(), "url 'https://other.example/x.git' diverges from package.lock")
+    assert errors_contain(r.errors.view_of(), "commit '0000000000000000000000000000000000000000' diverges from package.lock")
+    assert errors_contain(r.errors.view_of(), "hash 'blake3:0000000000000000000000000000000000000000000000000000000000000000' diverges from package.lock")
+    assert errors_contain(r.errors.view_of(), "path 'None' diverges from package.lock 'pkg/html'")
+    let formatted: Vec<str> = format_license_human_errors(r.errors.view_of())
+    assert formatted[formatted.len() - 1u64] == "check-license: ${r.errors.len()} problem(s)"
+}
+
+test "rejects missing allowlist entry and duplicate json keys" {
+    let lock_two: str = "Lock {\n  deps: [\n    LockedDep { name: \"html\" url: \"${VALID_URL}\" version: \"0.1.0\" commit: \"${VALID_COMMIT}\" hash: \"${VALID_HASH}\" path: \"pkg/html\" }\n    LockedDep { name: \"other\" url: \"${VALID_URL}\" version: \"0.1.0\" commit: \"${VALID_COMMIT}\" hash: \"${VALID_HASH}\" path: \"pkg/other\" }\n  ]\n}\n"
+    let r: LicenseReport = check_license_texts(lock_two, .Some(valid_meta()))
+    assert !r.is_ok()
+    assert errors_contain(r.errors.view_of(), "missing license for dependency 'other'")
+
+    let dup_json: str = "{\n  \"schema\": 1,\n  \"license_source\": \"test\",\n  \"packages\": {\n    \"html\": {\n      \"version\": \"0.1.0\",\n      \"url\": \"${VALID_URL}\",\n      \"commit\": \"${VALID_COMMIT}\",\n      \"hash\": \"${VALID_HASH}\",\n      \"path\": \"pkg/html\",\n      \"license\": \"MIT\",\n      \"license\": \"GPL-3.0-only\"\n    }\n  }\n}\n"
+    let dup_r: LicenseReport = check_license_texts(valid_lock(), .Some(dup_json))
+    assert !dup_r.is_ok()
+    assert errors_contain(dup_r.errors.view_of(), "duplicate key 'license'")
+}
+
+test "temp fixture dirs cover valid, missing lock, missing sidecar, and comments" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-lic")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let missing: LicenseReport = check_license_opts(LicenseOpts {
+            root: td.path().clone(),
+            lock_path: .None,
+            licenses_path: .None,
+            json: false,
+        })
+        assert !missing.is_ok()
+        assert errors_contain(missing.errors.view_of(), "package.lock is missing")
+
+        let lock_file: str = std.r#test.TempDir.join(td, "package.lock")?
+        let meta_file: str = std.r#test.TempDir.join(td, "package-licenses.json")?
+        write_fixture(lock_file, "// comment mentioning LockedDep { name: \"fake\" }\n${valid_lock()}")
+
+        let no_meta: LicenseReport = check_license_opts(LicenseOpts {
+            root: td.path().clone(),
+            lock_path: .None,
+            licenses_path: .None,
+            json: false,
+        })
+        assert !no_meta.is_ok()
+        assert errors_contain(no_meta.errors.view_of(), "package-licenses.json is missing")
+
+        write_fixture(meta_file, valid_meta())
+        let ok: LicenseReport = check_license_opts(LicenseOpts {
+            root: td.path().clone(),
+            lock_path: .None,
+            licenses_path: .None,
+            json: false,
+        })
+        assert ok.is_ok()
+        assert ok.checked == 1u64
+    }
+}
+
+test "real repository package.lock and package-licenses.json pass" {
+    provide { std.sys.SystemFs } {
+        let report: LicenseReport = check_license_files("package.lock", "package-licenses.json")
+        assert report.is_ok()
+        assert report.checked == 6u64
+        assert format_license_human_ok(report.checked) == "check-license: ok (6 locked dependencies, licenses and origins verified)"
+    }
+}

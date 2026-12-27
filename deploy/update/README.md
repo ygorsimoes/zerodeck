@@ -1,5 +1,9 @@
 # Release tooling
 
+> **Release status:** No Blood-era ZeroDeck release has been published yet; legacy pre-Blood
+> `v0.1.x` builds are historical only. The Blood release tooling below is maintained and tested for
+> the first Blood-era release.
+
 This directory contains templates and pinned inputs for the Blood release train in
 `apps/release`. The user guide is
 [`docs/guides/steamdeck.md`](../../docs/guides/steamdeck.md); the maintainer runbook is
@@ -9,7 +13,7 @@ This directory contains templates and pinned inputs for the Blood release train 
 | Path | Purpose |
 |---|---|
 | `trusted-root.json` | Pinned ed25519 channel public keys. Root-owned after installation. |
-| `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`; `v0.1.8` is the current reviewed entry. |
+| `qualification-allowlist.json` | Explicit tag/source/digest allowlist for immutable historical releases built before `release-qualification/v2`; `v0.1.8` is the reviewed historical pre-Blood entry. |
 | `release-migration.json` | Version/changelog baseline used while `main` declares a version no tag has reserved. |
 | `install.sh` | Minimal release installer template; packaging injects the pinned keys, helper digest and launcher tag. |
 | `uninstall.sh` | Minimal removal entry point; delegates to the installed `zerodeck uninstall` command. |
@@ -26,7 +30,9 @@ This directory contains templates and pinned inputs for the Blood release train 
 just dist v0.1.7                 # package both release archives into dist/
 just test-release-package dist/<archive>
 just check-release               # release entrypoint scripts, git-cliff baseline and apps/release tests
-just docs-links                  # relative links, anchors and required documentation
+just check-release-scripts       # release entrypoint, local-install, git-cliff and archive self-tests
+just check-release-versions      # declared version markers (zerodeck-release versions check)
+just docs-links                  # relative links, local anchors and required documentation
 just check-policy                # package graph, lock license policy, version markers and badge
 just test-lifecycle              # packaged fixture with the real daemon and controller
 just test-recovery               # recovery journal and independent binary
@@ -38,9 +44,11 @@ just test-qualification          # packaged qualification harness on exact archi
 `verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`, `provenance`,
 `qualify`, `verify-predicate`, `preview-prepare`, `preview-publish`, `preview-revoke`,
 `sign-preview-index`, `verify-preview-index`, `promote-image-aliases`, `docs-links`, `doctor`).
-The release, qualification, channel, preview and online `install.sh` workflows are active;
-`install.sh` verifies the pinned helper, signed metadata and bounded archive downloads before
-delegating to the authenticated host transaction.
+Version checks use `zerodeck-release versions check` (or `just check-release-versions`) instead of
+the removed shell helpers.
+The release, qualification, channel, preview and online `install.sh` workflows are implemented and
+tested; `install.sh` verifies the pinned helper, signed metadata and bounded archive downloads
+before delegating to the authenticated host transaction.
 
 `update-channels` uses `trusted-root.json` to authenticate the previous channel and descriptor
 signatures before renewal. It considers only immutable `v<SemVer>` releases; preview tags and mutable

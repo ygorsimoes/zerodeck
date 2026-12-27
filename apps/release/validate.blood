@@ -347,9 +347,10 @@ pub fn validate_archive_with(
             require_file(members.view_of(), "${wrapper}/README.md", .None)?
             require_file(members.view_of(), "${wrapper}/docs/RELEASE.md", .None)?
             if current {
-                require_file(members.view_of(), "${wrapper}/docs/README.md", .None)?
-                require_file(members.view_of(), "${wrapper}/docs/guides/steamdeck.md", .None)?
-                require_file(members.view_of(), "${wrapper}/docs/PERFORMANCE.md", .None)?
+                for doc in CURRENT_MANUAL_DOCS {
+                    require_file(members.view_of(), "${wrapper}/${doc}", .None)?
+                }
+                require_file(members.view_of(), "${wrapper}/uninstall.sh", .Some(0o755u32))?
                 require_file(members.view_of(), "${wrapper}/install.sh", .Some(0o755u32))?
                 require_file(members.view_of(), "${wrapper}/ZeroDeck-Install.desktop", .None)?
             }

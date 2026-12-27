@@ -22,7 +22,8 @@
 </div>
 
 > [!IMPORTANT]
-> **Pre-release:** no version has been published yet. Build from `main` with `./scripts/dev-run.sh`.
+> **Pre-release:** no Blood-based ZeroDeck release has been published yet; historical `v0.1.x` tags
+> predate the Blood rewrite. Build and run from `main` with `./scripts/dev.sh`.
 > Native QAM awaits physical Steam Deck verification; the visible overlay is the fallback.
 > See the [Steam Deck guide](docs/guides/steamdeck.md) for current limits.
 
@@ -43,20 +44,26 @@ plugin workers without embedding an interpreter in the core.
 
 ## 🚀 Quick Start
 
-Run `main` as your normal desktop user in Konsole; stop Decky Loader first, since both listen on
-`127.0.0.1:1337`.
-
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-./scripts/dev-run.sh
+./scripts/dev.sh
 ```
 
-- Uses host Blood `0.0.24` or the pinned `zerodeck-blood-dev:0.0.24` Docker image; no root required.
-- Keeps plugins, settings, data, logs and binaries in `./.dev-home`; stop with `Ctrl-C`.
-- Flags: `--home`, `--root`, `--check`, `--build-only`, `--port`, `--docker`, `--native`.
+`./scripts/dev.sh` builds `zerodeckd`, `zerodeck`, `zerodeckctl` and `frontend/dist`, installs the
+`ci-echo` demo plugin, runs a Steam/CEF preflight line, writes `./.dev-home/dev.env` and
+`./.dev-home/bin/zd`, and launches `zerodeckd` on `127.0.0.1:1337`. It uses host Blood `0.0.24` or
+the pinned `zerodeck-blood-dev:0.0.24` Docker image, requires no root, keeps dev state in
+gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common subcommands: `setup`, `doctor`,
+`logs -f`, `check`, `clean` (`./scripts/dev.sh --help` lists every flag; `scripts/dev-run.sh`
+forwards to `scripts/dev.sh run`).
 
-More: [developer quickstart](docs/guides/developer-quickstart.md) · [Steam Deck install](docs/guides/steamdeck.md#install).
+**Local dev on Steam Deck:** run as your normal desktop user in Konsole and stop Decky Loader first
+(both listen on `127.0.0.1:1337`). Stock SteamOS has neither Docker nor Blood `0.0.24` on an
+immutable root; follow the [Quickstart guide](docs/guides/quickstart.md) instead of disabling
+`steamos-readonly` just to install packages.
+
+More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/development.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Steam Deck install](docs/guides/steamdeck.md#install).
 
 ## 🧩 Features
 
@@ -65,27 +72,29 @@ More: [developer quickstart](docs/guides/developer-quickstart.md) · [Steam Deck
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Current release binary (Blood 0.0.24, Linux x86_64): 2.9 MiB `zerodeckd`; pre-Blood baseline (macOS arm64): 9.5 MiB release binary and 9.4 MiB idle RSS ([performance budgets](docs/architecture/performance-budget.md)).
+- Current release binary (Blood `0.0.24`, Linux x86_64): **2.9 MiB** `zerodeckd`; startup latency and idle RSS re-measurements are pending ([performance budgets](docs/architecture/performance-budget.md)).
 
 ## 🎮 Commands
 
 Managed installs place `zerodeck` at `/home/.zerodeck/bin/zerodeck`; add that directory to `PATH`
-if you want the short command. A `main` build runs `./.dev-home/bin/zerodeck <command>`.
+if you want the short command. After `./scripts/dev.sh`, run `./.dev-home/bin/zd <command>` (it
+sources `./.dev-home/dev.env` so `ZERODECK_CONTROLLER` and `ZERODECK_UPDATE_ROOT` point at your dev
+home).
 
 ```bash
-zerodeck status          # state
-zerodeck doctor          # diagnostics
-zerodeck dashboard       # TUI
-zerodeck update --check  # advisory
-zerodeck upgrade         # activate
-zerodeck rollback        # recover
+zerodeck status             # state
+zerodeck doctor             # diagnostics
+zerodeck dashboard          # TUI
+zerodeck update --check-only  # advisory
+zerodeck upgrade            # activate
+zerodeck rollback           # recover
 ```
 
 Full reference: [Steam Deck guide](docs/guides/steamdeck.md#the-zerodeck-command).
 
 ## 📚 Documentation
 
-- **Start here:** [Documentation map](docs/README.md) · [Steam Deck guide](docs/guides/steamdeck.md) · [Developer quickstart](docs/guides/developer-quickstart.md)
+- **Start here:** [Documentation map](docs/README.md) · [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/development.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Steam Deck guide](docs/guides/steamdeck.md)
 - **Architecture:** [Overview](docs/architecture/overview.md) · [Wire protocol](docs/architecture/wire-protocol.md) · [Threat model](docs/architecture/threat-model.md) · [Compatibility matrix](docs/architecture/compatibility-matrix.md)
 - **Reference:** [Performance budgets](docs/architecture/performance-budget.md) · [Plugin frontend ABI](docs/architecture/plugin-frontend-abi.md) · [ADR index](docs/architecture/adr/README.md)
 - **Operations:** [Security policy](SECURITY.md) · [Release runbook](deploy/update/RELEASE.md) · [Documentation website](https://ygorsimoes.github.io/zerodeck/)
@@ -95,9 +104,9 @@ Full reference: [Steam Deck guide](docs/guides/steamdeck.md#the-zerodeck-command
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a PR; clean-room MIT rules and security invariants are mandatory. Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new).
 
 ```bash
-just setup  # setup
-just check  # verify
-just dev    # run
+just setup  # setup images and workspace deps
+just check  # verify Blood, policy, Python, frontend, website, release
+just dev    # run ./scripts/dev.sh run
 ```
 
 <div align="center">

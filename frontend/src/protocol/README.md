@@ -5,12 +5,22 @@
 golden files are committed; `blood test --engine native tools/dto-gen` fails if any generated file
 differs byte-for-byte.
 
-## Regenerate TypeScript types
+## Check and regenerate TypeScript types
+
+Run from the repository root (Docker is the default; set `ZERODECK_NATIVE=1` to use host Blood
+`0.0.24`):
 
 ```sh
-blood build dto_gen.main -o /tmp/zerodeck-dto-gen
-/tmp/zerodeck-dto-gen
+just check-protocol
+just update-protocol
 ```
+
+`just check-protocol` builds `tools/dto-gen`, regenerates all 44 files into `.blood/dto-gen-out`,
+asserts that both `.blood/dto-gen-out` and `frontend/src/protocol/generated` contain exactly 44
+`.ts` files (43 DTO files plus `index.ts`), and diffs them byte-for-byte against the committed
+goldens; it fails on any drift and is also part of `just check` and `just check-blood`.
+`just update-protocol` runs the same generator and copies `.blood/dto-gen-out/*.ts` over
+`frontend/src/protocol/generated/` after deleting old `.ts` files, so commit the regenerated files.
 
 The generator reads `contracts/dto/*.json` and writes `contracts/dto` output to
 `.blood/dto-gen-out` by default. Every wire `u64` maps to TypeScript `number` (matching the JSON

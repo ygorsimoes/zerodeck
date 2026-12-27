@@ -13,8 +13,10 @@ test('landing page shows the build-from-main command, copy control and feature g
   await page.goto('/zerodeck/');
   const command = page.getByTestId('install-command');
   await expect(command).toContainText('git clone https://github.com/ygorsimoes/zerodeck.git');
-  await expect(command).toContainText('./scripts/dev-run.sh');
-  await expect(page.locator('body')).toContainText('No ZeroDeck version has been published yet');
+  await expect(command).toContainText('./scripts/dev.sh');
+  await expect(page.locator('body')).toContainText(
+    'No Blood-era ZeroDeck release has been published yet',
+  );
   await expect(page.locator('a[href*="releases/latest"]')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Get started' })).toHaveAttribute(
     'href',
@@ -180,8 +182,10 @@ test('download page shows the build-from-main command and pre-release notice', a
   await page.goto('/zerodeck/download/');
   const command = page.getByTestId('install-command');
   await expect(command).toContainText('git clone https://github.com/ygorsimoes/zerodeck.git');
-  await expect(command).toContainText('./scripts/dev-run.sh');
-  await expect(page.locator('body')).toContainText('No ZeroDeck version has been published yet');
+  await expect(command).toContainText('./scripts/dev.sh');
+  await expect(page.locator('body')).toContainText(
+    'No Blood-era ZeroDeck release has been published yet',
+  );
   await expect(page.locator('body')).toContainText('cannot operate simultaneously');
   await expect(page.locator('a[href*="releases/latest"]')).toHaveCount(0);
   await expect(page.locator('a[href*="/changelog/"]')).toHaveCount(0);
@@ -250,7 +254,7 @@ test.describe('without JavaScript', () => {
     await expect(page.getByRole('heading', { level: 1 })).toContainText(
       'A stupidly fast plugin loader for Steam Deck.',
     );
-    await expect(page.getByTestId('install-command')).toContainText('./scripts/dev-run.sh');
+    await expect(page.getByTestId('install-command')).toContainText('./scripts/dev.sh');
     await expect(page.locator('body')).toContainText('Select the command');
   });
 });

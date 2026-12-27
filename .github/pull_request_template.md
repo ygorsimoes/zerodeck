@@ -32,7 +32,7 @@
 - [ ] 🐍 **Python Plugin Host** (`hosts/python`)
 - [ ] 🎮 **Frontend / TypeScript** (`frontend`)
 - [ ] 🐳 **Docker / Compose** (`Dockerfile`, `compose.yaml`)
-- [ ] ⚙️ **CI / Automation** (`.github/*`, `justfile`, `tools/check-graph.sh`, `.devcontainer/`)
+- [ ] ⚙️ **CI / Automation** (`.github/*`, `justfile`, `apps/policy`, `.devcontainer/`)
 
 ## 🧪 Verification & Quality Checklist
 

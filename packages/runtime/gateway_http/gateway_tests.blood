@@ -73,7 +73,7 @@ test "readyz enforces X-Decky-Auth header only and rejects query auth" {
         assert ok_hdr.status == 200u16
         assert ok_hdr.content_type == "application/json"
         let text = body_as_str(ok_hdr)
-        assert text == r#"{"version":"1.2.3","build_id":"build-abc","python_host_ready":true,"safe_mode":false,"invocation_id":"invocation-test"}"#
+        assert text == r#"{"version":"1.2.3","build_id":"build-abc","python_host_ready":true,"frontend_ready":false,"safe_mode":false,"invocation_id":"invocation-test"}"#
         assert !text.contains("super-secret-token-xyz")
 
         // HEAD /readyz is NOT exempt without a token, and rejects ?auth=.
@@ -83,6 +83,25 @@ test "readyz enforces X-Decky-Auth header only and rejects query auth" {
         assert head_q.status == 403u16
         let head_auth = http.call(.Head, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
         assert head_auth.status == 200u16
+    }
+}
+
+test "readyz reports frontend_ready true when a frontend bundle is served" {
+    let cfg = GatewayConfig {
+        version: "1.2.3",
+        build_id: "build-abc",
+        python_host_ready: true,
+        frontend_ready: true,
+        safe_mode: false,
+        invocation_id: "invocation-test",
+        auth_token: "super-secret-token-xyz",
+    }
+    provide { GatewayApp(cfg) } {
+        let resp = http.call(.Get, "/readyz", "X-Decky-Auth: super-secret-token-xyz")
+        assert resp.status == 200u16
+        let text = body_as_str(resp)
+        assert text.contains("\"frontend_ready\":true")
+        assert text.contains("\"python_host_ready\":true")
     }
 }
 

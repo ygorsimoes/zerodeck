@@ -1,4 +1,4 @@
-/// `zerodeck-sign` — offline release/document signer.
+/// `zerodeck-signer` — offline release/document signer.
 ///
 /// `Fs` reads the private key from a 0600 file (refusing group/other access) and reads/writes
 /// documents and signatures; `Random` backs `keygen` test/offline key creation; `Stdio`/`Env`/

@@ -1047,3 +1047,102 @@ test "host install refuses when statvfs reports insufficient free disk space" {
         assert !std.sys.Fs.exists(host.path_join(controller, "bin/zerodeckctl"))?
     }
 }
+
+test "DXC-10 installer root and subcommand help print Usage and real flags" {
+    let root = help_text()
+    assert std.text.contains(root.clone(), "Usage: zerodeck-install")
+    assert std.text.contains(root.clone(), "verify")
+    assert std.text.contains(root.clone(), "plan")
+    assert std.text.contains(root.clone(), "install")
+    assert std.text.contains(root.clone(), "host")
+    assert std.text.contains(root.clone(), "admin")
+    assert std.text.contains(root.clone(), "bootstrap")
+    assert std.text.contains(root.clone(), "adopt-plugin")
+
+    match parse(["verify".clone(), "--help".clone()]) {
+        .Err(err) => {
+            assert err.kind == .Help
+            assert err.exit_code() == 0u8
+            assert std.text.contains(err.message.clone(), "Usage: zerodeck-install verify")
+            assert std.text.contains(err.message.clone(), "--manifest")
+            assert err.message != root
+        }
+        .Ok(_) => assert false,
+    }
+    match parse(["plan".clone(), "--help".clone()]) {
+        .Err(err) => {
+            assert err.kind == .Help
+            assert err.exit_code() == 0u8
+            assert std.text.contains(err.message.clone(), "Usage: zerodeck-install plan")
+            assert std.text.contains(err.message.clone(), "--free-bytes")
+            assert err.message != root
+        }
+        .Ok(_) => assert false,
+    }
+    match parse(["install".clone(), "--help".clone()]) {
+        .Err(err) => {
+            assert err.kind == .Help
+            assert err.exit_code() == 0u8
+            assert std.text.contains(err.message.clone(), "Usage: zerodeck-install install")
+            assert std.text.contains(err.message.clone(), "--no-sudo")
+            assert std.text.contains(err.message.clone(), "--package")
+            assert std.text.contains(err.message.clone(), "--generation-sha256")
+            assert err.message != root
+        }
+        .Ok(_) => assert false,
+    }
+    match parse(["host".clone(), "--help".clone()]) {
+        .Err(err) => {
+            assert err.kind == .Help
+            assert err.exit_code() == 0u8
+            assert std.text.contains(err.message.clone(), "Usage: zerodeck-install host")
+            assert std.text.contains(err.message.clone(), "--convert-existing-zerodeck")
+            assert err.message != root
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "DXB-19 --no-sudo authorization failure hint does not tell user to approve sudo" {
+    let mapped_in = map_fs_error(.NotRoot)
+    assert std.text.contains(mapped_in.next_step.clone(), "Approve the sudo prompt")
+    // Verify override logic on install --no-sudo path when euid != 0.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost, storage.SafeFsHost } {
+        if host_fs.is_root() {
+            it_test_skip("requires non-root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let keys = td.join("keys.json")?
+        std.sys.Fs.write(keys.clone(), std.bytes.of_str("{\"keys\":[]}"))?
+        let (manual, manual_sha) = build_manual_archive(td.path(), "manual.tar", "0.1.7", "build-nosudo", true)?
+        let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-nosudo")?
+        let root = td.join("root")?
+        let parsed = match parse([
+            "install".clone(),
+            "--keys".clone(), keys,
+            "--package".clone(), manual,
+            "--sha256".clone(), manual_sha,
+            "--generation".clone(), managed,
+            "--generation-sha256".clone(), managed_sha,
+            "--root".clone(), root,
+            "--no-sudo".clone(),
+            "--yes".clone(),
+        ]) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.test.fail_msg("parse failed: ${err.message}")
+                return
+            }
+        }
+        match execute(parsed) {
+            .Ok(_) => assert false,
+            .Err(failed) => {
+                assert failed.mapped.code == "AUTHORIZATION_FAILED"
+                assert !std.text.contains(failed.mapped.next_step.clone(), "Approve the sudo prompt")
+                assert std.text.contains(failed.mapped.next_step.clone(), "--no-sudo")
+            }
+        }
+    }
+}

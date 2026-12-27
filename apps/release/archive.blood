@@ -19,6 +19,30 @@ pub const MANAGED_SUFFIX: str = ".managed.tar.gz"
 pub const ARCHIVE_SUFFIX: str = ".tar.gz"
 pub const DEFAULT_GZIP_LEVEL: u8 = 6u8
 
+/// Documentation shipped in every current manual archive. Paths mirror the repository so relative
+/// links validate identically in the checkout and in the unpacked archive.
+pub const CURRENT_MANUAL_DOCS: [str; 19] = [
+    "docs/README.md",
+    "docs/RELEASE.md",
+    "docs/PERFORMANCE.md",
+    "docs/guides/steamdeck.md",
+    "docs/guides/quickstart.md",
+    "docs/guides/troubleshooting.md",
+    "docs/guides/development.md",
+    "docs/architecture/compatibility-matrix.md",
+    "docs/architecture/threat-model.md",
+    "docs/architecture/wire-protocol.md",
+    "docs/architecture/adr/0022-qam-admin-authorization.md",
+    "docs/architecture/qam-probe.md",
+    "docs/architecture/qam-qa.md",
+    "SECURITY.md",
+    "deploy/update/RELEASE.md",
+    "deploy/update/uninstall.sh",
+    "tools/blood/README.md",
+    "tools/blood/Dockerfile",
+    "frontend/src/protocol/README.md",
+]
+
 /// Systemd units that every manual archive must ship (`archive.rs:34-41`).
 pub const REQUIRED_UNITS: [str; 6] = [
     "zerodeck.service",

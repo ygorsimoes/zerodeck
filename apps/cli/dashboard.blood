@@ -117,7 +117,7 @@ fn dash_run_query(ctx: terminal.CommandContext, args: Vec<str>, privileged: bool
     }
     match res {
         .Ok(output) => .Ok(output),
-        .Err(err) => .Err("cannot run ${ctx.controller}: ${err}"),
+        .Err(err) => .Err("cannot run ${ctx.controller}: ${io_kind_detail(err.kind)}"),
     }
 }
 
@@ -216,7 +216,7 @@ fn dash_execute_action(ctx: terminal.CommandContext, action: terminal.Action) ->
                 .Err(dash_command_failure(output))
             }
         }
-        .Err(err) => .Err("cannot run ${ctx.controller}: ${err}"),
+        .Err(err) => .Err("cannot run ${ctx.controller}: ${io_kind_detail(err.kind)}"),
     }
 }
 

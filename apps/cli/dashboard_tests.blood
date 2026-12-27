@@ -128,7 +128,7 @@ test "dashboard qam tab Enter loads QAM via the controller and returns to the fr
     }
 }
 
-test "dashboard --json returns the status snapshot while --json before subcommand stays rejected" {
+test "dashboard --json returns the status snapshot before or after subcommand" {
     let allowed = match parse(["--root".clone(), "/tmp/zd-root".clone(), "dashboard".clone(), "--json".clone()]) {
         .Ok(cmd) => cmd,
         .Err(_) => {
@@ -141,8 +141,11 @@ test "dashboard --json returns the status snapshot while --json before subcomman
         _ => assert false,
     }
     match parse(["--json".clone(), "dashboard".clone()]) {
-        .Err(err) => assert err.kind == .UnsupportedFlag,
-        .Ok(_) => assert false,
+        .Ok(cmd) => match cmd {
+            .Dashboard { flags } => assert flags.json && flags.json_before,
+            _ => assert false,
+        },
+        .Err(_) => assert false,
     }
     match parse(["dashboard".clone(), "--json".clone()]) {
         .Ok(cmd) => match cmd {

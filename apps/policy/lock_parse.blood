@@ -1,0 +1,562 @@
+/// Pure `package.lock` parser and field validators for license/origin policy.
+///
+/// Mirrors the fail-closed rules from `tools/check-license.sh`.
+namespace policy
+
+pub const ALLOWED_SOURCES_DISPLAY: str = "['https://github.com/anomalyco/blood.git']"
+pub const ALLOWED_LICENSES_DISPLAY: str = "['Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'CDLA-Permissive-2.0', 'ISC', 'MIT', 'Unicode-3.0', 'Zlib']"
+
+@derive(Eq)
+pub struct LockedDep {
+    pub name: str,
+    pub url: str,
+    pub version: str,
+    pub commit: str,
+    pub hash: str,
+    pub path: str,
+}
+
+@derive(Copy, Eq)
+pub enum FieldKind {
+    List,
+    Block,
+    String,
+    Scalar,
+}
+
+@derive(Eq)
+pub struct ParsedField {
+    pub key: str,
+    pub kind: FieldKind,
+    pub value: str,
+}
+
+pub fn is_allowed_license(lic: str) -> bool {
+    lic == "MIT"
+        || lic == "Apache-2.0"
+        || lic == "BSD-2-Clause"
+        || lic == "BSD-3-Clause"
+        || lic == "ISC"
+        || lic == "Zlib"
+        || lic == "Unicode-3.0"
+        || lic == "CDLA-Permissive-2.0"
+}
+
+pub fn is_allowed_source(url: str) -> bool {
+    url == "https://github.com/anomalyco/blood.git"
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_lower_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8
+}
+
+pub fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+pub fn is_prerelease_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 46u8 || b == 45u8
+}
+
+/// Matches `^[0-9a-f]{40}$`.
+pub fn is_valid_commit(s: str) -> bool {
+    if s.len != 40u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len {
+        if !is_ascii_lower_hex(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Matches `^blake3:[0-9a-f]{64}$`.
+pub fn is_valid_hash(s: str) -> bool {
+    if !s.starts_with("blake3:") {
+        return false
+    }
+    if s.len != 71u64 {
+        return false
+    }
+    let i: u64 = 7u64
+    while i < s.len {
+        if !is_ascii_lower_hex(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Matches `^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`.
+pub fn is_valid_semver(s: str) -> bool {
+    let i: u64 = 0u64
+    let part: u64 = 0u64
+    while part < 3u64 {
+        let start: u64 = i
+        while i < s.len && is_ascii_digit(s.byte(i)) {
+            i = i + 1u64
+        }
+        if i == start {
+            return false
+        }
+        if part < 2u64 {
+            if i >= s.len || s.byte(i) != 46u8 {
+                return false
+            }
+            i = i + 1u64
+        }
+        part = part + 1u64
+    }
+    if i == s.len {
+        return true
+    }
+    if s.byte(i) != 45u8 {
+        return false
+    }
+    i = i + 1u64
+    if i >= s.len {
+        return false
+    }
+    while i < s.len {
+        if !is_prerelease_char(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Matches exact `refs/tags/v<SemVer>` with no glob characters.
+pub fn is_valid_tag_ref(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    if !s.starts_with("refs/tags/v") {
+        return false
+    }
+    is_valid_semver(s[11u64..s.len])
+}
+
+/// Rejects empty paths, leading `/`, any `\`, and any `..` segment.
+pub fn is_valid_rel_path(path: str) -> bool {
+    if path.len == 0u64 || path.byte(0u64) == 47u8 {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= path.len {
+        if i < path.len && path.byte(i) == 92u8 {
+            return false
+        }
+        if i == path.len || path.byte(i) == 47u8 {
+            if path[start..i] == ".." {
+                return false
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        if i == text.len || text.byte(i) == 10u8 {
+            let end: u64 = i
+            if end > start && text.byte(end - 1u64) == 13u8 {
+                end = end - 1u64
+            }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    lines
+}
+
+pub fn strip_comment(line: str) -> str {
+    let in_string: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if b == 34u8 && !escaped {
+            in_string = !in_string
+        }
+        if !in_string && b == 47u8 && i + 1u64 < line.len && line.byte(i + 1u64) == 47u8 {
+            return line[0u64..i].clone()
+        }
+        escaped = (b == 92u8) && !escaped
+        i = i + 1u64
+    }
+    line.clone()
+}
+
+pub fn strip_comments(text: str) -> str {
+    let out: Vec<str> = []
+    for line in split_lines(text) {
+        out.push(strip_comment(line))
+    }
+    std.text.join(out, "\n")
+}
+
+/// Returns the index of the matching closing delimiter, ignoring quoted strings, or `text.len` if unclosed.
+priv fn find_matching(text: str, open_index: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let depth: u64 = 0u64
+    let in_string: bool = false
+    let escaped: bool = false
+    let i: u64 = open_index
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+        } else if b == 34u8 {
+            in_string = true
+        } else if b == open_ch {
+            depth = depth + 1u64
+        } else if b == close_ch {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+        i = i + 1u64
+    }
+    text.len
+}
+
+/// Reads a double-quoted string starting at `start` (which must be `"`).
+/// Returns `(decoded, next_index, closed)`.
+priv fn read_quoted(text: str, start: u64) -> (str, u64, bool) {
+    let out: Vec<u8> = []
+    let i: u64 = start + 1u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 92u8 && i + 1u64 < text.len {
+            let nxt: u8 = text.byte(i + 1u64)
+            if nxt == 110u8 {
+                out.push(10u8)
+            } else if nxt == 114u8 {
+                out.push(13u8)
+            } else if nxt == 116u8 {
+                out.push(9u8)
+            } else {
+                out.push(nxt)
+            }
+            i = i + 2u64
+            continue
+        }
+        if b == 34u8 {
+            let s: str = try {
+                std.text.from_utf8(out)?
+            } catch {
+                std.Malformed { .. } => "".clone(),
+            }
+            return (s, i + 1u64, true)
+        }
+        out.push(b)
+        i = i + 1u64
+    }
+    ("".clone(), text.len, false)
+}
+
+priv fn find_field_index(fields: [ParsedField], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_fields(body: str, context: str, mut errors: Vec<str>) -> Vec<ParsedField> {
+    let fields: Vec<ParsedField> = []
+    let i: u64 = 0u64
+    let n: u64 = body.len
+    while i < n {
+        while i < n && (is_ascii_ws(body.byte(i)) || body.byte(i) == 44u8 || body.byte(i) == 59u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        if !is_ident_start(body.byte(i)) {
+            errors.push("${context}: unexpected token")
+            break
+        }
+        let key_start: u64 = i
+        while i < n && is_ident_char(body.byte(i)) {
+            i = i + 1u64
+        }
+        let key: str = body[key_start..i].clone()
+        while i < n && is_ascii_ws(body.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n || body.byte(i) != 58u8 {
+            errors.push("${context}: field '${key}' missing ':'")
+            break
+        }
+        i = i + 1u64
+        while i < n && is_ascii_ws(body.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n {
+            errors.push("${context}: field '${key}' has no value")
+            break
+        }
+
+        let kind: FieldKind = .Scalar
+        let value: str = "".clone()
+        let lead: u8 = body.byte(i)
+        if lead == 91u8 {
+            let end: u64 = find_matching(body, i, 91u8, 93u8)
+            if end >= n {
+                errors.push("${context}: unclosed list '${key}'")
+                break
+            }
+            kind = .List
+            value = body[i + 1u64..end].clone()
+            i = end + 1u64
+        } else if lead == 123u8 {
+            let end: u64 = find_matching(body, i, 123u8, 125u8)
+            if end >= n {
+                errors.push("${context}: unclosed block '${key}'")
+                break
+            }
+            kind = .Block
+            value = body[i + 1u64..end].clone()
+            i = end + 1u64
+        } else if lead == 34u8 {
+            let (text_value, next_i, closed) = read_quoted(body, i)
+            if !closed {
+                errors.push("${context}: unclosed string for field '${key}'")
+                break
+            }
+            kind = .String
+            value = text_value
+            i = next_i
+        } else {
+            let token_start: u64 = i
+            while i < n {
+                let b: u8 = body.byte(i)
+                if is_ascii_ws(b) || b == 44u8 || b == 59u8 || b == 93u8 || b == 125u8 {
+                    break
+                }
+                i = i + 1u64
+            }
+            kind = .Scalar
+            value = body[token_start..i].clone()
+        }
+
+        match find_field_index(fields.view_of(), key.clone()) {
+            .Some(existing_idx) => {
+                errors.push("${context}: duplicate field '${key}'")
+                fields[existing_idx] = ParsedField { key, kind, value }
+            }
+            .None => {
+                fields.push(ParsedField { key, kind, value })
+            }
+        }
+    }
+    fields
+}
+
+priv fn string_field(
+    fields: [ParsedField],
+    key: str,
+    context: str,
+    required: bool,
+    mut errors: Vec<str>,
+) -> str {
+    match find_field_index(fields, key.clone()) {
+        .None => {
+            if required {
+                errors.push("${context}: required field '${key}' is missing")
+            }
+            "".clone()
+        }
+        .Some(idx) => {
+            if !(fields[idx].kind is .String) {
+                errors.push("${context}: field '${key}' must be a string")
+                "".clone()
+            } else {
+                fields[idx].value.clone()
+            }
+        }
+    }
+}
+
+priv fn find_locked_dep_index(deps: [LockedDep], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < deps.len() {
+        if deps[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn matches_keyword_at(text: str, pos: u64, keyword: str) -> bool {
+    if pos > text.len || keyword.len > text.len - pos {
+        return false
+    }
+    if pos > 0u64 && is_ident_char(text.byte(pos - 1u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < keyword.len {
+        if text.byte(pos + i) != keyword.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let after: u64 = pos + keyword.len
+    if after < text.len && is_ident_char(text.byte(after)) {
+        return false
+    }
+    true
+}
+
+/// Parses and validates all `LockedDep { ... }` entries from `package.lock` text.
+pub fn parse_and_validate_lock(raw_lock: str, mut errors: Vec<str>) -> Vec<LockedDep> {
+    let text: str = strip_comments(raw_lock)
+    let locked: Vec<LockedDep> = []
+    let in_string: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_string = true
+            i = i + 1u64
+            continue
+        }
+        if matches_keyword_at(text, i, "LockedDep") {
+            let probe: u64 = i + 9u64
+            while probe < text.len && is_ascii_ws(text.byte(probe)) {
+                probe = probe + 1u64
+            }
+            if probe < text.len && text.byte(probe) == 123u8 {
+                let close_index: u64 = find_matching(text, probe, 123u8, 125u8)
+                if close_index >= text.len {
+                    errors.push("package.lock: unclosed LockedDep")
+                    break
+                }
+                let body: str = text[probe + 1u64..close_index].clone()
+                let fields: Vec<ParsedField> = parse_fields(body, "package.lock.LockedDep", mut errors)
+                let name: str = string_field(fields.view_of(), "name", "package.lock.LockedDep", true, mut errors)
+                if name.len > 0u64 {
+                    let context: str = "package.lock.${name}"
+                    if find_locked_dep_index(locked.view_of(), name.clone()) is .Some(_) {
+                        errors.push("${context}: duplicate dependency in lock")
+                    } else {
+                        let url: str = string_field(fields.view_of(), "url", context.clone(), true, mut errors)
+                        let version: str = string_field(fields.view_of(), "version", context.clone(), true, mut errors)
+                        let commit: str = string_field(fields.view_of(), "commit", context.clone(), true, mut errors)
+                        let digest: str = string_field(fields.view_of(), "hash", context.clone(), true, mut errors)
+                        let path: str = string_field(fields.view_of(), "path", context.clone(), true, mut errors)
+                        let ref_val: str = string_field(fields.view_of(), "ref", context.clone(), false, mut errors)
+
+                        if !is_allowed_source(url.clone()) {
+                            errors.push("${context}: disallowed origin '${url}' (expected ${ALLOWED_SOURCES_DISPLAY})")
+                        }
+                        if !is_valid_semver(version.clone()) {
+                            errors.push("${context}: invalid version '${version}'")
+                        }
+                        if !is_valid_commit(commit.clone()) {
+                            errors.push("${context}: commit must be 40 lowercase hex, got '${commit}'")
+                        }
+                        if !is_valid_hash(digest.clone()) {
+                            errors.push("${context}: hash must be blake3:<64 hex>, got '${digest}'")
+                        }
+                        if !is_valid_rel_path(path.clone()) {
+                            errors.push("${context}: invalid path '${path}'")
+                        }
+                        if ref_val.len > 0u64 && !is_valid_tag_ref(ref_val.clone()) {
+                            errors.push("${context}: ref must be an exact v<SemVer> tag, got '${ref_val}'")
+                        }
+                        locked.push(LockedDep {
+                            name,
+                            url,
+                            version,
+                            commit,
+                            hash: digest,
+                            path,
+                        })
+                    }
+                }
+                i = close_index + 1u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+
+    if locked.len() == 0u64 {
+        errors.push("package.lock: no LockedDep dependency found")
+    }
+    locked
+}
+
+pub fn sorted_strings(mut items: Vec<str>) -> Vec<str> {
+    let a: u64 = 1u64
+    while a < items.len() {
+        let b: u64 = a
+        while b > 0u64 && items[b] < items[b - 1u64] {
+            let tmp: str = items[b].clone()
+            items[b] = items[b - 1u64].clone()
+            items[b - 1u64] = tmp
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    items.clone()
+}

@@ -71,7 +71,7 @@ test "resolve_target snapshots direct controller argv without sudo" {
     }
     assert role == .Controller
     assert !suppress_stdout
-    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl logs --lines 200 --follow --root /home/.zerodeck"
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl logs --lines 200 --follow --offline --root /home/.zerodeck"
 
     let backup = cmd_of(["backup", "--output", "/tmp/backup.tar.gz", "--homebrew", "/hb"])
     let .External { invocation, .. } = resolve_target(backup, paths, env) else { assert false; return }
@@ -127,7 +127,7 @@ test "resolve_target elevates privileged controller commands and preserves NO_CO
     let .External { invocation, .. } = resolve_target(rollback_user, paths, non_root) else {
         assert false; return
     }
-    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl rollback --root /home/.zerodeck"
+    assert invocation.display() == "sudo /home/.zerodeck/bin/zerodeckctl rollback --offline --root /home/.zerodeck"
 
     let restore = cmd_of(["restore", "--archive", "bak.tar.gz", "--sha256", "deadbeef"])
     let .External { invocation, .. } = resolve_target(restore, paths, non_root) else {
@@ -204,7 +204,7 @@ test "resolve_target restart uses systemctl directly as root and via sudo otherw
         systemctl: "/tmp/fake-systemctl",
         logs_dir: "",
     }
-    let restart = cmd_of(["--no-color", "restart"])
+    let restart = cmd_of(["restart"])
     let .External { invocation, role, suppress_stdout, no_color_env } =
         resolve_target(restart, paths, test_env(0u32)) else { assert false; return }
     assert role == .Systemd
@@ -244,11 +244,13 @@ test "resolve_target maps direct local actions without external processes" {
     let tui = cmd_of(["tui"])
     assert resolve_target(tui, paths, env) == .Dashboard { stdin_tty: false, stdout_tty: true }
 
-    let reset = cmd_of(["--quiet", "reset-cef"])
-    assert resolve_target(reset, paths, env) == .ResetCef {
-        ready_url: "http://127.0.0.1:9999",
-        quiet: true,
+    let reset = cmd_of(["--quiet", "--json", "reset-cef"])
+    let .External { invocation, role, suppress_stdout, .. } = resolve_target(reset, paths, env) else {
+        assert false; return
     }
+    assert role == .Controller
+    assert !suppress_stdout
+    assert invocation.display() == "/home/.zerodeck/bin/zerodeckctl reset-cef --quiet --json --root /home/.zerodeck"
 
     let bash = cmd_of(["completions"])
     assert resolve_target(bash, paths, env) == .Completions { shell: .Bash }
@@ -345,8 +347,16 @@ test "execute_command repair enforces pin/confirmation and propagates installer 
         let recorded: str = std.path.join(dir, "installer.args")
         write_exec_file(controller, "#!/bin/sh\nexit 0\n")?
 
-        // Missing pinned installer fails before invoking anything.
-        let missing = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
+        // Missing consent is a usage error even when the pinned installer is also absent.
+        let no_consent_missing = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
+        let no_consent_missing_out: ExecOutcome = execute_command(no_consent_missing, test_paths(), test_env(0u32))
+        assert no_consent_missing_out.exit_code == 2u8
+        let no_consent_missing_msg: str = no_consent_missing_out.error_message ?? ""
+        assert no_consent_missing_msg.contains("--yes")
+        assert !no_consent_missing_msg.contains("pinned installer")
+
+        // With --yes, a missing pinned installer fails before invoking anything.
+        let missing = cmd_of(["--yes", "--controller", controller.clone(), "--root", "/r", "repair"])
         let missing_out: ExecOutcome = execute_command(missing, test_paths(), test_env(0u32))
         assert missing_out.exit_code == 1u8
         let missing_msg: str = missing_out.error_message ?? ""
@@ -355,10 +365,10 @@ test "execute_command repair enforces pin/confirmation and propagates installer 
 
         write_exec_file(installer, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${recorded}'\nprintf 'installed'\nexit 9\n")?
 
-        // Real reinstall requires --yes before invoking the installer.
+        // Real reinstall requires --yes before invoking the installer (exit 2 usage).
         let refused = cmd_of(["--controller", controller.clone(), "--root", "/r", "repair"])
         let refused_out: ExecOutcome = execute_command(refused, test_paths(), test_env(0u32))
-        assert refused_out.exit_code == 1u8
+        assert refused_out.exit_code == 2u8
         let refused_msg: str = refused_out.error_message ?? ""
         assert refused_msg.contains("--yes")
         assert !std.sys.Fs.exists(recorded)?
@@ -451,7 +461,7 @@ test "execute_command logs install reads the newest report and formats JSON" {
 test "execute_command completions emits the exact captured scripts" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let cases: [Shell] = [.Bash, .Zsh, .Fish, .Elvish, .PowerShell]
-        let lengths: [u64] = [27742u64, 24578u64, 29683u64, 17660u64, 34592u64]
+        let lengths: [u64] = [27742u64, 26482u64, 31655u64, 19632u64, 36564u64]
         let default_cmd = cmd_of(["completions"])
         let default_out: ExecOutcome = execute_command(default_cmd, test_paths(), test_env(1000u32))
         assert default_out.exit_code == 0u8
@@ -473,8 +483,14 @@ test "execute_command completions emits the exact captured scripts" {
     }
 }
 
-test "execute_command dashboard guards non-tty and reset-cef reports the HTTP gap" {
+test "execute_command dashboard guards non-tty and reset-cef delegates to controller" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-reset")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let controller: str = std.path.join(dir, "zerodeckctl")
+        let recorded: str = std.path.join(dir, "reset.args")
+
         let cmd = cmd_of(["dashboard"])
         let non_tty: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
         assert non_tty.exit_code == 1u8
@@ -496,11 +512,81 @@ test "execute_command dashboard guards non-tty and reset-cef reports the HTTP ga
         let tty_msg: str = tty.error_message ?? ""
         assert tty_msg.contains("dashboard")
 
-        let reset = cmd_of(["reset-cef"])
-        let reset_out: ExecOutcome = execute_command(reset, test_paths(), test_env(0u32))
-        assert reset_out.exit_code == 1u8
-        let reset_msg: str = reset_out.error_message ?? ""
-        assert reset_msg.contains("reset-cef")
+        // reset-cef success with --json, --quiet, --no-color
+        write_exec_file(controller, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${recorded}'\nprintf '{\"reset\":true}\\n'\nexit 0\n")?
+        let reset_ok = cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "--quiet", "--no-color", "reset-cef"])
+        let ok_out: ExecOutcome = execute_command(reset_ok, test_paths(), test_env(1000u32))
+        assert ok_out.exit_code == 0u8
+        assert ok_out.stdout == "{\"reset\":true}\n"
+        assert ok_out.error_message is .None
+        assert std.sys.Fs.read_text(recorded)? == "reset-cef\n--quiet\n--json\n--root\n${dir}\n"
+
+        // reset-cef failure propagates exit code and stderr
+        write_exec_file(controller, "#!/bin/sh\nprintf 'daemon unavailable\\n' >&2\nexit 1\n")?
+        let reset_fail = cmd_of(["--controller", controller, "--root", dir, "reset-cef"])
+        let fail_out: ExecOutcome = execute_command(reset_fail, test_paths(), test_env(1000u32))
+        assert fail_out.exit_code == 1u8
+        assert fail_out.stderr == "daemon unavailable\n"
+    }
+}
+
+test "execute_command json passthrough matrix emits valid JSON on stdout and keeps stderr separate" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-json-matrix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let controller: str = std.path.join(dir, "zerodeckctl")
+        write_exec_file(controller, "#!/bin/sh\nprintf '{\"ok\":true}\\n'\nprintf 'diag line\\n' >&2\nexit 0\n")?
+        let cases: [Command] = [
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "status"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "doctor"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "update"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "--check", "upgrade"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "qam", "status"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "switch", "stable"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "rollback"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "backup", "--output", "/tmp/b.tar.gz"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "restore", "--archive", "/tmp/b.tar.gz", "--sha256", "abc"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "uninstall"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "logs"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "reset-cef"]),
+            cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "dashboard"]),
+        ]
+        let i: u64 = 0u64
+        while i < cases.len() {
+            let out: ExecOutcome = execute_command(cases[i], test_paths(), test_env(0u32))
+            assert out.exit_code == 0u8
+            let parsed_ok: bool = match (try std.json.Value.parse_bytes(std.bytes.of_str(out.stdout.trim()).view_of())) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            assert parsed_ok
+            assert out.stderr == "diag line\n"
+            i = i + 1u64
+        }
+    }
+}
+
+test "execute_command skips sudo for qam status on readable dev root and deduplicates spawn errors" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-devroot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let controller: str = std.path.join(dir, "zerodeckctl")
+        write_exec_file(controller, "#!/bin/sh\nprintf '{\"mode\":\"off\"}\\n'\nexit 0\n")?
+
+        let qam = cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "--json", "qam", "status"])
+        let out: ExecOutcome = execute_command(qam, test_paths(), test_env(1000u32))
+        assert out.exit_code == 0u8
+        assert out.stdout == "{\"mode\":\"off\"}\n"
+
+        // Missing controller error must not duplicate the path.
+        let missing_ctl: str = std.path.join(dir, "nonexistent-zerodeckctl")
+        let miss = cmd_of(["--controller", missing_ctl.clone(), "--root", dir, "status"])
+        let miss_out: ExecOutcome = execute_command(miss, test_paths(), test_env(1000u32))
+        assert miss_out.exit_code == 1u8
+        let msg: str = miss_out.error_message ?? ""
+        assert msg == "cannot run ${missing_ctl}: No such file or directory"
     }
 }
 

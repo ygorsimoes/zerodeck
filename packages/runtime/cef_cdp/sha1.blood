@@ -1,6 +1,6 @@
 /// Local RFC 3174 SHA-1 used only for the RFC 6455 `Sec-WebSocket-Accept` framing check.
 ///
-/// Production packages must not depend on `std.crypto` (see `tools/check-graph.sh`); this
+/// Production packages must not depend on `std.crypto` (see `zerodeck-policy graph`); this
 /// small, self-contained implementation keeps the handshake hash inside `cef_cdp` with no
 /// cryptography provider or FFI dependency.
 namespace cef_cdp

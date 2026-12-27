@@ -20,7 +20,52 @@ only on Blood 0.0.24 and is not part of the gate.
   - Standard store at `/opt/blood/std-store`
   - Exported both via `ENV` and `/etc/profile.d/blood.sh` so login shells (`sh -lc`, `bash -l`)
     keep `/opt/blood/bin` in `PATH` and `BLOOD_STD_STORE` set.
-- **Default user:** unprivileged `dev` (UID/GID `1000:1000`), working directory `/workspace`.
+- **Default user:** unprivileged `dev` (UID/GID built from `DEV_UID`/`DEV_GID`, default `1000:1000`),
+  working directory `/workspace`.
+
+## Native Blood 0.0.24 (Linux x86_64)
+
+The pinned image downloads and verifies the same upstream release:
+
+- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz`
+- SHA-256: `e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94`
+
+Native builds require Clang `>= 16`, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `curl`, `tar`,
+`binutils` (`readelf` for the symbol-floor gate), and Python `>= 3.10` for the worker host. Install
+into a user-writable prefix (so SteamOS does not need `steamos-readonly disable`):
+
+```sh
+prefix="$HOME/.local/blood"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+tarball="blood-0.0.24-linux-x86_64.tar.gz"
+curl -fsSL -o "$tmp/$tarball" \
+  "https://github.com/anomalyco/blood/releases/download/v0.0.24/$tarball"
+printf '%s  %s\n' \
+  "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94" "$tmp/$tarball" \
+  | sha256sum -c -
+mkdir -p "$tmp/extract" "$prefix/bin"
+tar -xzf "$tmp/$tarball" -C "$tmp/extract"
+blood_bin="$(find "$tmp/extract" -maxdepth 3 -type f -name blood | head -n 1)"
+src_root="$(dirname "$blood_bin")"
+if [ "$(basename "$src_root")" = "bin" ]; then src_root="$(dirname "$src_root")"; fi
+install -m 0755 "$blood_bin" "$prefix/bin/blood"
+cp -a "$src_root/std-store" "$prefix/std-store"
+if [ -d "$src_root/share/migrations" ]; then
+  mkdir -p "$prefix/share/blood"
+  cp -a "$src_root/share/migrations" "$prefix/share/blood/migrations"
+fi
+export PATH="$prefix/bin:$PATH"
+export BLOOD_STD_STORE="$prefix/std-store"
+blood --version
+```
+
+Add `export PATH="$HOME/.local/blood/bin:$PATH"` and
+`export BLOOD_STD_STORE="$HOME/.local/blood/std-store"` to your shell profile so every shell sees
+the same toolchain and standard store. Native builds link against the host glibc/OpenSSL; use the
+container image below for release builds and the `GLIBC`/`OPENSSL` symbol floor. The pinned image
+selects the bookworm sysroot through `BLOOD_CC=/opt/glibc-sysroot/bin/clang` and
+`BLOOD_DIRECT_LD=0`; native runs can leave those unset for workspace checks and tests.
 
 ## Build
 
@@ -29,29 +74,52 @@ docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
   -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 ```
 
+`just setup` builds the same image with your host `DEV_UID`/`DEV_GID` (exported by the `justfile`).
+Build it with your own UID/GID so the container's `dev` user and cache ownership match the host.
+
 ## Usage
 
-Standard workspace check:
+`just` recipes mount the host Blood cache automatically. For a manual `docker run`, create the host
+cache directory first and mount it at the container user's home, matching ownership:
 
 ```sh
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood check'
+export BLOOD_CACHE="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+mkdir -p "${BLOOD_CACHE}"
+docker run --rm --user "$(id -u):$(id -g)" \
+  -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
+  sh -lc 'blood check'
 ```
 
-Build a binary and run native tests:
+Build a release binary and run native tests with the same cache mount:
 
 ```sh
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
-  sh -lc 'blood --version && blood check && blood build daemon.main -o /tmp/zd-daemon'
+docker run --rm --user "$(id -u):$(id -g)" \
+  -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
+  sh -lc 'blood --version && blood check && blood build --release daemon.main -o /tmp/zd-daemon'
 
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
+docker run --rm --user "$(id -u):$(id -g)" \
+  -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
   sh -lc 'blood test --engine native packages/runtime/ws_session'
 ```
 
+If you built the image with different `DEV_UID`/`DEV_GID`, use `--user "${DEV_UID}:${DEV_GID}"` so
+the container UID owns the mounted cache. If the host user has a different UID/GID than the image's
+`dev`, rebuild with matching `--build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)"`; if you
+cannot rebuild, pass `--user "$(id -u):$(id -g)"` and keep `HOME=/home/dev` and
+`BLOOD_CACHE_DIR=/home/dev/.cache/blood` with a cache directory owned by that host UID.
+
 ### Privileged tests / root-owned checkouts
 
-The image runs as `dev` (`1000:1000`) by default. Pass `--user 0:0` for privileged tests (or
-when running inside a root-owned worktree where `dev` cannot write `.blood/`), and give root its own
-cache volume rather than reusing the dev cache:
+The image runs as `dev` by default. Pass `--user 0:0` for privileged tests (or when running inside a
+root-owned worktree where `dev` cannot write checkout scratch paths such as `just`'s `.blood/bin/`,
+`.blood/dto-gen-out/` or `frontend/dist`), and give root its own cache volume rather than reusing
+the dev cache:
 
 ```sh
 docker run --rm --user 0:0 -e HOME=/root -e BLOOD_CACHE_DIR=/root/.cache/blood \
@@ -60,34 +128,59 @@ docker run --rm --user 0:0 -e HOME=/root -e BLOOD_CACHE_DIR=/root/.cache/blood \
   sh -lc 'blood test --engine native'
 ```
 
-If your host user has a different UID/GID than `1000:1000`, pass `--user "$(id -u):$(id -g)"`.
 `just test-privileged` does the same with a dedicated compose volume
 (`privileged-root-blood-cache:/root/.cache/blood`, `HOME=/root`,
-`BLOOD_CACHE_DIR=/root/.cache/blood`).
+`BLOOD_CACHE_DIR=/root/.cache/blood`), builds `daemon.main` as `.blood/bin/zerodeckd`, and runs the
+root-only cwd probe. Never share the root cache with `dev`; Blood rejects a cache owned by another
+user.
 
 ## Build Cache (`$HOME/.cache/blood`)
 
 Blood `0.0.24` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
 in `v1/ws/<key>/f37/`, and fetched packages with their provenance receipts in `v1/pkgs/` (the old
-in-checkout `.blood/` cache was removed in `0.0.23`; `just` still uses `.blood/bin/` for built
-scratch binaries). Keep the cache outside the checkout, and never share the dev cache with root:
-Blood rejects a cache owned by another user. For the default `dev` user (built with your host
-UID/GID), mount a host cache at `/home/dev/.cache/blood`:
+in-checkout `.blood/` cache was removed in `0.0.23`; `just` still uses `.blood/bin/` and
+`.blood/dto-gen-out/` for built scratch binaries and DTO output). Keep the cache outside the
+checkout, create the host directory before binding it (otherwise Docker creates it as `root:root`
+and Blood rejects it under `--user`), and never share the dev cache with root. The `just` Blood
+wrapper creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}` automatically and mounts it at
+`/home/dev/.cache/blood`; use `ZERODECK_BLOOD_CACHE` to point it elsewhere, and `DEV_UID`/`DEV_GID`
+to control the image's `dev` user. For repeated manual runs, reuse the same mounted cache:
 
 ```sh
+export BLOOD_CACHE="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
   -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
-  -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
+  -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
   -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood check'
 ```
 
-For `--user 0:0`, use a separate root-owned named volume at `/root/.cache/blood` as shown above.
 This lets repeated checks, tests, builds and offline `blood check`/`blood map` reuse cached
-artifacts.
+artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.24` can
+fail with `error: source was superseded by a newer owner` or a missing `k2/journal` entry. Use a
+separate `ZERODECK_BLOOD_CACHE` per parallel job, or serialize shared runs (`scripts/dev.sh` takes a
+`flock` lock before its build).
 
 Run `blood pkg fetch` once inside the container (online) to populate `v1/pkgs/` for the locked
 packages; afterwards `BLOOD_OFFLINE=1 blood pkg fetch`, `blood check` and the native suite work from
 the mounted cache.
+
+## Policy checks
+
+The package graph, license/source and version policy now live in Blood tools:
+
+- `zerodeck-policy graph` (`apps/policy`) checks package graph, capability ceilings, FFI/crypto
+  source rules and workspace grants.
+- `zerodeck-policy license` (`apps/policy`) checks `package.lock` and `package-licenses.json` SPDX
+  and pinned source/hash metadata.
+- `zerodeck-release versions check` (`apps/release`) checks the declared version markers;
+  `just sync-release-locks` runs `zerodeck-release versions sync` after a manual `VERSION` change.
+- `python3 tools/test-check-symbol-floor.py` runs the ELF symbol-floor fixtures.
+
+Run them through `just check-policy` (also included in `just check` and `just check-blood`, with
+the required `blood` CI job running `just check-blood`). The tools build to `.blood/bin/zerodeck-policy`
+and `.blood/bin/zerodeck-release`; `tools/check-symbol-floor.sh` and
+`tools/check-sysroot-sync.sh` remain shell CI gates.
 
 ## Re-pinning the Toolchain
 
@@ -98,6 +191,7 @@ When bumping `toolchain` in `workspace.blood`:
 2. Rebuild `zerodeck-blood-dev:<version>` and verify `blood --version`.
 3. Run `blood pkg update` (updating `blood pkg lock` once packages are declared), update the
    reviewed license/source metadata in `package-licenses.json`, and review the diff across the
-   43/44 TS files and any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`, `pkg/verify`).
-4. Re-verify `blood check`, `blood test --engine native`, `blood build`, `ldd`, and the
-   `GLIBC_` symbol floor.
+   43 DTO files plus `index.ts` (44 generated TS files in `frontend/src/protocol/generated/`) and
+   any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`, `pkg/verify`).
+4. Re-verify `blood check`, `blood test --engine native`, `blood build --release`, `ldd`, and the
+   `GLIBC_` symbol floor (`just check-policy` also runs `tools/test-check-symbol-floor.py`).

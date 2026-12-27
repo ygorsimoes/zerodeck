@@ -57,15 +57,17 @@ Build the pinned image and run the workspace checks directly:
 docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
   -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
 
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
-  sh -lc 'blood check'
+docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
+  -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood check'
 
 docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
   -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood test --engine native'
 
-docker run --rm -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.24 \
-  sh -lc 'blood build daemon.main -o /tmp/zd-daemon'
+docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
+  -w /workspace zerodeck-blood-dev:0.0.24 sh -lc 'blood build daemon.main -o /tmp/zd-daemon'
 ```
 
 The image does not bake fetched Blood packages (`package.lock`). Run `blood pkg fetch` once inside
@@ -111,7 +113,7 @@ just check-python                             # ruff, strict pyright, unittest
 just py-test-on 3.10                          # Python worker host tests on one interpreter
 just py-matrix                                # ...on every supported interpreter: 3.10, 3.11, 3.12, 3.13
 just check-frontend                           # biome, tsc, vite build, node tests
-just lint-infra                               # version pins, compose config, actionlint, zizmor, hadolint
+just lint-infra                               # version pins, sysroot sync, compose config, actionlint, zizmor, hadolint
 blood test --fuzz 10s packages/runtime/ws_session  # seeded fuzz campaign
 ```
 
@@ -165,7 +167,7 @@ for branch protection, with the `blood` job running the Blood verification.
 | Job | Recipe | Required |
 |---|---|:---:|
 | `blood` | Blood check and native tests, including package graph, version markers and lock license/source policy | ✅ |
-| `infra` | `just lint-infra` — toolchain pins, compose config, actionlint, zizmor and hadolint | ✅ |
+| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just py-test-on <3.10–3.13>` | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `website` | `just check-website` | ✅ |
@@ -186,12 +188,13 @@ and `just test-qualification`. Packaged qualification also runs in `qualify-rele
 candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
 signed metadata and bounded downloads before the host transaction.
 
-The `infra` job runs `just lint-infra` (toolchain pin sync, compose config, actionlint, zizmor and
-hadolint) without building a dev image. The `blood` job runs the package graph, license and version
-policy through `just check-blood` (`_blood-lint` = `blood check`, `tools/check-graph.sh`,
-`tools/check-license.sh` and `tools/check-version.sh`) plus the native suite; the local
-`just check-policy` recipe checks the same policy. `blood lint` is advisory only and outside the
-gate: Blood 0.0.24 reports style advisories and exits non-zero, so do not use it as a merge gate.
+The `infra` job runs `just lint-infra` (toolchain pin sync, glibc-sysroot sync, compose config,
+actionlint, zizmor and hadolint) without building a dev image. The `blood` job runs the package
+graph, license and version policy through `just check-blood` (`_blood-lint` = `blood check`,
+`tools/check-graph.sh`, `tools/check-license.sh` and `tools/check-version.sh`) plus the native
+suite; the local `just check-policy` recipe checks the same policy. `blood lint` is advisory only
+and outside the gate: Blood 0.0.24 reports style advisories and exits non-zero, so do not use it
+as a merge gate.
 Because `package.lock` (Blood 0.0.24) has no license field, `package-licenses.json` is the reviewed
 metadata snapshot for each locked dependency; `tools/check-license.sh` fails closed if a locked
 entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,
@@ -206,6 +209,8 @@ that disagrees with the lock.
 - **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.24, just, git-cliff,
   ruff, pyright, pnpm, Playwright and gh) are bumped by hand: change the `ARG …_VERSION` and, for
   downloaded binaries, the matching `ARG …_SHA256_*` digest. The build fails closed on a mismatch.
+  The duplicated `glibc-sysroot` stage and sysroot copy/rewrite block must stay in sync;
+  `tools/check-sysroot-sync.sh` (run by `just lint-infra`) fails if they diverge.
 - **Blood:** change `toolchain` in [`workspace.blood`](workspace.blood) and `BLOOD_VERSION` /
   `BLOOD_SHA256_AMD64` in `Dockerfile` and `tools/blood/Dockerfile` together, then re-run
   `blood pkg update` and the native suite. **pnpm:** `package.json` (`packageManager`) and the

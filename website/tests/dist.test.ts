@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -162,4 +163,73 @@ test('social and touch icons are real PNGs with expected dimensions', () => {
   assert.deepEqual(pngSize('og-image.png'), { width: 1200, height: 630 });
   assert.deepEqual(pngSize('apple-touch-icon.png'), { width: 180, height: 180 });
   assert.deepEqual(pngSize('favicon-32x32.png'), { width: 32, height: 32 });
+});
+
+test('every exported page cache-busts icon and social image URLs by content hash', () => {
+  const assetsDir = path.join(repoRoot, 'website/public/docs/assets');
+  const assetHash = (name: string) =>
+    createHash('sha256')
+      .update(readFileSync(path.join(assetsDir, name)))
+      .digest('hex')
+      .slice(0, 8);
+  const expected = {
+    'logo.svg': assetHash('logo.svg'),
+    'favicon-32x32.png': assetHash('favicon-32x32.png'),
+    'apple-touch-icon.png': assetHash('apple-touch-icon.png'),
+    'og-image.png': assetHash('og-image.png'),
+  };
+  const attrsOf = (tag: string): Record<string, string> =>
+    Object.fromEntries(
+      [...tag.matchAll(/([a-zA-Z_:][\w:.-]*)="([^"]*)"/g)].map((match) => [match[1], match[2]]),
+    );
+
+  const htmlFiles: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(absolute);
+      else if (entry.name.endsWith('.html')) htmlFiles.push(absolute);
+    }
+  };
+  walk(defaultDistDir);
+  assert.ok(htmlFiles.length > 0, 'the exported site must contain HTML pages');
+
+  for (const file of htmlFiles) {
+    const html = readFileSync(file, 'utf8');
+    const relative = path.relative(defaultDistDir, file).split(path.sep).join('/');
+    const links = [...html.matchAll(/<link\b[^>]*>/gi)].map((match) => attrsOf(match[0]));
+    const metas = [...html.matchAll(/<meta\b[^>]*>/gi)].map((match) => attrsOf(match[0]));
+
+    const iconLinks = links.filter((link) => link.rel === 'icon');
+    const svgIcons = iconLinks.filter((link) => link.type === 'image/svg+xml');
+    const pngIcons = iconLinks.filter((link) => link.type === 'image/png');
+    const appleIcons = links.filter((link) => link.rel === 'apple-touch-icon');
+    assert.equal(svgIcons.length, 1, `${relative} must have one SVG icon link`);
+    assert.equal(pngIcons.length, 1, `${relative} must have one PNG icon link`);
+    assert.equal(appleIcons.length, 1, `${relative} must have one apple-touch-icon link`);
+
+    const checks: [string, string | undefined][] = [
+      ['logo.svg', svgIcons[0]?.href],
+      ['favicon-32x32.png', pngIcons[0]?.href],
+      ['apple-touch-icon.png', appleIcons[0]?.href],
+    ];
+    for (const [name, href] of checks) {
+      assert.ok(href, `${relative} is missing the ${name} href`);
+      const url = new URL(href, `https://example.invalid${SITE_BASE}/`);
+      assert.equal(url.pathname, `${SITE_BASE}/docs/assets/${name}`, `${relative} ${name} path`);
+      assert.equal(
+        url.searchParams.get('v'),
+        expected[name as keyof typeof expected],
+        `${relative} ${name} cache-busting hash`,
+      );
+    }
+
+    const ogImage = metas.find((meta) => meta.property === 'og:image')?.content;
+    const twitterImage = metas.find((meta) => meta.name === 'twitter:image')?.content;
+    assert.ok(ogImage, `${relative} is missing og:image`);
+    assert.equal(twitterImage, ogImage, `${relative} twitter:image must match og:image`);
+    const imageUrl = new URL(ogImage);
+    assert.equal(imageUrl.pathname, `${SITE_BASE}/docs/assets/og-image.png`);
+    assert.equal(imageUrl.searchParams.get('v'), expected['og-image.png']);
+  }
 });

@@ -875,6 +875,97 @@ priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<
     })
 }
 
+fn install_reservation_conflict(plugin_name: str) -> (str, str) {
+    ("OperationConflictError", "plugin `${plugin_name}` has an operation in progress".clone())
+}
+
+/// True when an in-flight install has reserved `name_or_directory` (canonical plugin name or
+/// target directory). Admin operations touching that identity must fail closed.
+fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) -> bool {
+    if name_or_directory.len() == 0u64 {
+        return false
+    }
+    for r in coord.plugin_install_reservations.clone() {
+        if r.plugin_name == name_or_directory || (r.directory.len() > 0u64 && r.directory == name_or_directory) {
+            return true
+        }
+    }
+    false
+}
+
+fn reserve_plugin_install_name(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    owner_ipc_id: str,
+) -> Result<(), (str, str)> {
+    if plugin_name.len() == 0u64 {
+        return .Ok(())
+    }
+    let owned = false
+    for r in coord.plugin_install_reservations.clone() {
+        if r.plugin_name == plugin_name {
+            if r.owner_ipc_id != owner_ipc_id {
+                return .Err(install_reservation_conflict(plugin_name.clone()))
+            }
+            owned = true
+        }
+    }
+    if owned {
+        return .Ok(())
+    }
+    coord.plugin_install_reservations.push(PluginInstallReservation {
+        plugin_name: plugin_name.clone(),
+        directory: "".clone(),
+        owner_ipc_id: owner_ipc_id.clone(),
+    })
+    .Ok(())
+}
+
+fn reserve_plugin_install_directory(
+    mut coord: CallCoordinator,
+    owner_ipc_id: str,
+    directory: str,
+) -> Result<(), (str, str)> {
+    let own_index: Option<u64> = .None
+    let n = coord.plugin_install_reservations.len()
+    for i in 0u64..n {
+        let r = coord.plugin_install_reservations[i].clone()
+        if r.directory.len() > 0u64 && r.directory == directory && r.owner_ipc_id != owner_ipc_id {
+            return .Err(install_reservation_conflict(directory.clone()))
+        }
+        if r.owner_ipc_id == owner_ipc_id {
+            own_index = .Some(i)
+        }
+    }
+    match own_index {
+        .Some(i) => {
+            coord.plugin_install_reservations[i].directory = directory.clone()
+        }
+        .None => {
+            coord.plugin_install_reservations.push(PluginInstallReservation {
+                plugin_name: "".clone(),
+                directory: directory.clone(),
+                owner_ipc_id: owner_ipc_id.clone(),
+            })
+        }
+    }
+    .Ok(())
+}
+
+fn release_plugin_install_reservation(mut coord: CallCoordinator, owner_ipc_id: str) {
+    let kept = Vec.new<PluginInstallReservation>()
+    let old = std.mem.replace<Vec<PluginInstallReservation>>(
+        mut coord.plugin_install_reservations,
+        Vec.new<PluginInstallReservation>(),
+    )
+    for r in move old {
+        if r.owner_ipc_id != owner_ipc_id {
+            kept.push(r)
+        }
+    }
+    coord.plugin_install_reservations = kept
+}
+
 priv fn occupied_directories(coord: CallCoordinator) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
     for p in coord.plugins.clone() {
@@ -894,6 +985,20 @@ priv fn occupied_directories(coord: CallCoordinator) -> Vec<str> needs { std.sys
                     out.push(name)
                 }
             }
+        }
+    }
+    for r in coord.plugin_install_reservations.clone() {
+        if r.directory.len() == 0u64 {
+            continue
+        }
+        let exists = false
+        for existing in out.clone() {
+            if existing == r.directory {
+                exists = true
+            }
+        }
+        if !exists {
+            out.push(r.directory.clone())
         }
     }
     out
@@ -1401,6 +1506,10 @@ pub fn install_plugin_managed_with_workers(
         remove_tree_quiet(staging_root)
         return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
     }
+    if install_reservation_blocks(coord.clone(), staged_plugin.name.clone()) {
+        remove_tree_quiet(staging_root)
+        return .Err(install_reservation_conflict(staged_plugin.name.clone()))
+    }
     match stage_remote_binaries(coord.clone(), staged_dir.clone(), staged_plugin.remote_binary.clone(), req.is_remote, allow_unverified) {
         .Ok(()) => {}
         .Err(err) => {
@@ -1443,6 +1552,10 @@ pub fn install_plugin_managed_with_workers(
             }
             plugins.disambiguate_directory(base, occupied_directories(coord.clone()))
         }
+    }
+    if install_reservation_blocks(coord.clone(), target_dir_name.clone()) {
+        remove_tree_quiet(staging_root)
+        return .Err(install_reservation_conflict(target_dir_name.clone()))
     }
     let target_path = "${plugins_dir}/${target_dir_name}"
     let journal_path = "${plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
@@ -1588,8 +1701,14 @@ pub fn set_plugin_disabled(
     disable: bool,
     now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if install_reservation_blocks(coord.clone(), plugin_name.clone()) {
+        return .Err(install_reservation_conflict(plugin_name.clone()))
+    }
     let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if install_reservation_blocks(coord.clone(), plugin.name.clone()) || install_reservation_blocks(coord.clone(), plugin.directory.clone()) {
+        return .Err(install_reservation_conflict(plugin.name.clone()))
     }
     if !disable && coord.safe_mode {
         return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
@@ -1655,11 +1774,17 @@ pub fn reload_plugin_managed(
     plugin_name: str,
     now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if install_reservation_blocks(coord.clone(), plugin_name.clone()) {
+        return .Err(install_reservation_conflict(plugin_name.clone()))
+    }
     if coord.safe_mode {
         return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
     }
     let .Some(existing) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if install_reservation_blocks(coord.clone(), existing.name.clone()) || install_reservation_blocks(coord.clone(), existing.directory.clone()) {
+        return .Err(install_reservation_conflict(existing.name.clone()))
     }
     let disabled = false
     for p in coord.disabled_plugins.clone() {
@@ -1769,8 +1894,14 @@ pub fn uninstall_plugin_managed(
     purge_data: bool,
     now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if install_reservation_blocks(coord.clone(), plugin_name.clone()) {
+        return .Err(install_reservation_conflict(plugin_name.clone()))
+    }
     let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if install_reservation_blocks(coord.clone(), plugin.name.clone()) || install_reservation_blocks(coord.clone(), plugin.directory.clone()) {
+        return .Err(install_reservation_conflict(plugin.name.clone()))
     }
     let daemon_is_root = match std.os.current_euid() {
         .Some(uid) => uid == 0u32,
@@ -2431,6 +2562,21 @@ pub fn start_plugin_install_job(
         encoded_bytes: 0u64,
     })
     pending_index_add_entry(mut coord, new_idx, ipc_id.clone(), PLUGIN_INSTALL_PLUGIN_NAME.clone(), 0u64)
+    match req.expected_name.clone() {
+        .Some(expected) => {
+            match reserve_plugin_install_name(mut coord, expected.clone(), ipc_id.clone()) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    let outs = coord.fail_ipc(now_ns, ipc_id.clone(), err.0, err.1)
+                    for item in outs {
+                        coord.deferred_ws_outputs.push(OutboundWs { token_raw: item.token_raw, text: item.text.clone() })
+                    }
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
     jobs.push_linear(PluginInstallJob {
         ipc_id,
         req: req.clone(),
@@ -3433,6 +3579,10 @@ priv fn step_install_job(
             if coord.safe_mode {
                 return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
             }
+            match reserve_plugin_install_name(mut coord, staged_plugin.name.clone(), job.ipc_id.clone()) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(err),
+            }
             if job.verify_dir.len() > 0u64 {
                 remove_tree_quiet(job.verify_dir.clone())
                 job.verify_dir = "".clone()
@@ -3722,6 +3872,17 @@ priv fn step_install_job(
             .Ok(()) => {}
             .Err(_) => return .Err(("PluginAdministrationRequiredError", "plugin `${staged_plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone())),
         }
+        match existing.clone() {
+            .Some(prev) => {
+                if prev.name != staged_plugin.name {
+                    match reserve_plugin_install_name(mut coord, prev.name.clone(), job.ipc_id.clone()) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err(err),
+                    }
+                }
+            }
+            .None => {}
+        }
         let hint = match plugins.normalize_directory_hint(job.req.directory_hint.clone()) {
             .Ok(v) => v,
             .Err(err) => return .Err(install_error_code(err)),
@@ -3738,6 +3899,10 @@ priv fn step_install_job(
                 }
                 plugins.disambiguate_directory(base, occupied_directories(coord.clone()))
             }
+        }
+        match reserve_plugin_install_directory(mut coord, job.ipc_id.clone(), target_dir_name.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
         }
         let target_path = "${job.plugins_dir}/${target_dir_name}"
         let journal_path = "${job.plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
@@ -3988,6 +4153,7 @@ pub fn step_plugin_install_jobs(
             }
             .Ok(.Succeeded { outcome }) => {
                 let ipc_id = close_install_job_resources(move job)
+                release_plugin_install_reservation(mut coord, ipc_id.clone())
                 let outs = coord.complete_ipc(
                     now_ns,
                     PLUGIN_INSTALL_PLUGIN_NAME.clone(),
@@ -4005,6 +4171,7 @@ pub fn step_plugin_install_jobs(
             }
             .Err((ename, emsg)) => {
                 let ipc_id = close_install_job_resources(move job)
+                release_plugin_install_reservation(mut coord, ipc_id.clone())
                 let outs = coord.complete_ipc(
                     now_ns,
                     PLUGIN_INSTALL_PLUGIN_NAME.clone(),

@@ -68,6 +68,15 @@ pub enum PluginScope {
     Relative,
 }
 
+/// Metadata-only view of an asset used for conditional GET validation before any payload read.
+pub struct AssetMetadata {
+    pub content_type: str,
+    /// File size in bytes, used for the `ETag` validator.
+    pub size: u64,
+    /// File modification time in nanoseconds since the Unix epoch, when available.
+    pub modified_ns: Option<i64> = Option<i64>.None,
+}
+
 /// Static asset payload returned by `PluginAssetLoader`.
 pub struct AssetBody {
     pub content_type: str,
@@ -78,7 +87,14 @@ pub struct AssetBody {
 
 /// Port implemented by the daemon (using `storage.SafePath`) to serve static and plugin files
 /// without granting `Fs` authority inside `gateway_http`.
+///
+/// `metadata*` methods validate the jail and return `stat` metadata without reading the payload
+/// so a conditional GET can answer `304` without loading the body. `load*` methods are only
+/// called for responses that must carry the payload (200).
 pub service PluginAssetLoader {
+    fn metadata(name: str, rel_path: str) -> Option<AssetMetadata>;
+    fn metadata_static(root: StaticRoot, rel_path: str) -> Option<AssetMetadata>;
+    fn metadata_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetMetadata>;
     fn load(name: str, rel_path: str) -> Option<AssetBody>;
     fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody>;
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody>;
@@ -87,6 +103,9 @@ pub service PluginAssetLoader {
 
 /// Default no-op asset loader for tests and servers that do not serve files.
 pub layer NoPluginAssets: PluginAssetLoader {
+    fn metadata(_name: str, _rel_path: str) -> Option<AssetMetadata> { .None }
+    fn metadata_static(_root: StaticRoot, _rel_path: str) -> Option<AssetMetadata> { .None }
+    fn metadata_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetMetadata> { .None }
     fn load(_name: str, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_static(_root: StaticRoot, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetBody> { .None }
@@ -412,23 +431,23 @@ priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: 
     false
 }
 
-priv fn serve_asset(cfg: GatewayConfig, mut req: http.Request, move asset: AssetBody, no_store: bool, live_wall_secs: u64) -> http.Response {
+/// F37 slice: stable event/code names for the conditional-GET asset shortcut (no new route).
+pub const EVENT_ASSET_NOT_MODIFIED_BODY_SKIPPED: str = "asset_not_modified_body_skipped"
+pub const CODE_ASSET_METADATA_UNAVAILABLE: str = "asset_metadata_unavailable"
+
+@derive(Eq)
+priv enum AssetRouteTarget {
+    Static { root: StaticRoot, rel: str }
+    Bundle { name: str }
+    Scoped { name: str, scope: PluginScope, rel: str }
+}
+
+priv fn serve_asset_body(move asset: AssetBody, no_store: bool) -> http.Response {
     let modified_ns = asset.modified_ns
     let body_len = asset.body.len()
     let modified_opt: Option<std.time.Timestamp> = match modified_ns {
         .Some(ns) => .Some(std.time.Timestamp { ns }),
         .None => .None,
-    }
-    if is_not_modified(cfg, mut req, modified_ns, body_len, no_store, live_wall_secs) {
-        let .Some(ts) = modified_opt else {
-            return http.Response.empty(304u16)
-        }
-        let etag = http.file_etag(body_len, ts)
-        let out = http.Response.empty(304u16)
-            .with_added_header("X-Content-Type-Options", "nosniff")
-            .with_added_header("Last-Modified", http.format_date(ts))
-            .with_added_header("ETag", etag)
-        return out
     }
     let AssetBody { content_type, body, modified_ns: _ } = move asset
     let out = http.Response.bytes(200u16, move body)
@@ -450,9 +469,21 @@ priv fn serve_asset(cfg: GatewayConfig, mut req: http.Request, move asset: Asset
     }
 }
 
+priv fn not_modified_response(meta: AssetMetadata) -> http.Response {
+    let .Some(modified_ns) = meta.modified_ns else {
+        return http.Response.empty(304u16)
+    }
+    let ts = std.time.Timestamp { ns: modified_ns }
+    let etag = http.file_etag(meta.size, ts)
+    http.Response.empty(304u16)
+        .with_added_header("X-Content-Type-Options", "nosniff")
+        .with_added_header("Last-Modified", http.format_date(ts))
+        .with_added_header("ETag", etag)
+}
+
 priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: u32, live_wall_secs: u64) -> http.Response needs { PluginAssetLoader } {
     let no_store = route_id == ROUTE_PLUGIN_LOAD_MAIN || route_id == ROUTE_PLUGIN_FRONTEND_BUNDLE
-    let asset_opt: Option<AssetBody> = if route_id == ROUTE_FRONTEND
+    let target: AssetRouteTarget = if route_id == ROUTE_FRONTEND
         || route_id == ROUTE_STATIC
         || route_id == ROUTE_LOCALES
     {
@@ -468,7 +499,7 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         } else {
             .Locales
         }
-        PluginAssetLoader.load_static(root, rel)
+        .Static { root, rel }
     } else if route_id == ROUTE_PLUGIN_LOAD_MAIN || route_id == ROUTE_PLUGIN_FRONTEND_BUNDLE {
         let raw_name = req.param(0u64) ?? ""
         let name = match decode_safe_segment(raw_name) {
@@ -478,7 +509,7 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         if cfg.safe_mode {
             return err_response(403u16, "Forbidden")
         }
-        PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js")
+        .Bundle { name }
     } else {
         let raw_name = req.param(0u64) ?? ""
         let raw_rel = req.param(1u64) ?? ""
@@ -502,10 +533,27 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         if cfg.safe_mode && scope != .Data {
             return err_response(403u16, "Forbidden")
         }
-        PluginAssetLoader.load_plugin_scope(name, scope, rel)
+        .Scoped { name, scope, rel }
+    }
+    let meta_opt: Option<AssetMetadata> = match target.clone() {
+        .Static { root, rel } => PluginAssetLoader.metadata_static(root, rel),
+        .Bundle { name } => PluginAssetLoader.metadata_plugin_scope(name, .FrontendBundle, "index.js"),
+        .Scoped { name, scope, rel } => PluginAssetLoader.metadata_plugin_scope(name, scope, rel),
+    }
+    let meta = match meta_opt {
+        .Some(m) => m,
+        .None => return err_response(404u16, "Not Found"),
+    }
+    if is_not_modified(cfg, mut req, meta.modified_ns, meta.size, no_store, live_wall_secs) {
+        return not_modified_response(meta)
+    }
+    let asset_opt: Option<AssetBody> = match target {
+        .Static { root, rel } => PluginAssetLoader.load_static(root, rel),
+        .Bundle { name } => PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js"),
+        .Scoped { name, scope, rel } => PluginAssetLoader.load_plugin_scope(name, scope, rel),
     }
     match asset_opt {
-        .Some(asset) => serve_asset(cfg, mut req, move asset, no_store, live_wall_secs),
+        .Some(asset) => serve_asset_body(move asset, no_store),
         .None => err_response(404u16, "Not Found"),
     }
 }

@@ -101,14 +101,14 @@ preference and the running supervisor applies it live without restarting the dae
 | 38 | Uninstall success | `/home/.zerodeck` is not recreated; audit record is in the retained tree | filesystem |
 | 39 | CLI and QAM uninstall | both remove the Polkit policy through the shared executor | filesystem |
 | 40 | Interrupted operation | lease expiry records a terminal failure; QAM stops showing Applying forever | operation log |
-| 41 | External approval then uninstall | `Aplicar plano` completes the uninstall through the single apply route | operation log |
+| 41 | External approval then uninstall | `Apply plan` completes the uninstall through the single apply route | operation log |
 | 42 | Frontend reinjection | `pending_plan` restores the plan id and details from root state | status |
 | 43 | Channel/version/preview controls | Stable, Beta, exact version and managed/full preview are selectable | screenshot/log |
 | 44 | Rollback control | offline rollback is reachable from the QAM and returns the expected generation | status |
 | 45 | Closed QAM input isolation | Steam keys/Enter/Escape are not intercepted while ZeroDeck is closed | manual |
 | 46 | Hidden native tab | Steam visibility stops panel polling; showing it resumes | metrics |
 | 47 | Full Preview return | anchor identity is restored offline | status |
-| 48 | Exact version contract | QAM plan serializes `{kind:"exact_version",version}` and accepts `0.1.8`/`v0.1.8` | plan/log |
+| 48 | Exact version contract | QAM plan serializes `{kind:"exact_version",version}` and accepts `0.1.7`/`v0.1.7` | plan/log |
 | 49 | Cancel over the real dispatcher | `zerodeck/system/cancel` reaches the handler and removes the plan | WebSocket test |
 | 50 | Beta → lower Stable | explicit switch selects the lower stable release; automatic upgrade still refuses it | plan/log |
 | 51 | Old controller capability | daemon hides admin controls instead of offering unsupported commands | status/log |

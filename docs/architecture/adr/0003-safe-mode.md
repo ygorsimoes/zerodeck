@@ -26,7 +26,7 @@ denied there too. The debug hot-reload watcher is not started in safe mode and n
 
 - Recovering a plugin setup needs a restart without the flag.
 - The authenticated UI cannot leave safe mode by itself.
-- CEF safe mode remains a separate, persisted marker for Steam injection failures.
+- CEF safe mode remains separate in-memory supervisor state for Steam injection failures, cleared by `POST /cef/reset` or a service restart.
 
 ## Status
 

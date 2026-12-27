@@ -30,7 +30,7 @@ never gate a merge or a channel.
 | 100 CEF reinjections | **no unbounded attempts, connections, listeners or memory growth** | supervisor soak test |
 | QAM renderer discovery | **once per injection/context**, never per render | bridge budget and tests |
 | QAM tab patch | **one owned wrapper per renderer**, idempotent by tab id | adapter tests |
-| QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, `ControllerAdmin` status path |
+| QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, controller status path |
 | QAM open | the plugin tab polls CEF + system status; health/update are only fetched on the system tab | `QamApp` poll effect |
 | Admin call deadlines | check 180 s, plan 120 s, apply 30 s, status 15 s; controller operations never race the 30 s default | `wsrouter` route deadlines, controller timeouts |
 | Operation lease | a live operation blocks new plans for 15 min, then becomes a terminal failure instead of polling forever; `status` and `operation(id)` apply the same reconciliation | `AdminOperationStore::active` |
@@ -49,17 +49,16 @@ not a latency or throughput regression.
 
 | Guard | Default | Setting |
 |---|---:|---|
-| Calls per plugin | **16** concurrent; extra calls wait for a slot | `SupervisorConfig::max_concurrent_calls` |
-| Queued caller IPC bytes per plugin | **8 MiB** | `SupervisorConfig::max_queued_call_bytes`; released when the writer dequeues the line |
-| Calls per WebSocket connection | **64** in flight + **1024** queued | `ServerConfig::ws_max_in_flight_calls`, `ws_max_queued_calls` |
-| Calls across all WebSocket connections | **256** | `ServerConfig::ws_max_in_flight_calls_global` |
-| Inbound WebSocket message | **16 MiB** | `ServerConfig::ws_max_message_bytes` |
-| IPC newline-delimited JSON line or call | **4 MiB** | `MAX_IPC_LINE_BYTES`, `IPC_READER_LIMIT` |
-| Python worker concurrent dispatches | **32** | `DEFAULT_MAX_IN_FLIGHT`, `--max-in-flight` |
+| Calls per plugin | **16** concurrent; extra calls wait for a slot | `contracts.limits.WORKER_MAX_CONCURRENT_CALLS` |
+| Queued caller IPC bytes per plugin | **8 MiB** | `contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES`; released when the writer dequeues the line |
+| Calls per WebSocket connection | **64** in flight + **1024** queued | `contracts.limits.WS_MAX_IN_FLIGHT_CALLS`, `WS_MAX_QUEUED_CALLS` |
+| Calls across all WebSocket connections | **256** | `contracts.limits.WS_MAX_IN_FLIGHT_CALLS_GLOBAL` |
+| Inbound WebSocket message | **16 MiB** | `contracts.limits.WS_MAX_MESSAGE_BYTES` |
+| IPC newline-delimited JSON line or call | **4 MiB** | `contracts.limits.WORKER_MAX_IPC_LINE_BYTES` |
+| Python worker concurrent dispatches | **32** | `contracts.limits.WORKER_MAX_IN_FLIGHT`, `--max-in-flight` |
 
-The server deadline (`ServerConfig::rpc_timeout`) and supervisor deadline
-(`SupervisorConfig::call_timeout`) are both 60 s by default; they bound waiting and queueing, not
-plugin work. A timed-out Python method still runs.
+The shared server/supervisor deadline (`contracts.limits.RPC_TIMEOUT_NS`) is 60 s by default; it
+bounds waiting and queueing, not plugin work. A timed-out Python method still runs.
 
 ## Method
 

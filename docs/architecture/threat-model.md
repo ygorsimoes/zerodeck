@@ -86,7 +86,7 @@ The important consequences:
 | 7 | Plugin backend escalates to root | `uid`/`gid` drop unless `plugin.json` declares `"root"`; root plugins start only from a root-owned, non-symlinked tree checked on every launch (including restarts); the authenticated UI cannot install, replace or remove `"root"` code | A `"root"` plugin is root. Only adopt reviewed archives |
 | 8 | A compromised update host substitutes an archive or replays an old channel | Ed25519-signed channels; pinned trusted root outside the generation; size and digest in the signed document; immutable releases; build-provenance attestations; `min_updater`; channel and descriptor metadata is authenticated with the pinned root before renewal, including a monotonic authenticated `sequence`, so a writer without the key cannot get tampered data re-signed; qualification evidence is bound to the source SHA/ref, release id and release asset digests; release planning ignores preview tags and mutable releases; channel signing runs only from protected `main`; preview uploads are bound to the signed descriptor; symlinked metadata paths are rejected; the installer verifies the pinned helper, signed manifest and both archives before mutation, preflights disk space, and records an authenticated generation inventory that upgrades/previews verify before activation; Python workers disable bytecode writes so normal runtime cannot invalidate the inventory; offline rollback uses a retained generation | Whoever can sign, or modify `main` and read signing secrets, can ship root code |
 | 9 | `/fetch` or a plugin install is used for SSRF | `OutboundHttpPolicy`: loopback and link-local/metadata ranges blocked, DNS-rebinding pinning, redirect limits, sensitive-header stripping, per-hop checks | Upstream servers still see the request; the policy is not a general-purpose egress firewall |
-| 10 | A plugin call hangs and wedges the daemon | End-to-end deadline starts at call admission (`ServerConfig::rpc_timeout`, default 60 s) and covers local and global slot waits, worker readiness, the per-plugin slot, IPC byte reservation, queueing and the reply; expired waiters are removed by an RAII guard | The method may keep running inside Python; timeouts bound the loader, not plugin work |
+| 10 | A plugin call hangs and wedges the daemon | End-to-end deadline starts at call admission (`contracts.limits.RPC_TIMEOUT_NS`, 60 s) and covers local and global slot waits, worker readiness, the per-plugin slot, IPC byte reservation, queueing and the reply; expired waiters are removed by an RAII guard | The method may keep running inside Python; timeouts bound the loader, not plugin work |
 | 11 | A plugin floods the daemon or exhausts memory | Per-connection 64 in-flight + 1024 queued calls, 256 calls globally, 16 calls per plugin, 8 MiB queued caller IPC bytes per plugin, 4 MiB IPC lines, 16 MiB WebSocket messages, 32 concurrent Python dispatches; bounded request bodies, download caps and log lines | No global rate limit; a local process can still create many connections, though concurrent calls and bytes are capped |
 | 12 | CEF injection is redirected to another debugger or page | Loopback-only debugger and WebSocket validation on the same host/port; `Runtime.evaluate` allowlist; confirmations bound to instance, target and attempt; heartbeat expiry; safe mode that does not gate `/healthz` or `/readyz` | A compromised Steam process is out of scope |
 | 13 | The token leaks through logs | Request spans redact the `auth` query value; tokens are never logged | Log files are readable by the service owner |
@@ -97,10 +97,12 @@ The important consequences:
 ## Guarantees by boundary
 
 - **Daemon API:** every mutating route requires the ephemeral token; browser origins other than
-  Steam's are rejected; non-loopback `Host` values are rejected; the daemon refuses to bind a
-  non-loopback address unless `--allow-non-loopback` is set explicitly. A CEF bootstrap report is
-  accepted only for the daemon instance, target and attempt the supervisor created, and its text is
-  capped at 200 characters, so a page cannot overwrite another attempt's diagnosis.
+  Steam's are rejected; non-loopback `Host` values are rejected. The server binds `127.0.0.1` by
+  default; a non-loopback `SERVER_HOST`/`--host` is an explicit operator decision that exposes
+  `/auth/token` to that network because a remote client can spoof a loopback `Host` header. A CEF
+  bootstrap report is accepted only for the daemon instance, target and attempt the supervisor
+  created, and its text is capped at 200 characters, so a page cannot overwrite another attempt's
+  diagnosis.
 - **Plugin files:** every served path and picker listing resolves inside a canonicalized root;
   served bytes and metadata come from the descriptor opened through the jail; the installer swaps a
   fully validated staging tree, journals the replacement and records its artifact digest.
@@ -117,8 +119,8 @@ The important consequences:
   treated as a separate security principal.
 - Steam serves its UI from `steamloopback.host` and the page content is not attacker-controlled.
 - Root is controlled by the operator; only root can write systemd drop-ins and `/etc/zerodeck`.
-- The daemon binds loopback; publishing the container port on a non-loopback interface is an
-  explicit operator decision that exposes the token.
+- The daemon is deployed with its default loopback bind; publishing the container port on a
+  non-loopback interface or setting a non-loopback `SERVER_HOST` exposes the token.
 - Plugin directories are writable only by the intended user, and privileged store directories only
   by root.
 
@@ -130,7 +132,7 @@ The important consequences:
   corrupt another's files and data.
 - Confidentiality of files already readable by the device user, including plugin bundles and data.
 - Availability against a local denial of service (connection floods, fork bombs, disk filling).
-- Any deployment bound to a non-loopback interface with `--allow-non-loopback`.
+- Any deployment bound to a non-loopback interface or exposing the daemon port outside loopback.
 
 ## Residual risks to track
 

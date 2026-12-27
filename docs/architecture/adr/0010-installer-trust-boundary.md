@@ -23,12 +23,12 @@ different controller capabilities.
   the unprivileged installer cannot read the root-owned persisted floor and does not pass one
   today. Install replay is therefore bounded by the manifest expiry and the installed-version
   downgrade check; the signed channel/release path continues to enforce its own persisted floors
-  independently. `install.sh` keeps the no-toolchain shell floor, the `/dev/stdin` privileged
-  handoff and root-side re-verification for older payloads.
-- The helper never downloads, extracts, elevates or mutates. The signed manifest still names both
-  archives, and the Blood host transaction (`apps/installer`) still re-verifies every byte as root.
-- An older release without the helper continues through the legacy shell checks; a newer release
-  fails closed if its helper asset is missing or mismatched.
+  independently. `install.sh` verifies the embedded helper digest before execution and passes the
+  pinned keyring and verified arguments to `zerodeck-install`.
+- The signed manifest still names both archives, and the Blood host transaction (`apps/installer`)
+  re-verifies every byte as root before mutation.
+- The manual archive ships the helper and its pinned digest; a missing or mismatched helper asset
+  fails closed.
 
 ## Consequences
 

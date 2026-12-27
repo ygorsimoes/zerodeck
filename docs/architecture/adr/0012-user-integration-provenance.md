@@ -2,43 +2,31 @@
 
 ## Context
 
-The installer publishes a link to the root-owned controller and, with `--add-path`, a marked PATH
-block. Uninstall only knew the default `~/.local/bin` link and recognised a block by its markers plus
-an `export PATH=` line, so a custom bin directory or a user edit could be removed or left behind
-without a record of what the installer actually created. A launcher downloaded from release N could
-also install Stable N−1 while qualification was pending, and re-running the installer for the build
-already active still opened a privileged bootstrap transaction and a new backup.
+The installer design publishes a link to the root-owned controller and an optional marked PATH
+block. Without an ownership record, uninstall cannot tell a link or block the installer created
+from a user edit. A launcher downloaded from release N could also install Stable N−1 while
+qualification was pending, and re-running the installer for the build already active could open a
+privileged bootstrap transaction and a new backup.
 
 ## Decision
 
-- `install.sh` writes `~/.local/state/zerodeck/install-integration.json` (schema 2) after creating
-  the user command, PATH blocks and Desktop entries. It records the target user, the home it wrote
-  under, every link with its target and whether this run created it, and for each shell block or
-  Desktop entry the exact SHA-256 of the bytes written plus a creation flag. Schema 1 records are
-  still read conservatively.
-- `--add-path` writes marked blocks to `~/.bashrc` and `~/.profile` for Bash (interactive and login)
-  or `~/.zshrc`/`~/.zprofile` for Zsh. Blocks are idempotent and remain opt-in. Fish is reported as
-  unsupported instead of writing a POSIX snippet it would not read.
-- User-level cleanup is a separate command (`zerodeckctl uninstall --user-integration`) run as the
-  desktop user. The privileged uninstall re-executes that command with the `sudo` user's UID/GID,
-  or with the owner resolved from `/home/deck` and `/etc/passwd` when a root systemd oneshot has no
-  `SUDO_*` environment. It never reads the record or removes anything under the home as root.
-  With a valid record, only artifacts marked as created and still matching their target or digest are
-  removed. Paths outside the target home, unknown shell files, symlinked files, malformed records,
-  unsupported schemas and edited blocks are preserved with their record. A missing record removes
-  only an exact legacy `.profile` block; ambiguous links and Desktop entries are preserved with an
-  explanation.
-- A versioned Desktop launcher passes its own tag as `ZERODECK_INSTALL_PINNED_TAG`. The installer
-  refuses a signed channel that selects another tag before any archive download. A universal
-  installer that omits the pin keeps the channel behaviour.
-- A repeat install takes the user-only repair path only when the active generation digest is exactly
-  the authorized managed digest, the public status has no pending transaction and confirms it, the
-  controller version matches, the host files exist, and the daemon proves the same version, build,
-  invocation and Python readiness. Anything unproven falls back to the normal host plan.
-  `--force-reinstall` opts into the host transaction.
-- Interactive installation offers PATH setup once; noninteractive callers pass `--add-path`. Blocks
-  go to `~/.bashrc` plus the first readable of `.bash_profile`, `.bash_login`, `.profile` (or Zsh
-  files), and a fresh login and interactive Bash are verified with an isolated `HOME`.
+- The ownership policy in `packages/lifecycle/host/user_integration.blood` validates a schema 2
+  `~/.local/state/zerodeck/install-integration.json` record for the target user, the home it wrote
+  under, every link with its target and whether the installer created it, and for each shell block
+  or Desktop entry the exact SHA-256 of the bytes written plus a creation flag. Schema 1 records are
+  read conservatively.
+- The same policy defines marked Bash/Zsh PATH blocks (idempotent and opt-in, with Fish reported as
+  unsupported) and conservatively removes only artifacts marked as created whose bytes still match.
+  Paths outside the target home, unknown shell files, symlinked files, malformed records, newer
+  schemas and edited blocks are preserved with their record; a missing record removes only an
+  exact legacy `.profile` block.
+- User-level cleanup is designed as `zerodeckctl uninstall --user-integration` run as the desktop
+  user, never as root. The privileged uninstall resolves the desktop owner from the invoking `sudo`
+  user or `/home/deck` and `/etc/passwd`.
+- The generated desktop launcher passes its own tag to `install.sh` as `--version <tag>`.
+  `install.sh` forwards that selector to `zerodeck-install`, so an exact-version install follows
+  that signed descriptor instead of a moving channel pointer.
+- `--force-reinstall` opts into the host transaction for a repeat install.
 
 ## Consequences
 
@@ -53,4 +41,7 @@ already active still opened a privileged bootstrap transaction and a new backup.
 
 ## Status
 
-Accepted.
+Accepted. The pure ownership and cleanup policy is implemented and tested in
+`packages/lifecycle/host/user_integration.blood` and `host_tests.blood`. The current Blood installer
+adapter publishes `/home/.zerodeck/bin/zerodeck` and does not yet create the `~/.local/bin` link,
+shell PATH blocks or `install-integration.json` record.

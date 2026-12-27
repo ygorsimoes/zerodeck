@@ -22,7 +22,7 @@ and what it costs, so a later change can either follow it or supersede it explic
 | [0008](0008-cef-runtime-diagnostics.md) | The page reports its runtime to the CEF supervisor | CEF and diagnostics | Accepted |
 | [0009](0009-rootless-migration-requires-a-privileged-helper.md) | Rootless operation is a privileged-helper change, not a `User=` edit | Privilege model | Accepted |
 | [0010](0010-installer-trust-boundary.md) | Installer trust boundary and shared install planning | Installer | Accepted |
-| [0011](0011-preview-authorization.md) | Importable preview authorization | Previews | Accepted |
+| [0011](0011-preview-authorization.md) | Preview authorization and offline return | Previews | Accepted |
 | [0012](0012-user-integration-provenance.md) | Recorded user-level integration and same-build repair | Installer | Accepted |
 | [0013](0013-qualify-drafts-and-release-descriptors.md) | Qualify the draft, then publish and verify promotion | Release train | Accepted |
 | [0016](0016-container-qualification.md) | Release qualification runs the Docker lifecycle suite | Qualification | Accepted |

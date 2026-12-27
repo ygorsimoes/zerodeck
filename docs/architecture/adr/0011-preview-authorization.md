@@ -1,4 +1,4 @@
-# 0011 — Importable preview authorization
+# 0011 — Preview authorization and offline return
 
 ## Context
 
@@ -16,18 +16,19 @@ must remain able to return to a known-good release offline.
   id, archive size/digest and required jobs, then signs a short-lived descriptor. The descriptor names
   bytes, not a branch; every uploaded archive is bound to the descriptor digest and size.
 - The online publisher (ADR 0019) creates one immutable prerelease and updates the signed monotonic
-  index last. The approved offline bundle contains `descriptor.json`, `descriptor.json.sig`, exactly
-  one `payload/*.tar.gz` and `qualification.json`. `zerodeck preview import` verifies the whole bundle
-  before copying it under `<root>/previews/<pr>/<digest>/`; import never stages or activates.
-- `zerodeck preview install --pr … --run … --attempt … --sha …` resolves the immutable record and
-  activates through the normal apply, readiness, quarantine and boot-recovery path.
+  index last. The client verifies the signed index, descriptor and assets before any mutation; the
+  current client has no offline bundle import command.
+- `zerodeck switch pr <N> [--full]` resolves the selected signed index entry and activates through
+  the normal apply, readiness, quarantine and boot-recovery path.
 - A preview may be numerically older than the installed Stable. It keeps the original pre-preview
-  anchor and the previous preview generation out of GC. Replacing an active preview requires
-  `--replace`; entering, replacing and leaving never rewrite the signed channel selection.
-- While a preview is active, `update` and `upgrade` refuse. `update --check-only` reports the
-  persisted channel candidate without fetching metadata or moving a sequence floor.
-- Leaving offline restores the anchor without network access; leaving to a channel selects a fresh
-  signed release and relaxes the downgrade guard only for that explicit transition.
+  anchor and the previous preview generation out of GC. Switching to another PR replaces an active
+  preview while preserving the original anchor; entering, replacing and leaving never rewrite the
+  signed channel selection.
+- While a preview is active, `update`, `upgrade`, channel `switch` and `rollback` refuse.
+  `update --check-only` reports the persisted channel candidate without fetching metadata or moving
+  a sequence floor.
+- Leaving offline (`zerodeck switch back` / `zerodeckctl preview leave --offline`) restores the
+  anchor without network access; the signed channel selection is unchanged.
 - Managed previews replace the daemon, frontend and Python host only. Full previews replace the
   controller, units and recovery path through the native host transaction and are not a sandbox.
   The session records the anchor host/generation/selection and a retained host backup; Full is never
@@ -43,3 +44,7 @@ must remain able to return to a known-good release offline.
   working until the operator leaves it.
 - Full-install previews use the native host transaction; the hosted publisher is the manual
   `preview.yml` workflow and never runs PR code with release secrets.
+
+## Status
+
+Accepted.

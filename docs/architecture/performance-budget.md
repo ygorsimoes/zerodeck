@@ -4,18 +4,36 @@ These are engineering budgets for the release candidate, not Steam Deck measurem
 numbers observed on a physical device are optional context for a pull request or release note; they
 never gate a merge or a channel.
 
-> **Reference measurements:** `zerodeckd` release binary **9.5 MiB**, startup to first `/healthz`
-> **62 ms p95**, idle RSS **9.4 MiB** measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf`.
-> Treat these as development reference measurements, not a device guarantee; re-run `just perf`
-> on the target host to refresh them.
+> **Pre-Blood baseline measurements (macOS arm64):** `zerodeckd` release binary **9.5 MiB**,
+> startup to first `/healthz` **62 ms p95**, idle RSS **9.4 MiB**, measured on macOS arm64 with
+> `ZERODECK_NATIVE=1 just perf`. Treat these as historical development reference measurements, not
+> a device guarantee or a current-runtime result; re-run `just perf` on the target host to refresh
+> them.
 
-## Reference measurements
+## Pre-Blood baseline measurements (macOS arm64)
 
 | Metric | Measured | Context |
 |---|---:|---|
-| Release binary | **9.5 MiB** | release profile |
-| Launch to first `/healthz` reply | **62 ms p95** | p95 over 20 runs, empty plugin directory |
-| Idle memory (RSS) | **9.4 MiB** | no plugin workers, CEF disabled for isolation |
+| Release binary | **9.5 MiB** | pre-Blood baseline, release profile |
+| Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
+| Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
+
+## Current release binary sizes (Blood 0.0.24, Linux x86_64)
+
+All seven release binaries from the container build, measured on Linux x86_64 with Blood 0.0.24:
+
+| Binary | Size |
+|---|---:|
+| `zerodeckd` | **2.9 MiB** |
+| `zerodeckctl` | **2.5 MiB** |
+| `zerodeck-release` | **2.3 MiB** |
+| `zerodeck-install` | **1.6 MiB** |
+| `zerodeck` | **878 KiB** |
+| `zerodeck-recover` | **421 KiB** |
+| `zerodeck-signer` | **324 KiB** |
+
+Startup latency and idle RSS have not been re-measured for the Blood 0.0.24 Linux x86_64 build yet;
+re-run `just perf` on the target host to record them.
 
 ## Budgets
 

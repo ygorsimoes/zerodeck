@@ -65,7 +65,7 @@ More: [developer quickstart](docs/guides/developer-quickstart.md) · [Steam Deck
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Reference measurements: 9.5 MiB release binary and 9.4 MiB idle RSS ([performance budgets](docs/architecture/performance-budget.md)).
+- Current release binary (Blood 0.0.24, Linux x86_64): 2.9 MiB `zerodeckd`; pre-Blood baseline (macOS arm64): 9.5 MiB release binary and 9.4 MiB idle RSS ([performance budgets](docs/architecture/performance-budget.md)).
 
 ## 🎮 Commands
 

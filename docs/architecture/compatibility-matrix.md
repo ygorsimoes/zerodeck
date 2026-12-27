@@ -5,7 +5,14 @@ what is still missing. This matrix describes the code at the named test suites; 
 that every published plugin works. A plugin that depends on a "not yet" row is expected to render a
 diagnostic instead of crashing the panel.
 
-> **At a glance:** plugin loading, Python backends, private IPC, the panel and signed updates are
+Support has three independent layers: SteamOS, the Steam client UI runtime and the ZeroDeck release
+channel. A change in one does not imply a change in the others. The installer and `doctor` detect
+and report the SteamOS version and update channel; the Steam client is tested with Webpack and
+preinstalled React globals, with native ES modules awaiting physical verification; ZeroDeck
+provides signed Stable/Beta channels, monotonic sequences, explicit upgrades, version pinning and
+offline rollback.
+
+> **At a glance: plugin loading, Python backends, private IPC, the panel and signed updates are
 > tested. Wave 3 added behavioral daemon/worker/loopback regression tests for root-plugin
 > preflight, native backends, event broadcast, CEF and legacy HTTP, transactional plugin installs,
 > call deadlines, crash backoff, `remote_binary`, stdout/stderr logging, release tooling and

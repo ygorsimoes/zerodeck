@@ -174,6 +174,19 @@ def parse_harness_args(argv: list[str]) -> HarnessOptions:
     )
 
 
+def count_skip_categories(skipped: list[SkipRecord]) -> Counter[str]:
+    """Counts unique skipped tests per category, deduplicating repeated markers in one test."""
+    counts: Counter[str] = Counter()
+    seen_tests: set[str] = set()
+    for record in skipped:
+        if record.test != "<unknown>":
+            if record.test in seen_tests:
+                continue
+            seen_tests.add(record.test)
+        counts[record.category] += 1
+    return counts
+
+
 def process_output(
     raw_lines: list[str],
     rc: int,
@@ -241,7 +254,7 @@ def process_output(
             )
             outputs.append(rewritten)
             if skipped:
-                counts = Counter(record.category for record in skipped)
+                counts = count_skip_categories(skipped)
                 breakdown = " ".join(f"{cat}={counts[cat]}" for cat in sorted(counts))
                 outputs.append(f"skip categories: {breakdown}")
             continue
@@ -261,7 +274,7 @@ def process_output(
         outputs.append(line)
 
     flush_block()
-    counts = Counter(record.category for record in skipped)
+    counts = count_skip_categories(skipped)
     unexpected = [record for record in skipped if record.reason not in allowed_reasons]
     exit_code = rc
     if exit_code == 0 and fail_on_unexpected and unexpected:

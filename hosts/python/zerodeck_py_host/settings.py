@@ -46,7 +46,23 @@ def _in_process_lock(path: Path) -> Any:
 
 
 def _lock_path(path: Path) -> Path:
-    return path.with_name(f".{path.name}.lock")
+    resolved = Path(os.path.realpath(path))
+    return resolved.with_name(f".{resolved.name}.lock")
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Recursive type-aware JSON value equality (``bool`` is distinct from ``int``/``float``)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if not isinstance(right, dict) or left.keys() != right.keys():
+            return False
+        return all(_values_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        if not isinstance(right, list) or len(left) != len(right):
+            return False
+        return all(_values_equal(left[index], right[index]) for index in range(len(left)))
+    return bool(left == right)
 
 
 @contextmanager
@@ -129,7 +145,7 @@ class SettingsManager:
         changed = {
             key: value
             for key, value in current.items()
-            if key not in baseline or baseline[key] != value
+            if key not in baseline or not _values_equal(baseline[key], value)
         }
 
         merged = disk_state
@@ -145,7 +161,10 @@ class SettingsManager:
 
         # Only advance the synced snapshot after the atomic replace succeeds, so a failed
         # write keeps this delta pending for the next commit and never invents disk state.
-        self.settings = deepcopy(merged)
+        # Update `self.settings` in place so callers holding a cached dict reference keep writing
+        # through the same object after commit; `_baseline` stays a detached synced snapshot.
+        self.settings.clear()
+        self.settings.update(deepcopy(merged))
         self._baseline = deepcopy(merged)
 
     def _read_for_merge(self) -> tuple[dict[str, Any], bytes | None]:
@@ -166,6 +185,15 @@ class SettingsManager:
         return merged, None
 
     def _backup_corrupt(self, raw: bytes) -> None:
+        prefix = f"{self.path.name}.corrupt-"
+        for existing in self.path.parent.iterdir():
+            if not (existing.name.startswith(prefix) and existing.name.endswith(".bak")):
+                continue
+            try:
+                if existing.read_bytes() == raw:
+                    return
+            except OSError:
+                continue
         stamp = time.time_ns()
         backup_path = Path(f"{self.path}.corrupt-{stamp}.bak")
         while backup_path.exists():

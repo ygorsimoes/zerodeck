@@ -144,10 +144,32 @@ class TestHarnessTests(unittest.TestCase):
         res = harness.process_output(sample.splitlines(), 0)
         self.assertEqual(res.exit_code, 0)
         self.assertEqual(len(res.skipped), 2)
+        self.assertEqual(res.category_counts, {"root": 1})
         self.assertIn(
             "ok listed=0 picked=2 executed=1 passed=1 failed=0 skipped=1 refused=0",
             res.lines,
         )
+        self.assertIn("skip categories: root=1", res.lines)
+
+    def test_skip_categories_counts_unique_tests_across_blocks(self) -> None:
+        sample = (
+            "pkg.first (depth 0, Direct) native\n"
+            "  pass cases=1\n"
+            "pkg_tests.blood:10: BLOOD_TEST_SKIP_V1 requires root privileges\n"
+            "pkg_tests.blood:11: BLOOD_TEST_SKIP_V1 requires non-root privileges\n"
+            "pkg.second (depth 0, Direct) native\n"
+            "  pass cases=1\n"
+            "pkg_tests.blood:20: BLOOD_TEST_SKIP_V1 requires root privileges\n"
+            "ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0\n"
+        )
+        res = harness.process_output(sample.splitlines(), 0)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.category_counts, {"root": 2})
+        self.assertIn(
+            "ok listed=0 picked=3 executed=1 passed=1 failed=0 skipped=2 refused=0",
+            res.lines,
+        )
+        self.assertIn("skip categories: root=2", res.lines)
 
     def test_skipped_but_failed_test_keeps_failure_output_and_passed_count(self) -> None:
         sample = (

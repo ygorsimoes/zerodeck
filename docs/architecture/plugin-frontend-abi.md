@@ -66,8 +66,9 @@ that threw before the panel committed, therefore cannot pin the page: the next i
   before resolving and cannot be cancelled by a disable event or generation change. The generation
   guard protects factory execution and activation, so a stale load never runs its factory or mounts;
   a stale post-factory definition is discarded and dismounted (with any `onDismount` error caught so
-  attempt resources are still released). Optional `importTimeoutMs` emits a structured warning for a
-  pending `import()` without cancelling evaluation.
+  attempt resources are still released). `importTimeoutMs` is an opt-in diagnostic option
+  (not configured by the shipped frontend); when set it emits a structured warning for a pending
+  `import()` without cancelling evaluation.
 - Legacy bundles are evaluated with indirect `eval` to preserve the completion value of an IIFE,
   including a trailing semicolon and a source-map comment, matching the published Decky contract.
 

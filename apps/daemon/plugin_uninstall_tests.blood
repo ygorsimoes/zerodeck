@@ -222,6 +222,24 @@ pub fn pu_plugin(name: str, directory: str) -> DiscoveredPlugin {
     }
 }
 
+priv fn pu_pending_call(mut coord: CallCoordinator, name: str) {
+    let subs = Vec.new<u64>()
+    subs.push(7u64)
+    coord.pending.push(PendingCall {
+        ipc_id: "ipc-uninstall".clone(),
+        plugin_name: name.clone(),
+        method_name: "ping".clone(),
+        args_json: "[]".clone(),
+        key: replay.DedupKey {
+            scope: replay.SyncScope.Session("uninstall-order".clone()),
+            id: 77u64,
+            route: "loader/call_plugin_method".clone(),
+            args_key: "[]".clone(),
+        },
+        subscribers: subs,
+    })
+}
+
 pub fn pu_seed(mut coord: CallCoordinator, name: str, directory: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     coord.plugin_manager_ready = true
     coord.plugins_dir = "/plugins".clone()
@@ -527,6 +545,83 @@ test "F03 uninstall treats non-ENOENT lstat errors as failures, not absence" {
         assert coord.inventory_revision == rev0
         assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
         assert find_known_plugin(coord.clone(), "Demo".clone()) is .None
+    }
+}
+
+test "F03 uninstall partial purge keeps pending RPCs until durable purge succeeds" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let coord = CallCoordinator.new()
+        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
+        pu_pending_call(mut coord, "Demo".clone())
+        fs.add_rule("remove_tree", "/plugins/Demo".clone(), 1u64, std.os.EIO)
+
+        match uninstall_plugin_managed(mut coord, "Demo".clone(), true, 1000u64) {
+            .Ok(value) => {
+                std.test.fail_msg("uninstall reported success `${value}` despite tree removal failure")
+                return
+            }
+            .Err((ename, emsg)) => {
+                assert ename == "BackendError"
+                assert emsg.contains(CODE_UNINSTALL_PARTIAL_PURGE)
+            }
+        }
+        assert coord.pending.len() == 1u64
+        assert coord.deferred_ws_outputs.len() == 0u64
+        assert find_known_plugin(coord.clone(), "Demo".clone()) is .Some(_)
+
+        assert uninstall_plugin_managed(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert coord.pending.len() == 0u64
+        assert coord.deferred_ws_outputs.len() == 1u64
+        assert coord.deferred_ws_outputs[0u64].text.contains("\"type\":2")
+    }
+}
+
+test "F03 restore_pending_trees aborts on stat error and keeps the journal" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide { std.sys.MemFs, FailFs(fs_layer) } {
+        let target = "/plugins/FailPlug".clone()
+        let backup = "/plugins/.FailPlug.previous-old".clone()
+        let journal_path = "/plugins/.zerodeck-install-FailPlug.json".clone()
+        std.sys.Fs.make_dir_all(backup.clone())?
+        std.sys.Fs.write("${backup}/package.json", std.bytes.of_str("{\"version\":\"1.0.0\",\"type\":\"module\"}"))?
+        let journal = match plugins.begin(
+            "FailPlug".clone(),
+            "cand-rev".clone(),
+            "inst-2".clone(),
+            .Some(".FailPlug.previous-old".clone()),
+            true,
+        ) {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        std.sys.Fs.write(journal_path.clone(), plugins.journal_to_bytes(journal.clone()))?
+        let pending = PendingReplacement {
+            directory: "FailPlug".clone(),
+            target_path: target.clone(),
+            backup_path: backup.clone(),
+            journal_path: journal_path.clone(),
+            staging_root: "/plugins/.zerodeck-install-fail.extract-staging".clone(),
+            replaced: true,
+            journal,
+        }
+        fs.add_rule("stat", "/plugins/FailPlug".clone(), 1u64, std.os.EACCES)
+
+        assert !restore_pending_trees(pending)
+        assert fs.failures() == 1u64
+        // The unknown stat result is not treated as an absent target: no backup rename happens.
+        assert std.sys.Fs.exists(target.clone())? is false
+        assert std.sys.Fs.exists(backup.clone())? is true
+        assert std.sys.Fs.exists(journal_path.clone())? is true
     }
 }
 

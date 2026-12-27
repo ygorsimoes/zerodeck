@@ -320,6 +320,56 @@ test "failed async install before and after journal releases reservation and con
     }
 }
 
+test "directory reservation applies to every name reservation held by the same job" {
+    provide { std.sys.Host } {
+        let coord = CallCoordinator.new()
+        match reserve_plugin_install_name(mut coord, "OldName".clone(), "job-1".clone()) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        match reserve_plugin_install_name(mut coord, "NewName".clone(), "job-1".clone()) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert coord.plugin_install_reservations.len() == 2u64
+        match reserve_plugin_install_directory(mut coord, "job-1".clone(), "PlugDir".clone()) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert coord.plugin_install_reservations.len() == 2u64
+        assert coord.plugin_install_reservations[0u64].directory == "PlugDir"
+        assert coord.plugin_install_reservations[1u64].directory == "PlugDir"
+        assert install_reservation_blocks(coord.clone(), "PlugDir".clone()) is true
+
+        match reserve_plugin_install_name(mut coord, "OtherName".clone(), "job-2".clone()) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        match reserve_plugin_install_directory(mut coord, "job-2".clone(), "PlugDir".clone()) {
+            .Err(err) => assert err.0 == "OperationConflictError",
+            .Ok(_) => {
+                std.test.fail_msg("directory reservation accepted a conflicting owner")
+                return
+            }
+        }
+        release_plugin_install_reservation(mut coord, "job-1".clone())
+        assert coord.plugin_install_reservations.len() == 1u64
+        assert coord.plugin_install_reservations[0u64].plugin_name == "OtherName"
+    }
+}
+
 test "uninstall reload and disable racing an in-flight install fail closed then succeed after commit" {
     provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-admin-race")?
@@ -391,6 +441,15 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
                 return
             }
         }
+        let reserved_order = Vec.new<str>()
+        reserved_order.push("FixturePlug".clone())
+        match set_plugin_order_managed(mut coord, reserved_order) {
+            .Err(err) => assert err.0 == "OperationConflictError",
+            .Ok(_) => {
+                std.test.fail_msg("order was accepted while install reserved the identity")
+                return
+            }
+        }
         // A second install with a different hint is refused at admission as well.
         start_plugin_install_job(
             mut jobs,
@@ -428,6 +487,15 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
             .Ok(result) => assert result == "true",
             .Err(err) => {
                 std.test.fail_msg("disable after commit failed: ${err.0}: ${err.1}")
+                return
+            }
+        }
+        let committed_order = Vec.new<str>()
+        committed_order.push("FixturePlug".clone())
+        match set_plugin_order_managed(mut coord, committed_order) {
+            .Ok(result) => assert result == "true",
+            .Err(err) => {
+                std.test.fail_msg("order after commit failed: ${err.0}: ${err.1}")
                 return
             }
         }

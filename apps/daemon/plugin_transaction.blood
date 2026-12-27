@@ -110,11 +110,12 @@ pub fn stop_worker_by_name(
 /// On failure, the `published` journal MUST remain on disk for startup reconciliation.
 pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
     let target_removed = match lstat_optional(pending.target_path.clone()) {
+        .Ok(.None) => true,
         .Ok(.Some(_)) => match (try std.sys.Fs.remove_tree(pending.target_path.clone())) {
             .Ok(()) => true,
             .Err(_) => false,
         },
-        _ => true,
+        .Err(_) => false,
     }
     if !target_removed {
         return false

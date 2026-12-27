@@ -1,0 +1,950 @@
+/// Package graph manifest, lock, FFI and source scanner helpers.
+///
+/// Mirrors the parsing and scanner semantics of the former `tools/check-graph.sh`
+/// (bash + embedded Python) so `zerodeck-policy graph` preserves its diagnostics.
+namespace policy
+
+@derive(Eq)
+pub struct GraphDep {
+    pub name: str,
+    pub caps: Vec<str>,
+    pub allow_ffi: bool,
+}
+
+@derive(Eq)
+pub struct GraphPackage {
+    pub name: str,
+    pub dir: str,
+    pub rel_manifest: str,
+    pub caps: Vec<str>,
+    pub test_caps: Vec<str>,
+    pub deps: Vec<GraphDep>,
+    pub test_deps: Vec<GraphDep>,
+    pub has_ffi: bool,
+    pub ffi_raw: str,
+}
+
+@derive(Eq)
+pub struct GraphExternal {
+    pub name: str,
+    pub caps: Vec<str>,
+    pub deps: Vec<str>,
+    pub test_only: bool,
+}
+
+pub fn gp_str_list(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn gp_sorted_unique(items_in: Vec<str>) -> Vec<str> {
+    let items: Vec<str> = []
+    for item in items_in {
+        items.push(item.clone())
+    }
+    let a: u64 = 1u64
+    while a < items.len() {
+        let b: u64 = a
+        while b > 0u64 && items[b] < items[b - 1u64] {
+            let tmp: str = items[b].clone()
+            items[b] = items[b - 1u64].clone()
+            items[b - 1u64] = tmp
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    let out: Vec<str> = []
+    for item in items {
+        if out.len() == 0u64 || out[out.len() - 1u64] != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn gp_contains(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn gp_subset(small: [str], large: [str]) -> bool {
+    for item in small {
+        if !gp_contains(large, item.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn gp_difference(left: [str], right: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in left {
+        if !gp_contains(right, item.clone()) {
+            out.push(item.clone())
+        }
+    }
+    gp_sorted_unique(out)
+}
+
+pub fn gp_same_strings(left: [str], right: [str]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn gp_list_repr(items: [str]) -> str {
+    if items.len() == 0u64 {
+        return "[]".clone()
+    }
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push("'${item}'")
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+pub fn gp_tuple_repr(items: [str]) -> str {
+    if items.len() == 0u64 {
+        return "()".clone()
+    }
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push("'${item}'")
+    }
+    if items.len() == 1u64 {
+        return "(${std.text.join(parts, ", ")},)".clone()
+    }
+    "(${std.text.join(parts, ", ")})"
+}
+
+fn gp_word(b: u8) -> bool {
+    is_ident_char(b)
+}
+
+pub fn gp_find_matching(
+    text: str,
+    open_index: u64,
+    open_ch: u8,
+    close_ch: u8,
+) -> u64 {
+    let depth: u64 = 0u64
+    let in_string: bool = false
+    let escaped: bool = false
+    let i: u64 = open_index
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+        } else if b == 34u8 {
+            in_string = true
+        } else if b == open_ch {
+            depth = depth + 1u64
+        } else if b == close_ch {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+        i = i + 1u64
+    }
+    text.len
+}
+
+pub fn gp_find_byte(text: str, from: u64, needle: u8) -> u64 {
+    let i: u64 = from
+    while i < text.len {
+        if text.byte(i) == needle {
+            return i
+        }
+        i = i + 1u64
+    }
+    text.len
+}
+
+priv fn gp_read_quoted(text: str, start: u64) -> (str, u64) {
+    let out: Vec<u8> = []
+    let i: u64 = start + 1u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 92u8 && i + 1u64 < text.len {
+            let nxt: u8 = text.byte(i + 1u64)
+            if nxt == 110u8 {
+                out.push(10u8)
+            } else if nxt == 114u8 {
+                out.push(13u8)
+            } else if nxt == 116u8 {
+                out.push(9u8)
+            } else {
+                out.push(nxt)
+            }
+            i = i + 2u64
+            continue
+        }
+        if b == 34u8 {
+            let s: str = try {
+                std.text.from_utf8(out)?
+            } catch {
+                std.Malformed { .. } => "".clone(),
+            }
+            return (s, i + 1u64)
+        }
+        out.push(b)
+        i = i + 1u64
+    }
+    ("".clone(), text.len)
+}
+
+pub fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn gp_parse_fields(
+    body: str,
+    context: str,
+    mut errors: Vec<str>,
+) -> Vec<ParsedField> {
+    let fields: Vec<ParsedField> = []
+    let i: u64 = 0u64
+    let n: u64 = body.len
+    while i < n {
+        while i < n && (is_ascii_ws(body.byte(i)) || body.byte(i) == 44u8 || body.byte(i) == 59u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        if !is_ident_start(body.byte(i)) {
+            errors.push("${context}: unexpected token in package.blood/manifest")
+            break
+        }
+        let key_start: u64 = i
+        while i < n && is_ident_char(body.byte(i)) {
+            i = i + 1u64
+        }
+        let key: str = body[key_start..i].clone()
+        while i < n && is_ascii_ws(body.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n || body.byte(i) != 58u8 {
+            errors.push("${context}: field '${key}' missing ':'")
+            break
+        }
+        i = i + 1u64
+        while i < n && is_ascii_ws(body.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= n {
+            errors.push("${context}: field '${key}' has no value")
+            break
+        }
+        let kind: FieldKind = FieldKind.Scalar
+        let value: str = "".clone()
+        let lead: u8 = body.byte(i)
+        if lead == 91u8 {
+            let end: u64 = gp_find_matching(body, i, 91u8, 93u8)
+            if end >= n {
+                errors.push("${context}: unclosed list '${key}'")
+                break
+            }
+            kind = FieldKind.List
+            value = body[i + 1u64..end].clone()
+            i = end + 1u64
+        } else if lead == 123u8 {
+            let end: u64 = gp_find_matching(body, i, 123u8, 125u8)
+            if end >= n {
+                errors.push("${context}: unclosed block '${key}'")
+                break
+            }
+            kind = FieldKind.Block
+            value = body[i + 1u64..end].clone()
+            i = end + 1u64
+        } else if lead == 34u8 {
+            let (text_value, next_i) = gp_read_quoted(body, i)
+            kind = FieldKind.String
+            value = text_value
+            i = next_i
+        } else {
+            let token_start: u64 = i
+            while i < n {
+                let b: u8 = body.byte(i)
+                if is_ascii_ws(b) || b == 44u8 || b == 59u8 || b == 93u8 || b == 125u8 {
+                    break
+                }
+                i = i + 1u64
+            }
+            let token: str = body[token_start..i].clone()
+            if token.len == 0u64 {
+                errors.push("${context}: empty value for '${key}'")
+                break
+            }
+            let probe: u64 = i
+            while probe < n && is_ascii_ws(body.byte(probe)) {
+                probe = probe + 1u64
+            }
+            if probe < n && body.byte(probe) == 123u8 {
+                let end: u64 = gp_find_matching(body, probe, 123u8, 125u8)
+                if end >= n {
+                    errors.push("${context}: unclosed block for '${key}'")
+                    break
+                }
+                kind = FieldKind.Block
+                value = body[probe + 1u64..end].clone()
+                i = end + 1u64
+            } else if probe < n && body.byte(probe) == 91u8 {
+                let end: u64 = gp_find_matching(body, probe, 91u8, 93u8)
+                if end >= n {
+                    errors.push("${context}: unclosed list for '${key}'")
+                    break
+                }
+                kind = FieldKind.List
+                value = body[probe + 1u64..end].clone()
+                i = end + 1u64
+            } else {
+                kind = FieldKind.Scalar
+                value = token
+            }
+        }
+        match gp_field_index(fields.view_of(), key.clone()) {
+            .Some(idx) => {
+                errors.push("${context}: duplicate field '${key}'")
+                fields[idx] = ParsedField { key, kind, value }
+            }
+            .None => {
+                fields.push(ParsedField { key, kind, value })
+            }
+        }
+    }
+    fields
+}
+
+pub fn gp_as_string(
+    fields: [ParsedField],
+    key: str,
+    context: str,
+    mut errors: Vec<str>,
+) -> str {
+    match gp_field_index(fields, key.clone()) {
+        .None => {
+            errors.push("${context}: required field '${key}' is missing")
+            "".clone()
+        }
+        .Some(idx) => {
+            if !(fields[idx].kind is .String) {
+                errors.push("${context}: field '${key}' must be a string")
+                "".clone()
+            } else {
+                fields[idx].value.clone()
+            }
+        }
+    }
+}
+
+pub fn gp_parse_caps(raw: str, context: str, mut errors: Vec<str>) -> Vec<str> {
+    let caps: Vec<str> = []
+    let leftover_non_ws: bool = false
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b == 46u8 && i + 1u64 < raw.len && is_ascii_alpha(raw.byte(i + 1u64)) {
+            let start: u64 = i + 1u64
+            let j: u64 = start + 1u64
+            while j < raw.len && is_ident_char(raw.byte(j)) {
+                j = j + 1u64
+            }
+            caps.push(raw[start..j].clone())
+            i = j
+            continue
+        }
+        if b != 44u8 && !is_ascii_ws(b) {
+            leftover_non_ws = true
+        }
+        i = i + 1u64
+    }
+    if leftover_non_ws {
+        errors.push("${context}: malformed caps list")
+    }
+    gp_sorted_unique(caps)
+}
+
+pub fn gp_parse_caps_field(
+    fields: [ParsedField],
+    key: str,
+    context: str,
+    mut errors: Vec<str>,
+) -> Vec<str> {
+    match gp_field_index(fields, key.clone()) {
+        .None => [],
+        .Some(idx) => {
+            if !(fields[idx].kind is .List) {
+                errors.push("${context}: '${key}' must be a list")
+                []
+            } else {
+                gp_parse_caps(fields[idx].value.clone(), "${context}.${key}", mut errors)
+            }
+        }
+    }
+}
+
+pub fn gp_parse_bool_field(
+    fields: [ParsedField],
+    key: str,
+    default: bool,
+    context: str,
+    mut errors: Vec<str>,
+) -> bool {
+    match gp_field_index(fields, key.clone()) {
+        .None => default,
+        .Some(idx) => {
+            if !(fields[idx].kind is .Scalar)
+                || (fields[idx].value != "true" && fields[idx].value != "false") {
+                errors.push("${context}: '${key}' must be true or false")
+                default
+            } else {
+                fields[idx].value == "true"
+            }
+        }
+    }
+}
+
+pub fn gp_parse_dep_blocks(
+    raw_list: str,
+    context: str,
+    mut errors: Vec<str>,
+) -> Vec<GraphDep> {
+    let deps: Vec<GraphDep> = []
+    let i: u64 = 0u64
+    let n: u64 = raw_list.len
+    while i < n {
+        while i < n && (is_ascii_ws(raw_list.byte(i)) || raw_list.byte(i) == 44u8 || raw_list.byte(i) == 59u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let starts_dep: bool = i + 3u64 <= n && raw_list[i..i + 3u64] == "Dep"
+        let dep_boundary_bad: bool = i + 3u64 < n && is_ident_char(raw_list.byte(i + 3u64))
+        if !starts_dep || dep_boundary_bad {
+            errors.push("${context}: unexpected item in dependency list")
+            break
+        }
+        let j: u64 = i + 3u64
+        while j < n && is_ascii_ws(raw_list.byte(j)) {
+            j = j + 1u64
+        }
+        if j >= n || raw_list.byte(j) != 123u8 {
+            errors.push("${context}: Dep without '{' block")
+            break
+        }
+        let end: u64 = gp_find_matching(raw_list, j, 123u8, 125u8)
+        if end >= n {
+            errors.push("${context}: unclosed Dep")
+            break
+        }
+        let dep_body: str = raw_list[j + 1u64..end].clone()
+        let dep_fields: Vec<ParsedField> = gp_parse_fields(dep_body, "${context}.Dep", mut errors)
+        let dep_name: str = gp_as_string(dep_fields.view_of(), "name", "${context}.Dep", mut errors)
+        let dep_context: str = "${context}.Dep(${dep_name})"
+        let dep_caps: Vec<str> = match gp_field_index(dep_fields.view_of(), "caps".clone()) {
+            .None => [],
+            .Some(cidx) => {
+                if !(dep_fields[cidx].kind is .List) {
+                    errors.push("${dep_context}: 'caps' must be a list")
+                    []
+                } else {
+                    gp_parse_caps(
+                        dep_fields[cidx].value.clone(),
+                        "${dep_context}.caps",
+                        mut errors,
+                    )
+                }
+            }
+        }
+        let allow_ffi: bool = gp_parse_bool_field(
+            dep_fields.view_of(),
+            "allow_ffi".clone(),
+            false,
+            dep_context.clone(),
+            mut errors,
+        )
+        deps.push(GraphDep {
+            name: dep_name,
+            caps: dep_caps,
+            allow_ffi,
+        })
+        i = end + 1u64
+    }
+    deps
+}
+
+pub fn gp_dirname(rel: str) -> str {
+    let last: u64 = rel.len
+    let i: u64 = 0u64
+    while i < rel.len {
+        if rel.byte(i) == 47u8 {
+            last = i
+        }
+        i = i + 1u64
+    }
+    if last >= rel.len {
+        "".clone()
+    } else {
+        rel[0u64..last].clone()
+    }
+}
+
+pub fn gp_basename(rel: str) -> str {
+    let last: u64 = rel.len
+    let i: u64 = 0u64
+    while i < rel.len {
+        if rel.byte(i) == 47u8 {
+            last = i
+        }
+        i = i + 1u64
+    }
+    if last >= rel.len {
+        rel.clone()
+    } else {
+        rel[last + 1u64..rel.len].clone()
+    }
+}
+
+priv fn gp_matches_at(text: str, pos: u64, literal: str) -> bool {
+    if pos + literal.len > text.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < literal.len {
+        if text.byte(pos + i) != literal.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn gp_word_boundary_before(text: str, pos: u64) -> bool {
+    if pos == 0u64 {
+        return true
+    }
+    !gp_word(text.byte(pos - 1u64))
+}
+
+priv fn gp_find_keyword_brace_from(
+    text: str,
+    keyword: str,
+    start: u64,
+) -> Option<(u64, u64)> {
+    let i: u64 = start
+    while i < text.len {
+        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword.clone()) {
+            let j: u64 = i + keyword.len
+            while j < text.len && is_ascii_ws(text.byte(j)) {
+                j = j + 1u64
+            }
+            if j < text.len && text.byte(j) == 123u8 {
+                return .Some((i, j))
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn gp_find_keyword_brace(text: str, keyword: str) -> Option<u64> {
+    match gp_find_keyword_brace_from(text, keyword, 0u64) {
+        .Some((_start, open)) => .Some(open),
+        .None => .None,
+    }
+}
+
+pub fn gp_find_all_keyword_braces(text: str, keyword: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let pos: u64 = 0u64
+    while pos < text.len {
+        match gp_find_keyword_brace_from(text, keyword.clone(), pos) {
+            .Some((_start, open)) => {
+                out.push(open)
+                pos = open + 1u64
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn gp_find_extern_service_braces(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < text.len {
+        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, "extern".clone()) {
+            let j: u64 = i + 6u64
+            let ws_start: u64 = j
+            while j < text.len && is_ascii_ws(text.byte(j)) {
+                j = j + 1u64
+            }
+            if j > ws_start && gp_matches_at(text, j, "service".clone()) {
+                j = j + 7u64
+                let ws2: u64 = j
+                while j < text.len && is_ascii_ws(text.byte(j)) {
+                    j = j + 1u64
+                }
+                if j > ws2 && j < text.len {
+                    let b: u8 = text.byte(j)
+                    if is_ascii_alpha(b) || b == 95u8 {
+                        j = j + 1u64
+                        while j < text.len && is_ident_char(text.byte(j)) {
+                            j = j + 1u64
+                        }
+                        let k: u64 = j
+                        while k < text.len && is_ascii_ws(text.byte(k)) {
+                            k = k + 1u64
+                        }
+                        if k < text.len && text.byte(k) == 123u8 {
+                            out.push(k)
+                            i = k + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn gp_find_fn_matches(body: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let i: u64 = 0u64
+    while i < body.len {
+        if gp_word_boundary_before(body, i) && gp_matches_at(body, i, "fn".clone()) {
+            let j: u64 = i + 2u64
+            let ws_start: u64 = j
+            while j < body.len && is_ascii_ws(body.byte(j)) {
+                j = j + 1u64
+            }
+            if j > ws_start && j < body.len {
+                let b: u8 = body.byte(j)
+                if is_ascii_alpha(b) || b == 95u8 {
+                    let name_start: u64 = j
+                    j = j + 1u64
+                    while j < body.len && is_ident_char(body.byte(j)) {
+                        j = j + 1u64
+                    }
+                    let fn_name: str = body[name_start..j].clone()
+                    while j < body.len && is_ascii_ws(body.byte(j)) {
+                        j = j + 1u64
+                    }
+                    if j < body.len && body.byte(j) == 40u8 {
+                        out.push((fn_name, j + 1u64))
+                        i = j + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn gp_find_alias(stmt: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < stmt.len {
+        if stmt.byte(i) == 61u8 {
+            let j: u64 = i + 1u64
+            while j < stmt.len && is_ascii_ws(stmt.byte(j)) {
+                j = j + 1u64
+            }
+            if j < stmt.len && stmt.byte(j) == 34u8 {
+                let close: u64 = gp_find_byte(stmt, j + 1u64, 34u8)
+                if close < stmt.len && close > j + 1u64 {
+                    return .Some(stmt[j + 1u64..close].clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str> {
+    let stripped: str = strip_comments(raw_text)
+    let symbols: Vec<str> = []
+    let opens: Vec<u64> = gp_find_extern_service_braces(stripped.clone())
+    for open_idx in opens {
+        let close_idx: u64 = gp_find_matching(stripped.clone(), open_idx, 123u8, 125u8)
+        if close_idx >= stripped.len {
+            errors.push("unclosed extern service block")
+            continue
+        }
+        let body: str = stripped[open_idx + 1u64..close_idx].clone()
+        for (fn_name, after_paren) in gp_find_fn_matches(body.clone()) {
+            let semi: u64 = gp_find_byte(body.clone(), after_paren, 59u8)
+            let stmt: str = body[after_paren..semi].clone()
+            match gp_find_alias(stmt) {
+                .Some(alias) => symbols.push(alias),
+                .None => symbols.push(fn_name.clone()),
+            }
+        }
+    }
+    symbols
+}
+
+pub fn gp_quoted_strings(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == 34u8 {
+            let close: u64 = gp_find_byte(text, i + 1u64, 34u8)
+            if close >= text.len {
+                break
+            }
+            if close > i + 1u64 {
+                out.push(text[i + 1u64..close].clone())
+                i = close + 1u64
+                continue
+            }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
+    let i: u64 = 0u64
+    while i < text.len {
+        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword.clone()) {
+            let j: u64 = i + keyword.len
+            while j < text.len && is_ascii_ws(text.byte(j)) {
+                j = j + 1u64
+            }
+            if j < text.len && text.byte(j) == 58u8 {
+                j = j + 1u64
+                while j < text.len && is_ascii_ws(text.byte(j)) {
+                    j = j + 1u64
+                }
+                if j < text.len && text.byte(j) == 91u8 {
+                    let close: u64 = gp_find_byte(text, j + 1u64, 93u8)
+                    if close < text.len {
+                        let group: str = text[j + 1u64..close].clone()
+                        return .Some(gp_quoted_strings(group))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn gp_has_tls_reference(code: str) -> bool {
+    let http_tls: str = std.text.concat("http.", "Tls")
+    if std.text.contains(code.clone(), http_tls) {
+        return true
+    }
+    let tls_transport: str = std.text.concat("Tls", "Transport")
+    if std.text.contains(code.clone(), tls_transport) {
+        return true
+    }
+    let tls_dot: str = std.text.concat("tls", ".")
+    let i: u64 = 0u64
+    while i < code.len {
+        if gp_word_boundary_before(code, i) && gp_matches_at(code, i, tls_dot.clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn gp_parse_manifest(
+    rel: str,
+    text: str,
+    mut errors: Vec<str>,
+) -> Option<GraphPackage> {
+    let raw: str = strip_comments(text)
+    let open_index: u64 = match gp_find_keyword_brace(raw.clone(), "Package".clone()) {
+        .Some(idx) => idx,
+        .None => {
+            errors.push("${rel}: missing Package block")
+            return .None
+        }
+    }
+    let close_index: u64 = gp_find_matching(raw.clone(), open_index, 123u8, 125u8)
+    if close_index >= raw.len {
+        errors.push("${rel}: unclosed Package block")
+        return .None
+    }
+    let body: str = raw[open_index + 1u64..close_index].clone()
+    let fields: Vec<ParsedField> = gp_parse_fields(body, rel.clone(), mut errors)
+    let name: str = gp_as_string(fields.view_of(), "name".clone(), rel.clone(), mut errors)
+    if name.len == 0u64 {
+        return .None
+    }
+    let display: str = "${rel} (${name})"
+    let caps: Vec<str> = match gp_field_index(fields.view_of(), "caps".clone()) {
+        .None => {
+            errors.push("${display} does not declare caps: (without caps the ceiling is everything); declare caps: [] or the exact list")
+            []
+        }
+        .Some(_) => gp_parse_caps_field(fields.view_of(), "caps".clone(), display.clone(), mut errors),
+    }
+    let test_caps: Vec<str> = gp_parse_caps_field(
+        fields.view_of(),
+        "test_caps".clone(),
+        display.clone(),
+        mut errors,
+    )
+    let has_ffi: bool = gp_field_index(fields.view_of(), "ffi".clone()) is .Some(_)
+    let ffi_raw: str = match gp_field_index(fields.view_of(), "ffi".clone()) {
+        .Some(idx) => fields[idx].value.clone(),
+        .None => "".clone(),
+    }
+    let deps: Vec<GraphDep> = match gp_field_index(fields.view_of(), "deps".clone()) {
+        .None => [],
+        .Some(idx) => {
+            if !(fields[idx].kind is .List) {
+                errors.push("${display}: 'deps' must be a list")
+                []
+            } else {
+                gp_parse_dep_blocks(
+                    fields[idx].value.clone(),
+                    "${display}.deps",
+                    mut errors,
+                )
+            }
+        }
+    }
+    let test_deps: Vec<GraphDep> = match gp_field_index(fields.view_of(), "test_deps".clone()) {
+        .None => [],
+        .Some(idx) => {
+            if !(fields[idx].kind is .List) {
+                errors.push("${display}: 'test_deps' must be a list")
+                []
+            } else {
+                gp_parse_dep_blocks(
+                    fields[idx].value.clone(),
+                    "${display}.test_deps",
+                    mut errors,
+                )
+            }
+        }
+    }
+    .Some(GraphPackage {
+        name,
+        dir: gp_dirname(rel.clone()),
+        rel_manifest: rel.clone(),
+        caps,
+        test_caps,
+        deps,
+        test_deps,
+        has_ffi,
+        ffi_raw,
+    })
+}
+
+pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> {
+    let text: str = strip_comments(raw_text)
+    let external: Vec<GraphExternal> = []
+    let opens: Vec<u64> = gp_find_all_keyword_braces(text.clone(), "LockedDep".clone())
+    for open_index in opens {
+        let close_index: u64 = gp_find_matching(text.clone(), open_index, 123u8, 125u8)
+        if close_index >= text.len {
+            errors.push("package.lock: unclosed LockedDep")
+            continue
+        }
+        let body: str = text[open_index + 1u64..close_index].clone()
+        let fields: Vec<ParsedField> = gp_parse_fields(body, "package.lock.LockedDep".clone(), mut errors)
+        let name: str = gp_as_string(
+            fields.view_of(),
+            "name".clone(),
+            "package.lock.LockedDep".clone(),
+            mut errors,
+        )
+        if name.len == 0u64 {
+            continue
+        }
+        let context: str = "package.lock.${name}"
+        let caps: Vec<str> = gp_parse_caps_field(
+            fields.view_of(),
+            "caps".clone(),
+            context.clone(),
+            mut errors,
+        )
+        let deps: Vec<str> = match gp_field_index(fields.view_of(), "deps".clone()) {
+            .None => [],
+            .Some(idx) => {
+                if !(fields[idx].kind is .List) {
+                    errors.push("${context}: 'deps' must be a list")
+                    []
+                } else {
+                    gp_quoted_strings(fields[idx].value.clone())
+                }
+            }
+        }
+        let test_only: bool = gp_parse_bool_field(
+            fields.view_of(),
+            "test_only".clone(),
+            false,
+            context,
+            mut errors,
+        )
+        let entry: GraphExternal = GraphExternal {
+            name: name.clone(),
+            caps,
+            deps,
+            test_only,
+        }
+        match gp_ext_index(external.view_of(), name.clone()) {
+            .Some(idx) => {
+                external[idx] = entry
+            }
+            .None => {
+                external.push(entry)
+            }
+        }
+    }
+    external
+}
+
+pub fn gp_ext_index(external: [GraphExternal], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < external.len() {
+        if external[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}

@@ -1,8 +1,10 @@
 /// `policy`: Blood workspace policy verification tool (`zerodeck-policy`).
 ///
-/// Phase 1 (DX-3a) ports `tools/check-license.sh` into `zerodeck-policy license`.
-/// Pure policy logic lives in `lock_parse.blood` and `license.blood`; `main.blood`
-/// wires `std.sys.Fs`, `std.sys.Stdio`, `std.sys.Env`, and `std.sys.Process`. No FFI.
+/// `zerodeck-policy graph` ports the former `tools/check-graph.sh` package graph,
+/// capability, FFI/crypto source and workspace policy gate; `zerodeck-policy license`
+/// ports `tools/check-license.sh`. Pure policy logic lives in `lock_parse.blood`,
+/// `license.blood`, `graph_parse.blood` and `graph.blood`; `main.blood` wires
+/// `std.sys.Fs`, `std.sys.Stdio`, `std.sys.Env`, and `std.sys.Process`. No FFI.
 Package {
     name: "policy"
     version: "0.1.7"

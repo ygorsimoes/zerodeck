@@ -19,10 +19,17 @@ pub struct LicenseOpts {
 }
 
 @derive(Eq)
+pub struct GraphOpts {
+    pub root: str,
+    pub json: bool,
+}
+
+@derive(Eq)
 pub enum PolicyCommand {
     Help,
     SubcommandHelp { command: str },
     Version,
+    Graph { opts: GraphOpts },
     License { opts: LicenseOpts },
 }
 
@@ -32,10 +39,13 @@ pub struct CliError {
 }
 
 pub fn help_text() -> str {
-    "ZeroDeck workspace policy verifier\n\nUsage: zerodeck-policy <COMMAND> [OPTIONS]\n\nCommands:\n  license  Verify package.lock and package-licenses.json against license/origin policy\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or I/O failure\n  2  Usage error\n\nRun 'zerodeck-policy <COMMAND> --help' for command-specific options."
+    "ZeroDeck workspace policy verifier\n\nUsage: zerodeck-policy <COMMAND> [OPTIONS]\n\nCommands:\n  graph    Verify the Blood package graph, caps, FFI, crypto and workspace policy\n  license  Verify package.lock and package-licenses.json against license/origin policy\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or I/O failure\n  2  Usage error\n\nRun 'zerodeck-policy <COMMAND> --help' for command-specific options."
 }
 
 pub fn subcommand_help_text(command: str) -> str {
+    if command == "graph" {
+        return "Verify the Blood package graph against the AGENTS.md §5.2 policy\n\nUsage: zerodeck-policy graph [OPTIONS]\n\nOptions:\n      --root <DIR>  Workspace root directory [default: .]\n      --json        Emit machine-readable JSON result on stdout\n  -h, --help        Print help\n  -V, --version     Print version\n\nJSON schema:\n  {\"ok\": bool, \"packages\": number, \"errors\": [string]}\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or missing/invalid input\n  2  Usage error"
+    }
     if command == "license" {
         return "Verify package.lock and package-licenses.json against license/origin policy\n\nUsage: zerodeck-policy license [OPTIONS]\n\nOptions:\n      --root <DIR>       Workspace root directory [default: .]\n      --lock <PATH>      Path to package.lock [default: <root>/package.lock]\n      --licenses <PATH>  Path to package-licenses.json [default: <root>/package-licenses.json]\n      --json             Emit machine-readable JSON result on stdout\n  -h, --help             Print help\n  -V, --version          Print version\n\nExit codes:\n  0  All locked dependencies verified\n  1  Policy violation or missing/invalid input\n  2  Usage error"
     }
@@ -65,10 +75,54 @@ pub fn parse_cli(args: [str]) -> Result<PolicyCommand, CliError> {
     if first.starts_with("-") {
         return .Err(usage_err("unknown flag '${first}'"))
     }
+    if first == "graph" {
+        return parse_graph_args(args, 1u64)
+    }
     if first != "license" {
-        return .Err(usage_err("unknown subcommand '${first}' (expected 'license')"))
+        return .Err(usage_err("unknown subcommand '${first}' (expected 'graph' or 'license')"))
     }
     parse_license_args(args, 1u64)
+}
+
+priv fn parse_graph_args(args: [str], start: u64) -> Result<PolicyCommand, CliError> {
+    let root: str = ".".clone()
+    let root_set: bool = false
+    let json: bool = false
+
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Ok(.SubcommandHelp { command: "graph".clone() })
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Ok(.Version)
+        }
+        if arg == "--json" {
+            json = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--root" {
+            let (val, next) = take_flag_value(args, i, "--root", root_set)?
+            root = val
+            root_set = true
+            i = next
+            continue
+        }
+        if arg.starts_with("--root=") {
+            root = parse_inline_flag_value(arg, "--root", root_set)?
+            root_set = true
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            return .Err(usage_err("unknown flag '${arg}' for subcommand 'graph'"))
+        }
+        return .Err(usage_err("unexpected argument '${arg}' for subcommand 'graph'"))
+    }
+
+    .Ok(.Graph { opts: GraphOpts { root, json } })
 }
 
 priv fn take_flag_value(

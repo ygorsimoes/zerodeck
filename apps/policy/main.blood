@@ -12,7 +12,7 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let cmd = match parse_cli(args) {
         .Ok(c) => c,
         .Err(err) => {
@@ -32,6 +32,25 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         .Version => {
             write_stdout_line(version_text())
             EXIT_OK
+        }
+        .Graph { opts } => {
+            let use_json: bool = opts.json
+            let report: GraphReport = check_graph_with_blood_map(opts.root)
+            if use_json {
+                write_stdout_line(format_graph_json(report))
+                if report.is_ok() { EXIT_OK } else { EXIT_POLICY }
+            } else if report.no_manifests {
+                std.sys.Stdio.eprintln("check-graph: no package.blood found")
+                EXIT_POLICY
+            } else if report.is_ok() {
+                write_stdout_line(format_graph_human_ok(report.packages))
+                EXIT_OK
+            } else {
+                for line in format_graph_human_errors(report.errors.view_of()) {
+                    std.sys.Stdio.eprintln(line)
+                }
+                EXIT_POLICY
+            }
         }
         .License { opts } => {
             let use_json: bool = opts.json

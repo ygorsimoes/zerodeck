@@ -60,7 +60,7 @@ test "cli parses help, version, license flags and rejects invalid usage" {
     }
 
     assert parse_cli([]) is .Err(_)
-    assert parse_cli(["graph"]) is .Err(_)
+    assert parse_cli(["unknown"]) is .Err(_)
     assert parse_cli(["--unknown"]) is .Err(_)
     assert parse_cli(["license", "--nope"]) is .Err(_)
     assert parse_cli(["license", "--root"]) is .Err(_)

@@ -260,8 +260,11 @@ The existing `blood` job in `.github/workflows/ci.yml` runs `just bench-smoke` a
 `just check-blood`. It reuses the pinned Blood image already built by the workflow's Blood image
 action, downloads no third-party binaries (only the cached workspace packages), runs the smoke
 profile (`smoke`, `zerodeck`, `all`) as a non-root user, and enforces no performance thresholds;
-only CLI/preflight/scenario success and artifact creation are checked. Run the same step locally
-with `just bench-smoke`.
+only CLI/preflight/scenario success and artifact creation are checked. After the run, the job
+appends the latest `report.md` (when present) to the GitHub step summary and uploads
+`bench/results/**` as the `bench-smoke-results` artifact (`if: always()`, `if-no-files-found:
+ignore`, 14-day retention) so smoke outputs and sanitized failure logs remain inspectable without
+introducing pass/fail latency gates. Run the same step locally with `just bench-smoke`.
 
 ## Local run as non-root
 

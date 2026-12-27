@@ -187,9 +187,15 @@ is not part of any gate.
 In Blood `0.0.24`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined in a single
 `blood test` invocation: `(seed: u64)` tests are seed-only (`--seeds`), while `(seed: u64, word: u64)`
 / `(seed: u64, mut t: std.Tape)` tests run under VM `--fuzz` (and `--seeds` for fixed seeds).
-`just fuzz-all` therefore runs both lanes for `packages/platform/archives` and the `--fuzz` lane
-for `packages/runtime/ws_session` independently, using `tools/fuzz-check.py` to fail closed if any
-lane exits non-zero or reports `executed=0`, `failed>0`, or `refused>0`.
+`just fuzz-all` therefore runs both lanes for `packages/platform/archives` (which includes both
+seed-only and `(seed: u64, word: u64)` tape-fuzzed zip tests) and the `--fuzz` lane for
+`packages/runtime/ws_session` (including its `(seed: u64, word: u64)` frame split round-trip test)
+independently, using `tools/fuzz-check.py` to fail closed if any lane exits non-zero or reports
+`executed=0`, `failed>0`, or `refused>0`.
+
+For benchmarks, the `blood` CI job runs `just bench-smoke`, appends the latest `report.md` (when
+present) to the GitHub step summary, and uploads `bench/results/**` as the `bench-smoke-results`
+artifact (`if: always()`, 14-day retention) with no performance thresholds; see `bench/README.md`.
 
 ## Policy and version tools (Blood binaries)
 

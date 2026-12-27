@@ -1,4 +1,4 @@
-/// Pure CLI parser for `zerodeck-sign` (flags in any order, `--flag=value` accepted).
+/// Pure CLI parser for `zerodeck-signer` (flags in any order, `--flag=value` accepted).
 ///
 /// Exit codes: `0` success/help/version, `1` runtime or verification failure, `2` usage error.
 namespace signer
@@ -16,6 +16,7 @@ pub struct SignCli {
 @derive(Eq)
 pub enum SignerCommand {
     Help,
+    SubcommandHelp { command: str },
     Version,
     Sign { cli: SignCli },
     Verify { cli: SignCli },
@@ -29,20 +30,40 @@ pub struct CliError {
 }
 
 pub fn help_text() -> str {
-    "ZeroDeck offline release document signer\n\nUsage: zerodeck-sign [COMMAND] [OPTIONS]\n\nCommands:\n  sign        Sign a document with an Ed25519 private key (default)\n  verify      Verify a detached signature against a trusted-root key list\n  public-key  Print the hex public key for a private key\n  keygen      Generate a new 32-byte seed key file (mode 0600)\n\nOptions:\n  -k, --key <PATH>        Private key file (mode 0600 or stricter)\n  -i, --input <PATH>      Document to sign or verify\n  -o, --output <PATH>     Signature or key output [default: <input>.sig]\n  -s, --signature <PATH>  Detached signature to verify\n      --keys <PATH>       Trusted root JSON ({keys: [hex...]}) for verify\n  -h, --help              Print help\n  -V, --version           Print version"
+    "ZeroDeck offline release document signer\n\nUsage: zerodeck-signer <COMMAND> [OPTIONS]\n\nCommands:\n  sign        Sign a document with an Ed25519 private key\n  verify      Verify a detached signature against a trusted-root key list\n  public-key  Print the hex public key for a private key\n  keygen      Generate a new 32-byte seed key file (mode 0600)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Success\n  1  Signing, verification, or I/O failure\n  2  Usage error\n\nRun 'zerodeck-signer <COMMAND> --help' for command-specific options."
+}
+
+pub fn subcommand_help_text(command: str) -> str {
+    if command == "sign" {
+        return "Sign a document with an Ed25519 private key\n\nUsage: zerodeck-signer sign --key <PATH> --input <PATH> [--output <PATH>]\n       zerodeck-signer sign --key <PATH> <INPUT> [--output <PATH>]\n\nOptions:\n  -k, --key <PATH>     Private key file (mode 0600 or stricter) [required]\n  -i, --input <PATH>   Document to sign (aliases: --document, --in) [required]\n  -o, --output <PATH>  Signature output [default: <input>.sig]\n  -h, --help           Print help\n  -V, --version        Print version"
+    }
+    if command == "verify" {
+        return "Verify a detached signature against a trusted-root key list\n\nUsage: zerodeck-signer verify --input <PATH> --signature <PATH> (--keys <PATH> | --key <PATH>)\n       zerodeck-signer verify <INPUT> --signature <PATH> (--keys <PATH> | --key <PATH>)\n\nOptions:\n  -i, --input <PATH>      Document to verify (aliases: --document, --in) [required]\n  -s, --signature <PATH>  Detached signature to verify (legacy alias: --output) [required]\n      --keys <PATH>       Trusted root JSON ({keys: [hex...]})\n  -k, --key <PATH>        Private key file to derive the trusted public key\n  -h, --help              Print help\n  -V, --version           Print version"
+    }
+    if command == "public-key" {
+        return "Print the hex public key for a private key\n\nUsage: zerodeck-signer public-key --key <PATH>\n\nOptions:\n  -k, --key <PATH>  Private key file (mode 0600 or stricter) [required]\n  -h, --help        Print help\n  -V, --version     Print version"
+    }
+    if command == "keygen" {
+        return "Generate a new 32-byte seed key file (mode 0600)\n\nUsage: zerodeck-signer keygen --output <PATH>\n\nOptions:\n  -o, --output <PATH>  Private key output path (created with mode 0600) [required]\n  -h, --help           Print help\n  -V, --version        Print version"
+    }
+    help_text()
 }
 
 pub fn version_text() -> str {
-    "zerodeck-sign ${contracts.version.DECLARED_VERSION}"
+    "zerodeck-signer ${contracts.version.DECLARED_VERSION}"
 }
 
 priv fn usage(msg: str) -> CliError {
     CliError { message: msg.clone() }
 }
 
+priv fn is_known_command(arg: str) -> bool {
+    arg == "sign" || arg == "verify" || arg == "public-key" || arg == "keygen"
+}
+
 /// Parses CLI arguments excluding argv[0].
 pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
-    let command: str = "sign"
+    let command: str = ""
     let command_set: bool = false
     let key: Option<str> = .None
     let input: Option<str> = .None
@@ -54,12 +75,18 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
     while i < args.len() {
         let arg: str = args[i]
         if arg == "-h" || arg == "--help" {
+            if command_set {
+                return .Ok(.SubcommandHelp { command })
+            }
             return .Ok(.Help)
         }
         if arg == "-V" || arg == "--version" {
             return .Ok(.Version)
         }
         if arg == "--key" || arg == "-k" {
+            if key is .Some(_) {
+                return .Err(usage("duplicate flag '--key'"))
+            }
             if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
                 return .Err(usage("a value is required for '--key <PATH>'"))
             }
@@ -68,6 +95,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--key=") {
+            if key is .Some(_) {
+                return .Err(usage("duplicate flag '--key'"))
+            }
             let v: str = arg[6u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--key <PATH>'")) }
             key = .Some(v)
@@ -75,6 +105,12 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg == "--input" || arg == "--document" || arg == "--in" || arg == "-i" {
+            if input is .Some(_) {
+                return .Err(usage("duplicate flag '--input'"))
+            }
+            if positional is .Some(_) {
+                return .Err(usage("cannot specify both positional input and '--input'"))
+            }
             if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
                 return .Err(usage("a value is required for '--input <PATH>'"))
             }
@@ -83,6 +119,12 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--input=") {
+            if input is .Some(_) {
+                return .Err(usage("duplicate flag '--input'"))
+            }
+            if positional is .Some(_) {
+                return .Err(usage("cannot specify both positional input and '--input'"))
+            }
             let v: str = arg[8u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--input <PATH>'")) }
             input = .Some(v)
@@ -90,6 +132,12 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--document=") {
+            if input is .Some(_) {
+                return .Err(usage("duplicate flag '--input'"))
+            }
+            if positional is .Some(_) {
+                return .Err(usage("cannot specify both positional input and '--document'"))
+            }
             let v: str = arg[11u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--document <PATH>'")) }
             input = .Some(v)
@@ -97,6 +145,12 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--in=") {
+            if input is .Some(_) {
+                return .Err(usage("duplicate flag '--input'"))
+            }
+            if positional is .Some(_) {
+                return .Err(usage("cannot specify both positional input and '--in'"))
+            }
             let v: str = arg[5u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--in <PATH>'")) }
             input = .Some(v)
@@ -104,6 +158,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg == "--output" || arg == "-o" {
+            if output is .Some(_) {
+                return .Err(usage("duplicate flag '--output'"))
+            }
             if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
                 return .Err(usage("a value is required for '--output <PATH>'"))
             }
@@ -112,6 +169,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--output=") {
+            if output is .Some(_) {
+                return .Err(usage("duplicate flag '--output'"))
+            }
             let v: str = arg[9u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--output <PATH>'")) }
             output = .Some(v)
@@ -119,6 +179,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg == "--signature" || arg == "-s" {
+            if signature is .Some(_) {
+                return .Err(usage("duplicate flag '--signature'"))
+            }
             if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
                 return .Err(usage("a value is required for '--signature <PATH>'"))
             }
@@ -127,6 +190,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--signature=") {
+            if signature is .Some(_) {
+                return .Err(usage("duplicate flag '--signature'"))
+            }
             let v: str = arg[12u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--signature <PATH>'")) }
             signature = .Some(v)
@@ -134,6 +200,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg == "--keys" {
+            if keys is .Some(_) {
+                return .Err(usage("duplicate flag '--keys'"))
+            }
             if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
                 return .Err(usage("a value is required for '--keys <PATH>'"))
             }
@@ -142,6 +211,9 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
             continue
         }
         if arg.starts_with("--keys=") {
+            if keys is .Some(_) {
+                return .Err(usage("duplicate flag '--keys'"))
+            }
             let v: str = arg[7u64..arg.len()].clone()
             if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--keys <PATH>'")) }
             keys = .Some(v)
@@ -151,20 +223,30 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
         if arg.starts_with("-") {
             return .Err(usage("unexpected argument '${arg}' found"))
         }
-        if !command_set && (arg == "sign" || arg == "verify" || arg == "public-key" || arg == "keygen") {
-            command = arg.clone()
-            command_set = true
-            i = i + 1u64
-            continue
+        if !command_set {
+            if is_known_command(arg) {
+                command = arg.clone()
+                command_set = true
+                i = i + 1u64
+                continue
+            }
+            return .Err(usage("unknown command '${arg}' (expected 'sign', 'verify', 'public-key', or 'keygen')"))
         }
-        if positional is .None && command != "keygen" {
+        if (command == "sign" || command == "verify") && positional is .None && input is .None {
             positional = .Some(arg.clone())
             i = i + 1u64
             continue
         }
         return .Err(usage("unexpected argument '${arg}' found"))
     }
+    if !command_set {
+        return .Err(usage("a command is required ('sign', 'verify', 'public-key', or 'keygen')"))
+    }
     if command == "keygen" {
+        if key is .Some(_) { return .Err(usage("'--key' is not supported by 'keygen'")) }
+        if input is .Some(_) { return .Err(usage("'--input' is not supported by 'keygen'")) }
+        if signature is .Some(_) { return .Err(usage("'--signature' is not supported by 'keygen'")) }
+        if keys is .Some(_) { return .Err(usage("'--keys' is not supported by 'keygen'")) }
         let out: str = match output {
             .Some(v) => v,
             .None => return .Err(usage("keygen requires --output <PATH>")),
@@ -177,6 +259,8 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
     }
     let cli = SignCli { key, input: input_value, output, signature, keys }
     if command == "sign" {
+        if cli.signature is .Some(_) { return .Err(usage("'--signature' is not supported by 'sign'")) }
+        if cli.keys is .Some(_) { return .Err(usage("'--keys' is not supported by 'sign'")) }
         if cli.key is .None { return .Err(usage("sign requires --key <PATH>")) }
         if cli.input is .None { return .Err(usage("sign requires --input <PATH>")) }
         return .Ok(.Sign { cli })
@@ -191,6 +275,10 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
         }
         return .Ok(.Verify { cli })
     }
+    if cli.input is .Some(_) { return .Err(usage("'--input' is not supported by 'public-key'")) }
+    if cli.output is .Some(_) { return .Err(usage("'--output' is not supported by 'public-key'")) }
+    if cli.signature is .Some(_) { return .Err(usage("'--signature' is not supported by 'public-key'")) }
+    if cli.keys is .Some(_) { return .Err(usage("'--keys' is not supported by 'public-key'")) }
     if cli.key is .None { return .Err(usage("public-key requires --key <PATH>")) }
     .Ok(.PublicKey { cli })
 }

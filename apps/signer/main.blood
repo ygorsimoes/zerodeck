@@ -1,4 +1,4 @@
-/// `zerodeck-sign` — offline Ed25519 document signer backed by `trust_crypto`.
+/// `zerodeck-signer` — offline Ed25519 document signer backed by `trust_crypto`.
 namespace signer
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -16,13 +16,17 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
     let cmd = match parse_cli(args) {
         .Ok(c) => c,
         .Err(err) => {
-            std.sys.Stdio.eprintln("zerodeck-sign: ${err.message}\n\nRun 'zerodeck-sign --help' for usage.")
+            std.sys.Stdio.eprintln("zerodeck-signer: ${err.message}\n\nRun 'zerodeck-signer --help' for usage.")
             return 2u8
         },
     }
     match cmd {
         .Help => {
             write_stdout_line(help_text())
+            0u8
+        }
+        .SubcommandHelp { command } => {
+            write_stdout_line(subcommand_help_text(command))
             0u8
         }
         .Version => {
@@ -38,7 +42,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
                     0u8
                 }
                 .Err(err) => {
-                    std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                    std.sys.Stdio.eprintln("zerodeck-signer: ${err.format()}")
                     1u8
                 }
             }
@@ -68,11 +72,11 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
             match keys {
                 .Ok(list) => match verify_document(input, sig_path, list) {
                     .Ok(true) => {
-                        write_stdout_line("zerodeck-sign: signature is valid")
+                        write_stdout_line("zerodeck-signer: signature is valid")
                         0u8
                     }
                     .Ok(false) => {
-                        std.sys.Stdio.eprintln("zerodeck-sign: no trusted key verifies the document")
+                        std.sys.Stdio.eprintln("zerodeck-signer: no trusted key verifies the document")
                         1u8
                     }
                     .Err(err) => {
@@ -81,7 +85,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
                     }
                 },
                 .Err(err) => {
-                    std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                    std.sys.Stdio.eprintln("zerodeck-signer: ${err.format()}")
                     1u8
                 }
             }
@@ -94,7 +98,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
                     0u8
                 }
                 .Err(err) => {
-                    std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                    std.sys.Stdio.eprintln("zerodeck-signer: ${err.format()}")
                     1u8
                 }
             }
@@ -105,7 +109,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
                 0u8
             }
             .Err(err) => {
-                std.sys.Stdio.eprintln("zerodeck-sign: ${err.format()}")
+                std.sys.Stdio.eprintln("zerodeck-signer: ${err.format()}")
                 1u8
             }
         },

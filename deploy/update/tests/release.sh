@@ -144,7 +144,8 @@ if [[ "${mode}" == "manual" && "${current_docs}" -eq 1 ]]; then
         --require docs/architecture/qam-probe.md --require docs/architecture/qam-qa.md \
         --require SECURITY.md --require deploy/update/RELEASE.md \
         --require deploy/update/uninstall.sh --require tools/blood/README.md \
-        --require tools/blood/Dockerfile --require frontend/src/protocol/README.md
+        --require tools/blood/Dockerfile --require tools/blood/toolchain.env \
+        --require frontend/src/protocol/README.md
 fi
 
 # A manual archive built before the hardware checklist was removed still validates: unknown docs

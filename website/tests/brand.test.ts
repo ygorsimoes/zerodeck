@@ -106,6 +106,19 @@ test('landing derives the Blood version from workspace.blood instead of hardcodi
   assert.equal(/Blood\s+\d+\.\d+\.\d+/.test(source), false);
 });
 
+test('download page and install selector derive the Blood version from workspace.blood', () => {
+  for (const relative of [
+    'website/src/pages/download.astro',
+    'website/src/components/InstallSelector.astro',
+  ]) {
+    const source = readFileSync(path.join(repoRoot, relative), 'utf8');
+    assert.match(source, /import \{ readBloodToolchain \} from '@\/lib\/blood-version';/);
+    assert.match(source, /readBloodToolchain\(\)/);
+    assert.ok(source.includes('<code>{bloodVersion}</code>'));
+    assert.equal(/(?<![\d.])0\.0\.\d+(?![\d.])/.test(source), false);
+  }
+});
+
 const PALETTE = {
   logo: ['#0a0507', '#c1121f', '#f4e9ea'],
   bannerDark: ['#0a0507', '#2a1418', '#9f1239', '#a58d92', '#c1121f', '#f4e9ea', '#ff3b58'],

@@ -23,7 +23,7 @@ pub const DEFAULT_GZIP_LEVEL: u8 = 6u8
 
 /// Documentation shipped in every current manual archive. Paths mirror the repository so relative
 /// links validate identically in the checkout and in the unpacked archive.
-pub const CURRENT_MANUAL_DOCS: [str; 19] = [
+pub const CURRENT_MANUAL_DOCS: [str; 20] = [
     "docs/README.md",
     "docs/RELEASE.md",
     "docs/PERFORMANCE.md",
@@ -42,6 +42,7 @@ pub const CURRENT_MANUAL_DOCS: [str; 19] = [
     "deploy/update/uninstall.sh",
     "tools/blood/README.md",
     "tools/blood/Dockerfile",
+    "tools/blood/toolchain.env",
     "frontend/src/protocol/README.md",
 ]
 

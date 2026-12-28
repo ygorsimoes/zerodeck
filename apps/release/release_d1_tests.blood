@@ -418,6 +418,7 @@ priv fn d1_seed_package_root(root: str) -> str needs { std.sys.Fs, std.test.Asse
     d1_write_text("${root}/SECURITY.md", "# Security\n\n[Threat model](docs/architecture/threat-model.md) and [Docs](docs/README.md).\n")
     d1_write_text("${root}/tools/blood/README.md", "# Blood tools\n")
     d1_write_text("${root}/tools/blood/Dockerfile", "FROM scratch\n")
+    d1_write_text("${root}/tools/blood/toolchain.env", "BLOOD_VERSION=0.0.25\n")
     d1_write_text("${root}/frontend/src/protocol/README.md", "# Protocol docs\n")
     d1_write_text("${root}/LICENSE", "MIT\n")
     d1_write_text("${root}/deploy/polkit/com.zerodeck.admin.policy", "<policy/>\n")

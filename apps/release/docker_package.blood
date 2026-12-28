@@ -370,7 +370,7 @@ priv fn pkg_stage_manual(
         }
     }
 
-    let docs_copy: [[str; 2]; 19] = [
+    let docs_copy: [[str; 2]; 20] = [
         ["deploy/update/ARCHIVE-README.md.in".clone(), "README.md".clone()],
         ["deploy/update/ARCHIVE-DOCS-README.md.in".clone(), "docs/README.md".clone()],
         ["docs/guides/steamdeck.md".clone(), "docs/guides/steamdeck.md".clone()],
@@ -388,6 +388,7 @@ priv fn pkg_stage_manual(
         ["deploy/update/uninstall.sh".clone(), "deploy/update/uninstall.sh".clone()],
         ["tools/blood/README.md".clone(), "tools/blood/README.md".clone()],
         ["tools/blood/Dockerfile".clone(), "tools/blood/Dockerfile".clone()],
+        ["tools/blood/toolchain.env".clone(), "tools/blood/toolchain.env".clone()],
         ["frontend/src/protocol/README.md".clone(), "frontend/src/protocol/README.md".clone()],
         ["LICENSE".clone(), "LICENSE".clone()],
     ]

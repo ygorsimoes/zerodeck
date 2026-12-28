@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Stages:
-#   blood             pinned Blood 0.0.25 + Clang/lld 21 toolchain (Ubuntu 26.04)
+#   blood             pinned Blood toolchain (tools/blood/toolchain.env) + Clang/lld 21 (Ubuntu 26.04)
 #   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
 #   fuzz              dev image for seeded Blood fuzz campaigns
 #   frontend-builder, browser-harness-builder, blood-builder
@@ -11,7 +11,7 @@
 # Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 but linked
 # through a pinned Debian bookworm sysroot (glibc 2.36, OpenSSL 3.0.22, libsodium 1.0.18) and gated
 # by `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
-# matching `debian:bookworm-slim` and SteamOS. Blood 0.0.25's std-store pulls
+# matching `debian:bookworm-slim` and SteamOS. The pinned Blood std-store pulls
 # cfgetispeed/cfgetospeed, which the host glibc 2.43 would version at GLIBC_2.42.
 
 # Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
@@ -31,8 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS blood
-ARG BLOOD_VERSION=0.0.25
-ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+COPY tools/blood/toolchain.env /tmp/blood-toolchain.env
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -67,8 +66,9 @@ RUN ln -s usr/lib /opt/glibc-sysroot/lib \
     && chmod 0755 /opt/glibc-sysroot/bin/clang \
     && chmod -R a+rX /opt/glibc-sysroot
 
-# Download and install Blood 0.0.25 with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
-RUN arch="$(dpkg --print-architecture)" \
+# Download and install Blood with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
+RUN set -eu; . /tmp/blood-toolchain.env; \
+    arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
         amd64) blood_arch="x86_64"; blood_sha="${BLOOD_SHA256_AMD64}" ;; \
         *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch}" >&2; exit 1 ;; \
@@ -97,7 +97,8 @@ RUN arch="$(dpkg --print-architecture)" \
     && chmod -R a+rX /opt/blood \
     && BLOOD_STD_STORE=/opt/blood/std-store /opt/blood/bin/blood --version \
     && clang --version | sed -n '1p' \
-    && ld.lld --version | sed -n '1p'
+    && ld.lld --version | sed -n '1p' \
+    && rm -f /tmp/blood-toolchain.env
 
 RUN printf '%s\n' \
         'export BLOOD_STD_STORE=/opt/blood/std-store' \

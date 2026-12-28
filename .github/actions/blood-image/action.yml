@@ -1,9 +1,9 @@
 name: Blood image
 description: >-
   Restores the Blood package cache, builds the pinned Blood toolchain image
-  (`tools/blood/Dockerfile`, tag `zerodeck-blood-dev:0.0.25`) into the local Docker daemon with the
-  shared GitHub Actions layer cache, and creates the `dev` user with the host UID/GID so the mounted
-  runner-owned package cache is accepted by Blood 0.0.25.
+  (`tools/blood/Dockerfile`, tag `zerodeck-blood-dev:<pinned version>`) into the local Docker daemon
+  with the shared GitHub Actions layer cache, and creates the `dev` user with the host UID/GID so
+  the mounted runner-owned package cache is accepted by the pinned Blood compiler.
 
 inputs:
   restore-only:
@@ -42,6 +42,18 @@ runs:
           echo "gid=$(id -g)"
         } >>"${GITHUB_OUTPUT}"
 
+    - name: Read Blood toolchain pin
+      id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n 1)"
+        if [[ -z "${version}" ]]; then
+          echo "error: BLOOD_VERSION is missing from tools/blood/toolchain.env" >&2
+          exit 1
+        fi
+        echo "version=${version}" >>"${GITHUB_OUTPUT}"
+
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -52,7 +64,7 @@ runs:
         file: tools/blood/Dockerfile
         load: true
         push: false
-        tags: zerodeck-blood-dev:0.0.25
+        tags: zerodeck-blood-dev:${{ steps.pin.outputs.version }}
         build-args: |
           DEV_UID=${{ steps.prep.outputs.uid }}
           DEV_GID=${{ steps.prep.outputs.gid }}

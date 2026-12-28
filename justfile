@@ -1,9 +1,9 @@
 # ZeroDeck task runner. Run `just` to list recipes.
 #
 # Docker is the default: each recipe below runs inside the pinned `dev` container (see compose.yaml
-# and the `dev` stage in the Dockerfile) or, for Blood-only checks, the pinned
-# `zerodeck-blood-dev:0.0.25` image (see tools/blood/Dockerfile). To run on this machine's own
-# toolchain instead, set ZERODECK_NATIVE=1 (e.g. `ZERODECK_NATIVE=1 just check`).
+# and the `dev` stage in the Dockerfile) or, for Blood-only checks, the pinned Blood dev image
+# (see tools/blood/Dockerfile). To run on this machine's own toolchain instead, set
+# ZERODECK_NATIVE=1 (e.g. `ZERODECK_NATIVE=1 just check`).
 #
 # Each public recipe forwards to a private `_recipe` that holds the actual commands, so the logic is
 # written once and runs identically in the container, natively, and in CI.
@@ -24,10 +24,13 @@ dev := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] &&
 # in CI). Root-only suites always use Docker outside a container, even with ZERODECK_NATIVE=1.
 prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) privileged-test" }
 
+# Pinned Blood toolchain version from `tools/blood/toolchain.env` (single source of truth).
+blood_version := `sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n1`
+
 # Prefix that runs a Blood command in the pinned Blood dev image (`tools/blood/Dockerfile`).
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
-blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.25")
+blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:" + blood_version)
 # The wrapper creates the host cache directory (owned by the invoking user) before Docker binds
 # it; otherwise Docker creates a missing bind source as root and Blood rejects it for `--user`.
 blood := if native == "true" { "" } else { "bash -c 'mkdir -p \"$0\" && exec docker run --rm --user \"${DEV_UID}:${DEV_GID}\" -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood\" -w /workspace " + blood_image + " \"$@\"' \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}\"" }
@@ -41,6 +44,22 @@ default:
     @just --list --unsorted
 
 # ─── Contributor workflow ────────────────────────────────────────────────────────────────────────
+
+# Show the pinned Blood toolchain version, digests, commit and image tag
+[group('dev')]
+blood-pin:
+    python3 tools/blood-pin.py show
+
+# Verify every Blood toolchain pin consumer matches tools/blood/toolchain.env
+[group('ci')]
+blood-pin-check:
+    python3 tools/blood-pin.py check
+
+# Upgrade the pinned Blood toolchain (rewrites the pin, workspace.blood and prose allowlist)
+[group('dev')]
+[positional-arguments]
+blood-upgrade version *args:
+    python3 tools/blood-pin.py upgrade "{{ version }}" {{ args }}
 
 # Build the pinned dev and Blood images and install workspace dependencies (run once per toolchain change)
 [group('dev')]
@@ -320,9 +339,9 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins and sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins, tool unit tests, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('ci')]
-lint-infra: _toolchain-sync
+lint-infra: _toolchain-sync _tools-tests
     bash tools/check-sysroot-sync.sh
     docker compose config --quiet
     # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
@@ -950,13 +969,8 @@ _toolchain-sync:
             fi
         done
     }
-    blood="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood | head -n1)"
-    expect "Dockerfile BLOOD_VERSION vs workspace.blood toolchain" "${blood}" \
-        "$(sed -n 's/^ARG BLOOD_VERSION=//p' Dockerfile | head -n1)" \
-        "$(sed -n 's/^ARG BLOOD_VERSION=//p' tools/blood/Dockerfile | head -n1)"
-    expect "Dockerfile BLOOD_SHA256_AMD64 vs tools/blood/Dockerfile" \
-        "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' tools/blood/Dockerfile | head -n1)" \
-        "$(sed -n 's/^ARG BLOOD_SHA256_AMD64=//p' Dockerfile | head -n1)"
+    python3 tools/blood-pin.py check
+    blood="$(python3 tools/blood-pin.py show version)"
     ubuntu_main="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)[[:space:]]+AS[[:space:]]+blood$/\1/p' Dockerfile | head -n1)"
     ubuntu_blood="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)([[:space:]]|$).*/\1/p' tools/blood/Dockerfile | head -n1)"
     if [[ -z "${ubuntu_main}" ]]; then
@@ -990,6 +1004,13 @@ _toolchain-sync:
     done
     [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, ${ubuntu_main})"
     exit "${fail}"
+
+# Unit tests for the stdlib-only repository tools (pin, fuzz gate, test harness)
+[private]
+_tools-tests:
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-blood-pin.py
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-fuzz-check.py
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-test-harness.py
 
 [private]
 _deps:
@@ -1055,7 +1076,7 @@ _fuzz-all seconds:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ blood }} blood pkg fetch
-    # Blood 0.0.25 does not combine --seeds and --fuzz; targets with seed-only tests get a
+    # The pinned Blood release does not combine --seeds and --fuzz; targets with seed-only tests get a
     # --seeds START:COUNT lane alongside the VM --fuzz lane. Every lane runs independently so
     # a refusal or failure in one lane never hides the others.
     lanes=(

@@ -9,7 +9,7 @@ namespace gateway_http
 pub const STEAM_ORIGIN: str = "https://steamloopback.host"
 /// Header carrying the ephemeral per-process authentication token.
 pub const AUTH_HEADER: str = "X-Decky-Auth"
-/// Request header advertising gateway capabilities.
+/// Response header advertising gateway capabilities.
 pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
 /// Advertised capability list (`full-sync-at-most-once,qam-status-v2`).
 pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
@@ -42,7 +42,7 @@ priv fn to_ascii_lower(b: u8) -> u8 {
 
 /// Compares two tokens in pure Blood without early exit on byte mismatches.
 ///
-/// Only the length check returns "early"; byte contents are folded with bitwise OR/XOR across
+/// Only the length check returns early; byte contents are folded with bitwise OR/XOR across
 /// the full length so mismatched positions do not leak through timing.
 pub fn tokens_match(provided: str, expected: str) -> bool {
     let plen = provided.len()

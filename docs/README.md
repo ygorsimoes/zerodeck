@@ -62,7 +62,7 @@ link to it instead of repeating procedures.**
 |---|---|
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Development environment, `just` recipes, CI jobs, commit conventions and pull requests. |
 | [Contributor quickstart](guides/quickstart.md) | Linear clone, run, verify, and stop guide (Steam Deck first, then Docker). |
-| [Development guide](guides/development.md) | Runtime matrix, `scripts/dev.sh` reference, `just` recipes, policy tools, DTO regen, QAM probe, and plugins. |
+| [Development guide](guides/development.md) | Runtime matrix, `./scripts/dev` reference, `just` recipes, policy tools, DTO regen, QAM probe, and plugins. |
 | [Troubleshooting](guides/troubleshooting.md) | Symptom-to-fix table for port 1337, frontend 404s, CEF states, Blood cache, SteamOS, and `docs-links`. |
 | [AGENTS.md](../AGENTS.md) | Mandatory rules and invariants for AI coding agents and automated contributors. |
 | [Code of Conduct](../CODE_OF_CONDUCT.md) | Community expectations. |

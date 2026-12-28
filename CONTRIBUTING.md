@@ -10,7 +10,7 @@ git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
 just setup      # once: build the pinned dev and Blood images and install workspace dependencies
 just check      # Blood, policy, Python, frontend, website and release checks
-just dev        # build and run zerodeckd via ./scripts/dev.sh run on 127.0.0.1:1337
+just dev        # build and run zerodeckd via ./scripts/dev run on 127.0.0.1:1337
 ```
 
 Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. For step-by-step local setup,
@@ -111,8 +111,8 @@ just website         # Astro/Fumadocs development server on 127.0.0.1:4321
 just check-website   # website lint, typecheck, build and Playwright tests
 just test-website    # website unit and Playwright tests against the static build
 just website-build   # build the static website into website/dist
-just dev            # run zerodeckd via ./scripts/dev.sh run (dev home ./.dev-home)
-just dev-smoke      # smoke-test ./scripts/dev.sh end to end
+just dev            # run zerodeckd via ./scripts/dev run (dev home ./.dev-home)
+just dev-smoke      # smoke-test ./scripts/dev end to end
 just shell          # shell inside the dev container
 just clean          # stop the dev daemon and remove ./.dev-home, containers, volumes, .blood and .dev-homebrew
 ```
@@ -301,7 +301,7 @@ Native prerequisites:
 - **Clang >= 16** (with `lld`)
 - **`libsodium-dev` and `libssl-dev`** (OpenSSL 3 headers; `libsodium` is required by `zerodeckctl`,
   `zerodeck-install`, `zerodeck-release` and `zerodeck-signer`)
-- **`just` >= 1.59.0**
+- **`just` >= 1.59.0** (optional for `./scripts/dev`; required for `just` recipes)
 - **Node 26+** with **`pnpm@12.29.0`** (never `npm` or `yarn`)
 - **Python >= 3.10** (`just py-matrix` tests `3.10`, `3.11`, `3.12` and `3.13`; the dev image ships `3.14`)
 

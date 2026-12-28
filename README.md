@@ -23,8 +23,8 @@
 
 > [!IMPORTANT]
 > **Pre-release:** no Blood-based ZeroDeck release has been published yet; historical `v0.1.x` tags
-> predate the Blood rewrite. The single supported install route today is building from `main` with
-> `./scripts/dev.sh`. Stop Decky Loader first (both listen on `127.0.0.1:1337`); ZeroDeck never
+> predate the Blood rewrite. The single supported route today is running from `main` with
+> `./scripts/dev`. Stop Decky Loader first (both listen on `127.0.0.1:1337`); ZeroDeck never
 > modifies or deletes Decky files without consent, and live Decky-to-ZeroDeck migration validation
 > on hardware is still pending. Native QAM awaits physical Steam Deck verification; the visible
 > overlay is the fallback. See the [Steam Deck guide](docs/guides/steamdeck.md) for current limits,
@@ -50,24 +50,24 @@ plugin workers without embedding an interpreter in the core.
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-./scripts/dev.sh
+./scripts/dev
 ```
 
-`./scripts/dev.sh` builds `zerodeckd`, `zerodeck`, `zerodeckctl` and `frontend/dist`, installs the
+`./scripts/dev` builds `zerodeckd`, `zerodeck`, `zerodeckctl` and `frontend/dist`, installs the
 `ci-echo` demo plugin, runs a Steam/CEF preflight line, writes `./.dev-home/dev.env` and
-`./.dev-home/bin/zd`, and launches `zerodeckd` on `127.0.0.1:1337`. It uses host Blood `0.0.25` or
-the pinned `zerodeck-blood-dev:0.0.25` Docker image, requires no root, keeps dev state in
-gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common subcommands: `setup`, `doctor`,
-`logs -f`, `check`, `clean` (`./scripts/dev.sh --help` lists every flag; `scripts/dev-run.sh`
-forwards to `scripts/dev.sh run`).
+`./.dev-home/bin/zd`, and launches `zerodeckd` on `127.0.0.1:1337`. It requires no root, keeps dev
+state in gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common commands and flags:
+`./scripts/dev bootstrap`, `./scripts/dev doctor`, `--docker`, `--native`, `--port 1338`,
+`logs -f`, `check`, and `clean --yes` (`./scripts/dev --help` lists every flag).
 
 **Local dev on Steam Deck:** run as your normal desktop user in Konsole and stop Decky Loader first
-(both listen on `127.0.0.1:1337`). Back up `~/homebrew` before changing an existing setup (see the
+(or pass `--port 1338`). Do **not** disable `steamos-readonly` or install packages with
+`pacman -S`: stock SteamOS has neither Docker nor Blood `0.0.25` nor a C/crypto compiler toolchain,
+so building from source needs a compiler or Docker (otherwise use the prebuilt bundle path). HTTP/WS
+endpoints work without Steam; the in-Steam QAM tab requires Steam CEF debugging. Back up
+`~/homebrew` before changing an existing setup (see the
 [Steam Deck guide](docs/guides/steamdeck.md#back-up-and-restore-settings)); ZeroDeck never deletes
-Decky files without consent, and live migration validation on a device is still pending. Stock
-SteamOS has neither Docker nor Blood `0.0.25` on an immutable root; follow the
-[Quickstart guide](docs/guides/quickstart.md) instead of disabling `steamos-readonly` just to
-install packages.
+Decky files without consent.
 
 More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/development.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Steam Deck install](docs/guides/steamdeck.md#install).
 
@@ -82,18 +82,21 @@ More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/devel
 
 ## 🎮 Commands
 
-Managed installs place `zerodeck` at `/home/.zerodeck/bin/zerodeck`; add that directory to `PATH`
-if you want the short command. After `./scripts/dev.sh`, run `./.dev-home/bin/zd <command>` (it
-sources `./.dev-home/dev.env` so `ZERODECK_CONTROLLER` and `ZERODECK_UPDATE_ROOT` point at your dev
-home).
+**From a source checkout (`./scripts/dev`):** use `./scripts/dev doctor` for local environment
+checks, `./scripts/dev logs -f` for the dev daemon log, and `./.dev-home/bin/zd status` (it sources
+`./.dev-home/dev.env` automatically).
+
+**From a future managed install (not yet published):** packaged releases will place `zerodeck` at
+`/home/.zerodeck/bin/zerodeck`; `update`, `upgrade`, `rollback`, and root-owned `doctor` checks
+apply only to managed installs:
 
 ```bash
-zerodeck status             # state
-zerodeck doctor             # diagnostics
-zerodeck dashboard          # TUI
+zerodeck status               # state
+zerodeck doctor               # diagnostics (managed install)
+zerodeck dashboard            # TUI
 zerodeck update --check-only  # advisory
-zerodeck upgrade            # activate
-zerodeck rollback           # recover
+zerodeck upgrade              # activate
+zerodeck rollback             # recover
 ```
 
 Full reference: [Steam Deck guide](docs/guides/steamdeck.md#the-zerodeck-command).
@@ -112,7 +115,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before openin
 ```bash
 just setup  # setup images and workspace deps
 just check  # verify Blood, policy, Python, frontend, website, release
-just dev    # run ./scripts/dev.sh run
+just dev    # run ./scripts/dev run
 ```
 
 <div align="center">

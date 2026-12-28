@@ -1,3 +1,11 @@
+/**
+ * Read-only QAM panel view for plugins, updates, diagnostics and administration status.
+ *
+ * Pure React rendering with no RPC or persistence: every action is a callback supplied by
+ * {@link QamApp}. Native and overlay variants share the same tree; native omits fixed positioning
+ * and the floating toggle.
+ */
+
 import { createElement, type ReactNode } from 'react';
 
 import { PanelBoundary } from './boundary.ts';
@@ -10,6 +18,7 @@ import type { AdminOperation, AdminPlan, ReleaseTarget, SystemStatus } from './s
 /** Render variant: the native tab has no page overlay positioning or floating toggle. */
 export type QamVariant = 'native' | 'overlay';
 
+/** Plugin row combining the backend summary with its loaded definition and errors. */
 export interface QamPluginEntry {
   name: string;
   version?: string | null;
@@ -21,6 +30,7 @@ export interface QamPluginEntry {
   failureReason?: string | null;
 }
 
+/** One plugin worker health sample from `zerodeck/health`. */
 export interface QamHealthEntry {
   name: string;
   state: string;
@@ -29,12 +39,14 @@ export interface QamHealthEntry {
   cpu_seconds?: number | null;
 }
 
+/** Version, digest and channel of the update offered by the last check. */
 export interface QamAvailableUpdate {
   version: string;
   digest: string;
   channel: string;
 }
 
+/** Last signed update check, including outcome, expiry and failure code. */
 export interface QamUpdateStatus {
   outcome: 'available' | 'up_to_date' | 'failed' | 'never' | 'unreadable';
   checked_at?: number;
@@ -44,6 +56,7 @@ export interface QamUpdateStatus {
   failure?: string | null;
 }
 
+/** Installed ZeroDeck identity and host readiness reported alongside the update status. */
 export interface QamInstalledInfo {
   version: string;
   build_id: string;
@@ -71,14 +84,17 @@ export interface QamSteamEnvironment {
 /** Panel area. `system` holds Updates and Diagnostics and works without plugins. */
 export type QamTab = 'plugins' | 'system';
 
+/** Presentation severity for the update status summary. */
 export type UpdateTone = 'ok' | 'warn' | 'error';
 
+/** Rendered update summary: headline, supporting detail and severity tone. */
 export interface UpdateSummary {
   headline: string;
   detail: string;
   tone: UpdateTone;
 }
 
+/** Complete view contract; all state is injected and every mutation is delegated to a callback. */
 export interface QamViewProps {
   open: boolean;
   plugins: QamPluginEntry[];
@@ -346,6 +362,10 @@ function renderSystem(props: QamViewProps): ReactNode {
   );
 }
 
+/**
+ * Renders the QAM panel. A closed native tab shows its landing button, while a closed overlay
+ * shows the floating toggle. Plugin details and system content are isolated behind error panels.
+ */
 export function QamView(props: QamViewProps): ReactNode {
   const selected = props.selected
     ? props.plugins.find((plugin) => plugin.name === props.selected)

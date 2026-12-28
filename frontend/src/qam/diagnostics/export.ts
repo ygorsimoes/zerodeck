@@ -1,5 +1,6 @@
 /** Sanitized support export. Never includes tokens, auth URLs, private paths or UI text. */
 
+/** Candidate support-report fields before allowlisting and redaction. */
 export interface SupportReportInput {
   version?: string;
   build_id?: string;
@@ -12,6 +13,7 @@ export interface SupportReportInput {
   path?: string;
 }
 
+/** Sanitized support report plus the names of sensitive input fields that were dropped. */
 export interface SupportReport {
   version?: string;
   build_id?: string;

@@ -10,8 +10,10 @@ import { surfaceDocument, surfaceWindow } from './surface-context.ts';
 
 /** `@decky/api` `FileSelectionType`: 0 selects a file, 1 a folder. */
 export const FILE_SELECTION = 0;
+/** `@decky/api` `FileSelectionType` value selecting a folder instead of a file. */
 export const FOLDER_SELECTION = 1;
 
+/** One directory entry as returned by the daemon; `realpath` is canonical target identity. */
 export interface PickerEntry {
   name: string;
   path: string;
@@ -21,6 +23,7 @@ export interface PickerEntry {
   modified: number;
 }
 
+/** One path-jailed directory listing, flagged when the daemon truncated the entries. */
 export interface PickerListing {
   path: string;
   realpath: string;
@@ -28,6 +31,7 @@ export interface PickerListing {
   truncated: boolean;
 }
 
+/** Caller options for opening the picker; filters run locally on listed entries. */
 export interface FilePickerRequest {
   select: number;
   startPath: string;
@@ -40,11 +44,13 @@ export interface FilePickerRequest {
   max?: number;
 }
 
+/** Resolved selection identity taken from the daemon listing, never from caller input. */
 export interface FilePickerResult {
   path: string;
   realpath: string;
 }
 
+/** Host dependencies for the dialog: daemon listing call plus injectable DOM for tests. */
 export interface FilePickerDeps {
   /** Calls `utilities/filepicker` on the authenticated WebSocket router. */
   list(query: Record<string, unknown>): Promise<PickerListing>;

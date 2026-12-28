@@ -1,3 +1,8 @@
+/**
+ * QAM lifecycle status helpers: the default pre-mount status and a stable key for React effects
+ * that must react to every lifecycle change.
+ */
+
 import type { QamStatus } from './system/types.ts';
 
 export type { QamPhase, QamStatus, QamSurface } from './system/types.ts';

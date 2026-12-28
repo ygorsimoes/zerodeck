@@ -5,6 +5,7 @@ export interface QamVisibilityStore {
   subscribe(listener: (visible: boolean) => void): () => void;
 }
 
+/** Creates the shared visibility store; listeners fire only when the value actually changes. */
 export function createQamVisibilityStore(initial: boolean | null = null): QamVisibilityStore {
   let visible = initial;
   const listeners = new Set<(visible: boolean) => void>();

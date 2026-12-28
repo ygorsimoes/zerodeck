@@ -1,3 +1,11 @@
+/**
+ * Loads, activates and tears down Decky plugin bundles in the Steam page.
+ *
+ * ESM plugins are imported from the daemon origin and legacy IIFE bundles receive the compatibility
+ * API. Plugins share the page JS realm (no sandbox). A generation guard invalidates stale
+ * factories and API bindings, but native ESM evaluation itself cannot be cancelled once started.
+ */
+
 import {
   cancelActivePickers,
   type FilePickerRequest,
@@ -40,6 +48,7 @@ export interface PluginDefinition {
   [key: string]: unknown;
 }
 
+/** A plugin whose module or bundle produced a definition and is currently published. */
 export interface LoadedPlugin {
   name: string;
   version?: string | null;
@@ -48,6 +57,7 @@ export interface LoadedPlugin {
   definition: PluginDefinition;
 }
 
+/** Failure message recorded for one plugin during its last load attempt. */
 export interface PluginLoadError {
   name: string;
   error: string;
@@ -92,6 +102,7 @@ export interface PluginImportTimeoutDiagnostic {
   timeoutMs: number;
 }
 
+/** Host dependencies and injectable test seams for {@link PluginLoader}. */
 export interface PluginLoaderDeps {
   origin: string;
   getToken: () => string | undefined;

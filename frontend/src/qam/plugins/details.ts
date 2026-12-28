@@ -1,3 +1,8 @@
+/**
+ * Plugin detail view inside the QAM: identity, health, management actions, error lines and the
+ * plugin's own panel content isolated behind an error boundary.
+ */
+
 import { createElement, type ReactNode } from 'react';
 
 import { PanelBoundary } from '../boundary.ts';
@@ -16,6 +21,10 @@ export function formatHealth(entry: QamHealthEntry | undefined): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+/**
+ * Renders one selected plugin's detail pane. Backend or frontend load failures replace the plugin
+ * content; a disabled plugin shows its disabled notice instead of mounting content.
+ */
 export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntry): ReactNode {
   const health = formatHealth(props.health?.[selected.name]);
   const index = props.plugins.findIndex((plugin) => plugin.name === selected.name);

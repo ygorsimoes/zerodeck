@@ -1,9 +1,18 @@
+/**
+ * Patches Steam's native QAM renderer to append the ZeroDeck tab.
+ *
+ * The original renderer always runs first and its errors propagate; only ZeroDeck injection
+ * failures are reported through the guard and fallback callback. A generation counter makes
+ * retained wrappers inert after restore or replacement.
+ */
+
 import { type ComponentCandidate, installPatch, type PatchHandle } from '../../steam/patch.ts';
 import type { QamStatus } from '../status.ts';
 import type { QamSurfaceAdapter } from '../surface.ts';
 import { QamGuard } from './guard.ts';
 import { appendTab, createZeroDeckTab, type NativeQamTab } from './tab.ts';
 
+/** Discovered renderer candidate plus the Steam build identity used for failure bounds. */
 export interface NativeQamRenderer {
   candidate: ComponentCandidate;
   render(): unknown;
@@ -11,6 +20,7 @@ export interface NativeQamRenderer {
   steamBuild?: string;
 }
 
+/** Renderer, panel factory and lifecycle callbacks for one native QAM adapter. */
 export interface NativeQamAdapterOptions {
   renderer?: NativeQamRenderer;
   panel: () => unknown;
@@ -21,6 +31,7 @@ export interface NativeQamAdapterOptions {
   onVisibility?: (visible: boolean) => void;
 }
 
+/** Native surface adapter exposing its tab definition and current registration state. */
 export interface NativeQamAdapter extends QamSurfaceAdapter {
   readonly tab: NativeQamTab;
   readonly registered: boolean;

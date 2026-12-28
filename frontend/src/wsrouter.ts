@@ -1,3 +1,13 @@
+/**
+ * WebSocket RPC router for the page-to-daemon protocol.
+ *
+ * Owns reconnecting transport, auth token refresh, call ids, per-route deadlines, FULL_SYNC replay
+ * and the at-most-once/indeterminate-outcome boundary. Server frames are untrusted input parsed by
+ * {@link parseServerMessage}; a call whose outcome cannot be confirmed rejects with
+ * {@link IndeterminateOutcomeError} instead of being retried blindly.
+ */
+
+/** Integer wire discriminators shared with the daemon's WebSocket frame protocol. */
 export const MessageType = {
   Error: -1,
   Call: 0,
@@ -8,6 +18,7 @@ export const MessageType = {
   Event: 5,
 } as const;
 
+/** Union of the numeric {@link MessageType} discriminator values. */
 export type MessageType = (typeof MessageType)[keyof typeof MessageType];
 
 /**
@@ -75,6 +86,7 @@ export interface ConnectionMonitor {
   subscribeConnection(listener: (connected: boolean) => void): () => void;
 }
 
+/** Page-to-daemon RPC call frame; `args` are already serialized and frozen. */
 export interface CallMessage {
   type: typeof MessageType.Call;
   args: unknown[];
@@ -82,33 +94,39 @@ export interface CallMessage {
   id: number;
 }
 
+/** Daemon reply frame that settles one pending call with its result. */
 export interface ReplyMessage {
   type: typeof MessageType.Reply;
   result: unknown;
   id: number;
 }
 
+/** Daemon frame confirming a call will never be answered. */
 export interface DiscardMessage {
   type: typeof MessageType.Discard;
   id: number;
 }
 
+/** Acknowledgement that a reply/error/discard was received so the daemon can evict its entry. */
 export interface ReceivedResponseMessage {
   type: typeof MessageType.ReceivedResponse;
   id: number;
 }
 
+/** Replay frame sent after reconnect; empty unless the daemon advertised at-most-once replay. */
 export interface FullSyncMessage {
   type: typeof MessageType.FullSync;
   messages: CallMessage[];
 }
 
+/** Daemon error frame carrying the backend error name, message and optional traceback. */
 export interface ErrorMessage {
   type: typeof MessageType.Error;
   error: { name: string; error: string; traceback: string | null };
   id: number;
 }
 
+/** Daemon-pushed event frame delivered to listeners registered for `event`. */
 export interface EventMessage {
   type: typeof MessageType.Event;
   event: string;
@@ -116,6 +134,7 @@ export interface EventMessage {
 }
 
 type MessageToBackend = CallMessage | ReceivedResponseMessage | FullSyncMessage;
+/** Validated frames the page accepts from the daemon. */
 export type MessageFromBackend = ReplyMessage | ErrorMessage | DiscardMessage | EventMessage;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -226,6 +245,7 @@ export function parseServerMessage(raw: string): MessageFromBackend | null {
   }
 }
 
+/** Minimal socket surface the router needs; tests inject a fake. */
 export interface WebSocketLike {
   readonly readyState: number;
   addEventListener(type: string, listener: (event: unknown) => void): void;
@@ -233,6 +253,7 @@ export interface WebSocketLike {
   close?(): void;
 }
 
+/** Transport, timeout, reconnect and session options for {@link WSRouter}. */
 export interface WSRouterOptions {
   baseUrl?: string;
   /** Delay before the first reconnect attempt; doubles after each attempt that never opens. */
@@ -290,6 +311,10 @@ export interface WSRouterOptions {
   sessionId?: string;
 }
 
+/**
+ * Error reconstructed from a daemon error frame. The Python backend traceback is preserved on
+ * `backendTraceback` and appended to `stack` without changing the error name/message contract.
+ */
 export class PyError extends Error {
   backendTraceback: string | null;
 
@@ -343,6 +368,10 @@ const DEFAULT_ADMIN_CALL_TIMEOUT_MS = SERVER_INSTALL_TIMEOUT_MS + CLIENT_DEADLIN
 const DEFAULT_MAX_PENDING_CALLS = 256;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.2;
 
+/**
+ * Per-route page deadlines. Every deadline stays above the daemon's own budget so the server can
+ * answer before the client aborts and turns a slow reply into an indeterminate outcome.
+ */
 export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'loader/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'utilities/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
@@ -364,6 +393,12 @@ interface ActiveAuthRefresh {
   cancel: () => void;
 }
 
+/**
+ * Reconnecting WebSocket client for the daemon RPC protocol.
+ *
+ * Calls are queued while offline and flushed after reconnect. Generation numbers make stale
+ * sockets, timers and auth refreshes inert after `stop()`, reconnect or superseding `connect()`.
+ */
 export class WSRouter implements ConnectionMonitor {
   private runningCalls = new Map<number, PendingCall<unknown>>();
   private eventListeners = new Map<string, Set<(...args: unknown[]) => unknown>>();
@@ -507,6 +542,11 @@ export class WSRouter implements ConnectionMonitor {
     this.eventListeners.clear();
   }
 
+  /**
+   * Opens one connection with the given auth token and optional at-most-once replay capability.
+   * A superseding connect rejects the previous attempt; failure schedules a reconnect unless the
+   * router was stopped or the generation changed.
+   */
   connect(authToken: string, replayCapable = false): Promise<void> {
     if (this.stopped) {
       return Promise.resolve();
@@ -851,6 +891,13 @@ export class WSRouter implements ConnectionMonitor {
     return raw > 0 ? raw : undefined;
   }
 
+  /**
+   * Queues or sends one RPC call and returns its result.
+   *
+   * Rejects when the router is stopped, the pending-call limit is reached, arguments cannot be
+   * serialized, the call times out, or the connection drops after a send without replay support
+   * (in which case the outcome is indeterminate and callers must reconcile before retrying).
+   */
   call<Args extends unknown[] = [], Return = void>(route: string, ...args: Args): Promise<Return> {
     // A stopped router belongs to a CEF attempt that was replaced. Never queue work for it: a
     // pending call would hang forever instead of letting the caller abort its teardown path.
@@ -919,12 +966,14 @@ export class WSRouter implements ConnectionMonitor {
     });
   }
 
+  /** Returns a bound function that calls {@link call} for a fixed route. */
   callable<Args extends unknown[] = [], Return = void>(
     route: string,
   ): (...args: Args) => Promise<Return> {
     return (...args: Args) => this.call<Args, Return>(route, ...args);
   }
 
+  /** Subscribes to daemon-pushed events; returns the listener for symmetry with removal. */
   addEventListener(event: string, listener: (...args: unknown[]) => unknown) {
     let set = this.eventListeners.get(event);
     if (!set) {
@@ -935,6 +984,7 @@ export class WSRouter implements ConnectionMonitor {
     return listener;
   }
 
+  /** Removes a previously registered event listener and drops empty listener sets. */
   removeEventListener(event: string, listener: (...args: unknown[]) => unknown): void {
     const set = this.eventListeners.get(event);
     if (!set) return;

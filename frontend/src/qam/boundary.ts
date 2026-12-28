@@ -1,3 +1,10 @@
+/**
+ * React error boundary isolating panel subtrees.
+ *
+ * A render failure shows the boundary label and error message instead of unmounting the whole QAM;
+ * a changed `resetKey` clears the failure for the next selection or plugin generation.
+ */
+
 import { Component, createElement, type ReactNode } from 'react';
 
 interface BoundaryState {

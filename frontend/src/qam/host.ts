@@ -1,3 +1,11 @@
+/**
+ * Owns mounting one QAM panel into Steam's visible Quick Access Menu or the overlay fallback.
+ *
+ * Native rendering is preferred when a renderer is supplied and falls back to a degraded overlay
+ * on structural failure or when `nativeMode` is disabled. Mounting is transactional; unmount
+ * releases every root, listener and shared surface context before a retry.
+ */
+
 import { createElement } from 'react';
 
 import type { PluginLoader } from '../decky/plugin-loader.ts';
@@ -14,6 +22,7 @@ import { defaultQamStatus, type QamStatus } from './status.ts';
 import type { QamSurfaceAdapter, SteamReactDom } from './surface.ts';
 import { setSurfaceContext } from './surface-context.ts';
 
+/** Dependencies, policy switches and test seams for mounting the QAM host. */
 export interface QamHostOptions {
   router: WSRouter;
   loader: PluginLoader;

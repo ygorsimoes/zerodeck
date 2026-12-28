@@ -1,10 +1,12 @@
 /** Read-only module registry used to locate QAM renderers. */
 
+/** One module id and its exported value as exposed by the runtime registry. */
 export interface ModuleEntry {
   id: string;
   exports: unknown;
 }
 
+/** Bounded read-only view over the runtime's module cache. */
 export interface ModuleRegistry {
   modules(): ModuleEntry[];
 }
@@ -21,10 +23,12 @@ interface WebpackRequire {
   c?: Record<string, WebpackModule>;
 }
 
+/** Browser scope checked for a Webpack chunk registry. */
 export interface WebpackScope {
   webpackChunksteamui?: unknown[];
 }
 
+/** Browser scope checked for Steam's observable ESM module list. */
 export interface EsmScope {
   __steamEsm?: {
     modules?: Array<{ id?: string; exports?: unknown }>;

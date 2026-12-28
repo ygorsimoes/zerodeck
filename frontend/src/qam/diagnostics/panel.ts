@@ -1,3 +1,10 @@
+/**
+ * Read-only diagnostics section for the ZeroDeck tab.
+ *
+ * Displays daemon, Steam OS/client, CEF, surface, safe-mode and plugin failure facts from validated
+ * status input. It performs no I/O, exposes no tokens or paths and never mutates runtime state.
+ */
+
 import { createElement, type ReactNode } from 'react';
 
 import type { QamSteamEnvironment, QamViewProps } from '../view.ts';

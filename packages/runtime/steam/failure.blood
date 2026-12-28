@@ -1,10 +1,8 @@
 /// Rolling failure accounting and deterministic jitter backoff.
 namespace steam
 
-// --- Internal failure accounting & deterministic jitter backoff ---
-
 /// Records a failure inside the rolling `failure_window_ns` and transitions to `Backoff`
-/// or `SafeMode` (`crates/zerodeck-cef/src/state.rs:749-784`).
+/// or `SafeMode`.
 fn CefMachine.record_failure(mut m: CefMachine, reason: str, code: CefReasonCode, now_ns: u64) {
     let safe_mode_reason = "repeated bootstrap failures; last: ${reason}"
     let kept = Vec.with_capacity<u64>(m.failures.len() + 1u64)
@@ -47,8 +45,7 @@ fn CefMachine.record_failure(mut m: CefMachine, reason: str, code: CefReasonCode
     m.next_retry_at_ns = sat_add(now_ns, m.backoff_delay_ns(m.failures.len()))
 }
 
-/// Deterministic exponential backoff capped at `retry_max_ns` with 1/8 jitter
-/// (`crates/zerodeck-cef/src/state.rs:786-800`).
+/// Deterministic exponential backoff capped at `retry_max_ns` with 1/8 jitter.
 fn CefMachine.backoff_delay_ns(m: CefMachine, failures: u64) -> u64 {
     let raw_exp = if failures == 0u64 { 0u64 } else { failures - 1u64 }
     let exp = if raw_exp > 5u64 { 5u64 } else { raw_exp }

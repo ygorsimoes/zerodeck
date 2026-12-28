@@ -4,25 +4,30 @@
 /// returned as data (`FrameError`), never traps or `fails`.
 namespace ws_session
 
-// RFC 6455 §5.5: maximum payload length for control frames (Close, Ping, Pong).
+/// RFC 6455 §5.5: maximum payload length for control frames (Close, Ping, Pong).
 pub const MAX_CONTROL_PAYLOAD: u64 = 125
 
-// RFC 6455 §5.2: maximum wire frame header size (2 base + 8 ext len + 4 mask key).
+/// RFC 6455 §5.2: maximum wire frame header size (2 base + 8 ext len + 4 mask key).
 pub const MAX_HEADER_BYTES: u64 = 14
 
-// Upper bound on initial payload buffer reservation when only a frame header has arrived.
-// Prevents a 14-byte header advertising 16 MiB from reserving 16 MiB before payload bytes arrive.
+/// Upper bound on initial payload buffer reservation when only a frame header has arrived.
+/// Prevents a 14-byte header advertising 16 MiB from reserving 16 MiB before payload bytes arrive.
 pub const MAX_INITIAL_PAYLOAD_RESERVE: u64 = 4096
 
-// Upper bound on incremental growth step during payload decoding.
+/// Upper bound on incremental growth step during payload decoding.
 pub const MAX_PAYLOAD_GROW_CHUNK: u64 = 65536
 
-// RFC 6455 §7.4.1 status codes used by ZeroDeck.
+/// RFC 6455 §7.4.1 status code: normal closure.
 pub const CLOSE_NORMAL: u16 = 1000
+/// RFC 6455 §7.4.1 status code: endpoint going away.
 pub const CLOSE_GOING_AWAY: u16 = 1001
+/// RFC 6455 §7.4.1 status code: protocol error.
 pub const CLOSE_PROTOCOL_ERROR: u16 = 1002
+/// RFC 6455 §7.4.1 status code: unsupported data type.
 pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003
+/// RFC 6455 §7.4.1 status code: invalid payload (including non-UTF-8 text).
 pub const CLOSE_INVALID_PAYLOAD: u16 = 1007
+/// RFC 6455 §7.4.1 status code: message too big for the configured limit.
 pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009
 
 /// RFC 6455 §5.2 frame opcodes.

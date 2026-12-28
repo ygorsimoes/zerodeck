@@ -13,7 +13,9 @@
 /// tests: it drains any pipelined bytes immediately and closes the detached connection.
 namespace gateway_http
 
+/// Only supported `Sec-WebSocket-Version` (RFC 6455).
 pub const WS_VERSION: str = "13"
+/// Default read chunk size for pump loops (16 KiB).
 pub const DEFAULT_WS_READ_BYTES: u64 = 16u64 * 1024u64
 
 /// True when comma-separated HTTP header `value` contains `token` (ASCII case-insensitive).

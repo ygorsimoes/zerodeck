@@ -1,36 +1,47 @@
 /// Pure WebSocket call admission, deduplication, ACK, and `FULL_SYNC` decision machine.
 ///
 /// Authority:
-/// - `crates/zerodeck-protocol/src/ws.rs:9-17` (`WsMessageType` integer wire codes)
-/// - `crates/zerodeck-server/src/ws/dispatch.rs:33-45` (`is_replay_safe` 8-route allowlist)
-/// - `crates/zerodeck-server/src/ws_sync.rs:26,184-279` (`INDETERMINATE_CALL_OUTCOME`, `begin`)
-/// - `crates/zerodeck-server/src/ws/socket.rs:197-270` (`CallLimiter`, `TooManyPendingCalls`, ACK)
-/// - `packages/contracts/routes.blood:100-109` (`REPLAY_SAFE_ROUTES`)
-/// - `packages/contracts/wire.blood:28-34` (`WS_CODE_*`)
+/// - `packages/contracts/wire.blood` (`WS_CODE_*` integer wire discriminators)
+/// - `packages/contracts/routes.blood` (`REPLAY_SAFE_ROUTES` allowlist)
+/// - `packages/contracts/error.blood` (wire error names)
+/// - `docs/architecture/wire-protocol.md` (session scope and replay deduplication rules)
 ///
 /// Pure domain module (`caps: []`, no sockets, no threads, no real clock, no `needs`).
 namespace replay
 
-/// Wire discriminators matching `crates/zerodeck-protocol/src/ws.rs:9-17`
-/// and `packages/contracts/wire.blood:28-34`.
+/// Wire discriminators for `/ws` messages, matching `packages/contracts/wire.blood`.
+/// Error frame for a rejected or failed request.
 pub const WS_CODE_ERROR: i16 = -1i16
+/// Client `CALL` request frame; admitted by the replay machine.
 pub const WS_CODE_CALL: i16 = 0i16
+/// Server `REPLY` response frame.
 pub const WS_CODE_REPLY: i16 = 1i16
+/// Server `DISCARD` frame telling the client to drop a pending call id.
 pub const WS_CODE_DISCARD: i16 = 2i16
+/// Client acknowledgement that it received a response, evicting matching completed entries.
 pub const WS_CODE_RECEIVED_RESPONSE: i16 = 3i16
+/// Client state re-synchronization frame; only replay-safe routes may execute from it.
 pub const WS_CODE_FULL_SYNC: i16 = 4i16
+/// Server event frame.
 pub const WS_CODE_EVENT: i16 = 5i16
 
-/// Canonical wire error names (`ws_sync.rs:26`, `ws/socket.rs:251`, `packages/contracts/error.blood`).
+/// Canonical wire error names shared by `/ws` dispatch and replay admission
+/// (`packages/contracts/error.blood`).
+/// Error name for a `FULL_SYNC` outcome that cannot be answered without executing a non-safe route.
 pub const ERR_INDETERMINATE_CALL_OUTCOME: str = "IndeterminateCallOutcome"
+/// Error name when the per-connection pending call queue is full.
 pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+/// Error name when a queued call's permit wait exceeds its deadline.
 pub const ERR_CALL_TIMEOUT: str = "CallTimeoutError"
+/// Error name for a malformed or absent-required `session` query parameter.
 pub const ERR_INVALID_SESSION: str = "InvalidSession"
+/// Error name for `args` JSON that fails parsing or canonicalization.
 pub const ERR_INVALID_ARGS_JSON: str = "InvalidArgsJson"
+/// Error name for a wire frame whose code is not valid in the inbound direction.
 pub const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = "UnexpectedMessageDirection"
 
 /// Exact 8 side-effect-free routes allowed to re-execute on an unrecorded `FULL_SYNC`
-/// (`crates/zerodeck-server/src/ws/dispatch.rs:33-45`, `packages/contracts/routes.blood:100-109`).
+/// (matching `packages/contracts/routes.blood`).
 /// Every other route — including unknown routes and arbitrary plugin methods — fails closed.
 pub const REPLAY_SAFE_ROUTES: [str; 8] = [
     "utilities/ping",
@@ -100,7 +111,7 @@ pub enum AdmitOutcome {
 
 /// Admits one inbound WebSocket frame into `cache` at injected monotonic time `now_ns`.
 ///
-/// Admission table (aligned with `ws_sync.rs:241-279` and `ws/socket.rs:230-270`):
+/// Admission table (aligned with `packages/contracts/routes.blood` and the `/ws` limits):
 /// 1. `code == 3` (`RECEIVED_RESPONSE` / ACK): evicts ONLY `Completed` entries matching
 ///    `(scope, id)` (all routes/args) and returns `.Acked { evicted }`. Never touches `InFlight`.
 /// 2. `code` not in `{0, 4}`: returns `.Indeterminate { reason: .UnexpectedMessageDirection { code } }`.
@@ -108,7 +119,7 @@ pub enum AdmitOutcome {
 ///    `.Indeterminate { reason: .InvalidArgsJson }` without mutating cache or quotas.
 /// 4. Per-connection queue full (`conn_executing + conn_waiting >= max_executing + max_waiting`,
 ///    default `64 + 1024 = 1088`): returns `.Indeterminate { reason: .TooManyPendingCalls }`
-///    WITHOUT creating a cache entry or success result (`ws/socket.rs:246-254`).
+///    WITHOUT creating a cache entry or success result.
 /// 5. Existing `Completed` entry (unexpired at `now_ns`): returns `.Replay { reply }`.
 /// 6. Existing `InFlight` entry: increments `joined_waiters` and `conn_waiting`, returns `.Join { key }`.
 /// 7. Missing entry + `code == 0` (`CALL`): inserts `InFlight`, increments `conn_waiting`,
@@ -126,8 +137,8 @@ pub fn admit(
     route: str,
     args_json: str,
 ) -> AdmitOutcome {
-    // ACK (`RECEIVED_RESPONSE`, code 3): always processed even when call queue is full,
-    // matching `ws/socket.rs:258-261`. O(matches) via `completed_by_id`; no full-cache prune.
+    // ACK (`RECEIVED_RESPONSE`, code 3): always processed even when the call queue is full.
+    // O(matches) via `completed_by_id`; no full-cache prune.
     if code == WS_CODE_RECEIVED_RESPONSE {
         let evicted = cache.evict_id(scope, id)
         return .Acked { evicted }
@@ -143,8 +154,8 @@ pub fn admit(
         return .Indeterminate { reason: .InvalidArgsJson }
     }
 
-    // Per-connection queue bound (`ws/socket.rs:246-254`): fail fast with `TooManyPendingCalls`
-    // without creating any cache entry or success result.
+    // Per-connection queue bound: fail fast with `TooManyPendingCalls` without creating any
+    // cache entry or success result.
     if cache.pending_count() >= cache.pending_limit() {
         return .Indeterminate { reason: .TooManyPendingCalls }
     }
@@ -205,8 +216,8 @@ pub fn AcquireOutcome.error_name(outcome: AcquireOutcome) -> str {
     }
 }
 
-/// Attempts to acquire execution permits for an admitted `Leader`, modeling Rust's
-/// deadline-bounded wait on the connection/global semaphores (`crates/zerodeck-server/src/ws/socket.rs:391-401`).
+/// Attempts to acquire execution permits for an admitted `Leader` within `deadline_ns`,
+/// modeling a deadline-bounded wait on the connection and global permit quotas.
 ///
 /// - Permit available before the deadline: acquires and returns `.Acquired`.
 /// - Saturated before the deadline: returns `.Waiting` and **keeps** the `InFlight` cache entry;

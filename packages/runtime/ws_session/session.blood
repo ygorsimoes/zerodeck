@@ -6,52 +6,50 @@
 /// No sockets, no threads, no real clock, no `needs` (`caps: []`). The gateway socket adapter
 /// feeds raw bytes and calls `poll(now_ns)` with a monotonic timestamp.
 ///
-/// Note: the cross-connection global call cap (`ws_max_in_flight_calls_global = 256`,
-/// `crates/zerodeck-server/src/state.rs:111`) is enforced above individual sessions.
+/// Note: the cross-connection global call cap (`256`) is enforced above individual sessions.
 namespace ws_session
 
-// Default limits and their Rust sources:
-
-// `crates/zerodeck-server/src/state.rs:95` (`ws_max_message_bytes: 16 * 1024 * 1024`),
-// applied to both message and frame size in `crates/zerodeck-server/src/ws/mod.rs:33-35`.
+/// Default limit on a reassembled WebSocket message and frame payload (16 MiB).
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
-// `crates/zerodeck-server/src/state.rs:109` (`ws_max_in_flight_calls: 64`),
-// `crates/zerodeck-server/src/ws/socket.rs:121`.
+/// Default per-connection cap on calls executing concurrently.
 pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
 
-// `crates/zerodeck-server/src/state.rs:110` (`ws_max_queued_calls: 1024`),
-// `crates/zerodeck-server/src/ws/socket.rs:122`.
+/// Default per-connection cap on calls waiting in the `awaiting` queue.
 pub const DEFAULT_MAX_AWAITING: u64 = 1024u64
 
-// `crates/zerodeck-server/src/state.rs:94` (`ws_ping_interval: Duration::from_secs(30)`),
-// `crates/zerodeck-server/src/ws/socket.rs:116`.
+/// Default interval between server keepalive pings (30 s).
 pub const DEFAULT_PING_INTERVAL_NS: u64 = 30_000_000_000u64
 
-// `crates/zerodeck-server/src/ws/socket.rs:163-171`: client must answer ping before the next
-// ping tick (30 s). Made explicit so tests/adapters can tune it independently.
+/// Default deadline for the client to answer a ping before the connection is closed (30 s).
 pub const DEFAULT_PONG_TIMEOUT_NS: u64 = 30_000_000_000u64
 
-// `crates/zerodeck-server/src/state.rs:112` (`rpc_timeout: Duration::from_secs(60)`),
-// `crates/zerodeck-server/src/ws/socket.rs:289-302`.
+/// Default deadline for queued awaiting calls before they expire (60 s).
 pub const DEFAULT_AWAITING_TIMEOUT_NS: u64 = 60_000_000_000u64
 
-// Byte-retention ceiling for caller IPC bytes waiting in the writer queue.
+/// Default byte-retention ceiling for caller IPC bytes waiting in the writer queue (64 MiB).
 pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
-// Error frame name preserved from `crates/zerodeck-server/src/ws/socket.rs:251`.
+/// Canonical error name when a connection's pending call queue overflows.
 pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
 
-// Wire discriminators matching `crates/zerodeck-protocol/src/ws.rs:9-18`.
+/// Wire may use signed integers; these match `packages/contracts/wire.blood`.
+/// Error frame wire code.
 pub const WS_MSG_ERROR: i16 = -1i16
+/// Client `CALL` request wire code.
 pub const WS_MSG_CALL: i16 = 0i16
+/// Server `REPLY` response wire code.
 pub const WS_MSG_REPLY: i16 = 1i16
+/// Server `DISCARD` wire code.
 pub const WS_MSG_DISCARD: i16 = 2i16
+/// Client acknowledgement (`RECEIVED_RESPONSE`) wire code.
 pub const WS_MSG_RECEIVED_RESPONSE: i16 = 3i16
+/// Client full-sync request wire code.
 pub const WS_MSG_FULL_SYNC: i16 = 4i16
+/// Server event wire code.
 pub const WS_MSG_EVENT: i16 = 5i16
 
-/// Wire discriminators for `/ws` messages (`crates/zerodeck-protocol/src/ws.rs:9-18`).
+/// Wire discriminators for `/ws` messages.
 @derive(Copy, Eq)
 pub enum WsMessageType {
     Error,
@@ -104,7 +102,7 @@ pub struct Config {
     pub require_mask: bool,
 }
 
-/// Production defaults aligned with `crates/zerodeck-server/src/state.rs`.
+/// Production defaults matching the documented gateway limits.
 pub fn Config.default() -> Config {
     Config {
         max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,

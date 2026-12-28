@@ -1,8 +1,7 @@
 /// Confirmation, bootstrap report, heartbeat, safe mode, and reinjection transitions.
 namespace steam
 
-/// Accepts confirmation only for the exact current daemon instance, context and attempt
-/// (`crates/zerodeck-cef/src/state.rs:288-341`).
+/// Accepts confirmation only for the exact current daemon instance, context and attempt.
 pub fn CefMachine.confirm(
     mut m: CefMachine,
     confirmation: CefConfirmation,
@@ -70,8 +69,7 @@ pub fn CefMachine.confirm(
     .Ok(())
 }
 
-/// Records the runtime outcome reported by the injected bootstrap
-/// (`crates/zerodeck-cef/src/state.rs:350-412`).
+/// Records the runtime outcome reported by the injected bootstrap.
 ///
 /// An `Incompatible` outcome never touches the failure budget and is retried on context change
 /// or after `incompatible_probe_ns` (60 s default). Late reports cannot downgrade an active mount.
@@ -142,8 +140,7 @@ pub fn CefMachine.report_bootstrap(
     .Ok(())
 }
 
-/// Refreshes the liveness deadline for the active or bootstrapping attempt
-/// (`crates/zerodeck-cef/src/state.rs:414-436`).
+/// Refreshes the liveness deadline for the active or bootstrapping attempt.
 pub fn CefMachine.heartbeat(
     mut m: CefMachine,
     confirmation: CefConfirmation,
@@ -169,13 +166,12 @@ pub fn CefMachine.heartbeat(
     .Ok(())
 }
 
-/// Enters safe mode (`crates/zerodeck-cef/src/state.rs:438-460`).
+/// Enters safe mode, clearing active attempt and mount state.
 pub fn CefMachine.enter_safe_mode(mut m: CefMachine, reason: str) {
     m.enter_safe_mode_with(reason, .None)
 }
 
-/// Enters safe mode while optionally preserving a persisted structured failure
-/// (`crates/zerodeck-cef/src/state.rs:442-460`).
+/// Enters safe mode while optionally preserving a persisted structured failure.
 pub fn CefMachine.enter_safe_mode_with(
     mut m: CefMachine,
     reason: str,
@@ -198,7 +194,7 @@ pub fn CefMachine.enter_safe_mode_with(
     m.has_next_retry = false
 }
 
-/// Clears safe mode and resumes discovery (`crates/zerodeck-cef/src/state.rs:462-480`).
+/// Clears safe mode and resumes discovery; returns `true` only when transitioning out of safe mode.
 pub fn CefMachine.reset_safe_mode(mut m: CefMachine, now_ns: u64) -> bool {
     let was_safe = m.phase == .SafeMode
     if was_safe {
@@ -219,13 +215,12 @@ pub fn CefMachine.reset_safe_mode(mut m: CefMachine, now_ns: u64) -> bool {
     was_safe
 }
 
-/// Records an explicit failure (`crates/zerodeck-cef/src/state.rs:482-484`).
+/// Records an explicit failure.
 pub fn CefMachine.report_failure(mut m: CefMachine, reason: str, now_ns: u64) {
     m.record_failure(reason, .BootstrapFailed, now_ns)
 }
 
-/// Re-injects the active context with a fresh attempt so a changed QAM mode reaches the page
-/// (`crates/zerodeck-cef/src/state.rs:490-514`).
+/// Re-injects the active context with a fresh attempt so a changed QAM mode reaches the page.
 /// Only refreshes an `Active` mount; returns `false` in all other phases.
 pub fn CefMachine.force_reinject(mut m: CefMachine, now_ns: u64) -> bool {
     if m.phase != .Active {

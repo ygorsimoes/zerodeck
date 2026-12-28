@@ -1,3 +1,4 @@
+/// Pure WebSocket replay deduplication, scope, and call-admission policy (`caps: []`).
 Package {
     name: "replay"
     version: "0.1.0"

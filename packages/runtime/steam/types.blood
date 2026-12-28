@@ -3,8 +3,7 @@ namespace steam
 
 // --- Wire-facing types & state machine vocabulary ---
 
-/// Outcome the injected bootstrap reports for one injection attempt
-/// (`crates/zerodeck-cef/src/state.rs:17-24`).
+/// Outcome the injected bootstrap reports for one injection attempt.
 @derive(Copy, Eq)
 pub enum BootstrapOutcome {
     /// React and the loader module started.
@@ -15,8 +14,7 @@ pub enum BootstrapOutcome {
     Failed,
 }
 
-/// Bootstrap report bound to one daemon instance, CEF target and attempt
-/// (`crates/zerodeck-cef/src/state.rs:28-43`).
+/// Bootstrap report bound to one daemon instance, CEF target and attempt.
 @derive(Eq)
 pub struct BootstrapReport {
     pub instance: str,
@@ -27,8 +25,7 @@ pub struct BootstrapReport {
     pub reason: Option<str>,
 }
 
-/// Runtime capability reported by the injected page bootstrap
-/// (`crates/zerodeck-protocol/src/cef.rs:27-46`).
+/// Runtime capability reported by the injected page bootstrap.
 @derive(Eq)
 pub struct CefClientStatus {
     pub runtime: str,
@@ -36,6 +33,7 @@ pub struct CefClientStatus {
     pub reason: Option<str>,
 }
 
+/// Default client status before any bootstrap report (`runtime = "unknown"`).
 pub fn CefClientStatus.default() -> CefClientStatus {
     CefClientStatus {
         runtime: "unknown",
@@ -60,8 +58,7 @@ fn client_ready(report: BootstrapReport) -> CefClientStatus {
     }
 }
 
-/// Bounded, machine-readable failure kept for diagnosis and persisted across a restart
-/// (`crates/zerodeck-protocol/src/cef.rs:12-21`).
+/// Bounded, machine-readable failure kept for diagnosis and persisted across a restart.
 /// `at_s` is derived strictly from the injected monotonic `now_ns` (no wall clock in pure core).
 @derive(Eq)
 pub struct CefFailure {
@@ -71,8 +68,7 @@ pub struct CefFailure {
     pub at_s: u64,
 }
 
-/// Confirmation sent by the injected frontend for one specific injection attempt
-/// (`crates/zerodeck-cef/src/state.rs:79-92`).
+/// Confirmation sent by the injected frontend for one specific injection attempt.
 @derive(Eq)
 pub struct CefConfirmation {
     pub instance: str,
@@ -82,8 +78,7 @@ pub struct CefConfirmation {
     pub qam: Option<QamStatus>,
 }
 
-/// One injection attempt, bound to a daemon instance, CEF target and attempt id
-/// (`crates/zerodeck-cef/src/state.rs:96-101`).
+/// One injection attempt, bound to a daemon instance, CEF target and attempt id.
 @derive(Eq)
 pub struct InjectionAttempt {
     pub instance: str,
@@ -92,7 +87,7 @@ pub struct InjectionAttempt {
     pub websocket_url: str,
 }
 
-/// Timing and failure policy for the supervisor (`crates/zerodeck-cef/src/state.rs:105-132`).
+/// Timing and failure policy for the supervisor.
 @derive(Copy, Eq)
 pub struct CefTiming {
     pub poll_interval_ns: u64,
@@ -105,7 +100,7 @@ pub struct CefTiming {
     pub failures_before_safe_mode: u64,
 }
 
-/// Default timings from `crates/zerodeck-cef/src/state.rs:120-131` and analysis §5.4.
+/// Default timings and failure policy values.
 pub fn CefTiming.default() -> CefTiming {
     CefTiming {
         poll_interval_ns: DEFAULT_POLL_INTERVAL_NS,
@@ -119,7 +114,7 @@ pub fn CefTiming.default() -> CefTiming {
     }
 }
 
-/// Machine phase (`crates/zerodeck-cef/src/state.rs:135-162`).
+/// Machine phase of the CEF supervision loop.
 @derive(Copy, Eq)
 pub enum Phase {
     WaitingForSteam,
@@ -132,7 +127,7 @@ pub enum Phase {
     Disabled,
 }
 
-/// Exact wire string for `Phase` (`crates/zerodeck-cef/src/state.rs:149-161`).
+/// Exact wire string for `Phase`.
 pub fn Phase.as_str(phase: Phase) -> str {
     match phase {
         .WaitingForSteam => "waiting_for_steam",
@@ -146,7 +141,7 @@ pub fn Phase.as_str(phase: Phase) -> str {
     }
 }
 
-/// Stable categories for `CefStatus.reason_code` (`crates/zerodeck-cef/src/state.rs:169-208`).
+/// Stable categories for `CefStatus.reason_code`.
 @derive(Copy, Eq)
 pub enum CefReasonCode {
     DebuggerUnavailable,
@@ -161,7 +156,7 @@ pub enum CefReasonCode {
     SafeMode,
 }
 
-/// Exact wire string for `CefReasonCode` (`crates/zerodeck-cef/src/state.rs:192-207`).
+/// Exact wire string for `CefReasonCode`.
 pub fn CefReasonCode.as_str(code: CefReasonCode) -> str {
     match code {
         .DebuggerUnavailable => "debugger_unavailable",
@@ -177,8 +172,7 @@ pub fn CefReasonCode.as_str(code: CefReasonCode) -> str {
     }
 }
 
-/// Errors returned by confirmation/heartbeat/bootstrap checks and CDP boundaries
-/// (`crates/zerodeck-cef/src/error.rs:5-47`).
+/// Errors returned by confirmation/heartbeat/bootstrap checks and CDP boundaries.
 @derive(Eq)
 pub enum CefError {
     StaleConfirmation,
@@ -189,7 +183,7 @@ pub enum CefError {
     InvalidConfig { detail: str },
 }
 
-/// Public snapshot of the Steam integration (`crates/zerodeck-protocol/src/cef.rs:52-84`).
+/// Public snapshot of the Steam integration.
 @derive(Eq)
 pub struct CefStatus {
     pub state: str,
@@ -234,8 +228,7 @@ pub enum Event {
     Tick,
 }
 
-/// Decisions emitted by the pure CEF state machine (`crates/zerodeck-cef/src/state.rs:212-217`,
-/// extended for `Event -> Decision` transitions from analysis §5.4).
+/// Decisions emitted by the pure CEF state machine.
 @derive(Eq)
 pub enum Decision {
     /// Poll the loopback CDP `/json` endpoint.

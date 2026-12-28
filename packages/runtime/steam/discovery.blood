@@ -1,12 +1,12 @@
 /// Discovery failure, tab snapshot, and injection result transitions.
 namespace steam
 
-/// Handles a non-timeout discovery failure (`crates/zerodeck-cef/src/state.rs:516-518`).
+/// Handles a non-timeout discovery failure.
 pub fn CefMachine.on_discovery_error(mut m: CefMachine, error: str, now_ns: u64) {
     m.on_discovery_failure(error, .DebuggerUnavailable, now_ns)
 }
 
-/// Handles a discovery timeout (`crates/zerodeck-cef/src/state.rs:520-522`).
+/// Handles a discovery timeout.
 pub fn CefMachine.on_discovery_timeout(mut m: CefMachine, error: str, now_ns: u64) {
     m.on_discovery_failure(error, .DebuggerTimeout, now_ns)
 }
@@ -37,7 +37,7 @@ fn CefMachine.on_discovery_failure(
     }
 }
 
-/// Processes a discovery snapshot (`crates/zerodeck-cef/src/state.rs:549-639`).
+/// Processes a discovery snapshot.
 /// Rejects non-GamepadUI tabs and non-loopback WebSocket URLs.
 pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u64) {
     if m.phase == .SafeMode || m.phase == .Disabled {
@@ -131,7 +131,7 @@ pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u
     m.next_discovery_at_ns = now_ns
 }
 
-/// Processes the completion of `Runtime.evaluate` (`crates/zerodeck-cef/src/state.rs:641-665`).
+/// Processes the completion of `Runtime.evaluate`.
 /// `Ok(())` moves to `Bootstrapping` and arms the 10 s confirm deadline; it does NOT confirm!
 pub fn CefMachine.on_injection_result(
     mut m: CefMachine,

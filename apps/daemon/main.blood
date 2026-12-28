@@ -640,6 +640,16 @@ pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.N
     }
 }
 
+/// Formats an actionable healthcheck failure with the endpoint URL and next step.
+pub fn healthcheck_failure_text(kind: str, addr: str, host_header: str) -> str {
+    let port_hint: str = if std.text.ends_with(addr.clone(), ":1337".clone()) {
+        "port 1337 is also used by Decky Loader; try --port 1338 or SERVER_PORT=1338"
+    } else {
+        "check --host/--port (SERVER_HOST/SERVER_PORT) or ZERODECK_READY_URL"
+    }
+    "healthcheck failed: ${kind} ${addr} (http://${host_header}/healthz)\n  next: is zerodeckd running? Start it with ./scripts/dev.sh; ${port_hint}"
+}
+
 /// Probes `GET /healthz` on the configured host/port and returns `0` when the response text
 /// contains `200` and `ok`, else `1` (invalid address, connect failure, or unexpected/empty
 /// response). `send_from`/`recv_upto` errors are ignored; there is no HTTP status parsing.
@@ -653,7 +663,7 @@ pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys
         match (try std.sys.SocketAddr.parse_ip(probe_host, port)) {
             .Ok(a) => a,
             .Err(_) => {
-                std.sys.Stdio.eprintln("healthcheck failed: invalid address ${addr}")
+                std.sys.Stdio.eprintln(healthcheck_failure_text("invalid address".clone(), addr.clone(), host_header.clone()))
                 return 1i32
             }
         }
@@ -661,7 +671,7 @@ pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys
     let fd = match (try std.sys.Net.connect(target, .None)) {
         .Ok(f) => f,
         .Err(_) => {
-            std.sys.Stdio.eprintln("healthcheck failed: connect ${addr}")
+            std.sys.Stdio.eprintln(healthcheck_failure_text("connect".clone(), addr.clone(), host_header.clone()))
             return 1i32
         }
     }
@@ -680,7 +690,7 @@ pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys
     if text.contains("200") && text.contains("ok") {
         return 0i32
     }
-    std.sys.Stdio.eprintln("healthcheck failed: unexpected response")
+    std.sys.Stdio.eprintln(healthcheck_failure_text("unexpected response from".clone(), addr.clone(), host_header.clone()))
     1i32
 }
 
@@ -895,6 +905,11 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let python_host_ready = python_probe.is_ready()
     if !python_host_ready {
         std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+        if cfg.check_config {
+            std.sys.Stdio.eprintln("check-config failed: python host unusable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+            std.sys.Stdio.eprintln("  next: set ZERODECK_PYTHON_HOST to <checkout>/hosts/python (or pass --python-host <DIR>), and verify python3 >= 3.10 with --python-bin <PATH> or PATH")
+            return 1i32
+        }
     }
     let discovered = if cfg.check_config {
         discover_plugins(cfg.plugins_dir.clone())
@@ -932,10 +947,6 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     ))
 
     if cfg.check_config {
-        if !python_host_ready {
-            std.sys.Stdio.eprintln("check-config failed: python host unusable at ${cfg.python_host_dir}: ${python_probe.describe()}")
-            return 1i32
-        }
         return 0i32
     }
 

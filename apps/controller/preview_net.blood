@@ -1,43 +1,75 @@
 /// Signed preview index/descriptor verification and online `switch pr <N>` / `preview` flow.
 namespace controller
 
+/// One signed preview entry from the preview index, binding a PR to its tested merge commit,
+/// archive digest and descriptor asset names.
 @derive(Eq)
 pub struct NetPreviewEntry {
+    /// Pull request number the preview belongs to.
     pub pr: u64,
+    /// Release tag that hosts the preview assets.
     pub tag: str,
+    /// GitHub release id for the preview.
     pub release_id: u64,
+    /// Preview scope (`managed` or `full`).
     pub scope: state.PreviewScope,
+    /// Tested merge commit SHA (40 lowercase hex).
     pub tested_sha: str,
+    /// Expected SHA-256 of the managed preview archive.
     pub digest: str,
+    /// Expected managed archive size in bytes.
     pub size: u64,
+    /// Managed preview archive asset file name.
     pub managed: str,
+    /// Optional full-preview manual archive asset name.
     pub manual: Option<str>,
+    /// Optional full-preview installer asset name.
     pub installer: Option<str>,
+    /// Optional full-preview recovery asset name.
     pub recover: Option<str>,
+    /// Descriptor asset file name relative to the preview tag.
     pub descriptor: str,
+    /// Detached signature asset file name for the descriptor.
     pub descriptor_signature: str,
+    /// Entry expiry in Unix seconds.
     pub expires: u64,
 }
 
+/// Parsed preview index with its monotonic sequence and revocation list.
 @derive(Eq)
 pub struct NetPreviewIndex {
+    /// Monotonic preview index sequence used for rollback protection.
     pub sequence: u64,
+    /// Index expiry in Unix seconds.
     pub expires: u64,
+    /// Revoked preview identifiers.
     pub revocations: Vec<str>,
+    /// Published preview entries; `(pr, digest)` pairs are unique.
     pub entries: Vec<NetPreviewEntry>,
 }
 
+/// Parsed signed preview descriptor (schema 1 managed-only or schema 2 with asset table).
 @derive(Eq)
 pub struct NetPreviewDescriptor {
+    /// Descriptor schema version (`1` or `2`).
     pub schema: u32,
+    /// Pull request number the descriptor names.
     pub pr: u64,
+    /// Tested merge commit SHA.
     pub tested_sha: str,
+    /// Preview scope (`managed` or `full`).
     pub scope: state.PreviewScope,
+    /// Preview release semantic version.
     pub version: str,
+    /// Preview release build identifier.
     pub build_id: str,
+    /// Top-level managed archive SHA-256 digest.
     pub digest: str,
+    /// Top-level managed archive size in bytes.
     pub size: u64,
+    /// Full-preview asset table, present only for schema 2.
     pub assets: Option<state.PreviewAssets>,
+    /// Descriptor expiry in Unix seconds.
     pub expires: u64,
 }
 
@@ -206,6 +238,8 @@ fn net_parse_preview_entry(value: std.json.Value) -> Result<NetPreviewEntry, OpE
     })
 }
 
+/// Parses and validates a preview index: schema 1, valid revocations and entries, required
+/// numeric/hex fields, bounded sizes, and no duplicate `(pr, digest)` entries.
 pub fn net_parse_preview_index(bytes: [u8]) -> Result<NetPreviewIndex, OpError> {
     let value = match net_parse_json(bytes, "preview index".clone()) {
         .Ok(v) => v,
@@ -278,6 +312,8 @@ pub fn net_parse_preview_index(bytes: [u8]) -> Result<NetPreviewIndex, OpError> 
     .Ok(NetPreviewIndex { sequence, expires, revocations, entries })
 }
 
+/// Parses and validates a preview descriptor against `now_s`: schema 1/2 rules, PR/run/artifact
+/// identity, commit/version/digest/size checks, asset-table agreement and non-expiry.
 pub fn net_parse_preview_descriptor(
     bytes: [u8],
     now_s: u64,
@@ -468,6 +504,7 @@ fn net_verify_preview_archive_download(
 }
 
 struct net_downloaded_path {
+    /// Temporary path of the verified downloaded archive.
     pub path: str,
 }
 

@@ -7,14 +7,18 @@
  * exports exist only to keep plugin bundles working when Steam does not expose them.
  */
 
+/** Global properties through which Steam exposes the React modules to the page. */
 export type SteamGlobalKey = 'SP_REACT' | 'SP_REACTDOM' | 'SP_JSX';
+/** Execution class: required for boot, optional feature, or plugin compatibility only. */
 export type ReactApiClass = 'required' | 'feature' | 'compat';
 
+/** Expected global name and export classification for one Steam-provided module. */
 export interface SteamGlobalModuleContract {
   readonly globalKey: SteamGlobalKey;
   readonly exports: Readonly<Record<string, ReactApiClass>>;
 }
 
+/** Complete classification of the Steam React global modules and their exports. */
 export const STEAM_GLOBAL_CONTRACT: Readonly<Record<string, SteamGlobalModuleContract>> = {
   react: {
     globalKey: 'SP_REACT',
@@ -73,15 +77,18 @@ export const STEAM_GLOBAL_CONTRACT: Readonly<Record<string, SteamGlobalModuleCon
   },
 };
 
+/** Lists every export name the contract knows for a React module, or `[]` if unknown. */
 export function steamGlobalNamedExports(pkg: string): string[] {
   const contract = STEAM_GLOBAL_CONTRACT[pkg];
   return contract ? Object.keys(contract.exports) : [];
 }
 
+/** Returns the execution class of one export, or `undefined` when it is not contracted. */
 export function classifySteamGlobalExport(pkg: string, name: string): ReactApiClass | undefined {
   return STEAM_GLOBAL_CONTRACT[pkg]?.exports[name];
 }
 
+/** Lists the exports that must exist before the panel bundle may load. */
 export function requiredSteamGlobalExports(pkg: string): string[] {
   const contract = STEAM_GLOBAL_CONTRACT[pkg];
   if (!contract) return [];
@@ -108,6 +115,7 @@ export function safeReadProperty(target: unknown, key: PropertyKey): unknown {
   }
 }
 
+/** Result of validating the runtime React globals against the required contract. */
 export interface SteamGlobalsValidation {
   ok: boolean;
   missing: string[];

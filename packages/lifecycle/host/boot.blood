@@ -1,17 +1,18 @@
 /// Pure per-boot recovery marker gate for `exec-current`.
 ///
-/// Rewritten in Blood from `crates/zerodeck-updater/src/boot.rs`.
 /// Zero I/O (`caps: []`). The launcher refuses to exec a generation unless disk reconciliation
 /// completed for the current kernel boot ID AND the target generation is valid with no
 /// uncommitted transaction.
 namespace host
 
-// `crates/zerodeck-updater/src/boot.rs:16-18`.
+/// Schema version of the boot recovery marker.
 pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+/// Relative path of the boot recovery marker under the update root.
 pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+/// Kernel boot id source used on Linux.
 pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
-/// Parsed boot recovery marker (`boot.rs:20-25`).
+/// Parsed boot recovery marker.
 @derive(Eq)
 pub struct BootMarker {
     pub schema: u32,
@@ -31,6 +32,7 @@ pub enum BootRefusalReason {
     UncommittedTransaction,
 }
 
+/// Stable machine-readable code for a boot refusal reason.
 pub fn BootRefusalReason.code(r: BootRefusalReason) -> str {
     match r {
         .BootIdUnavailable => "boot_id_unavailable",
@@ -51,7 +53,7 @@ pub enum BootDecision {
     Refuse { reason: BootRefusalReason },
 }
 
-/// Inputs passed to `decide_exec_current` (`boot.rs:73-112`).
+/// Inputs passed to `decide_exec_current`.
 @derive(Eq)
 pub struct BootCheckInput {
     pub is_linux: bool,
@@ -63,7 +65,7 @@ pub struct BootCheckInput {
     pub has_uncommitted_tx: bool,
 }
 
-/// Parses `state/boot-recovery.json` (`boot.rs:20-34`).
+/// Parses `state/boot-recovery.json`.
 pub fn parse_boot_marker(raw: str) -> Result<BootMarker, BootRefusalReason> {
     let value = try {
         std.json.Value.parse(raw)?
@@ -73,8 +75,8 @@ pub fn parse_boot_marker(raw: str) -> Result<BootMarker, BootRefusalReason> {
     if !value.is_object() {
         return .Err(.MarkerMalformed)
     }
-    // `SchemaFile` reads the root `schema` as u32 or defaults to 0 for missing/wrong/overflowing
-    // values, then reports `UnsupportedSchema(0)` (schema.rs:113-125, boot.rs:20-34).
+    // The schema field is read as u32, or defaults to 0 for missing/wrong/overflowing values,
+    // then fails with `MarkerSchemaUnsupported(0)`.
     let schema = match value.get_view("schema") {
         .Some(v) => match v.as_u64() {
             .Some(n) => if n > 4294967295u64 { 0u32 } else { n.to_u32() },
@@ -110,7 +112,7 @@ pub fn encode_boot_marker(boot_id: str) -> str {
     w.finish().clone()
 }
 
-/// Decides whether `exec-current` may start the daemon (`boot.rs:73-112`).
+/// Decides whether `exec-current` may start the daemon.
 ///
 /// - On Linux, missing/empty kernel `boot_id` fails closed (`BootIdUnavailable`).
 /// - Marker must exist, have schema 1, and match the current kernel `boot_id`.
@@ -172,8 +174,7 @@ pub fn decide_exec_current(inp: BootCheckInput) -> BootDecision {
     .Start { boot_id: resolved_boot_id, generation: gen }
 }
 
-/// Returns the boot ID to record after reconciliation, or `None` off Linux without a boot ID
-/// (`boot.rs:42-48`).
+/// Returns the boot ID to record after reconciliation, or `None` off Linux without a boot ID.
 pub fn boot_id_to_record(is_linux: bool, kernel_boot_id: Option<str>) -> Result<Option<str>, BootRefusalReason> {
     match kernel_boot_id {
         .Some(raw) => {

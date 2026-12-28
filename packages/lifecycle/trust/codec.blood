@@ -1,9 +1,7 @@
 /// Deterministic JSON encoding and parsing for `state/trust.json` v1.
 namespace trust
 
-// --- Deterministic JSON encoding/decoding for `state/trust.json` (schema v1) ---
-
-/// Encodes `TrustState` deterministically matching Rust `trust.json` field names (`state.rs:692-717`).
+/// Encodes `TrustState` deterministically with the `state/trust.json` v1 field names.
 pub fn to_bytes(state: TrustState) -> Vec<u8> {
     let w = std.json.Writer.new()
     w.begin_object()

@@ -1,8 +1,8 @@
 /// Journal path computation and post-failure recovery decisions.
 namespace host
 
-/// Computes the exact deduplicated list of paths recorded in the host recovery journal
-/// (`host.rs:509-547`). Never includes `state/trust.json` or the user `data_dir`.
+/// Computes the exact deduplicated list of paths recorded in the host recovery journal.
+/// Never includes `state/trust.json` or the user `data_dir`.
 pub fn journal_paths_for(
     root: str,
     controller_root: str,
@@ -25,8 +25,7 @@ pub fn journal_paths_for(
     raw.push(path_join(config_dir, "update.env"))
     raw.push(path_join(config_dir, "preview-root.json"))
     raw.push(path_join(keep_list_dir, "zerodeck.conf"))
-    // Rust `host.rs:233-238,566-604`: the caller passes `destination_existed && !replace` to the
-    // journal helper, which includes the destination unless it existed and is not being replaced.
+    // Include the destination unless it existed and is not being replaced.
     if !(destination_existed && !replace) {
         raw.push(destination.clone())
     }
@@ -51,8 +50,8 @@ pub fn journal_paths_for(
 
 /// Decides what to do when a host installation fails or is interrupted at `stage`.
 ///
-/// Mirrors Rust `host.rs:100-110` error handling: the only commit proof is
-/// `RecoveryJournal::is_committed` (the trimmed marker text equals the journal transaction id).
+/// The only commit proof is `RecoveryJournal::is_committed` (the trimmed marker text equals the
+/// journal transaction id).
 /// A readable but different/non-canonical marker is not a commit proof, so failure restores the
 /// journal exactly like `journal.restore`; when the marker matches, the committed state is
 /// preserved even if cleanup failed.

@@ -296,6 +296,7 @@ pub struct Sha256 {
     priv total_len: u64,
 }
 
+/// Returns a freshly initialized SHA-256 state (standard IV, empty buffer).
 pub fn Sha256.new() -> Sha256 {
     Sha256 {
         state: [
@@ -316,6 +317,8 @@ fn sha256_absorb(mut s: Sha256) -> Sha256 {
     s
 }
 
+/// Absorbs `bytes` into the incremental state and returns it; callers can stream chunks
+/// without buffering the whole input.
 pub fn Sha256.update(mut s: Sha256, bytes: [u8]) -> Sha256 {
     let off = 0u64
     while off < bytes.len {
@@ -342,6 +345,7 @@ pub fn Sha256.update(mut s: Sha256, bytes: [u8]) -> Sha256 {
     s
 }
 
+/// Finalizes the hash with SHA-256 padding and returns the 32-byte digest.
 pub fn Sha256.finish(mut s: Sha256) -> [u8; 32] {
     if s.buf_len == 64u64 {
         s.state = sha256_block(s.buf, s.state)
@@ -382,6 +386,7 @@ pub fn Sha256.finish(mut s: Sha256) -> [u8; 32] {
     out
 }
 
+/// Finalizes the hash and returns the lowercase 64-character hexadecimal digest.
 pub fn Sha256.hex(mut s: Sha256) -> str {
     std.enc.hex_str(s.finish())
 }

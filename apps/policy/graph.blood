@@ -4,6 +4,8 @@
 /// matrix values, diagnostics, success line and exit behaviour are preserved.
 namespace policy
 
+/// Result of checking the Blood package graph: number of manifests found, violations and
+/// whether no manifests were discovered at all.
 @derive(Eq)
 pub struct GraphReport {
     pub packages: u64,
@@ -11,16 +13,20 @@ pub struct GraphReport {
     pub no_manifests: bool,
 }
 
+/// Named set of package names or caps used as one row of the policy matrix.
 pub struct GraphSet {
     priv key: str,
     priv names: Vec<str>,
 }
 
+/// One allowed workspace grant: capabilities permitted only through specific `via` packages.
 pub struct GraphViaGrant {
     priv via: Vec<str>,
     priv caps: Vec<str>,
 }
 
+/// Complete static policy matrix: allowed dependency edges, cap ceilings, workspace grants,
+/// known caps, crypto packages, permitted C shims and expected apps/workspace members.
 pub struct GraphRuleSet {
     priv allowed_deps: Vec<GraphSet>,
     priv cap_ceiling: Vec<GraphSet>,
@@ -34,11 +40,13 @@ pub struct GraphRuleSet {
     priv workspace_members: Vec<str>,
 }
 
+/// Association between a package directory path and its index in the parsed manifest list.
 pub struct GraphDirBinding {
     priv dir: str,
     priv pkg_idx: u64,
 }
 
+/// Dependency adjacency entry for one package in the graph.
 pub struct GraphAdjacency {
     priv name: str,
     priv deps: Vec<str>,
@@ -54,14 +62,17 @@ priv struct GraphCryptoSeen {
     used_exception: bool,
 }
 
+/// True when manifests were found and no policy violations were recorded.
 pub fn GraphReport.is_ok(r: GraphReport) -> bool {
     r.errors.len() == 0u64 && !r.no_manifests
 }
 
+/// Success line for human-readable output reporting `packages` checked manifests.
 pub fn format_graph_human_ok(packages: u64) -> str {
     "check-graph: ok (${packages} packages)"
 }
 
+/// Formats violation lines with the `check-graph` prefix and a trailing problem count.
 pub fn format_graph_human_errors(errors: [str]) -> Vec<str> {
     let lines: Vec<str> = []
     for err in errors {
@@ -71,6 +82,7 @@ pub fn format_graph_human_errors(errors: [str]) -> Vec<str> {
     lines
 }
 
+/// Serializes `report` as the machine-readable `ok`/`packages`/`errors` JSON object.
 pub fn format_graph_json(report: GraphReport) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -199,6 +211,7 @@ priv fn g_path_less(a: str, b: str) -> bool {
     ap.len() < bp.len()
 }
 
+/// Returns a copy of `items_in` sorted by path component order for deterministic diagnostics.
 pub fn g_sort_paths(items_in: Vec<str>) -> Vec<str> {
     let items: Vec<str> = []
     for item in items_in {
@@ -1453,10 +1466,13 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     }
 }
 
+/// Checks the static package-graph policy under `root` without invoking `blood map`.
 pub fn check_graph_files(root: str) -> GraphReport needs { std.sys.Fs } {
     g_check_root(root)
 }
 
+/// Checks the static package-graph policy under `root_in` and, if `blood` is available,
+/// appends any `blood map` rejection as an additional violation.
 pub fn check_graph_with_blood_map(root_in: str) -> GraphReport needs {
     std.sys.Fs, std.sys.Env, std.sys.Process
 } {

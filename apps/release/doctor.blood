@@ -1,9 +1,8 @@
-/// Pure decision checks for release and installation diagnostics (`doctor.rs`).
+/// Pure decision checks for release and installation diagnostics.
 ///
-/// Contains only pure evaluation and rendering logic (zero capabilities); filesystem, daemon, and
-/// systemd probes live in the caller. Mirrors `CheckStatus`, `Check`, `DoctorReport`, and the
-/// deterministic checks from `crates/zerodeck-updater/src/doctor.rs` (versions, digests,
-/// permissions, required systemd units, plugin leftovers, and archive identity agreement).
+/// Contains only pure evaluation and rendering logic (zero capabilities); filesystem, daemon and
+/// systemd probes live in the caller. Covers versions, digests, permissions, required systemd
+/// units, plugin leftovers and archive identity agreement.
 namespace release
 
 /// Outcome of a single diagnostic check.
@@ -14,7 +13,7 @@ pub enum CheckStatus {
     Fail,
 }
 
-/// Fixed-width display label matching `doctor.rs:51-57`.
+/// Fixed-width display label for the human-readable report.
 pub fn CheckStatus.label(s: CheckStatus) -> str {
     match s {
         .Ok => "ok  ",
@@ -23,7 +22,7 @@ pub fn CheckStatus.label(s: CheckStatus) -> str {
     }
 }
 
-/// Stable machine-readable status used by `--json` (`doctor.rs:60-66`).
+/// Stable machine-readable status used by `--json`.
 pub fn CheckStatus.as_str(s: CheckStatus) -> str {
     match s {
         .Ok => "ok",
@@ -41,10 +40,12 @@ pub struct Check {
     pub code: Option<str>,
 }
 
+/// Constructs a check with no machine-readable error code.
 pub fn Check.new(name: str, status: CheckStatus, detail: str) -> Check {
     Check { name: name.clone(), status, detail: detail.clone(), code: .None }
 }
 
+/// Returns a copy of `check` tagged with `code` for machine-readable failure reporting.
 pub fn Check.with_code(check: Check, code: str) -> Check {
     Check { name: check.name.clone(), status: check.status, detail: check.detail.clone(), code: .Some(code.clone()) }
 }
@@ -55,6 +56,7 @@ pub struct DoctorReport {
     pub checks: Vec<Check>,
 }
 
+/// Counts checks with status `.Fail`; warnings alone do not make a report unhealthy.
 pub fn DoctorReport.failures(r: DoctorReport) -> u64 {
     let count: u64 = 0u64
     for c in r.checks {
@@ -65,6 +67,7 @@ pub fn DoctorReport.failures(r: DoctorReport) -> u64 {
     count
 }
 
+/// Counts checks with status `.Warn`.
 pub fn DoctorReport.warnings(r: DoctorReport) -> u64 {
     let count: u64 = 0u64
     for c in r.checks {
@@ -75,11 +78,12 @@ pub fn DoctorReport.warnings(r: DoctorReport) -> u64 {
     count
 }
 
+/// Returns `true` when no check failed (warnings are allowed).
 pub fn DoctorReport.is_healthy(r: DoctorReport) -> bool {
     r.failures() == 0u64
 }
 
-/// Renders one line per check plus a summary line (`doctor.rs:116-135`).
+/// Renders one line per check plus a summary line.
 pub fn DoctorReport.render(r: DoctorReport) -> str {
     let out: str = ""
     for c in r.checks {
@@ -188,7 +192,7 @@ pub fn check_archive_pair_identity(
     Check.new("archive pair identity", .Ok, "${manual_version}/${manual_build_id}")
 }
 
-/// Pure check: verifies all 6 required systemd units are present (`doctor.rs:600-619`).
+/// Pure check: verifies all 6 required systemd units are present.
 pub fn check_units_present(present_units: [str]) -> Check {
     let required: [str; 6] = [
         "zerodeck.service",
@@ -219,8 +223,7 @@ pub fn check_units_present(present_units: [str]) -> Check {
     }
 }
 
-/// Pure check: counts interrupted plugin store leftovers from directory entry names
-/// (`doctor.rs:551-598`).
+/// Pure check: counts interrupted plugin store leftovers from directory entry names.
 pub fn check_plugin_leftover_names(entry_names: [str]) -> Check {
     let replacements: u64 = 0u64
     let staging: u64 = 0u64

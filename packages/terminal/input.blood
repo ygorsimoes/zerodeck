@@ -6,6 +6,7 @@ pub struct KeyDecoder {
     pub pending: Vec<u8>,
 }
 
+/// Creates a decoder with no buffered bytes.
 pub fn KeyDecoder.new() -> KeyDecoder {
     KeyDecoder { pending: Vec.new<u8>() }
 }

@@ -3,9 +3,12 @@
 /// Mirrors the fail-closed rules from `tools/check-license.sh`.
 namespace policy
 
+/// Human-readable rendering of the only accepted Blood package source.
 pub const ALLOWED_SOURCES_DISPLAY: str = "['https://github.com/anomalyco/blood.git']"
+/// Human-readable rendering of the SPDX licenses allowed for locked dependencies.
 pub const ALLOWED_LICENSES_DISPLAY: str = "['Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'CDLA-Permissive-2.0', 'ISC', 'MIT', 'Unicode-3.0', 'Zlib']"
 
+/// Pinned source/commit/hash metadata for one locked Blood dependency.
 @derive(Eq)
 pub struct LockedDep {
     pub name: str,
@@ -16,6 +19,7 @@ pub struct LockedDep {
     pub path: str,
 }
 
+/// Syntax kind of a parsed `package.blood` / `package.lock` field.
 @derive(Copy, Eq)
 pub enum FieldKind {
     List,
@@ -24,6 +28,7 @@ pub enum FieldKind {
     Scalar,
 }
 
+/// One top-level key/value entry from a Blood manifest or lock block.
 @derive(Eq)
 pub struct ParsedField {
     pub key: str,
@@ -31,6 +36,7 @@ pub struct ParsedField {
     pub value: str,
 }
 
+/// True if `lic` is one of the reviewed SPDX licenses permitted by the repository policy.
 pub fn is_allowed_license(lic: str) -> bool {
     lic == "MIT"
         || lic == "Apache-2.0"
@@ -42,34 +48,42 @@ pub fn is_allowed_license(lic: str) -> bool {
         || lic == "CDLA-Permissive-2.0"
 }
 
+/// True if `url` is the single pinned Blood package source repository.
 pub fn is_allowed_source(url: str) -> bool {
     url == "https://github.com/anomalyco/blood.git"
 }
 
+/// True for ASCII whitespace bytes.
 pub fn is_ascii_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
 }
 
+/// True for ASCII decimal digits.
 pub fn is_ascii_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
+/// True for lowercase ASCII hexadecimal digits.
 pub fn is_ascii_lower_hex(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
 }
 
+/// True for ASCII letters.
 pub fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
+/// True for bytes that can start a Blood identifier.
 pub fn is_ident_start(b: u8) -> bool {
     is_ascii_alpha(b) || b == 95u8
 }
 
+/// True for bytes allowed inside a Blood identifier.
 pub fn is_ident_char(b: u8) -> bool {
     is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
 }
 
+/// True for bytes allowed in a SemVer prerelease identifier.
 pub fn is_prerelease_char(b: u8) -> bool {
     is_ascii_alpha(b) || is_ascii_digit(b) || b == 46u8 || b == 45u8
 }
@@ -184,6 +198,7 @@ pub fn is_valid_rel_path(path: str) -> bool {
     true
 }
 
+/// Splits `text` into lines on LF, stripping a trailing CR from CRLF line endings.
 pub fn split_lines(text: str) -> Vec<str> {
     let lines: Vec<str> = []
     let start: u64 = 0u64
@@ -202,6 +217,7 @@ pub fn split_lines(text: str) -> Vec<str> {
     lines
 }
 
+/// Removes a `//` comment from `line`, ignoring `//` sequences inside quoted strings.
 pub fn strip_comment(line: str) -> str {
     let in_string: bool = false
     let escaped: bool = false
@@ -220,6 +236,7 @@ pub fn strip_comment(line: str) -> str {
     line.clone()
 }
 
+/// Applies `strip_comment` to every line of `text` and rejoins with LF.
 pub fn strip_comments(text: str) -> str {
     let out: Vec<str> = []
     for line in split_lines(text) {
@@ -546,6 +563,7 @@ pub fn parse_and_validate_lock(raw_lock: str, mut errors: Vec<str>) -> Vec<Locke
     locked
 }
 
+/// Sorts `items` lexicographically in place for deterministic diagnostics.
 pub fn sorted_strings(mut items: Vec<str>) -> Vec<str> {
     let a: u64 = 1u64
     while a < items.len() {

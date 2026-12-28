@@ -1,4 +1,8 @@
-/// Pure data models mirroring `crates/zerodeck-tui/src/model.rs` and command actions.
+/// Pure data models for the terminal dashboard and the controller actions it can request.
+///
+/// Every type here is inert data (`caps: []`): hosts parse backend JSON into these views and
+/// decide invocations from `CommandContext`. Command argument contracts must stay in sync with
+/// the CLI/controller surface (`zerodeckctl`), because the dashboard only renders and runs them.
 namespace terminal
 
 /// A loaded resource, as rendered by the dashboard.
@@ -9,6 +13,7 @@ pub enum Load<T> {
     Failed(str),
 }
 
+/// True while the resource has not produced a result yet.
 pub fn Load.is_loading<T: ?Discard>(load: Load<T>) -> bool {
     match load {
         .Loading => true,
@@ -16,6 +21,7 @@ pub fn Load.is_loading<T: ?Discard>(load: Load<T>) -> bool {
     }
 }
 
+/// True when the resource requires an explicit elevated/authorized read (e.g. QAM state).
 pub fn Load.needs_authorization<T: ?Discard>(load: Load<T>) -> bool {
     match load {
         .NeedsAuthorization => true,
@@ -23,6 +29,7 @@ pub fn Load.needs_authorization<T: ?Discard>(load: Load<T>) -> bool {
     }
 }
 
+/// True once the resource loaded successfully.
 pub fn Load.is_ready<T: ?Discard>(load: Load<T>) -> bool {
     match load {
         .Ready(_) => true,
@@ -30,6 +37,7 @@ pub fn Load.is_ready<T: ?Discard>(load: Load<T>) -> bool {
     }
 }
 
+/// True when loading failed; the failure detail is carried inside `Failed`.
 pub fn Load.is_failed<T: ?Discard>(load: Load<T>) -> bool {
     match load {
         .Failed(_) => true,
@@ -37,6 +45,7 @@ pub fn Load.is_failed<T: ?Discard>(load: Load<T>) -> bool {
     }
 }
 
+/// Lifts a backend `Result` into a `Load`, preserving the error message on failure.
 pub fn Load.from_result<T: std.Clone>(result: Result<T, str>) -> Load<T> {
     match result {
         .Ok(value) => .Ready(value.clone()),
@@ -54,10 +63,12 @@ pub enum Tab {
     Actions,
 }
 
+/// Every dashboard tab in display order; index matches `Tab.index`.
 pub fn Tab.all() -> [Tab; 5] {
     [Tab.Dashboard, Tab.Diagnostic, Tab.Qam, Tab.Logs, Tab.Actions]
 }
 
+/// User-visible tab title shown in the tab bar and help overlay.
 pub fn Tab.title(tab: Tab) -> str {
     match tab {
         .Dashboard => "Dashboard",
@@ -68,6 +79,7 @@ pub fn Tab.title(tab: Tab) -> str {
     }
 }
 
+/// Zero-based tab position matching `Tab.all` order.
 pub fn Tab.index(tab: Tab) -> u64 {
     match tab {
         .Dashboard => 0u64,
@@ -78,6 +90,7 @@ pub fn Tab.index(tab: Tab) -> u64 {
     }
 }
 
+/// Next tab in display order, wrapping from `Actions` back to `Dashboard`.
 pub fn Tab.next(tab: Tab) -> Tab {
     match tab {
         .Dashboard => .Diagnostic,
@@ -88,6 +101,7 @@ pub fn Tab.next(tab: Tab) -> Tab {
     }
 }
 
+/// Previous tab in display order, wrapping from `Dashboard` to `Actions`.
 pub fn Tab.previous(tab: Tab) -> Tab {
     match tab {
         .Dashboard => .Actions,
@@ -98,7 +112,7 @@ pub fn Tab.previous(tab: Tab) -> Tab {
     }
 }
 
-/// Selectable controller actions (`Action::ALL` order in `model.rs`).
+/// Selectable controller actions, in the order shown on the Actions tab.
 @derive(Copy, Eq)
 pub enum Action {
     UpdateCheck,
@@ -112,6 +126,7 @@ pub enum Action {
     QamOn,
 }
 
+/// Every selectable action; the Actions tab indexes into this list by `action_selected`.
 pub fn Action.all() -> [Action; 9] {
     [
         Action.UpdateCheck,
@@ -172,6 +187,7 @@ pub fn Action.args(action: Action) -> Vec<str> {
     args
 }
 
+/// Human-readable action label used in the Actions list and confirmation prompt.
 pub fn Action.label(action: Action) -> str {
     match action {
         .UpdateCheck => "Check for update",
@@ -186,11 +202,15 @@ pub fn Action.label(action: Action) -> str {
     }
 }
 
+/// Whether running the action needs elevated privileges (`sudo` when euid is non-zero).
+///
+/// Every currently exposed action is privileged, so the dashboard always confirms/authorizes it.
 pub fn Action.privileged(action: Action) -> bool {
     let _ = action
     true
 }
 
+/// Whether the action mutates host state and therefore requires explicit confirmation.
 pub fn Action.destructive(action: Action) -> bool {
     match action {
         .UpdateCheck => false,
@@ -205,10 +225,12 @@ pub fn Action.destructive(action: Action) -> bool {
     }
 }
 
+/// Short privilege hint rendered next to an action in the confirm dialog.
 pub fn Action.privilege_hint(action: Action) -> str {
     if action.privileged() { "requires sudo" } else { "no sudo" }
 }
 
+/// Display form of the controller arguments (without `sudo` or `--root`) for a schedule preview.
 pub fn Action.command_display(action: Action) -> str {
     let args = action.args()
     let joined = std.text.join(args, " ")
@@ -261,6 +283,7 @@ pub struct Effect {
     pub quit: bool,
 }
 
+/// The no-op decision: no redraw, no reload, no action, no quit.
 pub fn Effect.none() -> Effect {
     Effect {
         redraw: false,
@@ -280,6 +303,7 @@ pub struct CommandContext {
     pub no_color: bool,
 }
 
+/// Placeholder invocation context used before the host injects real paths/uid.
 pub fn CommandContext.default() -> CommandContext {
     CommandContext {
         controller: "/home/.zerodeck/bin/zerodeckctl".clone(),
@@ -289,8 +313,8 @@ pub fn CommandContext.default() -> CommandContext {
     }
 }
 
-/// Builds the exact controller invocation (with `sudo` when needed and `--root` last) matching
-/// `zerodeck.rs`/`controller_invocation`.
+/// Builds the exact controller invocation (with `sudo` when needed and `--root` last) that the
+/// host executes for `action` so the displayed command and the launched one match.
 pub fn action_invocation(ctx: CommandContext, action: Action) -> str {
     let args = action.args()
     args.push("--root")
@@ -333,6 +357,7 @@ fn invocation_display(ctx: CommandContext, privileged: bool, args: Vec<str>) -> 
 
 // --- Data model views (injected facts) ---
 
+/// In-flight update/switch phase reported by the controller.
 @derive(Eq)
 pub struct PendingView {
     pub phase: str,
@@ -341,6 +366,7 @@ pub struct PendingView {
     pub was_running: bool,
 }
 
+/// Installed preview build metadata, including its expiry and offline return anchors.
 @derive(Eq)
 pub struct PreviewView {
     pub pr: u64,
@@ -354,6 +380,7 @@ pub struct PreviewView {
     pub expires: u64,
 }
 
+/// Last update check outcome and its validity window, as injected by the status document.
 @derive(Eq)
 pub struct UpdateView {
     pub checked_at: Option<u64>,
@@ -365,6 +392,7 @@ pub struct UpdateView {
     pub failure: Option<str>,
 }
 
+/// Kind of release candidate the status document carries.
 @derive(Copy, Eq)
 pub enum CandidateKind {
     None,
@@ -373,6 +401,7 @@ pub enum CandidateKind {
     NotIncluded,
 }
 
+/// Release candidate summary shown in the dashboard header.
 @derive(Eq)
 pub struct CandidateView {
     pub kind: CandidateKind,
@@ -383,6 +412,7 @@ pub struct CandidateView {
     pub size: u64,
 }
 
+/// Placeholder candidate used when the status document omits candidate fields.
 pub fn CandidateView.empty() -> CandidateView {
     CandidateView {
         kind: .NotIncluded,
@@ -394,6 +424,7 @@ pub fn CandidateView.empty() -> CandidateView {
     }
 }
 
+/// Where the rendered status document came from.
 @derive(Copy, Eq)
 pub enum StatusSource {
     Public,
@@ -401,6 +432,7 @@ pub enum StatusSource {
     Unavailable,
 }
 
+/// Short label shown next to the status source in the dashboard.
 pub fn StatusSource.label(source: StatusSource) -> str {
     match source {
         .Public => "public snapshot",
@@ -409,6 +441,8 @@ pub fn StatusSource.label(source: StatusSource) -> str {
     }
 }
 
+/// Parsed status document: installed/selected versions, pending/preview/update state, quarantine
+/// counts and the last recorded result/error.
 @derive(Eq)
 pub struct StatusView {
     pub source: StatusSource,
@@ -433,6 +467,7 @@ pub struct StatusView {
     pub updated_at: Option<u64>,
 }
 
+/// Default status view with no installed facts and an empty candidate.
 pub fn StatusView.empty() -> StatusView {
     StatusView {
         source: .Public,
@@ -466,6 +501,7 @@ pub fn StatusView.unavailable(detail: str) -> StatusView {
     s
 }
 
+/// Version shown in the header: the controller version when known, else the installed version.
 pub fn StatusView.header_version(s: StatusView) -> Option<str> {
     match s.controller_version.clone() {
         .Some(v) => .Some(v),
@@ -473,10 +509,12 @@ pub fn StatusView.header_version(s: StatusView) -> Option<str> {
     }
 }
 
+/// Channel label shown in the header; a pinned install always reads `pin`.
 pub fn StatusView.channel_label(s: StatusView) -> Option<str> {
     if s.pinned { .Some("pin".clone()) } else { s.selected_channel.clone() }
 }
 
+/// Quarantine count, falling back to the digest list length when the count field is zero.
 pub fn StatusView.quarantine_count(s: StatusView) -> u64 {
     if s.quarantined > 0u64 {
         s.quarantined
@@ -485,6 +523,7 @@ pub fn StatusView.quarantine_count(s: StatusView) -> u64 {
     }
 }
 
+/// Severity of one diagnostic check.
 @derive(Copy, Eq)
 pub enum CheckLevel {
     Ok,
@@ -492,6 +531,7 @@ pub enum CheckLevel {
     Fail,
 }
 
+/// Lower-case text label for a check level (`ok`/`warn`/`fail`).
 pub fn CheckLevel.label(level: CheckLevel) -> str {
     match level {
         .Ok => "ok",
@@ -500,6 +540,7 @@ pub fn CheckLevel.label(level: CheckLevel) -> str {
     }
 }
 
+/// Single-glyph indicator for a check level.
 pub fn CheckLevel.symbol(level: CheckLevel) -> str {
     match level {
         .Ok => "✔",
@@ -508,6 +549,7 @@ pub fn CheckLevel.symbol(level: CheckLevel) -> str {
     }
 }
 
+/// Semantic style role used to color a check level.
 pub fn CheckLevel.style(level: CheckLevel) -> Style {
     match level {
         .Ok => .Ok,
@@ -516,6 +558,7 @@ pub fn CheckLevel.style(level: CheckLevel) -> Style {
     }
 }
 
+/// One diagnostic check row: name, severity, detail and optional machine-readable code.
 @derive(Eq)
 pub struct DoctorCheckView {
     pub name: str,
@@ -524,12 +567,14 @@ pub struct DoctorCheckView {
     pub code: Option<str>,
 }
 
+/// Parsed doctor report: overall health flag and the ordered check list.
 @derive(Eq)
 pub struct DoctorView {
     pub healthy: bool,
     pub checks: Vec<DoctorCheckView>,
 }
 
+/// Empty healthy doctor report (no checks).
 pub fn DoctorView.empty() -> DoctorView {
     DoctorView { healthy: true, checks: Vec.new<DoctorCheckView>() }
 }
@@ -549,12 +594,14 @@ pub fn DoctorView.counts(d: DoctorView) -> (u64, u64, u64) {
     (ok, warn, fail)
 }
 
+/// Native QAM mode state: current mode and where the mode was read from.
 @derive(Eq)
 pub struct QamView {
     pub mode: str,
     pub source: str,
 }
 
+/// Summary row for one plugin's worker health.
 @derive(Eq)
 pub struct PluginHealthView {
     pub name: str,
@@ -563,6 +610,7 @@ pub struct PluginHealthView {
     pub rss_bytes: Option<u64>,
 }
 
+/// Bundle of loaded dashboard facts injected by a headless snapshot host.
 pub struct SnapshotFact {
     pub status: Load<StatusView>,
     pub doctor: Load<DoctorView>,

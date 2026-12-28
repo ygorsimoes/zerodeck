@@ -52,8 +52,11 @@ export type SystemStatus = WireSystemStatus & {
   remote?: SystemRemoteMeta;
 };
 
+/** Wire schema version of the QAM system status contract. */
 export const SYSTEM_STATUS_SCHEMA = 1;
+/** Capability advertising structured QAM lifecycle fields in status and confirmations. */
 export const QAM_STATUS_CAPABILITY = 'qam-status-v2';
+/** Capability advertising the typed QAM administration routes. */
 export const QAM_ADMIN_CAPABILITY = 'qam-admin-v1';
 
 /** Normalized combination of the fields that describe one administration snapshot. */
@@ -64,6 +67,7 @@ export interface SystemSnapshot {
   authorizationCommand: string | null;
 }
 
+/** Mutations whose transport failure may leave an unknown daemon-side outcome. */
 export type IndeterminateMutation = 'check' | 'plan' | 'authorize' | 'apply' | 'cancel';
 
 /** Original administrative intent retained while a mutation outcome is unknown. */
@@ -75,6 +79,7 @@ export interface IndeterminateIntent {
   installedGeneration: string | null;
 }
 
+/** Freshness/availability discriminant of remote administration state. */
 export type SystemRemoteKind =
   'loading' | 'fresh' | 'stale' | 'incompatible' | 'disconnected' | 'indeterminate';
 
@@ -106,11 +111,13 @@ export type SystemRemoteState =
       intent?: IndeterminateIntent | null;
     };
 
+/** Serializable error shape shown in the system panel. */
 export interface SystemError {
   name: string;
   message: string;
 }
 
+/** Complete observable state owned by {@link SystemController}. */
 export interface SystemControllerState {
   /** Presentation state derived from the remote snapshot; may overlay a pending intent. */
   remote: SystemRemoteState;

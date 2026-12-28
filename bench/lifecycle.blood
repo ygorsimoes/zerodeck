@@ -153,6 +153,8 @@ pub fn resolve_bench_root() -> Result<str, BenchError> needs { std.sys.Env, std.
     .Err(lifecycle_error("cannot locate bench resources (${ECHO_TEMPLATE_REL}); set ZERODECK_BENCH_ROOT or run via bench/run.sh"))
 }
 
+/// Resolves the `bench/fixtures/echo` template directory under the repository root (honoring
+/// `ZERODECK_BENCH_ROOT`); returns a `Lifecycle` error if the root cannot be located.
 pub fn resolve_echo_template_dir() -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let root: str = resolve_bench_root()?
     .Ok("${root}/${ECHO_TEMPLATE_REL}")
@@ -734,6 +736,8 @@ pub struct LaunchedTarget {
 }
 
 @derive(Eq)
+/// Outcome of stopping a launched target: whether shutdown stayed graceful, elapsed nanoseconds,
+/// and whether a forced kill was required.
 pub struct StopSummary {
     pub graceful: bool,
     pub elapsed_ns: u64,
@@ -748,6 +752,7 @@ pub struct ProcStat {
     pub starttime: u64,
 }
 
+/// True for Linux `/proc/<pid>/stat` states meaning the process is dead or zombie (`Z`, `X`, `x`).
 pub fn proc_state_dead(state: u8) -> bool {
     state == 90u8 || state == 88u8 || state == 120u8
 }
@@ -803,6 +808,8 @@ priv fn read_proc_stat(pid: u32) -> Option<ProcStat> needs { std.sys.Fs } {
     parse_proc_stat(text)
 }
 
+/// True only when `/proc/<pid>/stat` is readable for the same `starttime` and the state is not
+/// dead/zombie; guards against PID reuse when checking a previously launched target.
 pub fn proc_is_alive(pid: u32, starttime: u64) -> bool needs { std.sys.Fs } {
     match read_proc_stat(pid) {
         .Some(st) => st.starttime == starttime && !proc_state_dead(st.state),

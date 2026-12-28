@@ -1,11 +1,16 @@
 /// Live QAM administration backend for `zerodeckd`: projects the pure `admin` package window and
 /// plan-shape rules over root-owned state and invokes the installed controller with fixed typed
-/// subcommands (matching `crates/zerodeckd/src/admin.rs`).
+/// subcommands; plan and operation slots are single-use root-owned files under `update_root`.
 namespace daemon
 
+/// Wire schema version for admin plan, operation and status payloads.
 pub const ADMIN_SCHEMA: u32 = 1u32
+/// Relative path of the root-owned single-slot admin plan file under `update_root`.
 pub const ADMIN_PLAN_FILE: str = "state/admin-plan.json"
+/// Relative path of the root-owned admin operation state file under `update_root`.
 pub const ADMIN_OPERATION_FILE: str = "state/admin-operation.json"
+/// Relative path of the root-owned `env` file consumed by `zerodeck-admin.service` (`admin
+/// apply-env`) so the service binds the exact operation id instead of re-reading the slot.
 pub const ADMIN_APPLY_ENV_FILE: str = "state/admin-apply.env"
 priv const ADMIN_MAX_STATE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 priv const ADMIN_LEGACY_SALT: u64 = 1_000_000_000u64
@@ -350,6 +355,7 @@ fn admin_parse_phase_wire(raw: str) -> Option<admin.Phase> {
     }
 }
 
+/// Maps a pure `admin.Phase` to its frozen lowercase wire spelling.
 pub fn admin_phase_wire(phase: admin.Phase) -> str {
     match phase {
         .Idle => "idle".clone(),
@@ -754,10 +760,15 @@ fn plan_to_raw_value(raw: str) -> std.json.Value {
     }
 }
 
+/// Synthetic plugin name used to track asynchronous admin jobs in the pending-call coordinator.
 pub const ADMIN_PLUGIN_NAME: str = "__admin__";
+/// Admin job kind: run the read-only system check job.
 pub const ADMIN_KIND_CHECK: u8 = 0u8;
+/// Admin job kind: compute and persist a typed admin plan.
 pub const ADMIN_KIND_PLAN: u8 = 1u8;
+/// Admin job kind: stage and launch the approved plan apply.
 pub const ADMIN_KIND_APPLY: u8 = 2u8;
+/// Admin job kind: cancel or clean up a pending admin operation.
 pub const ADMIN_KIND_CANCEL: u8 = 3u8;
 priv const ADMIN_COMMAND_DEADLINE_NS: u64 = 10_000_000_000u64;
 priv const ADMIN_APPLY_WAIT_NS: u64 = 1_000_000_000u64;

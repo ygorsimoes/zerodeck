@@ -2,41 +2,38 @@
 ///
 /// No network or filesystem I/O (`caps: []`): the network adapter executes the resulting plan.
 ///
-/// Limits reused from `contracts.limits` with authoritative Rust citations:
-/// - Remote plugin ZIP: 128 MiB (`crates/zerodeck-core/src/installer.rs:27`)
-/// - Remote plugin binary: 256 MiB (`crates/zerodeck-core/src/installer.rs:30`)
-/// - Archive entries: 10,000 (`crates/zerodeck-core/src/archive.rs:16`)
-/// - Extracted archive bytes: 512 MiB (`crates/zerodeck-core/src/archive.rs:13`)
-/// - Catalog / channel response: 16 KiB (`crates/zerodeck-updater/src/catalog.rs:31`)
-/// - Staging compressed download: 512 MiB (`crates/zerodeck-updater/src/stage.rs:24-25`)
-/// - Staging idle timeout between chunks: 30 s (`crates/zerodeck-updater/src/stage.rs:27`)
-/// - Total download deadline: deliberately NONE (`crates/zerodeck-updater/src/stage.rs:38-41,98-100`)
-/// - Connect timeout: 10 s (`crates/zerodeck-updater/src/stage.rs:100`, `catalog.rs:29`)
-/// - Dev opt-in (`allow_unverified`): mirrors `developer.allow_unverified_installs`
-///   (`crates/zerodeck-core/src/archive.rs:64-100`, `crates/zerodeck-core/src/manager.rs:370-377`).
+/// Limits reused from `contracts.limits`:
+/// - Remote plugin ZIP: 128 MiB
+/// - Remote plugin binary: 256 MiB
+/// - Archive entries: 10,000
+/// - Extracted archive bytes: 512 MiB
+/// - Catalog / channel response: 16 KiB
+/// - Staging compressed download: 512 MiB
+/// - Staging idle timeout between chunks: 30 s
+/// - Total download deadline: deliberately NONE
+/// - Connect timeout: 10 s
+/// - Dev opt-in (`allow_unverified`) mirrors `developer.allow_unverified_installs`.
 ///   Updater releases and signed catalogs NEVER allow disabling integrity verification.
 namespace staging
 
-/// Connect timeout for staging and catalog requests: 10 s
-/// (`crates/zerodeck-updater/src/stage.rs:100`, `crates/zerodeck-updater/src/catalog.rs:29`).
+/// Connect timeout for staging and catalog requests: 10 s.
 pub const CONNECT_TIMEOUT_NS: u64 = 10000000000u64
 
-/// Metadata total response timeout for small catalog fetches: 60 s
-/// (`crates/zerodeck-updater/src/catalog.rs:28`).
+/// Metadata total response timeout for small catalog fetches: 60 s.
 pub const CATALOG_TIMEOUT_NS: u64 = 60000000000u64
 
 /// Kind of artifact being downloaded/staged, determining its resource limits and digest policy.
 @derive(Copy, Eq)
 pub enum StageKind {
-    /// Signed release channel JSON or detached signature (`catalog.rs:31`).
+    /// Signed release channel JSON or detached signature.
     Catalog,
-    /// Staged loader release tarball (`stage.rs:24-41,98-100`).
+    /// Staged loader release tarball.
     ReleaseArchive,
-    /// Remote plugin ZIP download (`installer.rs:27`, `archive.rs:13,16`).
+    /// Remote plugin ZIP download.
     PluginZip,
-    /// Remote plugin binary download (`installer.rs:30`).
+    /// Remote plugin binary download.
     RemoteBinary,
-    /// Local plugin ZIP archive (`archive.rs:42-46,75-85`).
+    /// Local plugin ZIP archive.
     LocalArchive,
 }
 
@@ -73,7 +70,7 @@ pub struct StagePlan {
     pub max_entries: Option<u64>,
     pub connect_timeout_ns: u64,
     pub idle_timeout_ns: Option<u64>,
-    /// Deliberately `None` for streaming release/plugin downloads (`stage.rs:38-41,98-100`).
+    /// Deliberately `None` for streaming release/plugin downloads.
     pub total_timeout_ns: Option<u64>,
     pub digest: DigestRequirement,
 }
@@ -164,7 +161,7 @@ priv fn check_declared_size(declared: Option<u64>, limit: u64) -> Result<(), Pla
 /// - `RemoteBinary`: 256 MiB max, 30 s idle timeout, **no total timeout**, SHA-256 required
 ///   unless `allow_unverified == true`.
 /// - `LocalArchive`: 128 MiB max, 512 MiB extracted, 10,000 entries, SHA-256 required unless
-///   `user_confirmed == true || allow_unverified == true` (`archive.rs:75-85`).
+///   `user_confirmed == true || allow_unverified == true`.
 pub fn plan(req: StageRequest) -> PlanResult {
     if is_blank(req.source) {
         return .Refused(.EmptySource)
@@ -218,7 +215,7 @@ pub fn plan(req: StageRequest) -> PlanResult {
                 max_entries: .Some(contracts.limits.PLUGIN_MAX_ARCHIVE_ENTRIES),
                 connect_timeout_ns: CONNECT_TIMEOUT_NS,
                 idle_timeout_ns: .Some(contracts.limits.STAGING_IDLE_TIMEOUT_NS),
-                // Deliberately no total timeout (`crates/zerodeck-updater/src/stage.rs:38-41,98-100`).
+                // Deliberately no total timeout: idle timeout bounds stalled streams instead.
                 total_timeout_ns: .None,
                 digest: .Required { sha256: sha },
             })

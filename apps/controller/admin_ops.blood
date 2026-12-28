@@ -918,6 +918,9 @@ fn adm_plan_build(root: str, cli: Cli) -> Result<admin.Plan, OpError> needs { st
     .Ok(plan)
 }
 
+/// Dispatches an `admin` subcommand (`check`, `apply`, `apply-env`, `capabilities`, `plan`,
+/// `authorize`, `verify`, `operation`, `cancel`, `status`) against root-owned plan and operation
+/// slots. `apply-env` binds the exact plan id from `ZERODECK_ADMIN_PLAN` for the systemd service.
 pub fn op_admin(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient,

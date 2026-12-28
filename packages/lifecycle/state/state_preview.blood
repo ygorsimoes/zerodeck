@@ -238,8 +238,7 @@ priv fn parse_opt_preview(value: std.json.Value, field: str) -> Result<Option<Pr
     }
 }
 
-// --- v1 migration (`state.rs:278-430`) ---
-
+// v1 state migration: parse the legacy preview session shape.
 priv fn parse_v1_preview_value(value: std.json.Value) -> Result<PreviewSession, StateError> {
     if !value.is_object() {
         return .Err(.InvalidField { field: "preview" })

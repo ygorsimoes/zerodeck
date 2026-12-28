@@ -1,15 +1,13 @@
 /// Pure deterministic CEF supervision state machine and wire-facing status.
 ///
-/// Ported from `crates/zerodeck-cef/src/state.rs`, `crates/zerodeck-cef/src/tab.rs`,
-/// `crates/zerodeck-cef/src/error.rs`, and `crates/zerodeck-protocol/src/cef.rs`,
-/// following the event -> behavior contract in ADR 0008
+/// Follows the event -> behavior contract in ADR 0008
 /// (`docs/architecture/adr/0008-cef-runtime-diagnostics.md`).
 ///
 /// Pure domain package (`caps: []`, no `needs`, no sockets, no RNG, no real clock).
 /// Time is always passed explicitly as monotonic `now_ns: u64`.
 namespace steam
 
-/// Deterministic CEF supervision state machine (`crates/zerodeck-cef/src/state.rs:220-239`).
+/// Deterministic CEF supervision state machine.
 @derive(Eq)
 pub struct CefMachine {
     instance: str,
@@ -38,7 +36,7 @@ pub struct CefMachine {
 }
 
 /// Creates a new `CefMachine` in `WaitingForSteam` (or `Disabled` when `enabled == false`)
-/// (`crates/zerodeck-cef/src/state.rs:242-267`) with the configured initial QAM mode.
+/// with the configured initial QAM mode.
 pub fn CefMachine.new(
     instance: str,
     timing: CefTiming,
@@ -95,11 +93,12 @@ fn CefMachine.current_attempt_id(m: CefMachine) -> Option<str> {
     }
 }
 
+/// Current supervision phase.
 pub fn CefMachine.phase(m: CefMachine) -> Phase {
     m.phase
 }
 
-/// Current status snapshot (`crates/zerodeck-cef/src/state.rs:269-286`).
+/// Current wire-facing status snapshot.
 pub fn CefMachine.status(m: CefMachine, now_ns: u64) -> CefStatus {
     let retry_in_ms: Option<u64> = if m.has_next_retry {
         .Some(sat_sub(m.next_retry_at_ns, now_ns) / 1_000_000u64)
@@ -133,26 +132,23 @@ pub fn CefMachine.status(m: CefMachine, now_ns: u64) -> CefStatus {
     }
 }
 
-/// Requested vs confirmed native QAM mode snapshot
-/// (`crates/zerodeck-cef/src/supervisor.rs:176-193`).
+/// Requested vs confirmed native QAM mode snapshot.
 pub fn CefMachine.qam_mode_snapshot(m: CefMachine) -> QamModeSnapshot {
     m.qam_mode.snapshot(m.phase == .Active, m.current_attempt_id())
 }
 
-/// Updates requested mode without restarting (`crates/zerodeck-cef/src/supervisor.rs:152-160`).
+/// Updates requested mode without restarting.
 /// Returns `true` when the mode value changed.
 pub fn CefMachine.set_qam_mode(mut m: CefMachine, mode: QamMode) -> bool {
     m.qam_mode.set_mode(mode)
 }
 
-/// Records the mode that will be embedded in the next outgoing injection
-/// (`crates/zerodeck-cef/src/supervisor.rs:222-231`).
+/// Records the mode that will be embedded in the next outgoing injection.
 pub fn CefMachine.prepare_qam_mode(mut m: CefMachine, attempt: str) -> QamMode {
     m.qam_mode.prepare_injection(attempt)
 }
 
-/// Applies a stale-checked live source read for the QAM mode
-/// (`crates/zerodeck-cef/src/supervisor.rs:197-220`).
+/// Applies a stale-checked live source read for the QAM mode.
 pub fn CefMachine.apply_qam_mode_source(
     mut m: CefMachine,
     observed_version: u64,
@@ -161,6 +157,7 @@ pub fn CefMachine.apply_qam_mode_source(
     m.qam_mode.apply_source_read(observed_version, raw)
 }
 
+/// Monotonic QAM mode version used to reject stale live source reads.
 pub fn CefMachine.qam_mode_version(m: CefMachine) -> u64 {
     m.qam_mode.version()
 }

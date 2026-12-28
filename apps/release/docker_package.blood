@@ -1,11 +1,12 @@
 /// Docker image extraction and release packaging (`zerodeck-release package`).
 ///
-/// Ports `crates/zerodeck-release/src/package.rs`: extract the runtime binaries, Python host and
-/// frontend bundle from one immutable image, stage the manual and managed trees from the
-/// repository, verify the frontend modules with `node --check`, and emit deterministic archives,
-/// `install.sh.sha256` and `SHA256SUMS.txt` through `package_from_stages`.
+/// Extracts the runtime binaries, Python host and frontend bundle from one immutable image,
+/// stages the manual and managed trees from the repository, verifies the frontend modules with
+/// `node --check`, and emits deterministic archives, `install.sh.sha256` and `SHA256SUMS.txt`
+/// through `package_from_stages`.
 namespace release
 
+/// Inputs for packaging from a Docker image: identity, image reference, repo root and tool paths.
 pub struct ImagePackageOptions {
     pub mode: PackageMode,
     pub tag: str,
@@ -20,6 +21,8 @@ pub struct ImagePackageOptions {
     pub workdir: str,
 }
 
+/// Returns options with default `docker`/`node` binaries and empty version/build_id/arch/workdir
+/// fields for resolution by callers or `package_image`.
 pub fn default_image_package_options(mode: PackageMode, tag: str, image: str, outdir: str, root: str) -> ImagePackageOptions {
     ImagePackageOptions {
         mode,

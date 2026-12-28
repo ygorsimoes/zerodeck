@@ -1,3 +1,10 @@
+/**
+ * React presentation of QAM system administration status and actions.
+ *
+ * Accepts either one consolidated remote state or legacy individual props; action availability is
+ * always derived from `systemAccess`, never from local component state.
+ */
+
 import { createElement, type ReactNode, useState } from 'react';
 
 import { remoteWarning, snapshotOf, systemAccess } from './state.ts';
@@ -13,6 +20,7 @@ import type {
   SystemStatus,
 } from './types.ts';
 
+/** Inputs for the system panel; `state` supersedes the legacy status/operation/plan props. */
 export interface SystemPanelProps {
   /** Single consolidated remote state. When provided, no legacy props are consulted. */
   state?: SystemRemoteState;

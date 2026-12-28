@@ -3,14 +3,13 @@
 /// Deliberately depends ONLY on `recover_reader` (never on `journal`, `journal_fs`, `boot_fs`,
 /// `controller`, or `UpdateState`).
 ///
-/// Size-limit divergence vs Rust `crates/zerodeck-recover/src/main.rs:88`:
-/// - The Rust recoverer called `fs::read(&journal_path)` with no upper bound, whereas the Rust
-///   controller (`crates/zerodeck-updater/src/journal.rs:24,93`) enforced `MAX_JOURNAL_BYTES = 1 MiB`.
-/// - This Blood recoverer reads via an open `O_NOFOLLOW` non-blocking descriptor and enforces
-///   `recover_reader.MAX_JOURNAL_BYTES` (1 MiB) by default (fail-closed against corrupt or hostile
-///   oversized journals), while allowing callers/tests to pass an explicit `max_journal_bytes`.
+/// Journal size limit:
+/// - Reads via an open `O_NOFOLLOW` non-blocking descriptor and enforces
+///   `recover_reader.MAX_JOURNAL_BYTES` (1 MiB) by default, matching the controller's journal cap
+///   and failing closed against corrupt or hostile oversized journals. Callers and tests may pass
+///   an explicit `max_journal_bytes` bound instead.
 ///
-/// Marker divergence vs Rust `crates/zerodeck-recover/src/main.rs:116-120`:
+/// Marker handling:
 /// - `recover_reader.decide_recovery` treats non-canonical/malformed `last-committed` markers as
 ///   `Ambiguous` and returns `.Nothing` (fail closed). This executor turns `.Nothing` into an
 ///   error (`AmbiguousMarker`, exit `1`) without mutating any file or deleting the journal.
@@ -22,21 +21,32 @@
 ///   `SyncMode.Stable`, atomically renamed, and parent-directory synced.
 namespace recover
 
+/// Filename of the write-ahead transaction journal inside the update root.
 pub const JOURNAL_FILE: str = "recovery-journal.json"
+/// Commit marker naming the single transaction id that was fully applied.
 pub const MARKER_FILE: str = "last-committed"
+/// Per-boot recovery marker written by `recover-boot`.
 pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+/// Schema version of `state/boot-recovery.json`.
 pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+/// Kernel-supplied boot identifier source used to bind boot markers to one boot.
 pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
+/// Default upper bound on journal size, shared with `recover_reader`.
 pub const DEFAULT_MAX_JOURNAL_BYTES: u64 = recover_reader.MAX_JOURNAL_BYTES
+/// Upper bound on the size of the `last-committed` marker file.
 pub const MAX_MARKER_BYTES: u64 = 1024u64
+/// Upper bound on the size of the kernel boot id file.
 pub const MAX_BOOT_ID_BYTES: u64 = 256u64
+/// Private mode (`0o600`) for durable temp files created during restore.
 pub const PRIVATE_FILE_MODE: u32 = 384u32 // 0o600
+/// Mode (`0o644`) for schema marker files.
 pub const BOOT_MARKER_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
 
 priv const READ_CHUNK_BYTES: u64 = 65536u64
 priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
 
+/// Failure modes reported by the independent recovery executor.
 @derive(Eq)
 pub enum RecoverError {
     Io { path: str, kind: std.sys.IoKind },
@@ -50,6 +60,7 @@ pub enum RecoverError {
     TempCollision { path: str },
 }
 
+/// Formats a user-facing diagnostic for `RecoverError` without printing local secret contents.
 pub fn RecoverError.format(err: RecoverError) -> str {
     match err {
         .Io { path, .. } => "filesystem error at '${path}'",
@@ -338,8 +349,8 @@ priv fn sync_dir(dir: str) -> Result<(), RecoverError> needs { std.sys.Fs } {
     .Ok(())
 }
 
-/// Creates `path` and missing parents with the restored directory mode, mirroring Rust
-/// `copy_tree` followed by `fs::set_permissions(&entry.path, entry.mode)`.
+/// Creates `path` and missing parents with the restored directory mode, applying the exact
+/// POSIX mode afterwards so a restrictive `umask` cannot strip journal-specified bits.
 priv fn create_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs { std.sys.Fs } {
     let parent: str = try {
         std.path.parent(path)?
@@ -370,7 +381,8 @@ priv fn create_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs 
 }
 
 /// Streams a regular file to `to` through a temp file with `mode`, `sync(.Stable)` on the file
-/// descriptor, close-before-rename and parent directory sync (like Rust `fs::copy` streaming).
+/// descriptor, close-before-rename and parent directory sync so partially written files are never
+/// observed at the target path.
 priv fn copy_file_durable(from: str, to: str, mode: u32)
     -> Result<(), RecoverError> needs { std.sys.Fs } {
     let parent: str = try {
@@ -614,8 +626,8 @@ priv fn remove_journal_and_retained(root: str, tx_id: str)
         }
     }
     let retained: str = std.path.join(std.path.join(state_dir, "recovery"), tx_id)
-    // Rust recover removes the journal first and ignores cleanup failures of the retained
-    // backup directory (`let _ = fs::remove_dir_all(retained)`), preserving success semantics.
+    // The journal is removed before the retained backup directory so a failed cleanup cannot
+    // turn a committed recovery into a retryable error.
     let ignored_cleanup: Result<(), std.sys.IoError> = try {
         std.sys.Fs.remove_tree(retained)?
         .Ok(())
@@ -695,8 +707,7 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
     let lines: Vec<str> = Vec.new<str>()
 
     // Canonicalize the update root so a symlinked root (e.g. TMPDIR symlink) still matches
-    // canonicalized backup paths recorded by the store, then verify it exists as a directory
-    // (matches Rust's `fs::canonicalize(&cli.root)` failing closed on a missing root).
+    // canonicalized backup paths recorded by the store; a missing root fails closed.
     let root: str = try {
         std.sys.Fs.resolve(opts.root)?
     } catch {

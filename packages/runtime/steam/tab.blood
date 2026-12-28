@@ -1,8 +1,6 @@
 /// Loopback WebSocket URL validation and GamepadUI tab matching.
 namespace steam
 
-// --- Pure tab & loopback WebSocket URL validation (`crates/zerodeck-cef/src/tab.rs:8-115`) ---
-
 fn ascii_lower(b: u8) -> u8 {
     if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
 }
@@ -76,8 +74,7 @@ fn is_ipv4_loopback(host: [u8]) -> bool {
     octets == 4u64
 }
 
-/// Returns `true` when `raw` is a loopback `ws://` URL without userinfo
-/// (`crates/zerodeck-cef/src/tab.rs:8-31`).
+/// Returns `true` when `raw` is a loopback `ws://` URL without userinfo.
 pub fn is_loopback_ws_url(raw: str) -> bool {
     let buf = std.bytes.Bytes.new()
     buf.push_str(raw)
@@ -95,7 +92,7 @@ pub fn is_loopback_ws_url(raw: str) -> bool {
         if b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 {
             break
         }
-        // Reject userinfo (`@`) just like `lib.rs` / `tab.rs`.
+        // Reject userinfo (`@`) so credentials cannot masquerade as a loopback target.
         if b == 0x40u8 {
             return false
         }
@@ -137,7 +134,7 @@ pub fn is_loopback_ws_url(raw: str) -> bool {
     eq_ignore_ascii_case_bytes(host, b"localhost") || is_ipv4_loopback(host)
 }
 
-/// Tab descriptor returned by CEF `/json` (`crates/zerodeck-cef/src/tab.rs:91-97`).
+/// Tab descriptor returned by CEF `/json`.
 @derive(Eq)
 pub struct CdpTabDescriptor {
     pub id: str,
@@ -146,8 +143,7 @@ pub struct CdpTabDescriptor {
     pub websocket_debugger_url: Option<str>,
 }
 
-/// Shared JS context titles recognized by Steam's GamepadUI
-/// (`crates/zerodeck-cef/src/tab.rs:33-38`).
+/// Shared JS context titles recognized by Steam's GamepadUI.
 fn is_shared_context_title(title: str) -> bool {
     title == "SharedJSContext"
         || title == "Steam Shared Context presented by Valve™"
@@ -155,8 +151,7 @@ fn is_shared_context_title(title: str) -> bool {
         || title == "SP"
 }
 
-/// Returns `true` when `tab` matches Steam's `GamepadUI` shared JS context
-/// (`crates/zerodeck-cef/src/tab.rs:101-110`).
+/// Returns `true` when `tab` matches Steam's `GamepadUI` shared JS context.
 pub fn is_gamepadui_tab(tab: CdpTabDescriptor) -> bool {
     let url_matches = tab.url.starts_with("https://steamloopback.host/routes/")
         || tab.url == "https://steamloopback.host/index.html"

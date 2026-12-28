@@ -262,7 +262,9 @@ fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { st
     dash_write_ignore(frame)
 }
 
-/// Runs the interactive controller dashboard. Only reached from `main` on a real terminal.
+/// Runs the interactive controller dashboard on the controlling TTY, restoring the terminal mode
+/// and alternate screen on exit. Suspends the UI while dispatching actions or QAM updates and
+/// refreshes controller-loaded facts in place; only reached from `main` on a real terminal.
 pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost,

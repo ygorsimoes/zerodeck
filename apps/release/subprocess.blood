@@ -1,12 +1,14 @@
 /// Captured subprocess execution helper for git, docker, node and git-cliff.
 namespace release
 
+/// Captured exit code and stdout/stderr of one finished subprocess.
 pub struct ProcOutput {
     pub code: i32,
     pub stdout: str,
     pub stderr: str,
 }
 
+/// Returns `true` when the process exited with status 0; abrupt terminations map to `-1`.
 pub fn ProcOutput.success(o: ProcOutput) -> bool {
     o.code == 0i32
 }

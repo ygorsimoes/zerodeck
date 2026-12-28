@@ -16,8 +16,8 @@
 ///     with `Err(.InvalidNumber)`.
 /// - Deduplicates object keys with **last wins** (after JSON string unescaping, so
 ///   `{"\u0061":1,"a":2}` collapses to `{"a":2}`).
-/// - Sorts object keys lexicographically by UTF-8 byte order (matching Rust `BTreeMap<String, Value>`
-///   when `serde_json` is built without `preserve_order`, as in `crates/zerodeck-server/src/ws_sync.rs:351`).
+/// - Sorts object keys lexicographically by UTF-8 byte order (matching the pre-Blood server's
+///   ordered map semantics).
 /// - Emits compact JSON with no insignificant whitespace and canonical string escapes via
 ///   `std.json.encode` (`"\u0041\/a"` -> `"A/a"`, `"\u20ac"` -> `"€"`, `"\uD83D\uDE00"` -> `"😀"`).
 /// - Object dedupe uses `std.Map` (O(1) average upsert) and key ordering uses the standard
@@ -47,15 +47,14 @@
 /// | `{"\u0061":1,"a":2}` vs `{"a":2}` | `{"a":2}` | YES (unescape + last wins) |
 /// | `9007199254740992` vs `9007199254740993` | distinct | NO (exact `u64`, no 53-bit loss) |
 ///
-/// Authority: `crates/zerodeck-server/src/ws_sync.rs:22-23,350-353`.
+/// Authority: the `/ws` replay deduplication contract in `docs/architecture/wire-protocol.md`.
 /// Pure domain module (`caps: []`, no I/O, no `needs`, no `std.crypto`).
 namespace replay
 
 /// Maximum JSON nesting depth accepted during canonicalization (matches `serde_json` default).
 pub const MAX_JSON_DEPTH: u64 = 128u64
 
-/// Composite deduplication key `(scope, id, route, args_key)`
-/// (`crates/zerodeck-server/src/ws_sync.rs:23`).
+/// Composite deduplication key `(scope, id, route, args_key)`.
 @derive(Eq, Hash)
 pub struct DedupKey {
     pub scope: SyncScope,

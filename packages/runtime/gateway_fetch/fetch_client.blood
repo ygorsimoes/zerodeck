@@ -4,7 +4,7 @@
 /// - resolves hostnames through injected `HostResolver`
 /// - validates and pins the target via `network_policy.validate_and_pin`
 /// - connects strictly to approved pinned IP addresses (both IPv4 and IPv6) via `std.sys.Net`
-/// - preserves the original hostname in the `Host` header (and `sni_name` for future TLS)
+/// - preserves the original hostname in the `Host` header (and for TLS SNI)
 /// - follows at most `max_redirects` (default 5) with method/body rewriting and cross-origin
 ///   credential stripping via `network_policy.evaluate_hop`
 /// - streams response body chunks with bounded per-chunk buffer and per-chunk idle timeout
@@ -17,10 +17,15 @@
 /// zero `Fs`, `Process`, `.Ffi`, or unaudited `pkg/tls` / `std.crypto` use.
 namespace gateway_fetch
 
+/// Default TCP connect timeout per upstream hop (10 s).
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+/// Default timeout for receiving upstream response headers (30 s).
 pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 30_000u64
+/// Default idle timeout between upstream body chunks (30 s).
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000u64
+/// Default bounded buffer size for streaming response chunks (16 KiB).
 pub const DEFAULT_STREAM_CHUNK_BYTES: u64 = 16_384u64
+/// Default cap on a single upstream reply head (64 KiB).
 pub const DEFAULT_MAX_REPLY_HEAD_BYTES: u64 = 65_536u64
 priv const MAX_INTERIM_RESPONSES: u64 = 8u64
 priv const UPSTREAM_POLL_TOKEN: u64 = 1u64
@@ -429,7 +434,7 @@ priv fn read_some_with_deadline(
         return 0u64
     }
     // `recv_upto` appends into `out`'s spare tail directly (capped at `max_bytes`) and leaves it
-    // unchanged on EAGAIN; the old temporary scratch buffer allocated and copied every read.
+    // unchanged on EAGAIN, avoiding a temporary scratch buffer and extra copy per read.
     loop {
         let step: Option<u64> = try {
             .Some(std.sys.Net.recv_upto(fd, mut out, max_bytes)?)

@@ -9,7 +9,7 @@ pub fn version_text(version: str) -> str {
     "zerodeck ${version.trim()}"
 }
 
-/// Formats an error line matching `zerodeck.rs` (`zerodeck: <message>`).
+/// Formats a usage error line with the `zerodeck: <message>` prefix.
 pub fn usage_error(err: CliError) -> str {
     "zerodeck: ${err.message}"
 }
@@ -101,12 +101,14 @@ fn bytes_to_json(b: std.bytes.Bytes) -> str {
     }
 }
 
-/// Public snapshot unavailable JSON emitted by `zerodeck status --json` (`main.rs:3303`).
+/// Schema v1 JSON emitted by `zerodeck status --json` when no readable public status snapshot
+/// exists; the detail tells the caller that the next install, update, or check refreshes it.
 pub fn status_unavailable_json() -> str {
     "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
 }
 
-/// Redacted pending activation entry nested in `PublicStatus` (`public_status.rs:34-39`).
+/// Redacted pending activation entry nested in `PublicStatus`; only phase and candidate names
+/// are exposed, never local paths.
 @derive(Eq)
 pub struct PublicPending {
     pub phase: str,
@@ -115,7 +117,8 @@ pub struct PublicPending {
     pub was_running: bool,
 }
 
-/// Redacted active preview entry nested in `PublicStatus` (`public_status.rs:43-57`).
+/// Redacted active preview entry nested in `PublicStatus`; carries preview provenance and
+/// expiry without exposing local paths or signing material.
 @derive(Eq)
 pub struct PublicPreview {
     pub pr: u64,
@@ -129,7 +132,7 @@ pub struct PublicPreview {
     pub expires: u64,
 }
 
-/// Result of the most recent signed update check (`update.rs`).
+/// Coarse outcome of the most recent signed update check.
 @derive(Copy, Eq)
 pub enum UpdateOutcome {
     UpToDate,
@@ -137,6 +140,7 @@ pub enum UpdateOutcome {
     Failed,
 }
 
+/// Wire spelling of an `UpdateOutcome` in `PublicStatus.update`.
 pub fn UpdateOutcome.as_str(outcome: UpdateOutcome) -> str {
     match outcome {
         .UpToDate => "up_to_date",
@@ -145,7 +149,7 @@ pub fn UpdateOutcome.as_str(outcome: UpdateOutcome) -> str {
     }
 }
 
-/// Coarse failure code of the most recent signed update check (`update.rs`).
+/// Coarse failure code of the most recent signed update check, hiding network/crypto details.
 @derive(Copy, Eq)
 pub enum UpdateCheckFailure {
     Unreachable,
@@ -154,6 +158,7 @@ pub enum UpdateCheckFailure {
     Invalid,
 }
 
+/// Wire spelling of an `UpdateCheckFailure` in `PublicStatus.update`.
 pub fn UpdateCheckFailure.as_str(failure: UpdateCheckFailure) -> str {
     match failure {
         .Unreachable => "unreachable",
@@ -163,7 +168,8 @@ pub fn UpdateCheckFailure.as_str(failure: UpdateCheckFailure) -> str {
     }
 }
 
-/// Public-safe summary of the last signed update check (`public_status.rs:96-104`).
+/// Public-safe summary of the last signed update check, including validity bounds and a
+/// coarse failure code instead of detailed error text.
 @derive(Eq)
 pub struct PublicUpdate {
     pub checked_at: u64,
@@ -175,7 +181,7 @@ pub struct PublicUpdate {
     pub failure: Option<UpdateCheckFailure>,
 }
 
-/// Release summary emitted in `UpdateCheckReport.available` (`main.rs:5710-5722`).
+/// Release identity (version, digest, build id) emitted in `UpdateCheckReport.available`.
 @derive(Eq)
 pub struct ReleaseSummary {
     pub version: str,
@@ -183,7 +189,7 @@ pub struct ReleaseSummary {
     pub build_id: str,
 }
 
-/// Preview summary emitted in `UpdateCheckReport.preview` (`main.rs:5734-5745`).
+/// Preview summary emitted in `UpdateCheckReport.preview`.
 @derive(Eq)
 pub struct UpdateCheckPreview {
     pub pr: u64,
@@ -279,8 +285,10 @@ fn push_public_update_json(mut b: std.bytes.Bytes, update: Option<PublicUpdate>)
     }
 }
 
-/// Redacted `PublicStatus` summary JSON emitted by `zerodeck status --json`
-/// (`crates/zerodeck-updater/src/public_status.rs:61-132`).
+/// Redacted schema v1 `PublicStatus` JSON emitted by `zerodeck status --json`.
+///
+/// Exposes installed, staged, pending, preview and update-check state without local paths or
+/// trust material; all option fields serialize as `null` when absent.
 pub fn status_public_json(
     controller_version: str,
     current: Option<str>,
@@ -330,7 +338,7 @@ pub fn status_public_json(
     bytes_to_json(b)
 }
 
-/// One diagnostic check entry for `doctor --json` (`doctor.rs:160`).
+/// One diagnostic check entry for `doctor --json`, with an optional machine-readable `code`.
 @derive(Eq)
 pub struct DoctorCheckJson {
     pub name: str,
@@ -339,7 +347,7 @@ pub struct DoctorCheckJson {
     pub code: Option<str>,
 }
 
-/// JSON report emitted by `zerodeck doctor --json` (`doctor.rs:170`).
+/// JSON report emitted by `zerodeck doctor --json`, combining overall health and check entries.
 pub fn doctor_json(healthy: bool, checks: [DoctorCheckJson]) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"healthy\":")
@@ -387,8 +395,8 @@ fn push_release_summary_json(mut b: std.bytes.Bytes, available: Option<ReleaseSu
 }
 
 fn push_update_check_preview_json(mut b: std.bytes.Bytes, preview: UpdateCheckPreview) {
-    // Rust builds this object as serde_json::Value (BTreeMap, no preserve_order), so keys
-    // serialize in sorted byte order rather than source order.
+    // Keys serialize in sorted byte order to keep the wire JSON deterministic rather than
+    // following source order.
     b.push_str("{\"build_id\":")
     push_json_str(mut b, preview.build_id)
     b.push_str(",\"digest\":")
@@ -404,9 +412,10 @@ fn push_update_check_preview_json(mut b: std.bytes.Bytes, preview: UpdateCheckPr
     b.push_str("}")
 }
 
-/// Discriminated `UpdateCheckReport` JSON emitted by `update --json` / `upgrade --check --json`
-/// (`main.rs:5660-5705`): all five variants (`available`, `unavailable`, `pinned`, `preview`,
-/// `error`, including the preview-bearing error).
+/// Discriminated `UpdateCheckReport` JSON emitted by `update --json` / `upgrade --check --json`.
+///
+/// The `kind` field selects among `available`, `unavailable`, `pinned`, `preview`, and `error`;
+/// `available` is `null` for every kind except `available` and `preview`.
 pub fn update_check_available_json(
     channel: Channel,
     version: str,
@@ -426,6 +435,7 @@ pub fn update_check_available_json(
     bytes_to_json(b)
 }
 
+/// Emits the `unavailable` update-check report when no signed update can be selected.
 pub fn update_check_unavailable_json(channel: Channel) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"kind\":\"unavailable\",\"channel\":")
@@ -434,6 +444,7 @@ pub fn update_check_unavailable_json(channel: Channel) -> str {
     bytes_to_json(b)
 }
 
+/// Emits the `pinned` update-check report for a build pinned to an exact version.
 pub fn update_check_pinned_json(pinned: str, build_id: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"kind\":\"pinned\",\"pinned\":")
@@ -444,6 +455,7 @@ pub fn update_check_pinned_json(pinned: str, build_id: str) -> str {
     bytes_to_json(b)
 }
 
+/// Emits the `preview` update-check report, optionally carrying an available stable release.
 pub fn update_check_preview_json(
     preview: UpdateCheckPreview,
     available: Option<ReleaseSummary>,
@@ -484,15 +496,19 @@ fn update_check_error_with(
     bytes_to_json(b)
 }
 
+/// Emits the `error` update-check report with an optional channel and a coarse error message.
 pub fn update_check_error_json(channel: Option<Channel>, error: str) -> str {
     update_check_error_with(channel, .None, error)
 }
 
+/// Emits the preview-bearing `error` update-check report so an active preview stays visible
+/// even when the check fails.
 pub fn update_check_preview_error_json(preview: UpdateCheckPreview, error: str) -> str {
     update_check_error_with(.None, .Some(preview.clone()), error)
 }
 
-/// JSON emitted by `zerodeck qam status --json` (`main.rs:4220`).
+/// JSON emitted by `zerodeck qam status --json`; `active` is `null` unless the daemon reports
+/// QAM state, and `pending` indicates an unapplied mode change.
 pub fn qam_status_json(
     mode: QamAction,
     source: str,
@@ -536,7 +552,7 @@ pub fn qam_status_json(
     bytes_to_json(b)
 }
 
-/// JSON emitted by `zerodeck qam off|auto|on --json` (`main.rs:4297`).
+/// JSON emitted by `zerodeck qam off|auto|on --json`, carrying the requested mode.
 pub fn qam_mode_json(mode: QamAction) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"mode\":")
@@ -545,7 +561,7 @@ pub fn qam_mode_json(mode: QamAction) -> str {
     bytes_to_json(b)
 }
 
-/// JSON body expected from `POST /cef/reset` (`public_cli.rs:133`).
+/// JSON body expected by `POST /cef/reset` on the loopback daemon.
 pub fn reset_cef_json(reset: bool) -> str {
     if reset { "{\"reset\":true}" } else { "{\"reset\":false}" }
 }

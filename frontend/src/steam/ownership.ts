@@ -6,6 +6,7 @@
  * foreign loader.
  */
 
+/** Identity tuple proving which loader instance, context, attempt and mount owns the page. */
 export interface OwnerMark {
   instance: string;
   context: string;
@@ -14,6 +15,7 @@ export interface OwnerMark {
   mount?: string;
 }
 
+/** Claim result: current owner, replaceable stale ZeroDeck mount, or foreign loader. */
 export type OwnerClaim = 'owned' | 'stale' | 'foreign';
 
 const OWNER_KEY = '__zerodeckOwner';
@@ -610,6 +612,7 @@ export class PropertyTransaction {
   }
 }
 
+/** Transactional global-property publication scope bound to one claimed mount. */
 export interface Ownership {
   readonly mark: OwnerMark;
   readonly mount: string;

@@ -1,7 +1,7 @@
 /// Public update-check snapshot codes and recording helpers.
 namespace selection
 
-/// Maps a `Reason` to a coarse public code that never leaks paths or URLs (`update_check.rs:117-149`).
+/// Maps a `Reason` to a coarse public code that never leaks paths or URLs.
 pub fn failure_code(reason: Reason) -> CheckFailureCode {
     match reason {
         .ChannelMismatch { .. }
@@ -18,7 +18,7 @@ pub fn failure_code(reason: Reason) -> CheckFailureCode {
     }
 }
 
-/// Records the public outcome of an advisory check (`update_check.rs:39-64`).
+/// Records the public outcome of an advisory check.
 pub fn record_update_check(
     channel: trust.Channel,
     result: ChooseResult,

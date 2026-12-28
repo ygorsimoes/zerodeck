@@ -1,10 +1,8 @@
 /// Offline preview switch, commit, revert, bump, and switch-back transitions.
 namespace selection
 
-// --- Offline preview switch, bump, commit, revert, and switch-back ---
-
 /// Stages a preview switch while saving the pre-preview anchor generation, selection, host
-/// identity and host backup path (`state.rs:943-1020`, `tests/preview_switch.rs:134-260`).
+/// identity and host backup path.
 ///
 /// If a preview session is already active, the ORIGINAL anchor, anchor_host, and
 /// anchor_host_backup are preserved so offline `switch_back` still returns to the real release.
@@ -102,7 +100,7 @@ pub fn preview_switch(
 }
 
 /// Commits the pending transaction into `confirmed`, rotating rollback and managing preview
-/// entry/exit (`crates/zerodeck-updater/src/state.rs:172-261`).
+/// entry/exit.
 pub fn commit_pending(state: SelectionState) -> SelectionState {
     let .Some(pending) = state.pending else {
         return state.clone()
@@ -213,8 +211,7 @@ pub fn commit_pending(state: SelectionState) -> SelectionState {
     }
 }
 
-/// Abandons an interrupted pending transaction without changing confirmed, rollback, or preview
-/// (`crates/zerodeck-updater/src/state.rs:264-266`).
+/// Abandons an interrupted pending transaction without changing confirmed, rollback, or preview.
 pub fn revert_pending(state: SelectionState) -> SelectionState {
     SelectionState {
         schema: state.schema,
@@ -230,7 +227,7 @@ pub fn revert_pending(state: SelectionState) -> SelectionState {
     }
 }
 
-/// Advances the active generation and records the new selection (`bump`, `state.rs:172-240`).
+/// Advances the active generation and records the new selection.
 pub fn bump(
     state: SelectionState,
     new_generation: str,
@@ -277,7 +274,7 @@ pub fn bump(
 }
 
 /// Offline `switch_back`: restores the saved anchor generation, selection and (for `Full`
-/// previews) the anchor host identity (`ADR 0018`, `ADR 0019`, `tests/preview_switch.rs:64-130,382-452`).
+/// previews) the anchor host identity (ADR 0018, ADR 0019).
 pub fn switch_back(state: SelectionState) -> SwitchOutcome {
     match state.preview {
         .Some(session) => {

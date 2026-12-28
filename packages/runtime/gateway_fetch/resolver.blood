@@ -59,6 +59,7 @@ priv fn literal_resolve(host: str) -> Vec<network_policy.IpAddr> fails { Resolve
     }
 }
 
+/// Resolver layer that accepts only canonical IPv4/IPv6 literal hosts and never resolves names.
 pub layer LiteralResolver: HostResolver {
     fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
         literal_resolve(host)?
@@ -96,6 +97,7 @@ priv fn static_resolve(entries: Vec<DnsEntry>, host: str) -> Vec<network_policy.
     }
 }
 
+/// Resolver layer backed by a fixed in-memory host mapping, for tests and deterministic runs.
 pub layer StaticResolver(entries: Vec<DnsEntry>): HostResolver {
     fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
         static_resolve(entries.clone(), host)?

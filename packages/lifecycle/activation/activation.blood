@@ -1,15 +1,8 @@
 /// Pure activation checkpoint machine and recovery decision over the durable `UpdateState` model.
 ///
-/// Reimplemented in Blood from the contracts in:
-/// - `crates/zerodeck-updater/src/activation.rs` (10 durable checkpoints, apply/rollback flow,
-///   readiness gate and recovery precedence);
-/// - `crates/zerodeck-updater/src/request.rs` (single-slot apply-request shape);
-/// - `crates/zerodeck-updater/src/state.rs` (`UpdateState` v2, `PendingTransaction`,
-///   `TransactionPhase` and `confirmed`/`rollback_target`/`quarantined`);
-/// - `crates/zerodeck-updater/src/service.rs:374-440,690-728` (invocation-bound readiness);
-/// - `crates/zerodeck-updater/tests/activation.rs` (44 tests: crash at each checkpoint, double
-///   recovery, externally changed `current`, quarantined candidate, stale readiness, stopped
-///   rollback).
+/// Covers the 10 durable checkpoints, apply/rollback flow, single-slot apply-request shape,
+/// invocation-bound readiness gate and recovery precedence over the `state.UpdateState` v2
+/// model (`PendingTransaction`, `TransactionPhase`, `confirmed`/`rollback_target`/`quarantined`).
 ///
 /// Recovery operates directly on the pure `state.UpdateState` schema-v2 model: generation ids,
 /// pending operations/phases, selection, preview sessions and confirmation are preserved rather
@@ -17,13 +10,13 @@
 /// is used (`caps: []`).
 namespace activation
 
-/// Apply-request schema (`crates/zerodeck-updater/src/request.rs:13`).
+/// Apply-request schema (`state/activation-request.json`).
 pub const REQUEST_SCHEMA: u32 = 1u32
 
-/// Activation readiness deadline (`crates/zerodeck-updater/src/service.rs:18`).
+/// Activation readiness deadline in nanoseconds (60 s).
 pub const ACTIVATION_DEADLINE_NS: u64 = 60_000_000_000u64
 
-/// Ordered high-level activation steps (for callers/tests describing the flow).
+/// Ordered high-level activation steps reported by callers and tests.
 @derive(Copy, Eq)
 pub enum Step {
     AcquireLock,
@@ -37,7 +30,7 @@ pub enum Step {
     RevertPrevious,
 }
 
-/// Durable fault-injection checkpoints, exact names from `activation.rs:29-50`.
+/// Durable fault-injection checkpoints placed around each apply/rollback mutation.
 @derive(Copy, Eq)
 pub enum Checkpoint {
     AfterLock,
@@ -68,7 +61,7 @@ pub fn Checkpoint.as_str(checkpoint: Checkpoint) -> str {
     }
 }
 
-/// Privileged apply action (`request.rs:17-31`).
+/// Privileged apply action: upgrade to a newer generation, rollback, or enter a preview.
 @derive(Copy, Eq)
 pub enum ApplyKind {
     Upgrade,
@@ -76,7 +69,7 @@ pub enum ApplyKind {
     Preview,
 }
 
-/// Single-slot apply request (`request.rs:34-79`), using the durable state types.
+/// Single-slot apply request, using the durable state types.
 @derive(Eq)
 pub struct Request {
     pub schema: u32,
@@ -90,7 +83,7 @@ pub struct Request {
     pub start_service: bool,
 }
 
-/// Structural request validation errors (`request.rs:125-173`).
+/// Structural request validation errors.
 @derive(Copy, Eq)
 pub enum RequestError {
     Schema { schema: u32 },
@@ -121,7 +114,7 @@ pub fn RequestError.code(err: RequestError) -> str {
     }
 }
 
-/// Validates the closed request shape independently of disk state (`request.rs:125-173`).
+/// Validates the closed request shape independently of disk state.
 pub fn Request.validate(request: Request) -> Result<bool, RequestError> {
     if request.schema != REQUEST_SCHEMA {
         return .Err(.Schema { schema: request.schema })
@@ -178,7 +171,7 @@ pub fn Request.validate(request: Request) -> Result<bool, RequestError> {
     }
 }
 
-/// Recovery entry point (`activation.rs:1014-1024`).
+/// Recovery entry point selected by the systemd/boot hook.
 @derive(Copy, Eq)
 pub enum RecoveryMode {
     /// Once-per-boot disk-only recovery: never starts or stops services.
@@ -239,8 +232,8 @@ pub enum RecoveryOutcome {
 ///
 /// The caller performs `stop_service` before reference changes when requested, applies
 /// `current`, starts `start_service`, persists `quarantine`, clears the pending intent and
-/// removes only the owned request. `require_good_generation` maps to `NoGoodGeneration`
-/// (`activation.rs:1018-1020`).
+/// removes only the owned request. `require_good_generation` marks the `NoGoodGeneration`
+/// outcome where no intact previous generation could be restored.
 @derive(Eq)
 pub struct RecoveryAction {
     pub outcome: RecoveryOutcome,
@@ -282,8 +275,7 @@ priv fn is_intact(journal: Journal, facts: DiskFacts, generation: state.Generati
         && !is_quarantined(journal.state, generation)
 }
 
-/// Candidate admission guard: a quarantined generation is never selected again
-/// (`activation.rs:216-218,695-697,1466-1518`).
+/// Candidate admission guard: a quarantined generation is never selected again.
 pub fn generation_allowed(
     quarantined: Vec<state.GenerationId>,
     generation: state.GenerationId,
@@ -335,13 +327,13 @@ priv fn abandon_action(
     }
 }
 
-/// Pure recovery decision (`activation.rs:1057-1215`).
+/// Pure recovery decision for one interrupted activation.
 ///
-/// Precedence matches `recovery_inner` exactly:
+/// Precedence:
 /// 1. With no pending transaction it is always a no-op (no current cleanup, no stop, no request
 ///    removal), because recovery has no ownership proof over the request slot.
-/// 2. A durable `Confirmed` pending phase commits only when `current == candidate`
-///    (`activation.rs:1087-1100`); it calls `UpdateState::confirm` and clears the owned request.
+/// 2. A durable `Confirmed` pending phase commits only when `current == candidate`; it calls
+///    `UpdateState::confirm` and clears the owned request.
 /// 3. Any other pending intent restores the intact, non-quarantined previous generation when one
 ///    exists; a candidate that was started is quarantined; `was_running` controls restart and
 ///    `BeforeBootStart` performs disk-only recovery.
@@ -352,8 +344,8 @@ priv fn abandon_action(
 /// a no-op.
 pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     let .Some(pending) = journal.state.pending.clone() else {
-        // Rust `recovery_inner`: without a pending transaction recovery returns Ok(()) without
-        // mutating `current`, the service or the request slot (`activation.rs:1078-1084`).
+        // Without a pending transaction recovery returns Ok(()) without mutating `current`,
+        // the service or the request slot, because it owns no request proof.
         return noop_action()
     };
     let .Some(candidate) = pending.runtime_candidate() else {
@@ -362,7 +354,7 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     };
 
     // `Confirmed` only commits when the active reference still names the candidate; intactness
-    // and quarantine are not rechecked by the oracle (`activation.rs:1087-1100`).
+    // and quarantine are intentionally not rechecked for an already-confirmed phase.
     if pending.phase == .Confirmed && facts.current == .Some(candidate.clone()) {
         return RecoveryAction {
             outcome: .Confirmed,
@@ -388,8 +380,7 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     };
 
     let .Some(previous_generation) = previous else {
-        // No healthy previous generation: stop, clear the reference and never start
-        // (`activation.rs:967-997,1205-1223`).
+        // No healthy previous generation: stop, clear the reference and never start.
         return abandon_action(facts, .Some(pending))
     };
 
@@ -495,8 +486,7 @@ pub fn apply_recovery(
     }
 }
 
-/// Expected activation identity plus the invocation baseline captured before stop
-/// (`service.rs:345-360,377-440`).
+/// Expected activation identity plus the invocation baseline captured before stop.
 @derive(Eq)
 pub struct ExpectedReady {
     pub version: str,
@@ -504,7 +494,7 @@ pub struct ExpectedReady {
     pub baseline_invocation: Option<str>,
 }
 
-/// One observed systemd/readiness attempt (`service.rs:377-440`).
+/// One observed systemd/readiness attempt.
 @derive(Eq)
 pub struct ReadyObservation {
     pub unit_active: bool,
@@ -516,7 +506,7 @@ pub struct ReadyObservation {
     pub python_host_ready: bool,
 }
 
-/// Readiness-gate refusals (`service.rs:377-440`).
+/// Readiness-gate refusals.
 @derive(Copy, Eq)
 pub enum ReadinessError {
     ServiceNotRunning,
@@ -535,7 +525,7 @@ pub fn ReadinessError.code(err: ReadinessError) -> str {
     }
 }
 
-/// Pure invocation-bound readiness check (`service.rs:377-440`).
+/// Pure invocation-bound readiness check.
 ///
 /// A response from the pre-restart invocation is rejected both as `ServiceNotRestarted` when
 /// systemd still reports the baseline invocation and as `ReadinessIdentityMismatch` when an old

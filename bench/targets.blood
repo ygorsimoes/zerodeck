@@ -6,6 +6,7 @@
 /// and isolation.
 namespace bench
 
+/// Candidate target identifiers supported by the benchmark CLI.
 @derive(Copy, Eq)
 pub enum TargetId {
     Zerodeck,
@@ -13,6 +14,7 @@ pub enum TargetId {
     DeckyRust,
 }
 
+/// Returns the stable lowercase CLI/JSON id for `id`.
 pub fn TargetId.as_str(id: TargetId) -> str {
     match id {
         .Zerodeck => "zerodeck",
@@ -21,6 +23,7 @@ pub fn TargetId.as_str(id: TargetId) -> str {
     }
 }
 
+/// Parses a CLI target id (`zerodeck`, `decky`, `decky-rust`); returns `None` if unknown.
 pub fn parse_target_id(raw: str) -> Option<TargetId> {
     match raw {
         "zerodeck" => .Some(.Zerodeck),
@@ -30,8 +33,10 @@ pub fn parse_target_id(raw: str) -> Option<TargetId> {
     }
 }
 
+/// Shared refusal reason recorded for third-party targets that are not qualified in v1.
 pub const UNQUALIFIED_REASON: str = "not qualified in v1: requires operator-provided release artifact and isolation; see bench/README.md"
 
+/// Static metadata for one target: display name, wire protocol family and qualification state.
 @derive(Eq)
 pub struct TargetSpec {
     pub id: TargetId

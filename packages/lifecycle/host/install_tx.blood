@@ -1,44 +1,45 @@
 /// Pure full-host installation transaction state machine.
 ///
-/// Rewritten in Blood from:
-/// - `crates/zerodeck-updater/src/host.rs`
-/// - `crates/zerodeck-updater/src/bootstrap.rs`
-/// - `docs/architecture/adr/0017-native-host-transaction-and-recovery.md`
+/// Implements `docs/architecture/adr/0017-native-host-transaction-and-recovery.md`.
 ///
-/// Ordering (§6.4 / `host.rs:265-476`):
+/// Ordering:
 /// 1. Validate private work dir, disk space, manual/managed digests, origin/archive safety,
 ///    release identity match, descriptor expectations, and bootstrap guards.
-/// 2. Write the recovery journal BEFORE the first protected mutation (`journal.rs`, `host.rs:265`).
-/// 3. Stage/swap the managed generation and verify its integrity (`host.rs:268-296`).
+/// 2. Write the recovery journal BEFORE the first protected mutation.
+/// 3. Stage/swap the managed generation and verify its integrity.
 /// 4. Install controller binaries, systemd units, polkit files, `trusted-root.json`, optional
-///    `preview-root.json`, `update.env`, keep-list, and data dir (`host.rs:344-420`).
+///    `preview-root.json`, `update.env`, keep-list, and data dir.
 /// 5. Prepare the `current` reference and pending transaction BEFORE stopping the old service
-///    (because `zerodeck.service` has `ConditionPathExists=<root>/current`, `host.rs:422-430`).
-/// 6. Reload systemd and enable units (`host.rs:432-436`).
-/// 7. If starting, stop old / start new and verify full authenticated readiness (`host.rs:437-442`).
-/// 8. Record `HostIdentity` and confirm state (`host.rs:443-470`).
-/// 9. Move journal to `Committing`, write `last-committed` marker, and clean up
-///    backups (`host.rs:311-325`, `bootstrap.rs:256-269`).
+///    (because `zerodeck.service` has `ConditionPathExists=<root>/current`).
+/// 6. Reload systemd and enable units.
+/// 7. If starting, stop old / start new and verify full authenticated readiness.
+/// 8. Record `HostIdentity` and confirm state.
+/// 9. Move journal to `Committing`, write `last-committed` marker, and clean up backups.
 ///
 /// Reuses the pure `journal` kernel (`Dep { name: "journal", caps: [] }`) for post-failure /
 /// crash decisions so `on_failure` and `zerodeck-recover` agree on every commit-marker state.
 namespace host
 
-// `crates/zerodeck-updater/src/host.rs:64-71`.
+/// Number of managed systemd units installed by a host installation.
 pub const HOST_UNIT_COUNT: u64 = 6u64
-// `crates/zerodeck-updater/src/host.rs:1165-1167,1268-1283`.
+/// Maximum size of one extracted release archive entry (512 MiB).
 pub const MAX_TAR_ENTRY_BYTES: u64 = 512u64 * 1024u64 * 1024u64       // 512 MiB
+/// Maximum total extracted bytes across a release archive (2 GiB).
 pub const MAX_TAR_TOTAL_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64 // 2 GiB
+/// Maximum number of entries allowed in a release archive.
 pub const MAX_TAR_ENTRIES: u64 = 50000u64
+/// Maximum directory nesting depth allowed in a release archive.
 pub const MAX_TAR_DEPTH: u64 = 32u64
-// `crates/zerodeck-updater/src/host.rs:124,250`.
+/// Disk-space safety margin reserved during install planning (16 MiB).
 pub const SPACE_SAFETY_MARGIN_BYTES: u64 = 16u64 * 1024u64 * 1024u64 // 16 MiB
-// `crates/zerodeck-updater/src/host.rs:1357` (0o700).
+/// Mode of the root-private staging directory (`0700`).
 pub const PRIVATE_WORK_DIR_MODE: u32 = 448u32
-// `crates/zerodeck-updater/src/host.rs:357,367`.
+/// Mode of installed executables (`0755`).
 pub const BIN_MODE: u32 = 493u32  // 0o755
+/// Mode of installed configuration and data files (`0644`).
 pub const FILE_MODE: u32 = 420u32 // 0o644
 
+/// Returns the canonical ordered list of systemd units managed by a host transaction.
 pub fn managed_units() -> Vec<str> {
     let units = Vec.with_capacity<str>(6u64)
     units.push("zerodeck.service")
@@ -50,7 +51,7 @@ pub fn managed_units() -> Vec<str> {
     units
 }
 
-/// Ordered stages of a full host installation transaction (§6.4 / `host.rs:265-476`).
+/// Ordered stages of a full host installation transaction.
 @derive(Copy, Eq)
 pub enum InstallStage {
     Validating,
@@ -66,7 +67,7 @@ pub enum InstallStage {
     CleanedUp,
 }
 
-/// Canonical §6.4 execution order.
+/// Canonical execution order of host installation stages.
 pub fn install_stage_order() -> Vec<InstallStage> {
     let s = Vec.with_capacity<InstallStage>(11u64)
     s.push(.Validating)
@@ -83,7 +84,7 @@ pub fn install_stage_order() -> Vec<InstallStage> {
     s
 }
 
-/// Numeric rank in the §6.4 sequence (useful for ordering assertions).
+/// Numeric rank in the canonical stage sequence (useful for ordering assertions).
 pub fn InstallStage.rank(stage: InstallStage) -> u32 {
     match stage {
         .Validating => 0u32,
@@ -110,14 +111,14 @@ pub fn is_stage_committed(stage: InstallStage) -> bool {
     stage == .Committed || stage == .CleanedUp
 }
 
-/// Release identity read from `release.json` (`host.rs:943-965`).
+/// Release identity read from `release.json`.
 @derive(Eq)
 pub struct ReleaseIdentity {
     pub version: str,
     pub build_id: str,
 }
 
-/// Observed properties of the root-private staging directory (`host.rs:1353-1365`).
+/// Observed properties of the root-private staging directory.
 @derive(Eq)
 pub struct WorkDirFact {
     pub path: str,
@@ -127,7 +128,7 @@ pub struct WorkDirFact {
     pub free_bytes: u64,
 }
 
-/// Observed properties of either the manual or managed release archive (`host.rs:108-167`).
+/// Observed properties of either the manual or managed release archive.
 @derive(Eq)
 pub struct ArchiveFact {
     pub path: str,
@@ -174,7 +175,7 @@ pub struct DiskState {
     pub previous_generation_valid: bool,
 }
 
-/// Snapshot of systemd unit state before/after mutation (`host.rs:550-564`).
+/// Snapshot of systemd unit state before/after mutation.
 @derive(Eq)
 pub struct ServiceState {
     pub zerodeck_active: bool,
@@ -195,7 +196,7 @@ pub struct ReadinessFact {
     pub ping_ok: bool,
 }
 
-/// Full input bundle to validate and plan a host transaction (`host.rs:38-60`).
+/// Full input bundle to validate and plan a host transaction.
 @derive(Eq)
 pub struct HostInstallRequest {
     pub manual: ArchiveFact,
@@ -214,7 +215,7 @@ pub struct HostInstallRequest {
     pub now_ns: u64,
 }
 
-/// Typed refusal reasons for host installation (`host.rs`, `bootstrap.rs`).
+/// Typed refusal reasons for host installation and bootstrap.
 @derive(Eq)
 pub enum InstallRefusal {
     WorkDirNotPrivate,
@@ -251,6 +252,7 @@ pub enum InstallRefusal {
     ReadinessFailed,
 }
 
+/// Stable machine-readable code for an install refusal.
 pub fn InstallRefusal.code(r: InstallRefusal) -> str {
     match r {
         .WorkDirNotPrivate => "work_dir_not_private",

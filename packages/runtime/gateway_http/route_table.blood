@@ -5,6 +5,7 @@
 /// the parity test compares this table with the frozen contract.
 namespace gateway_http
 
+/// One frozen contract route entry (pattern, method, auth mode, handler kind, router id).
 @derive(Eq)
 pub struct DeclaredHttpRoute {
     pub pattern: str

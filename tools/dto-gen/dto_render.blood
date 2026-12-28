@@ -1,8 +1,6 @@
 /// Deterministic TypeScript DTO and index emission.
 namespace dto_gen
 
-// --- TypeScript emission -------------------------------------------------------
-
 priv fn is_primitive_ts(ty: str) -> bool {
     ty == "string"
         || ty == "Uuid"
@@ -124,6 +122,11 @@ priv fn bytes_to_str_unchecked(b: std.bytes.Bytes) -> str {
     }
 }
 
+/// Renders one DTO as a TypeScript type plus sorted `import type` lines for its dependencies.
+///
+/// Struct flattening is expanded inline in declared order (bounded to prevent cycles), and
+/// `tagged_enum` requires a non-empty `tag`. Returns `UnknownFlattenedType`, `FlattenCycle`,
+/// `InvalidField` or `UnsupportedKind` for invalid specs.
 pub fn render_dto(dto: DtoSpec, all: [DtoSpec]) -> Result<str, GenError> {
     let deps = Vec.new<str>()
     let body = std.bytes.Bytes.new()
@@ -213,6 +216,7 @@ pub fn render_dto(dto: DtoSpec, all: [DtoSpec]) -> Result<str, GenError> {
     .Ok(bytes_to_str_unchecked(out))
 }
 
+/// Renders the sorted `index.ts` barrel re-exporting every generated DTO type.
 pub fn render_index(type_names: [str]) -> str {
     let sorted = clone_strings(type_names)
     sort_strings(mut sorted)

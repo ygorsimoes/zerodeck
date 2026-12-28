@@ -81,6 +81,7 @@ pub fn HttpGetClient.open(
     })
 }
 
+/// Closes the underlying socket if still open; idempotent for an already-closed client.
 pub fn HttpGetClient.close(c: HttpGetClient) needs { std.sys.Net } {
     match c.fd {
         .Some(f) => close_raw(f),

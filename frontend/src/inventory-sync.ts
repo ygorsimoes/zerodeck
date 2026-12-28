@@ -1,3 +1,10 @@
+/**
+ * Serialized plugin inventory synchronization across WebSocket epochs.
+ *
+ * Reads `loader/get_plugins` through the revision gate so stale replies from a dropped connection
+ * can never overwrite newer state, and an unresolved read cannot block the next epoch.
+ */
+
 import type { PluginSummary } from './decky/plugin-loader.ts';
 import { parsePluginSummaries } from './protocol/validation.ts';
 
@@ -7,12 +14,14 @@ export interface InventorySnapshot {
   revision?: number;
 }
 
+/** Optional revision override and explicit-resync permission for one inventory apply. */
 export interface InventoryApplyOptions {
   revision?: number;
   /** Accept the same revision as the last applied one (explicit resync reconciliation). */
   force?: boolean;
 }
 
+/** Consumers of the serialized inventory: apply received plugins and report read errors. */
 export interface InventorySyncHooks {
   apply(plugins: PluginSummary[]): void;
   onError?(error: unknown): void;

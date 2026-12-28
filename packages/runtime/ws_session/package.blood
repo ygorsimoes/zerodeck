@@ -1,3 +1,4 @@
+/// Pure per-connection WebSocket frame codec and session state machine (`caps: []`).
 Package {
     name: "ws_session"
     version: "0.1.0"

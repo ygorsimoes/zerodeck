@@ -1,11 +1,14 @@
-/// `zerodeck-release` — deterministic release tooling (blocks 13a/13b).
+/// `zerodeck-release` — deterministic release, signing, qualification and publication tooling.
 ///
-/// Subcommands: `versions`, `archive`, `assets`, `manifest`, `candidate`, `tag`, `publish`,
-/// `attest`, `verify`, `doctor`.
+/// Dispatches subcommands that build and validate archives, candidate manifests and release
+/// plans, sign channels/descriptors/preview indexes, verify qualification provenance,
+/// publish releases and run diagnostics. Exit codes and stdout/stderr are its CLI contract.
 namespace release
 
+/// Default GitHub repository slug when neither `--repo` nor `GITHUB_REPOSITORY` is set.
 pub const DEFAULT_REPO: str = "ygorsimoes/zerodeck"
 
+/// Parsed global options shared by every `zerodeck-release` subcommand.
 pub struct GlobalOpts {
     pub repo: str,
     pub root: str,
@@ -1214,6 +1217,7 @@ priv fn main_run() needs {
     }
 }
 
+/// Entry point for `zerodeck-release`: installs native DNS/TLS/crypto providers and runs the CLI.
 pub fn main() needs {
     std.sys.Stdio,
     std.sys.Fs,

@@ -1,19 +1,16 @@
 /// Pure administrative plan model and validation.
 ///
-/// Mirrors the closed `AdminPlan` wire shape (`crates/zerodeck-protocol/src/admin.rs:163-200`),
-/// the generic plan checks (`zerodeck-protocol/src/admin.rs:360-402`) and the current-state
-/// revalidation that `prepare_apply` performs before reserving and again while claiming
-/// (`crates/zerodeck-updater/src/admin/apply.rs:28-60`), including target provenance
-/// (`apply.rs:62-135`), confirmed-generation identity (`admin/check.rs:56-70`) and single-use
-/// authorization/consumption (`admin/plan.rs:136-210`).
+/// Mirrors the closed `AdminPlan` wire shape, the generic plan checks, and the current-state
+/// revalidation performed before reserving and again while claiming, including target
+/// provenance, confirmed-generation identity and single-use authorization/consumption.
 ///
 /// Time is injected in nanoseconds; no clock is read.
 namespace admin
 
-/// Wire schema understood by this build (`zerodeck-protocol/src/admin.rs:12`).
+/// Wire schema understood by this build.
 pub const PLAN_SCHEMA: u32 = 1u32
 
-/// How privileged actions may be authorized (`zerodeck-protocol/src/admin.rs:17-34`).
+/// How privileged actions may be authorized.
 @derive(Copy, Eq)
 pub enum Authorization {
     Polkit,
@@ -21,7 +18,7 @@ pub enum Authorization {
     Unavailable,
 }
 
-/// Exact destination selected by the operator (`zerodeck-protocol/src/admin.rs:36-57`).
+/// Exact destination selected by the operator.
 @derive(Eq)
 pub enum ReleaseTarget {
     Stable,
@@ -30,7 +27,7 @@ pub enum ReleaseTarget {
     Preview { pr: u64, full: bool },
 }
 
-/// One closed administrative intent (`zerodeck-protocol/src/admin.rs:59-85`).
+/// One closed administrative intent.
 @derive(Eq)
 pub enum Action {
     CheckUpdates { channel: Option<str> },
@@ -40,10 +37,9 @@ pub enum Action {
     Uninstall,
 }
 
-/// Installed confirmed generation identity (`zerodeck-protocol/src/admin.rs:114-128`).
+/// Installed confirmed generation identity.
 ///
-/// This is the confirmed runtime generation, never the host transaction
-/// (`admin/check.rs:56-70`).
+/// This is the confirmed runtime generation, never the host transaction.
 @derive(Eq)
 pub struct InstalledRef {
     pub version: str,
@@ -52,13 +48,14 @@ pub struct InstalledRef {
     pub digest: str,
 }
 
-/// Preview identity bound into a target (`zerodeck-protocol/src/admin.rs:130-157`).
+/// Preview identity bound into a target.
 @derive(Copy, Eq)
 pub enum PreviewScope {
     Managed,
     Full,
 }
 
+/// Preview reference bound into a plan target.
 @derive(Eq)
 pub struct PreviewRef {
     pub pr: u64,
@@ -66,7 +63,7 @@ pub struct PreviewRef {
     pub scope: PreviewScope,
 }
 
-/// Exact destination with its digests (`zerodeck-protocol/src/admin.rs:130-142`).
+/// Exact destination with its digests.
 @derive(Eq)
 pub struct Target {
     pub version: str,
@@ -196,7 +193,7 @@ priv fn normalize_version(raw: str) -> str {
 /// Structural SemVer check covering the numeric release triple used by the plan.
 ///
 /// Full prerelease/build parsing lives in `pkg/semver`; closed plans reject malformed exact
-/// targets before they can be persisted (`zerodeck-protocol/src/admin.rs:341-346`).
+/// targets before they can be persisted.
 priv fn valid_semver(raw: str) -> bool {
     let normalized = normalize_version(raw)
     if normalized.is_empty() {
@@ -405,10 +402,10 @@ priv fn option_equals(value: Option<str>, expected: str) -> bool {
 
 /// Validates schema, lifetime/expiry, closed action/target shape and authorization availability.
 ///
-/// This is the daemon-side projection of `validate_admin_plan` from
-/// `crates/zerodeck-protocol/src/admin.rs:360-402`: it deliberately rejects any backwards clock
-/// (`now_ns < created_at_ns`) as fail-closed. It does not bind the plan to mutable installed state,
-/// so read-only routes (status/pending plan and daemon authorize) can use it before an apply.
+/// This is the daemon-side projection of generic plan validation: it deliberately rejects any
+/// backwards clock (`now_ns < created_at_ns`) as fail-closed. It does not bind the plan to mutable
+/// installed state, so read-only routes (status/pending plan and daemon authorize) can use it
+/// before an apply.
 pub fn valid_plan_shape(
     plan: Plan,
     now_ns: u64,
@@ -443,8 +440,8 @@ pub fn valid_plan_shape(
 /// This is the pure equivalent of `validate_admin_plan` plus `validate_plan_target`: schema,
 /// lifetime/expiry, closed action/target shape, confirmed-generation identity, source/anchor
 /// binding, exact signed target and authorization availability. It deliberately rejects any
-/// backwards clock (`now_ns < created_at_ns`) as fail-closed; Rust only checks
-/// `created_at > now + 300` (`zerodeck-protocol/src/admin.rs:364`).
+/// backwards clock (`now_ns < created_at_ns`) as fail-closed; the pre-Blood protocol check
+/// only compared against `now + 300`.
 pub fn valid_plan(
     plan: Plan,
     now_ns: u64,
@@ -452,7 +449,7 @@ pub fn valid_plan(
 ) -> Result<bool, PlanRejection> {
     valid_plan_shape(plan.clone(), now_ns)?
 
-    // `apply.rs:69-83`: the confirmed generation must still be the one observed at plan time.
+    // The confirmed generation must still be the one observed at plan time.
     match plan.confirmed {
         .Some(observed) => {
             let .Some(confirmed) = current.confirmed_generation.clone() else {
@@ -478,7 +475,7 @@ pub fn valid_plan(
         .None => {}
     }
 
-    // `apply.rs:84-101`: rollback source/preview anchor are fixed at plan time.
+    // Rollback source and preview anchor are fixed at plan time.
     match plan.source_generation {
         .Some(source) => {
             if !option_equals(current.rollback_source, source) {
@@ -496,8 +493,8 @@ pub fn valid_plan(
         .None => {}
     }
 
-    // `apply.rs:111-133`: non-preview targets must still match the signed update check, except an
-    // exact version, whose provenance is the exact-release descriptor.
+    // Non-preview targets must still match the signed update check, except an exact version,
+    // whose provenance is the exact-release descriptor.
     match plan.target {
         .Some(target) => {
             let preview_target = match target.preview {
@@ -537,8 +534,7 @@ pub fn valid_plan(
 /// Validation performed when claiming a plan for apply.
 ///
 /// The daemon-triggered root service passes `require_authorization = true`, requiring the
-/// external authorizer to have recorded `authorized_at` (`admin/apply.rs:24-27,51-53`;
-/// `admin/plan.rs:199-205`).
+/// external authorizer to have recorded `authorized_at`.
 pub fn valid_plan_for_apply(
     plan: Plan,
     now_ns: u64,
@@ -552,11 +548,10 @@ pub fn valid_plan_for_apply(
     .Ok(valid)
 }
 
-/// Records one external authorization (`admin/plan.rs:136-158`).
+/// Records one external authorization.
 ///
 /// A second authorization of an already authorized plan fails closed with `AlreadyAuthorized`.
-/// This is stricter than the Rust store, which rewrites `authorized_at` on every call
-/// (`admin/plan.rs:147-155`) and lets the daemon return the existing plan (`zerodeckd/src/admin.rs:575-577`).
+/// The daemon surfaces the existing plan instead of rewriting `authorized_at`.
 pub fn authorize(
     plan: Plan,
     now_ns: u64,
@@ -572,7 +567,7 @@ pub fn authorize(
     })
 }
 
-/// Atomically validates and consumes one plan (`admin/plan.rs:182-210`).
+/// Atomically validates and consumes one plan.
 ///
 /// Consuming twice fails deterministically with `Consumed`: callers persist the returned plan,
 /// and a replay against that persisted value can never execute the plan again.

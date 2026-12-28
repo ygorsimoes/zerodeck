@@ -1,6 +1,7 @@
 /// Offline host installer flow: local archive pair → pure `host` validation → `host_fs` apply.
 namespace installer
 
+/// Normalized host-installer failure with a stable stage/code and an actionable next step.
 @derive(Eq)
 pub struct MappedError {
     pub stage: str,
@@ -10,6 +11,7 @@ pub struct MappedError {
     pub next_step: str,
 }
 
+/// Result of applying the host transaction, including the installed generation and build id.
 @derive(Eq)
 pub struct HostOutcome {
     pub generation: str,
@@ -25,6 +27,7 @@ pub struct HostTrustUpdate {
     pub now_ns: u64,
 }
 
+/// Bounds and extracted byte counts observed while scanning an archive before extraction.
 @derive(Eq)
 pub struct ArchiveScan {
     pub entry_count: u64,
@@ -66,6 +69,7 @@ fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
     .Some(res)
 }
 
+/// Returns the lowercase hex SHA-256 digest of `bytes` using the platform hash adapter.
 pub fn sha256_hex(bytes: [u8]) -> str {
     hash.sha256_hex(bytes)
 }
@@ -99,6 +103,8 @@ fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> need
     out.clone()
 }
 
+/// Runs the offline `host` transaction with no monotonic trust update, delegating to
+/// `run_host_with_trust`.
 pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs

@@ -1,10 +1,9 @@
 /// Neutral ZeroDeck wire contracts (`/ws` and plugin IPC discriminators and typed frames).
-/// Authority: `crates/zerodeck-protocol/src/ws.rs`, `crates/zerodeck-protocol/src/ipc.rs`,
-/// `crates/zerodeck-server/src/ws/dispatch.rs`, `frontend/src/wsrouter.ts`.
+/// These types define the JSON wire format shared by the daemon, plugin host and frontend:
+/// integer discriminators, field names and absent-vs-null handling are protocol invariants.
 namespace contracts.wire
 
-/// `/ws` integer discriminator (`WsMessageType`, `crates/zerodeck-protocol/src/ws.rs:9-17`,
-/// `frontend/src/wsrouter.ts:1-9`). A distinct type from `IpcCode`: the two wire spaces
+/// `/ws` integer discriminator. A distinct type from `IpcCode`: the two wire spaces
 /// are never interchangeable, even where their numeric values overlap.
 @derive(Copy, Eq, Show)
 pub enum WsCode {
@@ -17,8 +16,8 @@ pub enum WsCode {
     Event
 }
 
-/// Plugin IPC integer discriminator (`PluginIpcType`, `crates/zerodeck-protocol/src/ipc.rs`).
-/// Deliberately a separate enum from `WsCode` so IPC and `/ws` frames cannot be confused.
+/// Plugin IPC integer discriminator; deliberately a separate enum from `WsCode` so IPC
+/// and `/ws` frames cannot be confused.
 @derive(Copy, Eq, Show)
 pub enum IpcCode {
     Call
@@ -27,19 +26,31 @@ pub enum IpcCode {
     Startup
 }
 
+/// `/ws` `ERROR` frame type discriminant (`-1`).
 pub const WS_CODE_ERROR: i16 = -1
+/// `/ws` `CALL` frame type discriminant (`0`).
 pub const WS_CODE_CALL: i16 = 0
+/// `/ws` `REPLY` frame type discriminant (`1`).
 pub const WS_CODE_REPLY: i16 = 1
+/// `/ws` `DISCARD` frame type discriminant (`2`).
 pub const WS_CODE_DISCARD: i16 = 2
+/// `/ws` `RECEIVED_RESPONSE` frame type discriminant (`3`).
 pub const WS_CODE_RECEIVED_RESPONSE: i16 = 3
+/// `/ws` `FULL_SYNC` frame type discriminant (`4`).
 pub const WS_CODE_FULL_SYNC: i16 = 4
+/// `/ws` `EVENT` frame type discriminant (`5`).
 pub const WS_CODE_EVENT: i16 = 5
 
+/// Plugin IPC `CALL` frame type discriminant (`0`).
 pub const IPC_CODE_CALL: u8 = 0
+/// Plugin IPC `RESPONSE` frame type discriminant (`1`).
 pub const IPC_CODE_RESPONSE: u8 = 1
+/// Plugin IPC `EVENT` frame type discriminant (`2`).
 pub const IPC_CODE_EVENT: u8 = 2
+/// Plugin IPC `STARTUP` frame type discriminant (`3`).
 pub const IPC_CODE_STARTUP: u8 = 3
 
+/// Encodes a `WsCode` as the exact signed integer used on `/ws` (`-1` for `Error`, `0..=5`).
 pub fn WsCode.wire(c: WsCode) -> i16 {
     match c {
         .Error => WS_CODE_ERROR
@@ -52,6 +63,7 @@ pub fn WsCode.wire(c: WsCode) -> i16 {
     }
 }
 
+/// Decodes a `/ws` integer discriminator; returns `None` for values outside `-1..=5`.
 pub fn WsCode.from_wire(code: i64) -> Option<WsCode> {
     if code == WS_CODE_ERROR.to_i64() {
         .Some(.Error)
@@ -72,6 +84,7 @@ pub fn WsCode.from_wire(code: i64) -> Option<WsCode> {
     }
 }
 
+/// Encodes an `IpcCode` as the exact unsigned integer used on plugin IPC (`0..=3`).
 pub fn IpcCode.wire(c: IpcCode) -> u8 {
     match c {
         .Call => IPC_CODE_CALL
@@ -81,6 +94,7 @@ pub fn IpcCode.wire(c: IpcCode) -> u8 {
     }
 }
 
+/// Decodes a plugin IPC discriminator; returns `None` for unknown codes.
 pub fn IpcCode.from_wire(code: u8) -> Option<IpcCode> {
     if code == IPC_CODE_CALL {
         .Some(.Call)
@@ -95,9 +109,9 @@ pub fn IpcCode.from_wire(code: u8) -> Option<IpcCode> {
     }
 }
 
-/// Outgoing `CALL` payload (`WsCallPayload`, `ws.rs:55-61`). Field order and
-/// `args` serialization match serde: `"args"` is always emitted (as `[]` when empty),
-/// because `#[serde(default)]` only affects decoding.
+/// Outgoing `CALL` payload. Field order and `args` serialization are part of the wire
+/// contract: `"args"` is always emitted (as `[]` when empty), while the key is optional on
+/// decode only.
 @derive(std.Json, Eq, Show)
 pub struct WsCallPayload {
     pub id: u64
@@ -106,8 +120,8 @@ pub struct WsCallPayload {
     pub args: Vec<std.json.Value>
 }
 
-/// Error payload of an `ERROR` (`-1`) frame (`WsErrorDetail`, `ws.rs:65-70`).
-/// `traceback` is `Option<String>` and is emitted explicitly as `null` when absent.
+/// Error payload of an `ERROR` (`-1`) frame. `traceback` is optional and is emitted
+/// explicitly as `null` when absent.
 @derive(std.Json, Eq, Show)
 pub struct WsErrorDetail {
     pub name: str
@@ -118,11 +132,11 @@ pub struct WsErrorDetail {
 
 /// Typed `/ws` frame covering both directions of the Decky-compatible protocol.
 ///
-/// Absent vs null `args` (`ws.rs:59-60`, `ws.rs:143-145`):
-/// - An **absent** `args` key in a `Call` (or `Event`) decodes to an empty `Vec`, matching
-///   `#[serde(default)]` on `WsCallPayload`. Re-encoding always emits `"args":[]`.
-/// - An explicit **`null`** `args` value is rejected on decode (fail-closed), because
-///   `Vec<Value>` rejects `null` in serde. It never silently becomes `[]`.
+/// Absent vs null `args`:
+/// - An **absent** `args` key in a `Call` (or `Event`) decodes to an empty `Vec`.
+///   Re-encoding always emits `"args":[]`.
+/// - An explicit **`null`** `args` value is rejected on decode (fail-closed); it never
+///   silently becomes `[]`.
 /// - `Reply.result` is an arbitrary JSON value, so `"result":null` is a valid `.Null`
 ///   result; an absent `"result"` key is rejected.
 @derive(Eq, Show)
@@ -209,8 +223,7 @@ impl std.Json for WsMessage {
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
         let c = std.json.Cursor.new(bytes[at..])
         at = at + c.raw()?.len()
-        // Require an integer discriminator: missing/non-integer `type` is never a valid frame
-        // (matches Rust `WsClientMessage::from_json_str` -> `MissingMessageType`).
+        // Require an integer discriminator: missing/non-integer `type` is never a valid frame.
         let code = c.field("type")?.as_i64()?
         if code == WS_CODE_ERROR.to_i64() {
             let id = require_id(c)?
@@ -264,16 +277,8 @@ fn decode_args_field(c: std.json.Cursor) -> Vec<std.json.Value> fails { std.json
     ac.decode<Vec<std.json.Value>>()?
 }
 
-/// Client-to-daemon `/ws` frames with exact Rust `ProtocolError` classification
-/// (`crates/zerodeck-protocol/src/ws.rs:82-110`, `error.rs:5-25`).
-///
-/// - Raw JSON syntax/UTF-8/type errors -> `.InvalidJson(str)`.
-/// - Missing or non-integer `type` -> `.MissingMessageType` (also for values outside `i64`).
-/// - Integer `type` outside `-1..=5` -> `.UnknownMessageType(code)`.
-/// - Server-only types (`Error`, `Reply`, `Discard`, `Event`) -> `.UnexpectedMessageDirection(code)`.
-/// - `ReceivedResponse` missing/non-u64 `id` -> `.MissingField("id")`.
-/// - `FullSync` missing/non-object `messages` -> `.MissingField("messages")`.
-/// - `Call`/`FullSync` payload decoding failures -> `.InvalidJson(detail)` (serde behavior).
+/// Returns true when a JSON object repeats any top-level key. Duplicate fields are
+/// rejected fail-closed so parser layers cannot disagree on which value wins.
 priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
     if value is .Object { keys, values: _ } {
         let seen = std.Set.new<str>()
@@ -290,6 +295,16 @@ priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
     false
 }
 
+/// Client-to-daemon `/ws` frame parser with `ProtocolError` classification.
+///
+/// - Raw JSON syntax/UTF-8/type errors -> `.InvalidJson(str)`.
+/// - Duplicate keys in the top-level object -> `.InvalidJson("duplicate field in message object")`.
+/// - Missing or non-integer `type` -> `.MissingMessageType` (also for values outside `i64`).
+/// - Integer `type` outside `-1..=5` -> `.UnknownMessageType(code)`.
+/// - Server-only types (`Error`, `Reply`, `Discard`, `Event`) -> `.UnexpectedMessageDirection(code)`.
+/// - `ReceivedResponse` missing/non-u64 `id` -> `.MissingField("id")`.
+/// - `FullSync` missing/non-object `messages` -> `.MissingField("messages")`.
+/// - `Call`/`FullSync` payload decoding failures -> `.InvalidJson(detail)`.
 pub fn parse_client_message(text: str) -> Result<WsMessage, contracts.error.ProtocolError> {
     let value = try {
         std.json.Value.parse(text)?
@@ -417,8 +432,8 @@ fn parse_call_payload_value(value: std.json.Value) -> Result<WsCallPayload, cont
     if has_duplicate_object_key(value) {
         return .Err(.InvalidJson("duplicate field in call payload"))
     }
-    // Rust decodes `WsCallPayload` with serde_json::from_value, so any missing or wrong-typed
-    // field on a CALL or FULL_SYNC entry is `InvalidJson`, not `MissingField`.
+    // Any missing or wrong-typed field on a CALL or FULL_SYNC entry is `InvalidJson`,
+    // not `MissingField`.
     let id: u64 = match value.get_view("id") {
         .Some(iv) => match iv.as_u64() {
             .Some(n) => n,

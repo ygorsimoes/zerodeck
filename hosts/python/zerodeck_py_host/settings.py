@@ -212,10 +212,12 @@ class SettingsManager:
         _write_atomic_bytes(backup_path, raw)
 
     def getSetting(self, key: str, default: Any = None) -> Any:
+        """Returns the current value for `key`, or `default` when absent."""
         with _in_process_lock(self.path):
             return self.settings.get(key, default)
 
     def setSetting(self, key: str, value: Any) -> None:
+        """Sets `key` and durably commits the delta under the per-path file lock."""
         with _in_process_lock(self.path):
             self.settings_directory.mkdir(parents=True, exist_ok=True)
             with _file_lock(self.path):

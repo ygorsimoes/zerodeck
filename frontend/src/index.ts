@@ -1,3 +1,11 @@
+/**
+ * Main frontend entry loaded by the bootstrap after Steam globals have been validated.
+ *
+ * Adopts the bootstrap's ownership transaction, starts the WebSocket router, installs the decky
+ * plugin loader/API/DFL globals, mounts the QAM host and wires teardown so a CEF retry releases
+ * sockets, listeners, timers and the React root before a replacement bundle runs.
+ */
+
 import {
   adoptCefAttempt,
   isSuperseded as attemptIsSuperseded,

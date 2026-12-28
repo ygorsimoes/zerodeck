@@ -1,33 +1,34 @@
 /// Pure backup manifest (schema v1/v2) and restore plan builder.
 ///
-/// Rewritten in Blood from the contracts documented in:
-/// - `docs/architecture/adr/0004-backup-and-restore.md`
-/// - `crates/zerodeck-updater/src/backup.rs`
-/// - `crates/zerodeck-updater/tests/backup_found04.rs`
+/// Implements the contracts in `docs/architecture/adr/0004-backup-and-restore.md`.
 ///
 /// Pure domain package (`caps: []`, no filesystem, clock, network, or RNG). Callers pass raw
 /// bytes, precomputed SHA-256 hex digests, archive metadata, and transaction ids explicitly.
 namespace backup
 
-// `crates/zerodeck-updater/src/backup.rs:27-33`.
+/// Current backup manifest schema (schema 2 records per-root state).
 pub const BACKUP_SCHEMA: u32 = 2u32
+/// Legacy schema 1 manifest, still accepted on read for compatibility.
 pub const LEGACY_BACKUP_SCHEMA: u32 = 1u32
+/// Manifest member name inside a backup archive.
 pub const BACKUP_MANIFEST: str = "manifest.json"
-// 256 MiB maximum compressed archive size (`crates/zerodeck-updater/src/backup.rs:32`).
+/// Maximum compressed backup archive size (256 MiB).
 pub const MAX_BACKUP_BYTES: u64 = 256u64 * 1024u64 * 1024u64
-// 64 KiB maximum manifest size (`crates/zerodeck-updater/src/backup.rs:1405`).
+/// Maximum manifest size (64 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 64u64 * 1024u64
-// Default POSIX file/dir modes (`crates/zerodeck-updater/src/backup.rs:403,1473`).
+/// Default POSIX directory mode (`0755`).
 pub const DEFAULT_DIR_MODE: u32 = 493u32   // 0o755
+/// Default POSIX file mode (`0600`).
 pub const DEFAULT_FILE_MODE: u32 = 384u32  // 0o600
-// Known covered root names (`crates/zerodeck-updater/src/backup.rs:33`).
+/// Name of the backup-covered settings root.
 pub const ROOT_SETTINGS: str = "settings"
+/// Name of the backup-covered data root.
 pub const ROOT_DATA: str = "data"
 
 const U64_MAX: u64 = 18446744073709551615u64
 const U32_MAX: u64 = 4294967295u64
 
-/// State of one backed-up root at backup time (`crates/zerodeck-updater/src/backup.rs:37-43`).
+/// State of one backed-up root at backup time.
 @derive(Copy, Eq)
 pub enum RootState {
     Absent,
@@ -35,7 +36,7 @@ pub enum RootState {
     Present,
 }
 
-/// Wire name for a `RootState` (`crates/zerodeck-updater/src/backup.rs:38`).
+/// Wire name for a `RootState`.
 pub fn RootState.as_str(state: RootState) -> str {
     match state {
         .Absent => "absent",
@@ -65,18 +66,18 @@ pub struct FileEntry {
     pub mode: u32,
 }
 
-/// Per-root snapshot recorded in schema 2 manifests (`backup.rs:47-51`).
+/// Per-root snapshot recorded in schema 2 manifests.
 ///
 /// The wire shape is exactly `{ root, state }`; schema 2 is frozen and has no per-file inventory.
-/// Unknown JSON fields (for example an experimental `files` key) are ignored on parse just like
-/// Rust serde, and never re-encoded.
+/// Unknown JSON fields (for example an experimental `files` key) are ignored on parse and
+/// never re-encoded.
 @derive(Eq)
 pub struct RootEntry {
     pub root: str,
     pub state: RootState,
 }
 
-/// Backup manifest stored at `manifest.json` (`crates/zerodeck-updater/src/backup.rs:54-62`).
+/// Backup manifest stored at `manifest.json`.
 @derive(Eq)
 pub struct Manifest {
     pub schema: u32,
@@ -140,7 +141,7 @@ pub fn BackupError.code(err: BackupError) -> str {
     }
 }
 
-/// Per-root action inside a validated `RestorePlan` (`backup.rs:321-331`).
+/// Per-root action inside a validated `RestorePlan`.
 @derive(Eq)
 pub enum RootPlanAction {
     /// Replace target with the validated file set (schema 2 `present`, or schema 1 with entries).
@@ -153,7 +154,7 @@ pub enum RootPlanAction {
     PreserveWithWarning { warning: str },
 }
 
-/// One covered root and its planned mutation (`backup.rs:327-331`).
+/// One covered root and its planned mutation.
 @derive(Eq)
 pub struct RootPlan {
     pub root: str,
@@ -229,22 +230,22 @@ pub fn RestorePlan.validates_before_mutating(plan: RestorePlan) -> bool {
     true
 }
 
-/// Returns true if `root` is one of the backup-covered root names (`backup.rs:33`).
+/// Returns true if `root` is one of the backup-covered root names.
 pub fn is_known_root(root: str) -> bool {
     root == ROOT_SETTINGS || root == ROOT_DATA
 }
 
-/// Returns the confirmation marker file name for `tx_id` (`backup.rs:629-631`).
+/// Returns the confirmation marker file name for `tx_id`.
 pub fn confirm_marker_name(tx_id: str) -> str {
     ".restore-confirm-$tx_id"
 }
 
-/// Returns the abort marker file name for `tx_id` (`backup.rs:633-635`).
+/// Returns the abort marker file name for `tx_id`.
 pub fn abort_marker_name(tx_id: str) -> str {
     ".restore-abort-$tx_id"
 }
 
-/// Returns the parked previous-tree artifact name for `root` and `tx_id` (`backup.rs:475`).
+/// Returns the parked previous-tree artifact name for `root` and `tx_id`.
 pub fn previous_artifact_name(root: str, tx_id: str) -> str {
     ".$root.previous-$tx_id"
 }
@@ -285,7 +286,7 @@ pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
 }
 
 /// Root-less fallback check for relative archive entries and legacy fixtures where no
-/// `canonical_root` is available (`journal.rs:6`, `recover/src/main.rs:4-6`, ADR 0017).
+/// `canonical_root` is available (ADR 0017).
 /// Prefer `is_forbidden_path_in_root` whenever the canonical update root is known.
 pub fn is_forbidden_path(path: str) -> bool {
     if path == "state/trust.json" {

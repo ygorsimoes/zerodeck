@@ -1,3 +1,4 @@
+/// Pure QAM bundle assembly, loopback URL validation, CDP codecs, and page-message parsing (`caps: []`).
 Package {
     name: "steam_bundle"
     version: "0.1.0"

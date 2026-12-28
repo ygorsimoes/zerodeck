@@ -1,3 +1,10 @@
+"""Builds the `decky` compatibility module exposed to loaded plugin code.
+
+The module only forwards events through the worker's `emit_sink` and migrates files inside the
+per-plugin settings/runtime/log directories supplied via environment variables; it never inherits
+host privileges or opens host paths on its own.
+"""
+
 from __future__ import annotations
 
 import logging

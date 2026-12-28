@@ -1,3 +1,11 @@
+"""Isolated Python plugin worker: loads a plugin `main.py` and serves JSON IPC calls.
+
+The runner exposes a clean-room Decky-compatible surface (`decky`, `decky_plugin`, `settings`,
+`helpers`, v0 class-instance calls and v1 positioned calls), rejects calls to private `_` methods,
+and reports startup/main failures over the same IPC channel so the daemon can quarantine the
+worker. It runs unprivileged with only the plugin's injected directories and socket FD available.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -49,6 +57,7 @@ class PluginRunner:
         self._generation = generation
 
     def load(self) -> None:
+        """Installs the compatibility modules and executes the plugin entrypoint."""
         plugin_dir = os.getenv("DECKY_PLUGIN_DIR", str(self.entrypoint.parent))
         py_modules_dir = Path(plugin_dir) / "py_modules"
         if py_modules_dir.is_dir():
@@ -99,6 +108,7 @@ class PluginRunner:
         return result
 
     async def start_lifecycle(self) -> None:
+        """Runs optional `_migration`, then starts `_main` (async task or daemon thread)."""
         if hasattr(self.plugin, "_migration"):
             try:
                 await self._invoke("_migration")
@@ -180,6 +190,7 @@ class PluginRunner:
             self._on_main_failure(exc)
 
     async def stop_lifecycle(self) -> None:
+        """Cancels `_main`, then runs optional `_unload` and (when uninstalling) `_uninstall`."""
         self._stopping = True
         if self.main_task is not None and not self.main_task.done():
             self.main_task.cancel()
@@ -193,6 +204,12 @@ class PluginRunner:
             await self._invoke("_uninstall")
 
     async def handle_message(self, raw: str) -> str | None:
+        """Dispatches one JSON IPC line and returns the JSON response line (or None for probes).
+
+        Rejects private `_` methods, enforces the positional/legacy split by `api_version`, and
+        turns both handler errors and non-finite results into structured failure responses that
+        keep the original call id.
+        """
         call_id = ""
         response: dict[str, Any] = {
             "type": 1,
@@ -388,6 +405,7 @@ async def _run_worker(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """Parses worker CLI flags and runs the asyncio worker loop."""
     parser = argparse.ArgumentParser(description="ZeroDeck isolated Python plugin worker")
     parser.add_argument("--entrypoint", required=True)
     parser.add_argument("--plugin-name", required=True)

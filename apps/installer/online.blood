@@ -4,13 +4,21 @@
 /// `copy_verified` (0600 private copy re-hashed before extraction) before mutating the host.
 namespace installer
 
+/// Maximum size of a fetched signed channel document.
 pub const ONLINE_MAX_CHANNEL_BYTES: u64 = 16u64 * 1024u64
+/// Maximum size of a detached hex signature fetched over the network.
 pub const ONLINE_MAX_SIGNATURE_BYTES: u64 = 1024u64
+/// Maximum size of a fetched signed descriptor or manifest document.
 pub const ONLINE_MAX_MANIFEST_BYTES: u64 = 1024u64 * 1024u64
+/// Maximum number of HTTP redirects followed for a single fetch.
 pub const ONLINE_MAX_REDIRECTS: u64 = 5u64
+/// Connection timeout for outbound requests, in milliseconds.
 pub const ONLINE_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+/// Response-header timeout for outbound requests, in milliseconds.
 pub const ONLINE_HEADER_TIMEOUT_MS: u64 = 30_000u64
+/// Idle timeout while streaming a response body, in milliseconds.
 pub const ONLINE_IDLE_TIMEOUT_MS: u64 = 30_000u64
+/// Reserved free-space allowance for extraction and the protected host transaction.
 pub const ONLINE_INSTALL_OVERHEAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 struct OnlineContext {
@@ -25,6 +33,8 @@ struct OnlineContext {
     pub now_secs: u64,
 }
 
+/// Verified signed online install plan with both archive descriptors and the trust candidate
+/// to commit atomically with the host transaction.
 pub struct OnlinePlan {
     pub channel: str,
     pub version: str,
@@ -1518,6 +1528,9 @@ fn online_preview_summary(preview: OnlinePreviewPlan) -> str {
     "PR #${preview.pr} ${preview.scope} preview ${preview.version} -> ${preview.build_id} (${preview.size} bytes, expires ${preview.expires})"
 }
 
+/// Runs a signed online install: verifies channel/descriptor metadata, checks free space,
+/// downloads both archives with streaming SHA-256 caps, and applies them via `run_host`.
+/// `--check` stops after producing the plan without mutating the host.
 pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,

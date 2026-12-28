@@ -12,8 +12,8 @@ priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, BackupError> {
 
 /// Parses a schema v1 or v2 backup manifest from raw bytes.
 ///
-/// Rejects oversized input before JSON parsing and refuses unknown/future schemas without mutating
-/// anything (`crates/zerodeck-updater/src/backup.rs:1400-1416`).
+/// Rejects oversized input before JSON parsing and refuses unknown/future schemas without
+/// mutating anything.
 pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Manifest, BackupError> {
     if bytes.len() > max_bytes {
         return .Err(.OverLimit { size: bytes.len(), max: max_bytes })
@@ -133,8 +133,7 @@ priv fn sort_files(move files: Vec<FileEntry>) -> Vec<FileEntry> {
     out
 }
 
-/// Deterministic compact JSON encoding matching Rust field names and trailing newline
-/// (`crates/zerodeck-updater/src/backup.rs:47-62`).
+/// Deterministic compact JSON encoding matching the manifest field names and trailing newline.
 ///
 /// `root_states` is omitted for schema 1 when empty (matching `skip_serializing_if =
 /// "Vec::is_empty"`). Each schema 2 entry is exactly `{ root, state }`; there is no file

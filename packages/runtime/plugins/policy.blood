@@ -1,29 +1,34 @@
 /// Pure manifest privilege, native-backend path, and `DECKY_PLUGIN_SOCKET` policy predicates.
 ///
-/// Rewritten in Blood from:
-/// - `crates/zerodeck-core/src/discovery.rs:120-212`
-/// - `crates/zerodeck-platform/src/privilege.rs:13-37`
-/// - `crates/zerodeck-plugin-host/src/supervisor.rs:902-942,1490-1525,1558`
-/// - `docs/architecture/adr/0007-native-plugin-backends.md`
+/// Implements the privilege and native-backend rules from
+/// `docs/architecture/adr/0007-native-plugin-backends.md`.
 ///
 /// Zero I/O (`caps: []`). All filesystem metadata is supplied as abstract `FileFact` values.
 namespace plugins
 
-// POSIX permission bits as decimal u32 literals (matching `packages/lifecycle/backup/manifest.blood`).
+/// POSIX permission mask (`0o777`; matching `packages/lifecycle/backup/manifest.blood`).
 pub const MODE_MASK: u32 = 511u32          // 0o777
+/// Execute bits for any user class (`0o111`).
 pub const MODE_EXEC_ANY: u32 = 73u32       // 0o111
+/// Group-write bit (`0o020`).
 pub const MODE_GROUP_WRITE: u32 = 16u32    // 0o020
+/// Other-write bit (`0o002`).
 pub const MODE_OTHER_WRITE: u32 = 2u32     // 0o002
+/// Private per-plugin directory mode (`0o700`).
 pub const MODE_DIR_PRIVATE: u32 = 448u32   // 0o700
+/// Root-owned IPC directory mode (`0o711`): traverse/execute for plugins without listing.
 pub const MODE_DIR_ROOT_IPC: u32 = 457u32  // 0o711
+/// Standard plugin directory mode (`0o755`).
 pub const MODE_DIR_PLUGIN: u32 = 493u32    // 0o755
+/// Private plugin socket mode (`0o600`).
 pub const MODE_SOCKET_PRIVATE: u32 = 384u32 // 0o600
 
-// Linux `sockaddr_un.sun_path` usable bytes excluding trailing NUL (ADR 0007).
+/// Maximum usable bytes in a Linux `sockaddr_un.sun_path`, excluding the trailing NUL (ADR 0007).
 pub const MAX_UNIX_SOCKET_PATH_BYTES: u64 = 107u64
+/// Environment variable carrying the per-plugin IPC socket path.
 pub const ENV_PLUGIN_SOCKET: str = "DECKY_PLUGIN_SOCKET"
 
-/// Execution privilege target derived from `plugin.json` `flags` (`privilege.rs:13-37`).
+/// Execution privilege target derived from `plugin.json` `flags`.
 @derive(Copy, Eq)
 pub enum PrivilegeTarget {
     HostUser,
@@ -81,7 +86,7 @@ pub enum PolicyViolation {
     UnsafePermissions { mode: u32 },
 }
 
-/// Derives `PrivilegeTarget` from manifest `flags` (`privilege.rs:23-36`).
+/// Derives `PrivilegeTarget` from manifest `flags`.
 pub fn privilege_target_for_flags(flags: Vec<str>) -> PrivilegeTarget {
     for flag in flags {
         if flag == "root" {
@@ -91,7 +96,7 @@ pub fn privilege_target_for_flags(flags: Vec<str>) -> PrivilegeTarget {
     .HostUser
 }
 
-/// Returns `PrivilegeTarget` from a boolean `requires_root` flag (`privilege.rs:23-29`).
+/// Returns `PrivilegeTarget` from a boolean `requires_root` flag.
 pub fn privilege_target(requires_root: bool) -> PrivilegeTarget {
     if requires_root {
         .Root
@@ -100,7 +105,7 @@ pub fn privilege_target(requires_root: bool) -> PrivilegeTarget {
     }
 }
 
-/// Validates native backend path syntax and returns normalized path components (`discovery.rs:146-184`, ADR 0007).
+/// Validates native backend path syntax and returns normalized path components (ADR 0007).
 ///
 /// Rules: non-empty, no NUL, no backslash, relative (no leading `/`), no `..`, at least one
 /// non-`.` component.
@@ -137,7 +142,7 @@ pub fn validate_manifest_backend_syntax(raw: str) -> Result<Vec<str>, PolicyViol
 }
 
 /// Validates a manifest-declared native backend against its component `FileFact` chain
-/// (`discovery.rs:120-126,185-212`, `supervisor.rs:902-904`, ADR 0007).
+/// (ADR 0007).
 ///
 /// - Rejects `root` + `backend` before inspecting any path fact.
 /// - Rejects symlinked intermediate or final components.
@@ -179,7 +184,7 @@ pub fn validate_manifest_backend(
     .Ok(())
 }
 
-/// Checks privilege feasibility for launching a plugin worker (`supervisor.rs:902-915`).
+/// Checks privilege feasibility for launching a plugin worker.
 pub fn validate_root_launch(
     requires_root: bool,
     has_backend: bool,
@@ -195,7 +200,7 @@ pub fn validate_root_launch(
 }
 
 /// Checks that an entry in a root-only tree or ancestor chain is root-owned, not a symlink,
-/// and not writable by group or others (`supervisor.rs:914-942`, `privilege.rs`).
+/// and not writable by group or others.
 pub fn validate_root_only_fact(fact: FileFact) -> Result<(), PolicyViolation> {
     if fact.is_symlink || fact.kind == .Symlink {
         return .Err(.OwnershipIsSymlink)
@@ -225,7 +230,7 @@ pub fn validate_socket_path(socket_path: str) -> Result<(), PolicyViolation> {
     .Ok(())
 }
 
-/// Validates the parent directory holding `DECKY_PLUGIN_SOCKET` (`supervisor.rs:1490-1507`, ADR 0007).
+/// Validates the parent directory holding `DECKY_PLUGIN_SOCKET` (ADR 0007).
 ///
 /// - Root daemon running a `HostUser` native backend: root-owned (`uid == 0`), mode `0711`.
 /// - Unprivileged daemon: owned by `daemon_euid`, mode `0700`.
@@ -261,7 +266,7 @@ pub fn validate_socket_dir_fact(
     .Ok(())
 }
 
-/// Validates the `DECKY_PLUGIN_SOCKET` file itself (`supervisor.rs:1509-1525`, ADR 0007).
+/// Validates the `DECKY_PLUGIN_SOCKET` file itself (ADR 0007).
 ///
 /// Must be a Unix socket (not a symlink) with mode `0600`, owned by `host_uid` when dropped from
 /// a root daemon or by `daemon_euid` when unprivileged.

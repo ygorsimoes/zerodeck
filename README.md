@@ -83,8 +83,9 @@ More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/devel
 ## 🎮 Commands
 
 **From a source checkout (`./scripts/dev`):** use `./scripts/dev doctor` for local environment
-checks, `./scripts/dev logs -f` for the dev daemon log, and `./.dev-home/bin/zd status` (it sources
-`./.dev-home/dev.env` automatically).
+checks, `./scripts/dev logs -f` for the dev daemon log, and `./.dev-home/bin/zd status`,
+`./.dev-home/bin/zd url`, or `./.dev-home/bin/zd token` (the wrapper sources `./.dev-home/dev.env`
+automatically).
 
 **From a future managed install (not yet published):** packaged releases will place `zerodeck` at
 `/home/.zerodeck/bin/zerodeck`; `update`, `upgrade`, `rollback`, and root-owned `doctor` checks

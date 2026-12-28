@@ -58,8 +58,9 @@ Docker is the default way to develop ZeroDeck. The `dev` stage of the root
 [`Dockerfile`](Dockerfile) (`zerodeck-dev:local`) provides Blood 0.0.25 with Clang/lld 21.1.8,
 Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, `git-cliff`, Playwright and `just`.
 The Blood-only image built from [`tools/blood/Dockerfile`](tools/blood/Dockerfile)
-(`zerodeck-blood-dev:0.0.25`) carries Blood 0.0.25, Clang/lld 21.1.8, Python 3.14, `git`, `gh` and
-the glibc 2.36 link sysroot; the `blood` CI job and the Blood release helpers use it. CI runs the
+(`zerodeck-blood-dev:0.0.25`) carries Blood 0.0.25, Clang/lld 21.1.8, Python 3.14, `git` and the
+glibc 2.36 link sysroot (the `release` stage adds `gh`); the `blood` CI job and the Blood release
+helpers use it. CI runs the
 same recipes in the same images, so a green `just check` locally means a green required check in
 CI. (`just py-matrix` tests the worker host on Python `3.10`, `3.11`, `3.12` and `3.13`.)
 

@@ -136,8 +136,8 @@ ZERODECK_BUILD_ID="local-$(git rev-parse --short HEAD)"
 docker build --target runtime -t zerodeck:runtime \
   --build-arg ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
   --build-arg ZERODECK_REQUIRE_BUILD_ID=1 .
-ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.7  # smoke + both release archives
-just dist v0.1.7                  # release tarballs + SHA256SUMS into dist/
+ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.0  # smoke + both release archives
+just dist v0.1.0                  # release tarballs + SHA256SUMS into dist/
 ```
 
 ### Dev Containers

@@ -4,7 +4,7 @@
 /// wrapping, so this package carries no `std.crypto` reference (banned across the whole graph).
 Package {
     name: "hash"
-    version: "0.1.7"
+    version: "0.1.0"
     caps: []
     test_caps: []
 }

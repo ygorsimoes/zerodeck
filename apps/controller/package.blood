@@ -1,6 +1,6 @@
 Package {
     name: "controller"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "controller.main"
     // .Net enables the pinned catalog/release download client; .Random/.Scheduler mirror
     // gateway_fetch's declared pkg/http coverage (the controller calls only Net, Poll and Clock).

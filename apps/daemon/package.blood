@@ -1,6 +1,6 @@
 Package {
     name: "daemon"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "daemon.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

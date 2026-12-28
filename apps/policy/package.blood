@@ -7,7 +7,7 @@
 /// `std.sys.Fs`, `std.sys.Stdio`, `std.sys.Env`, and `std.sys.Process`. No FFI.
 Package {
     name: "policy"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "policy.main"
     caps: [.Fs, .Stdio, .Env, .Process]
     test_caps: [.Fs]

@@ -194,7 +194,7 @@ shell command, executable path, release URL or arbitrary `zerodeckctl` string.
 - `zerodeck/system/check` performs or reports the signed update check and returns `AdminCheckResult`.
 - `zerodeck/system/plan` accepts one `AdminAction` object and returns a single-use `AdminPlan` bound
   to the exact target, digest, preview, creation time and expiry. `ReleaseTarget::ExactVersion` is
-  the internally tagged object `{"kind":"exact_version","version":"0.1.7"}`; the version may carry
+  the internally tagged object `{"kind":"exact_version","version":"0.1.0"}`; the version may carry
   a leading `v`. `Switch` is an explicit channel change and may select a lower version from the
   requested channel, subject to data-schema, controller, quarantine and signature checks; automatic
   upgrades never downgrade.

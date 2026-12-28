@@ -27,7 +27,7 @@ This directory contains templates and pinned inputs for the Blood release train 
 ## Quick commands
 
 ```bash
-just dist v0.1.7                 # package both release archives into dist/
+just dist v0.1.0                 # package both release archives into dist/
 just test-release-package dist/<archive>
 just check-release               # release entrypoint scripts, git-cliff baseline and apps/release tests
 just check-release-scripts       # release entrypoint, local-install, git-cliff and archive self-tests

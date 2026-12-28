@@ -14,7 +14,7 @@
 Package {
     name: "tls_native"
     src: "."
-    version: "0.1.7"
+    version: "0.1.0"
     caps: [.Net, .Clock]
     test_caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler]
     ffi: Ffi {

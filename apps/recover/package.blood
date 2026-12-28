@@ -6,7 +6,7 @@
 /// subcommand invoked by `zerodeck-recovery.service`.
 Package {
     name: "recover"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "recover.main"
     caps: [.Fs, .Stdio, .Env, .Process]
     test_caps: [.Fs]

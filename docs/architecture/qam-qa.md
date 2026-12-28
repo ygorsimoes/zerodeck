@@ -108,7 +108,7 @@ preference and the running supervisor applies it live without restarting the dae
 | 45 | Closed QAM input isolation | Steam keys/Enter/Escape are not intercepted while ZeroDeck is closed | manual |
 | 46 | Hidden native tab | Steam visibility stops panel polling; showing it resumes | metrics |
 | 47 | Full Preview return | anchor identity is restored offline | status |
-| 48 | Exact version contract | QAM plan serializes `{kind:"exact_version",version}` and accepts `0.1.7`/`v0.1.7` | plan/log |
+| 48 | Exact version contract | QAM plan serializes `{kind:"exact_version",version}` and accepts `0.1.0`/`v0.1.0` | plan/log |
 | 49 | Cancel over the real dispatcher | `zerodeck/system/cancel` reaches the handler and removes the plan | WebSocket test |
 | 50 | Beta → lower Stable | explicit switch selects the lower stable release; automatic upgrade still refuses it | plan/log |
 | 51 | Old controller capability | daemon hides admin controls instead of offering unsupported commands | status/log |

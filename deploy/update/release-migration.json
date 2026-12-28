@@ -1,5 +1,5 @@
 {
   "version": "0.1.0",
-  "sha": "8eeb0c6d511475d0fa408ddc0ef13fb18b3b3024",
-  "reason": "The first published Blood release is 0.1.0; the pre-Blood 0.1.5-0.1.8 line was never published (releases/tags dropped in #137) and remains only as a historical qualification bridge."
+  "sha": "cf503346315fe457dea6290f83675d190bf78c38",
+  "reason": "The first published Blood release is 0.1.0; the pre-Blood 0.1.5-0.1.8 line was never published (releases/tags dropped in #137) and remains only as a historical qualification bridge. The baseline is the commit after the first-release guard fix so no bumping commit precedes it."
 }

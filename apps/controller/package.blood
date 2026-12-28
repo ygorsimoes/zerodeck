@@ -1,3 +1,4 @@
+/// Controller package manifest: capabilities and internal dependencies for `zerodeckctl`.
 Package {
     name: "controller"
     version: "0.1.0"

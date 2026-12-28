@@ -63,6 +63,9 @@ fn entry_remove_file_if_exists(path: str) -> Result<(), OpError> needs { std.sys
     }
 }
 
+/// Verifies the boot recovery marker, active-generation pointer, generation release manifest
+/// and daemon binary, sanitizes `PYTHONPATH`/`ZERODECK_FRONTEND_DIR`, and `exec`s the daemon
+/// binary in place; refuses to continue unless every check passes.
 pub fn op_exec_current(root: str) -> OpOutcome needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, processes.SpawnHost
 } {
@@ -105,6 +108,9 @@ pub fn op_exec_current(root: str) -> OpOutcome needs {
     op_from_result(result)
 }
 
+/// Consumes the single-slot apply request (`state/apply.json`), activates its installed
+/// generation with the rollback/preview/confirmed selection, and removes the request slot after
+/// a durable activation; fails on missing, malformed or unsupported requests.
 pub fn op_apply(root: str) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
@@ -357,6 +363,10 @@ fn entry_recover_result(
     .Ok("zerodeckctl: ${summary}\n".clone())
 }
 
+/// Recovers an interrupted host transaction journal and reconciles a pending activation using
+/// the pure activation decision model (optionally stopping/starting `zerodeck.service`), then
+/// records the boot recovery marker when `boot_mode` is set. With `discard_request`, only removes
+/// a stale apply request and refuses while a pending activation exists.
 pub fn op_recover(
     root: str,
     mode: activation.RecoveryMode,

@@ -6,72 +6,136 @@
 /// uninstall confirmation required, `75` candidate staged while the managed service is stopped.
 namespace controller
 
+/// Default root-owned update root when `ZERODECK_UPDATE_ROOT` is unset.
 pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+/// Default controller binary path used as the sibling anchor for `zerodeck-install`.
 pub const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
+/// Default unprivileged plugin homebrew root when `UNPRIVILEGED_PATH` is unset.
 pub const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
+/// Default systemd unit directory.
 pub const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
+/// Default configuration directory when `ZERODECK_CONFIG_DIR` is unset.
 pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+/// Default atomic-update keep-list path.
 pub const DEFAULT_KEEP_LIST: str = "/etc/atomic-update.conf.d/zerodeck.conf"
+/// Default desktop user home used for Steam lookups.
 pub const DEFAULT_USER_HOME: str = "/home/deck"
+/// Default `systemctl` executable name.
 pub const DEFAULT_SYSTEMCTL: str = "systemctl"
+/// Default log line count for `logs` (bounded to `1..=1000`).
 pub const DEFAULT_LINES: u16 = 100u16
 
+/// Parsed command-line invocation with environment-derived defaults and every flag/subcommand
+/// value the controller accepts; constructed only by `parse_cli`.
 @derive(Eq)
 pub struct Cli {
+    /// Root-owned update root (`--root`, or `ZERODECK_UPDATE_ROOT`).
     pub root: str,
+    /// Whether machine-readable JSON output is requested.
     pub json: bool,
+    /// True when `--json` appeared before the subcommand, which restricts commands it is accepted on.
     pub json_before: bool,
+    /// Confirms destructive or mutating operations (`--yes`).
     pub yes: bool,
+    /// Suppresses human-oriented output (`--quiet`).
     pub quiet: bool,
+    /// Disables color in delegated helper output (`--no-color`).
     pub no_color: bool,
+    /// Verify-only mode for commands that support `--check`.
     pub check: bool,
+    /// Stay offline where the subcommand supports it (`--offline`).
     pub offline: bool,
+    /// Verbose diagnostics (`--verbose`).
     pub verbose: bool,
+    /// Controller path used to locate the pinned installer (`--controller`).
     pub controller: str,
+    /// `-h`/`--help` was requested.
     pub help: bool,
+    /// `-V`/`--version` was requested.
     pub version: bool,
+    /// The subcommand name (first non-option argument).
     pub subcommand: str,
+    /// Positional arguments after the subcommand.
     pub positionals: Vec<str>,
+    /// Explicit release channel (`stable`, `beta`, `testing`).
     pub channel: Option<str>,
+    /// Override for the signed channel metadata base URL.
     pub metadata_url: Option<str>,
+    /// Override for the release archive base URL.
     pub targets_url: Option<str>,
+    /// Pull request number for preview installation or switching.
     pub pr: Option<u64>,
+    /// `update --check-only` without staging or applying.
     pub check_only: bool,
+    /// Ensure `--check-only` paths do not write state.
     pub read_only: bool,
+    /// Stage and apply a verified update (`update --apply`).
     pub apply: bool,
+    /// Start the managed service after activation.
     pub start: bool,
+    /// Require a full-scope PR preview (`--full`).
     pub full: bool,
+    /// Output archive path for `backup`.
     pub output: Option<str>,
+    /// Unprivileged plugin homebrew root (`--homebrew`, or `UNPRIVILEGED_PATH`).
     pub homebrew: str,
+    /// Local archive path (`--archive`/`--package`).
     pub archive: Option<str>,
+    /// Expected SHA-256 digest for `restore`/`adopt-plugin`.
     pub sha256: Option<str>,
+    /// Retention policy passed to `uninstall`.
     pub retain: Option<str>,
+    /// Systemd unit directory override.
     pub systemd_dir: str,
+    /// Configuration directory override (`--config-dir`, or `ZERODECK_CONFIG_DIR`).
     pub config_dir: str,
+    /// Atomic-update keep-list path override.
     pub keep_list: str,
+    /// Desktop user home override (`--user-home`, or `DECKY_USER_HOME`).
     pub user_home: str,
+    /// `systemctl` executable override (`--systemctl`, or `ZERODECK_SYSTEMCTL`).
     pub systemctl: str,
+    /// `uninstall --user-integration` marker, rejected by the root controller.
     pub user_integration: bool,
+    /// `logs --follow` streaming mode.
     pub follow: bool,
+    /// Number of log lines requested (`1..=1000`, default `100`).
     pub lines: u16,
+    /// `logs --install` marker handled by the public wrapper.
     pub install: bool,
+    /// Readiness URL override for the daemon.
     pub ready_url: Option<str>,
+    /// Plugin store root override (`--plugin-root`).
     pub plugin_root: Option<str>,
+    /// Steam user home override (`--steam-home`/`--home`).
     pub steam_home: Option<str>,
+    /// Administrative plan id passed to `admin`.
     pub plan: Option<str>,
+    /// Administrative authorization mode (`polkit`, `cli-only`, `unavailable`).
     pub authorization: Option<str>,
+    /// Create the Steam CEF debugging marker (`steam-preflight --enable-marker`).
     pub enable_marker: bool,
+    /// Remove a ZeroDeck-owned CEF marker (`steam-preflight --disable-marker`).
     pub disable_marker: bool,
+    /// Require explicit authorization for admin actions.
     pub require_authorization: bool,
+    /// `recover --discard-request`: remove a stale apply request slot.
     pub discard_request: bool,
+    /// Local managed-generation archive for `repair`.
     pub generation_archive: Option<str>,
+    /// Expected SHA-256 for the managed-generation archive.
     pub generation_sha256: Option<str>,
     /// `--generation <digest>` for bootstrap (repair falls back to it as an archive path).
     pub generation: Option<str>,
+    /// `bootstrap --prepare`: leave the new generation pending confirmation.
     pub prepare: bool,
+    /// `bootstrap --confirm`: confirm a prepared transition.
     pub confirm: bool,
+    /// Allow `bootstrap` to adopt an existing ZeroDeck layout as the rollback target.
     pub convert_existing_zerodeck: bool,
+    /// Target plugin directory name for `adopt-plugin`.
     pub directory: Option<str>,
+    /// Expected manifest plugin name for `adopt-plugin`.
     pub expected_name: Option<str>,
 }
 
@@ -193,7 +257,9 @@ fn main_parse_lines(raw: str) -> Result<u16, OpError> {
     }
 }
 
-/// Parses argv excluding argv[0].
+/// Parses argv excluding argv[0] into a `Cli` using environment defaults. Supports
+/// `--flag value`, `--flag=value`, `--` terminator, and help/version flags; rejects unknown flags
+/// and invalid enumerated values with usage errors (exit code `2`).
 pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
     let cli = main_defaults()
     let i = 0u64
@@ -819,6 +885,8 @@ fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.s
     }
 }
 
+/// Dispatches a validated `Cli` subcommand to its controller operation, mapping parsed flags and
+/// positionals to typed arguments; unknown subcommands return a usage error.
 pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net,
     std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost, trust_crypto.SodiumHost
@@ -1050,6 +1118,9 @@ fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
     }
 }
 
+/// Process entry point: reads process arguments, runs the interactive dashboard directly when
+/// attached to a TTY (with `dashboard`/`tui`), otherwise delegates to `run_cli`, and emits
+/// captured streams and exit code.
 pub fn main() needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty,
     std.sys.Net, std.sys.Poll

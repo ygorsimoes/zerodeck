@@ -5,6 +5,8 @@ namespace controller
 // unquarantine
 // ---------------------------------------------------------------------------
 
+/// Removes a generation digest from the `quarantined` list in durable update state and persists
+/// the change; reports a no-op message when the digest was not quarantined.
 pub fn op_unquarantine(root: str, raw_digest: str) -> OpOutcome needs { std.sys.Fs, std.sys.Clock } {
     let result: Result<str, OpError> = {
         let digest_text = raw_digest.trim().clone()
@@ -418,6 +420,11 @@ priv fn bootstrap_inner(
     .Ok("zerodeckctl: bootstrapped ${outcome.generation.clone()} (rollback: ${bootstrap_none_text(outcome.rollback_target)})\n".clone())
 }
 
+/// Bootstraps management onto an already-installed valid generation using the pure host
+/// bootstrap decision model. `check` validates eligibility without mutating; `prepare` writes the
+/// state/current transition and leaves a pending transaction; otherwise the pending transaction is
+/// confirmed and the recovery journal committed. Refuses pending activations/apply requests and
+/// existing installs unless `convert` is set.
 pub fn op_bootstrap(
     root: str,
     generation_text: Option<str>,
@@ -580,8 +587,11 @@ priv fn adopt_zip_entry_bytes(reader: archives.ZipReader, index: u64) -> Result<
 }
 
 priv struct AdoptZipInfo {
+    /// Root or wrapper-level `plugin.json` `name`, when present and valid.
     pub manifest_name: Option<str>,
+    /// True when any `package.json` declares a `remote_binary` entry.
     pub has_remote_binary: bool,
+    /// True when the archive is unreadable or contains a corrupt/unsafe entry.
     pub unsafe_entry: bool,
 }
 
@@ -860,6 +870,10 @@ priv fn adopt_extract_and_publish(
     .Ok(())
 }
 
+/// Adopts an external plugin ZIP archive into the managed plugin store as root: verifies the
+/// archive SHA-256 and safety via `host.decide_adoption`, requires secure plugin-root ownership
+/// and a stopped or compatible service mode, stages extraction under a private temp archive, and
+/// publishes with rollback of any replaced tree.
 pub fn op_adopt_plugin(
     update_root: str,
     plugin_root_opt: Option<str>,

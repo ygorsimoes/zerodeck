@@ -185,6 +185,9 @@ fn ops_redact_log_line(line: str) -> str {
     }
 }
 
+/// Streams bounded `journalctl` output for the ZeroDeck units with sensitive lines redacted;
+/// renders a JSON `lines` object or newline-delimited text. Fails with guidance when journalctl
+/// cannot be run or access is denied.
 pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env
 } {

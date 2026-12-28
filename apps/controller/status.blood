@@ -1,99 +1,161 @@
 /// Public status snapshot, controller status document and human renderers.
 ///
-/// Mirrors `crates/zerodeck-updater/src/public_status.rs` and the `status_document` /
-/// `run_public_status` / `run_status` contracts in `crates/zerodeck-updater/src/main.rs`.
+/// Follows the pre-Blood updater's public-status and status-document contracts.
 /// The public snapshot is world-readable (`0644`); redaction guarantees no paths, URLs, tokens
 /// or journal text leave the private state (`0600`).
 namespace controller
 
+/// Schema version of the public status sidecar document.
 pub const PUBLIC_STATUS_SCHEMA: u32 = 1u32
+/// Human detail used when no readable public snapshot exists.
 pub const PUBLIC_STATUS_NOT_AVAILABLE_DETAIL: str =
     "no readable public status snapshot; it is refreshed on the next install, update or check"
+/// Machine-readable JSON payload returned when no readable public snapshot exists.
 pub const PUBLIC_STATUS_UNAVAILABLE_JSON: str =
     "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
 
+/// Redacted view of an in-flight activation transaction in the public snapshot.
 @derive(Eq)
 pub struct PublicPending {
+    /// Transaction phase wire name.
     pub phase: str,
+    /// Candidate generation digest, or `None` for host-only transitions.
     pub candidate: Option<str>,
+    /// Previous generation digest, when one exists.
     pub previous: Option<str>,
+    /// Whether the managed service was running before the transaction.
     pub was_running: bool,
 }
 
+/// Redacted view of the active preview session in status documents.
 @derive(Eq)
 pub struct PublicPreview {
+    /// Pull request number.
     pub pr: u64,
+    /// Preview release version.
     pub version: str,
+    /// Preview build identifier.
     pub build_id: str,
+    /// Preview generation digest.
     pub digest: str,
+    /// Tested merge commit SHA, when recorded.
     pub tested_sha: Option<str>,
+    /// Preview scope (`managed` or `full`), when recorded.
     pub scope: Option<str>,
+    /// Generation digest of the pre-preview anchor, when recorded.
     pub anchor: Option<str>,
+    /// Digest of the previous preview superseded by this one, when recorded.
     pub previous_preview: Option<str>,
+    /// Preview expiry in Unix seconds.
     pub expires: u64,
 }
 
+/// Last update-check outcome shown in public status.
 @derive(Eq)
 pub struct PublicUpdate {
+    /// Check timestamp in Unix seconds.
     pub checked_at: u64,
+    /// Channel that was checked.
     pub channel: str,
+    /// Outcome wire name (`up_to_date`, `available` or `failed`).
     pub outcome: str,
+    /// Available release version, when a candidate exists.
     pub available_version: Option<str>,
+    /// Available release digest, when a candidate exists.
     pub available_digest: Option<str>,
+    /// How long the check result remains valid, in Unix seconds.
     pub valid_until: Option<u64>,
+    /// Failure wire name when the check failed.
     pub failure: Option<str>,
 }
 
+/// World-readable status snapshot derived from private state without exposing paths or secrets.
 @derive(Eq)
 pub struct PublicStatus {
+    /// Document schema version (`PUBLIC_STATUS_SCHEMA`).
     pub schema: u32,
+    /// Controller version that wrote the snapshot.
     pub controller_version: str,
+    /// Active generation from the `current` pointer, if valid.
     pub current: Option<str>,
+    /// Last confirmed generation digest.
     pub last_confirmed: Option<str>,
+    /// Retained rollback target digest.
     pub rollback: Option<str>,
+    /// Installed release version, when the generation manifest is readable.
     pub installed_version: Option<str>,
+    /// Installed release build identifier.
     pub installed_build_id: Option<str>,
+    /// Installed generation digest (confirmed generation).
     pub installed_digest: Option<str>,
+    /// Followed channel, when the selection is channel-based.
     pub selected_channel: Option<str>,
+    /// True when the confirmed selection is pinned to an exact release.
     pub pinned: bool,
+    /// Pending activation summary, when a transaction is in progress.
     pub pending: Option<PublicPending>,
+    /// Active preview summary, when a preview is active.
     pub preview: Option<PublicPreview>,
+    /// Last update-check summary, when one was recorded.
     pub update: Option<PublicUpdate>,
+    /// Number of quarantined generations.
     pub quarantined: u64,
+    /// Snapshot write timestamp in Unix seconds.
     pub updated_at: u64,
 }
 
+/// Public description of a verified staged release candidate.
 @derive(Eq)
 pub struct PublicRelease {
+    /// Release semantic version.
     pub version: str,
+    /// Release build identifier.
     pub build_id: str,
+    /// Release archive SHA-256 digest.
     pub digest: str,
+    /// Channel the candidate was resolved for.
     pub channel: str,
+    /// Release archive size in bytes.
     pub size: u64,
 }
 
+/// Parsed single-slot apply request summary (`kind` plus target generation digest).
 @derive(Eq)
 pub struct StatusRequest {
+    /// Request kind (`upgrade`, `rollback` or `preview`).
     pub kind: str,
+    /// Target generation digest text as written in the request.
     pub generation: str,
 }
 
 /// One parsed private status document (`zerodeckctl --json status`).
 @derive(Eq)
 pub struct ControllerStatus {
+    /// Active generation digest from the `current` pointer.
     pub active: Option<str>,
+    /// Retained rollback target digest.
     pub rollback: Option<str>,
+    /// Verified staged candidate, if any.
     pub candidate: Option<PublicRelease>,
+    /// True when the catalog candidate file exists but could not be read.
     pub candidate_unknown: bool,
+    /// Quarantined generation digests.
     pub quarantine: Vec<str>,
+    /// Pending activation summary.
     pub pending: Option<PublicPending>,
+    /// Active preview summary.
     pub preview: Option<PublicPreview>,
+    /// Pending apply request summary, if readable.
     pub request: Option<StatusRequest>,
+    /// True when the apply request slot is unreadable or malformed.
     pub request_invalid: bool,
+    /// Redacted last operation result text.
     pub last_result: str,
+    /// Redacted last operation error text.
     pub last_error: str,
 }
 
+/// Returns true only for exactly 64 lowercase hexadecimal characters (a SHA-256 digest).
 pub fn valid_sha256_hex(value: str) -> bool {
     if value.len() != 64u64 {
         return false
@@ -108,6 +170,7 @@ pub fn valid_sha256_hex(value: str) -> bool {
     true
 }
 
+/// Returns true when `value` is a valid release version label accepted by the state model.
 pub fn valid_version_label(value: str) -> bool {
     state.valid_version(value.clone())
 }
@@ -271,7 +334,7 @@ fn status_pretty_with_newline(compact: str) -> str {
     }
 }
 
-/// Pretty JSON text of `status` matching `serde_json::to_string_pretty` plus newline.
+/// Pretty JSON text of `status` with a trailing newline.
 pub fn public_status_text(status: PublicStatus) -> str {
     let w = std.json.Writer.new()
     status_write_public_status(mut w, status)
@@ -279,6 +342,7 @@ pub fn public_status_text(status: PublicStatus) -> str {
     status_pretty_with_newline(compact)
 }
 
+/// UTF-8 bytes of the pretty public-status JSON document, as written to `public-status.json`.
 pub fn public_status_bytes(status: PublicStatus) -> Vec<u8> {
     let text = public_status_text(status)
     std.bytes.of_str(text)
@@ -535,7 +599,8 @@ pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs 
     })
 }
 
-/// Builds the redacted public snapshot from durable private state (`public_status.rs:106-140`).
+/// Builds the redacted public snapshot from durable private state; paths, URLs, tokens and
+/// journal text are omitted so the `0644` sidecar can be world-readable.
 pub fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus needs { std.sys.Fs, std.sys.Clock } {
     let current: Option<str> = match read_current(root.clone()) {
         .Some(g) => .Some(g.as_str()),
@@ -939,7 +1004,8 @@ fn trim_path_punctuation(text: str) -> str {
     text[start..end].clone()
 }
 
-/// Builds the full controller status document (`status_document` in `main.rs:3230-3286`).
+/// Builds the full controller status document for `zerodeckctl status`, redacting last-result and
+/// last-error text before exposing it to the caller.
 pub fn build_controller_status(root: str, state: state.UpdateState) -> ControllerStatus needs { std.sys.Fs } {
     let active: Option<str> = match read_current(root.clone()) {
         .Some(g) => .Some(g.as_str()),
@@ -1091,6 +1157,7 @@ fn status_write_controller_status(mut w: std.json.Writer, status: ControllerStat
     w.end_object()
 }
 
+/// Pretty JSON text of the private controller status document with a trailing newline.
 pub fn controller_status_text(status: ControllerStatus) -> str {
     let w = std.json.Writer.new()
     status_write_controller_status(mut w, status)
@@ -1133,6 +1200,7 @@ fn update_failure_human(failure: str) -> str {
     }
 }
 
+/// Renders the human-readable public status summary, noting that private detail requires root.
 pub fn render_public_status_text(status: PublicStatus) -> str {
     let b = std.bytes.Bytes.new()
     let installed_version = match status.installed_version.clone() { .Some(v) => v, .None => "unknown".clone() }
@@ -1184,6 +1252,8 @@ pub fn render_public_status_text(status: PublicStatus) -> str {
     }
 }
 
+/// Renders the human-readable controller status summary (active/rollback/candidate/quarantine,
+/// pending transaction, request, preview and redacted last result/error).
 pub fn render_controller_status_text(status: ControllerStatus) -> str {
     let b = std.bytes.Bytes.new()
     let active = match status.active.clone() { .Some(v) => v, .None => "none".clone() }

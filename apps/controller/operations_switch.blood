@@ -142,6 +142,10 @@ fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
     }
 }
 
+/// Switches to `back` (rollback/preview anchor), a channel (`stable`/`beta`/`testing`), a PR
+/// preview (`pr N`, with `full` allowed only for previews), or an exact installed version.
+/// Rejects pending activations and channel changes while a preview is active, and emits a no-op
+/// result when the target is already active.
 pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost

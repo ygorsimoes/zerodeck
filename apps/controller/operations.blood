@@ -1,40 +1,55 @@
 /// Shared controller operation result types and filesystem/text helpers.
 namespace controller
 
+/// Process-level result of a controller operation: exit code plus captured output streams.
 @derive(Eq)
 pub struct OpOutcome {
+    /// Process exit status (`0` on success).
     pub exit_code: u8,
+    /// Text to write to standard output, newline-terminated by the caller if needed.
     pub stdout: str,
+    /// Text to write to standard error.
     pub stderr: str,
 }
 
+/// Internal failure value converted into an `OpOutcome` by `op_from_result`.
 @derive(Eq)
 pub struct OpError {
+    /// Error message rendered as `zerodeckctl: <message>`; empty suppresses stderr output.
     pub message: str,
+    /// Process exit status to report.
     pub exit_code: u8,
+    /// Partial stdout to emit alongside the failure (used for JSON error reports).
     pub stdout: str,
 }
 
+/// Builds a generic failure with exit code `1` and no stdout.
 pub fn op_fail(message: str) -> OpError {
     OpError { message: message.clone(), exit_code: 1u8, stdout: "".clone() }
 }
 
+/// Builds a failure with exit code `1` that also prints `stdout` before the error message.
 pub fn op_fail_with_stdout(message: str, stdout: str) -> OpError {
     OpError { message: message.clone(), exit_code: 1u8, stdout: stdout.clone() }
 }
 
+/// Builds a command-line usage failure with exit code `2`.
 pub fn op_usage(message: str) -> OpError {
     OpError { message: message.clone(), exit_code: 2u8, stdout: "".clone() }
 }
 
+/// Builds an `EX_TEMPFAIL`-style failure (exit code `75`) when the managed service must be running.
 pub fn op_start_required(message: str) -> OpError {
     OpError { message: message.clone(), exit_code: 75u8, stdout: "".clone() }
 }
 
+/// Builds a successful outcome with the given stdout and empty stderr.
 pub fn op_ok(stdout: str) -> OpOutcome {
     OpOutcome { exit_code: 0u8, stdout: stdout.clone(), stderr: "".clone() }
 }
 
+/// Converts an operation result into an `OpOutcome`, prefixing non-empty error messages with
+/// `zerodeckctl: ` and a trailing newline.
 pub fn op_from_result(result: Result<str, OpError>) -> OpOutcome {
     match result {
         .Ok(stdout) => op_ok(stdout),

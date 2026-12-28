@@ -71,6 +71,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, s
     }
 }
 
+/// Entry point for `zerodeck-policy`: parses argv and exits with `EXIT_OK`, `EXIT_POLICY`
+/// or `EXIT_USAGE` according to the graph or license verification report.
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let args: Vec<str> = std.os.args()
     let code: u8 = run(args.view_of())

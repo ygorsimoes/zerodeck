@@ -11,6 +11,7 @@ fn map_activation_failure(detail: str) -> MappedError {
     }
 }
 
+/// Converts a host filesystem adapter error into the installer's mapped error type.
 pub fn map_fs_error(err: host_fs.HostFsError) -> MappedError {
     match err {
         .NotRoot => MappedError {
@@ -66,6 +67,7 @@ pub fn map_fs_error(err: host_fs.HostFsError) -> MappedError {
     }
 }
 
+/// Converts a native host transaction refusal into the installer's mapped error type.
 pub fn map_refusal(refusal: host.InstallRefusal) -> MappedError {
     let code_text = host.InstallRefusal.code(refusal.clone())
     let detail = match refusal {

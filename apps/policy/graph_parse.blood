@@ -4,6 +4,7 @@
 /// (bash + embedded Python) so `zerodeck-policy graph` preserves its diagnostics.
 namespace policy
 
+/// One declared dependency edge with optional capability list and FFI grant.
 @derive(Eq)
 pub struct GraphDep {
     pub name: str,
@@ -11,6 +12,8 @@ pub struct GraphDep {
     pub allow_ffi: bool,
 }
 
+/// Parsed `package.blood` manifest for a workspace package, including capability ceilings,
+/// dependency edges and raw FFI declarations.
 @derive(Eq)
 pub struct GraphPackage {
     pub name: str,
@@ -24,6 +27,7 @@ pub struct GraphPackage {
     pub ffi_raw: str,
 }
 
+/// Parsed `LockedDep` entry from `package.lock` with its caps and dependency edges.
 @derive(Eq)
 pub struct GraphExternal {
     pub name: str,
@@ -32,6 +36,7 @@ pub struct GraphExternal {
     pub test_only: bool,
 }
 
+/// Copies a slice of strings into an owned vector.
 pub fn gp_str_list(items: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for item in items {
@@ -40,6 +45,7 @@ pub fn gp_str_list(items: [str]) -> Vec<str> {
     out
 }
 
+/// Returns `items_in` sorted and deduplicated for deterministic policy comparisons.
 pub fn gp_sorted_unique(items_in: Vec<str>) -> Vec<str> {
     let items: Vec<str> = []
     for item in items_in {
@@ -65,6 +71,7 @@ pub fn gp_sorted_unique(items_in: Vec<str>) -> Vec<str> {
     out
 }
 
+/// True if `needle` appears in `items`.
 pub fn gp_contains(items: [str], needle: str) -> bool {
     for item in items {
         if item == needle {
@@ -74,6 +81,7 @@ pub fn gp_contains(items: [str], needle: str) -> bool {
     false
 }
 
+/// True if every element of `small` is present in `large`.
 pub fn gp_subset(small: [str], large: [str]) -> bool {
     for item in small {
         if !gp_contains(large, item.clone()) {
@@ -83,6 +91,7 @@ pub fn gp_subset(small: [str], large: [str]) -> bool {
     true
 }
 
+/// Returns sorted elements of `left` that are absent from `right`.
 pub fn gp_difference(left: [str], right: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for item in left {
@@ -93,6 +102,7 @@ pub fn gp_difference(left: [str], right: [str]) -> Vec<str> {
     gp_sorted_unique(out)
 }
 
+/// True if `left` and `right` contain the same strings in the same order.
 pub fn gp_same_strings(left: [str], right: [str]) -> bool {
     if left.len() != right.len() {
         return false
@@ -107,6 +117,7 @@ pub fn gp_same_strings(left: [str], right: [str]) -> bool {
     true
 }
 
+/// Formats `items` as a Python-style quoted list for error messages.
 pub fn gp_list_repr(items: [str]) -> str {
     if items.len() == 0u64 {
         return "[]".clone()
@@ -118,6 +129,7 @@ pub fn gp_list_repr(items: [str]) -> str {
     "[${std.text.join(parts, ", ")}]"
 }
 
+/// Formats `items` as a Python-style quoted tuple (including the trailing comma for one item).
 pub fn gp_tuple_repr(items: [str]) -> str {
     if items.len() == 0u64 {
         return "()".clone()
@@ -136,6 +148,8 @@ fn gp_word(b: u8) -> bool {
     is_ident_char(b)
 }
 
+/// Returns the index of the delimiter matching `open_ch` at `open_index`, ignoring quoted
+/// strings, or `text.len` when unbalanced.
 pub fn gp_find_matching(
     text: str,
     open_index: u64,
@@ -171,6 +185,7 @@ pub fn gp_find_matching(
     text.len
 }
 
+/// Returns the index of the first occurrence of `needle` at or after `from`, or `text.len`.
 pub fn gp_find_byte(text: str, from: u64, needle: u8) -> u64 {
     let i: u64 = from
     while i < text.len {
@@ -215,6 +230,7 @@ priv fn gp_read_quoted(text: str, start: u64) -> (str, u64) {
     ("".clone(), text.len)
 }
 
+/// Returns the index of the first parsed field named `key`, or `.None` if absent.
 pub fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < fields.len() {
@@ -226,6 +242,8 @@ pub fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
     .None
 }
 
+/// Parses semicolon/comma-separated `key = value` entries from a Blood block body, appending
+/// diagnostics for malformed entries to `errors`.
 pub fn gp_parse_fields(
     body: str,
     context: str,
@@ -345,6 +363,8 @@ pub fn gp_parse_fields(
     fields
 }
 
+/// Reads required string field `key` from `fields`; records an error and returns `""` if the
+/// field is missing or not a string.
 pub fn gp_as_string(
     fields: [ParsedField],
     key: str,
@@ -367,6 +387,8 @@ pub fn gp_as_string(
     }
 }
 
+/// Parses a `.cap` capability list from `raw`, returning sorted unique names and recording an
+/// error for any leftover non-whitespace tokens.
 pub fn gp_parse_caps(raw: str, context: str, mut errors: Vec<str>) -> Vec<str> {
     let caps: Vec<str> = []
     let leftover_non_ws: bool = false
@@ -394,6 +416,8 @@ pub fn gp_parse_caps(raw: str, context: str, mut errors: Vec<str>) -> Vec<str> {
     gp_sorted_unique(caps)
 }
 
+/// Parses optional caps list field `key`, returning an empty vector when absent and recording
+/// an error when present with the wrong syntax.
 pub fn gp_parse_caps_field(
     fields: [ParsedField],
     key: str,
@@ -413,6 +437,8 @@ pub fn gp_parse_caps_field(
     }
 }
 
+/// Reads optional boolean field `key`, returning `default` when absent or invalid and
+/// recording an error for non-`true`/`false` scalars.
 pub fn gp_parse_bool_field(
     fields: [ParsedField],
     key: str,
@@ -434,6 +460,8 @@ pub fn gp_parse_bool_field(
     }
 }
 
+/// Parses a `deps`/`test_deps` list of `Dep { ... }` blocks into `GraphDep` entries, stopping
+/// at the first malformed item and recording a diagnostic.
 pub fn gp_parse_dep_blocks(
     raw_list: str,
     context: str,
@@ -504,6 +532,7 @@ pub fn gp_parse_dep_blocks(
     deps
 }
 
+/// Returns the directory portion of a slash-separated relative path, or `""` if none.
 pub fn gp_dirname(rel: str) -> str {
     let last: u64 = rel.len
     let i: u64 = 0u64
@@ -520,6 +549,7 @@ pub fn gp_dirname(rel: str) -> str {
     }
 }
 
+/// Returns the final slash-separated component of `rel`, or `""` if none.
 pub fn gp_basename(rel: str) -> str {
     let last: u64 = rel.len
     let i: u64 = 0u64
@@ -578,6 +608,7 @@ priv fn gp_find_keyword_brace_from(
     .None
 }
 
+/// Returns the index of the opening brace of the first `keyword` block at a word boundary.
 pub fn gp_find_keyword_brace(text: str, keyword: str) -> Option<u64> {
     match gp_find_keyword_brace_from(text, keyword, 0u64) {
         .Some((_start, open)) => .Some(open),
@@ -585,6 +616,7 @@ pub fn gp_find_keyword_brace(text: str, keyword: str) -> Option<u64> {
     }
 }
 
+/// Returns opening-brace indices of all `keyword` blocks in `text`, in source order.
 pub fn gp_find_all_keyword_braces(text: str, keyword: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let pos: u64 = 0u64
@@ -696,6 +728,8 @@ priv fn gp_find_alias(stmt: str) -> Option<str> {
     .None
 }
 
+/// Lists the FFI symbol names (aliases when present, otherwise function names) declared in
+/// `extern service` blocks; records an error for an unclosed block.
 pub fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str> {
     let stripped: str = strip_comments(raw_text)
     let symbols: Vec<str> = []
@@ -719,6 +753,7 @@ pub fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str
     symbols
 }
 
+/// Extracts the contents of double-quoted strings from `text`, stopping at an unclosed quote.
 pub fn gp_quoted_strings(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0u64
@@ -741,6 +776,7 @@ pub fn gp_quoted_strings(text: str) -> Vec<str> {
     out
 }
 
+/// Extracts quoted entries from a `keyword: [...]` declaration, or `.None` if absent.
 pub fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
     let i: u64 = 0u64
     while i < text.len {
@@ -768,6 +804,7 @@ pub fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
     .None
 }
 
+/// True if `code` references any blocked TLS/crypto API (`http.Tls`, `TlsTransport`, `tls.*`).
 pub fn gp_has_tls_reference(code: str) -> bool {
     let http_tls: str = std.text.concat("http.", "Tls")
     if std.text.contains(code.clone(), http_tls) {
@@ -788,6 +825,8 @@ pub fn gp_has_tls_reference(code: str) -> bool {
     false
 }
 
+/// Parses one `package.blood` manifest at relative path `rel` into a `GraphPackage`, appending
+/// any syntax or missing-field diagnostics to `errors`.
 pub fn gp_parse_manifest(
     rel: str,
     text: str,
@@ -874,6 +913,8 @@ pub fn gp_parse_manifest(
     })
 }
 
+/// Parses all `LockedDep` blocks from `package.lock` into external dependency descriptors;
+/// duplicate names are overwritten by the later block.
 pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> {
     let text: str = strip_comments(raw_text)
     let external: Vec<GraphExternal> = []
@@ -938,6 +979,7 @@ pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> 
     external
 }
 
+/// Returns the index of the external dependency named `name`, or `.None` if absent.
 pub fn gp_ext_index(external: [GraphExternal], name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < external.len() {

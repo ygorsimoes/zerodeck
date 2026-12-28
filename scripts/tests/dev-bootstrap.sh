@@ -1,0 +1,581 @@
+#!/usr/bin/env bash
+# Bootstrap, diagnostics and doctor checks for scripts/dev (no build required).
+#
+# Runs as a non-root user with a scratch HOME/XDG tree inside the pinned dev or Blood image.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+DEV="${ROOT}/scripts/dev"
+DEV_SH="${ROOT}/scripts/dev.sh"
+DEV_LEGACY="${ROOT}/scripts/dev-run.sh"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/zd-dev-bootstrap.XXXXXX")"
+PIDS=()
+BASE_PATH="/usr/bin:/bin"
+DOT="$(printf '\xc2\xb7')"
+RC=0
+OUT=""
+
+cleanup() {
+  local pid
+  for pid in "${PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then kill -KILL "${pid}" 2>/dev/null || true; fi
+  done
+  chmod -R u+rwX "${WORK}" 2>/dev/null || true
+  rm -rf "${WORK}"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'dev-bootstrap: FAIL: %s\n' "$1" >&2
+  if [[ -n "${OUT}" ]]; then printf '%s\n' "${OUT}" | tail -n 40 >&2; fi
+  exit 1
+}
+
+run_capture() {
+  local outfile="$1"; shift
+  set +e
+  "$@" >"${outfile}" 2>&1
+  RC=$?
+  set -e
+  OUT="$(cat "${outfile}")"
+}
+
+assert_mentions() {
+  local needle
+  for needle in "$@"; do
+    [[ "${OUT}" == *"${needle}"* ]] || fail "output missing '${needle}'"
+  done
+}
+
+assert_not_mentions() {
+  local needle
+  for needle in "$@"; do
+    [[ "${OUT}" != *"${needle}"* ]] || fail "output unexpectedly contains '${needle}'"
+  done
+}
+
+make_home() {
+  local home="$1"
+  mkdir -p "${home}"
+  printf '[safe]\n\tdirectory = *\n' > "${home}/.gitconfig"
+}
+
+base_env() {
+  local home="$1" path="$2"; shift 2
+  env -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME \
+    -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE \
+    -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+    HOME="${home}" XDG_CACHE_HOME="${home}/.cache" XDG_DATA_HOME="${home}/.local/share" \
+    XDG_STATE_HOME="${home}/.local/state" PATH="${path}" "$@"
+}
+
+find_free_port() {
+  local port=$((20000 + ($$ % 20000))) attempt=0
+  while (( attempt < 200 )); do
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+      printf '%s' "${port}"
+      return 0
+    fi
+    port=$((port + 1))
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+write_fake_blood() {
+  local path="$1"
+  mkdir -p "$(dirname "${path}")"
+  cat > "${path}" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  echo "blood 0.0.25 (fake)"
+  exit 0
+fi
+if [ "${1:-}" = "pkg" ]; then
+  echo "pkg ${BLOOD_STD_STORE:-}" >> "${FAKE_BLOOD_LOG:-/dev/null}"
+  exit 0
+fi
+if [ "${1:-}" = "build" ]; then
+  echo "build ${BLOOD_STD_STORE:-} $*" >> "${FAKE_BLOOD_LOG:-/dev/null}"
+  shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+      shift
+      mkdir -p "$(dirname "$1")"
+      printf '#!/bin/sh\nexit 0\n' > "$1"
+      chmod +x "$1"
+    fi
+    shift
+  done
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x "${path}"
+}
+
+make_filtered_bin() {
+  local dir="$1"; shift
+  local excludes=("$@")
+  mkdir -p "${dir}"
+  local f base skip ex
+  for f in /usr/bin/*; do
+    base="${f##*/}"
+    skip=0
+    for ex in "${excludes[@]}"; do
+      case "${base}" in
+        ${ex}) skip=1 ;;
+      esac
+    done
+    if [[ "${skip}" -eq 0 ]]; then
+      ln -s "${f}" "${dir}/${base}" 2>/dev/null || true
+    fi
+  done
+}
+
+# --- Canonical entrypoint parity -------------------------------------------------------------
+help_dev="$("${DEV}" --help 2>&1)" || fail "scripts/dev --help failed"
+help_sh="$("${DEV_SH}" --help 2>&1)" || fail "scripts/dev.sh --help failed"
+help_legacy="$("${DEV_LEGACY}" --help 2>&1)" || fail "scripts/dev-run.sh --help failed"
+[[ "${help_dev}" == "${help_sh}" ]] || fail "scripts/dev and scripts/dev.sh --help differ"
+[[ "${help_dev}" == "${help_legacy}" ]] || fail "scripts/dev-run.sh --help is not at parity"
+[[ "${help_dev}" == *"./scripts/dev"* && "${help_dev}" == *"bootstrap"* ]] || fail "--help does not document canonical entrypoint and bootstrap"
+
+# --- Runtime failure diagnostics (five distinct cases) ---------------------------------------
+no_runtime_home="${WORK}/home-no-runtime"
+make_home "${no_runtime_home}"
+out_file="${WORK}/out-no-runtime"
+run_capture "${out_file}" base_env "${no_runtime_home}" "${BASE_PATH}" \
+  "${DEV}" --home "${no_runtime_home}/devhome" setup --no-frontend --no-demo-plugin
+[[ "${RC}" -eq 1 ]] || fail "no-runtime expected exit 1, got ${RC}"
+assert_mentions "no Blood 0.0.25 on PATH" "no Docker CLI on PATH" "next:" "doctor"
+assert_not_mentions "pass --native"
+[[ ! -e "${no_runtime_home}/devhome" ]] || fail "failed preflight created the dev home"
+
+wrong_dir="${WORK}/wrong-blood"
+mkdir -p "${wrong_dir}"
+cat > "${wrong_dir}/blood" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.24 (test)"; fi
+EOF
+chmod +x "${wrong_dir}/blood"
+wrong_home="${WORK}/home-wrong-blood"
+make_home "${wrong_home}"
+run_capture "${out_file}" base_env "${wrong_home}" "${wrong_dir}:${BASE_PATH}" \
+  "${DEV}" --home "${wrong_home}/devhome" setup --no-frontend --no-demo-plugin
+[[ "${RC}" -eq 1 ]] || fail "wrong-version expected exit 1, got ${RC}"
+assert_mentions "host Blood is 0.0.24, need 0.0.25" "next:"
+[[ ! -e "${wrong_home}/devhome" ]] || fail "wrong-version preflight created the dev home"
+
+docker_missing_home="${WORK}/home-docker-missing"
+make_home "${docker_missing_home}"
+run_capture "${out_file}" base_env "${docker_missing_home}" "${BASE_PATH}" \
+  "${DEV}" --docker --home "${docker_missing_home}/devhome" setup --no-frontend --no-demo-plugin
+[[ "${RC}" -eq 1 ]] || fail "missing docker CLI expected exit 1, got ${RC}"
+assert_mentions "docker CLI not found on PATH" "next:"
+
+docker_down_dir="${WORK}/docker-down"
+mkdir -p "${docker_down_dir}"
+cat > "${docker_down_dir}/docker" <<'EOF'
+#!/bin/sh
+echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+exit 1
+EOF
+chmod +x "${docker_down_dir}/docker"
+docker_down_home="${WORK}/home-docker-down"
+make_home "${docker_down_home}"
+run_capture "${out_file}" base_env "${docker_down_home}" "${docker_down_dir}:${BASE_PATH}" \
+  "${DEV}" --docker --home "${docker_down_home}/devhome" setup --no-frontend --no-demo-plugin
+[[ "${RC}" -eq 1 ]] || fail "docker daemon down expected exit 1, got ${RC}"
+assert_mentions "daemon is not reachable" "Cannot connect to the Docker daemon" "next:"
+
+docker_denied_dir="${WORK}/docker-denied"
+mkdir -p "${docker_denied_dir}"
+cat > "${docker_denied_dir}/docker" <<'EOF'
+#!/bin/sh
+echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2
+exit 1
+EOF
+chmod +x "${docker_denied_dir}/docker"
+docker_denied_home="${WORK}/home-docker-denied"
+make_home "${docker_denied_home}"
+run_capture "${out_file}" base_env "${docker_denied_home}" "${docker_denied_dir}:${BASE_PATH}" \
+  "${DEV}" --docker --home "${docker_denied_home}/devhome" setup --no-frontend --no-demo-plugin
+[[ "${RC}" -eq 1 ]] || fail "docker permission denied expected exit 1, got ${RC}"
+assert_mentions "permission denied" "docker group" "next:"
+
+# --- --docker selects Docker; --native never invokes Docker ----------------------------------
+docker_ok_dir="${WORK}/docker-ok"
+mkdir -p "${docker_ok_dir}"
+cat > "${docker_ok_dir}/docker" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "info" ]; then exit 0; fi
+if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then exit 1; fi
+exit 1
+EOF
+chmod +x "${docker_ok_dir}/docker"
+docker_ok_home="${WORK}/home-docker-ok"
+make_home "${docker_ok_home}"
+run_capture "${out_file}" base_env "${docker_ok_home}" "${docker_ok_dir}:${BASE_PATH}" \
+  "${DEV}" --docker --home "${docker_ok_home}/devhome" --port "$(find_free_port)" doctor
+[[ "${RC}" -eq 0 ]] || fail "--docker doctor with reachable daemon exited ${RC}"
+assert_mentions "[ok]   runtime: docker"
+
+fake_blood_dir="${WORK}/fake-blood"
+write_fake_blood "${fake_blood_dir}/blood"
+force_home="${WORK}/home-docker-force"
+make_home "${force_home}"
+force_port="$(find_free_port)"
+run_capture "${out_file}" base_env "${force_home}" "${docker_ok_dir}:${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --docker --home "${force_home}/devhome" --port "${force_port}" doctor
+[[ "${RC}" -eq 0 ]] || fail "--docker doctor with host Blood and Docker expected exit 0, got ${RC}"
+assert_mentions "[ok]   runtime: docker"
+poison_dir="${WORK}/poison-docker"
+mkdir -p "${poison_dir}"
+cat > "${poison_dir}/docker" <<'EOF'
+#!/bin/sh
+if [ -n "${DOCKER_MARKER:-}" ]; then : > "${DOCKER_MARKER}"; fi
+exit 99
+EOF
+chmod +x "${poison_dir}/docker"
+marker="${WORK}/docker-invoked"
+fake_log="${WORK}/fake-blood.log"
+native_home="${WORK}/home-native"
+make_home "${native_home}"
+port="$(find_free_port)"
+rm -f "${marker}" "${out_file}"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u GIT_CONFIG_GLOBAL \
+  HOME="${native_home}" XDG_CACHE_HOME="${native_home}/.cache" XDG_DATA_HOME="${native_home}/.local/share" \
+  XDG_STATE_HOME="${native_home}/.local/state" PATH="${poison_dir}:${fake_blood_dir}:${BASE_PATH}" \
+  DOCKER_MARKER="${marker}" FAKE_BLOOD_LOG="${fake_log}" \
+  "${DEV}" --native --home "${native_home}/devhome" --port "${port}" --no-frontend --no-demo-plugin run --build-only
+[[ "${RC}" -eq 0 ]] || fail "--native build-only exited ${RC}"
+[[ ! -e "${marker}" ]] || fail "--native invoked docker"
+[[ -x "${native_home}/devhome/bin/zerodeckd" ]] || fail "fake build did not create binaries"
+grep -q '^export ZERODECK_READY_URL=' "${native_home}/devhome/dev.env" || fail "dev.env missing ZERODECK_READY_URL"
+grep -q "http://127.0.0.1:${port}" "${native_home}/devhome/dev.env" || fail "dev.env READY_URL has wrong port"
+grep -q '^export ZERODECK_PYTHON_BIN=' "${native_home}/devhome/dev.env" || fail "dev.env missing ZERODECK_PYTHON_BIN"
+if grep -q 'ZERODECK_DEV_PORT' "${native_home}/devhome/dev.env"; then fail "dev.env still exports dead ZERODECK_DEV_PORT"; fi
+[[ ! -e "${native_home}/devhome/homebrew" ]] || fail "unused homebrew directory was created"
+grep -q ' build ' "${fake_log}" || fail "fake Blood build was not called"
+
+# --native must fail clearly (without Docker) when the host frontend toolchain is absent.
+frontend_home="${WORK}/home-native-frontend"
+make_home "${frontend_home}"
+marker2="${WORK}/docker-invoked-frontend"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u GIT_CONFIG_GLOBAL \
+  HOME="${frontend_home}" XDG_CACHE_HOME="${frontend_home}/.cache" XDG_DATA_HOME="${frontend_home}/.local/share" \
+  XDG_STATE_HOME="${frontend_home}/.local/state" PATH="${poison_dir}:${fake_blood_dir}:${BASE_PATH}" \
+  DOCKER_MARKER="${marker2}" FAKE_BLOOD_LOG="${fake_log}" \
+  "${DEV}" --native --home "${frontend_home}/devhome" --port "${port}" --no-demo-plugin setup
+[[ "${RC}" -eq 1 ]] || fail "--native without frontend toolchain expected exit 1, got ${RC}"
+assert_mentions "frontend build requires" "native mode never invokes Docker" "--no-frontend" "doctor"
+[[ ! -e "${marker2}" ]] || fail "--native frontend step invoked docker"
+
+marker3="${WORK}/docker-invoked-doctor"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u GIT_CONFIG_GLOBAL \
+  HOME="${native_home}" XDG_CACHE_HOME="${native_home}/.cache" XDG_DATA_HOME="${native_home}/.local/share" \
+  XDG_STATE_HOME="${native_home}/.local/state" PATH="${poison_dir}:${fake_blood_dir}:${BASE_PATH}" \
+  DOCKER_MARKER="${marker3}" FAKE_BLOOD_LOG="${fake_log}" \
+  "${DEV}" --native --home "${native_home}/devhome" --port "${port}" doctor
+[[ ! -e "${marker3}" ]] || fail "--native doctor invoked docker"
+
+# --- Pre-flight port check happens before build and home creation -----------------------------
+port_home="${WORK}/home-port"
+make_home "${port_home}"
+busy_port="$(find_free_port)"
+python3 - "${busy_port}" <<'PY' &
+import socket, sys, time
+sock = socket.socket()
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", int(sys.argv[1])))
+sock.listen(1)
+time.sleep(30)
+PY
+listener=$!
+PIDS+=("${listener}")
+for _ in $(seq 1 50); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/${busy_port}") 2>/dev/null; then break; fi
+  sleep 0.05
+done
+run_capture "${out_file}" base_env "${port_home}" "${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --home "${port_home}/devhome" --port "${busy_port}" --no-frontend --no-demo-plugin run --build-only
+[[ "${RC}" -eq 1 ]] || fail "busy port expected exit 1, got ${RC}"
+assert_mentions "already in use" "--port 1338" "doctor"
+assert_not_mentions "building zerodeckd"
+[[ ! -e "${port_home}/devhome" ]] || fail "port preflight created the dev home before failing"
+
+# --- Cache write/ownership hardening ----------------------------------------------------------
+if [[ "$(id -u)" -ne 0 ]]; then
+  cache_home="${WORK}/home-cache-ro"
+  make_home "${cache_home}"
+  mkdir -p "${cache_home}/.cache/blood"
+  chmod 0555 "${cache_home}/.cache/blood"
+  run_capture "${out_file}" base_env "${cache_home}" "${fake_blood_dir}:${BASE_PATH}" \
+    "${DEV}" --native --home "${cache_home}/devhome" --no-frontend --no-demo-plugin setup
+  chmod 0755 "${cache_home}/.cache/blood"
+  [[ "${RC}" -eq 1 ]] || fail "read-only cache expected exit 1, got ${RC}"
+  assert_mentions "cannot use Blood cache" "ZERODECK_BLOOD_CACHE" "doctor"
+  assert_not_mentions "zerodeck-dev.lock: Permission denied"
+  [[ ! -e "${cache_home}/devhome" ]] || fail "cache preflight created the dev home before failing"
+fi
+
+# --- Doctor output format and exit codes ------------------------------------------------------
+doc_home="${WORK}/home-doctor"
+make_home "${doc_home}"
+doc_port="$(find_free_port)"
+run_capture "${out_file}" base_env "${doc_home}" "${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --home "${doc_home}/devhome" --port "${doc_port}" doctor
+[[ "${RC}" -eq 0 ]] || fail "doctor with native runtime expected exit 0, got ${RC}"
+for section in "Runtime" "Build tools" "Runtime libraries" "Frontend" "Ports" "Steam/QAM" "Dev home" "Network"; do
+  grep -qx "${section}" "${out_file}" || fail "doctor output missing section: ${section}"
+done
+if grep -q '^\[FAIL\]' "${out_file}"; then fail "doctor still prints legacy [FAIL] markers"; fi
+awk '
+  /^\[ok\]   [A-Za-z0-9._ -]+: / { if (pending) exit 1; ok=1; next }
+  /^\[warn\] [A-Za-z0-9._ -]+: / { if (pending) exit 1; pending=1; next }
+  /^\[fail\] [A-Za-z0-9._ -]+: / { if (pending) exit 1; pending=1; next }
+  /^\[info\] [A-Za-z0-9._ -]+: / { if (pending) exit 1; next }
+  /^       fix: / { if (!pending) exit 1; pending=0; next }
+  { if (pending) exit 1 }
+  END { if (pending || !ok) exit 1 }
+' "${out_file}" || fail "doctor status/fix line format is invalid"
+summary="$(grep '^doctor: ' "${out_file}" | tail -n 1 || true)"
+[[ "${summary}" == doctor:*"${DOT}"*" fail" ]] || fail "doctor summary missing or malformed: '${summary}'"
+[[ "${summary}" == *" 0 fail" ]] || fail "doctor with exit 0 still reports failures: '${summary}'"
+[[ "${summary}" =~ ^doctor:\ [0-9]+\ ok\ .*\ [0-9]+\ warn\ .*\ [0-9]+\ fail$ ]] || fail "doctor summary does not match contract: '${summary}'"
+grep -q '^\[warn\] dev home: ' "${out_file}" || fail "doctor did not warn about the missing dev home"
+
+# Doctor failure: no runtime, and dubious git ownership (exit 128).
+fail_home="${WORK}/home-doctor-fail"
+make_home "${fail_home}"
+fail_port="$(find_free_port)"
+run_capture "${out_file}" base_env "${fail_home}" "${BASE_PATH}" \
+  "${DEV}" --native --home "${fail_home}/devhome" --port "${fail_port}" doctor
+[[ "${RC}" -eq 1 ]] || fail "doctor without runtime expected exit 1, got ${RC}"
+assert_mentions "[fail] runtime:" "fix:" "fail"
+summary="$(grep '^doctor: ' "${out_file}" | tail -n 1 || true)"
+[[ "${summary}" == *" 0 fail" ]] && fail "doctor fail case reported 0 fail: '${summary}'"
+
+dubious_git_dir="${WORK}/dubious-git"
+mkdir -p "${dubious_git_dir}"
+cat > "${dubious_git_dir}/git" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  echo "git version 2.39.0"
+  exit 0
+fi
+echo "fatal: detected dubious ownership in repository at '/workspace'" >&2
+exit 128
+EOF
+chmod +x "${dubious_git_dir}/git"
+dubious_home="${WORK}/home-dubious"
+make_home "${dubious_home}"
+run_capture "${out_file}" base_env "${dubious_home}" "${dubious_git_dir}:${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --home "${dubious_home}/devhome" --port "${fail_port}" doctor
+[[ "${RC}" -eq 1 ]] || fail "doctor with dubious git ownership expected exit 1, got ${RC}"
+assert_mentions "[fail] git:" "dubious ownership" "safe.directory"
+
+dubious_setup_home="${WORK}/home-dubious-setup"
+make_home "${dubious_setup_home}"
+run_capture "${out_file}" base_env "${dubious_setup_home}" "${dubious_git_dir}:${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --home "${dubious_setup_home}/devhome" --no-frontend --no-demo-plugin setup
+[[ "${RC}" -eq 1 ]] || fail "setup with dubious git ownership expected exit 1, got ${RC}"
+assert_mentions "dubious ownership" "safe.directory" "doctor"
+[[ ! -e "${dubious_setup_home}/devhome" ]] || fail "dubious-ownership preflight created the dev home"
+
+# --- Default dev home falls back to XDG state when the checkout is not writable --------------
+if [[ "$(id -u)" -ne 0 ]]; then
+  ro_root="${WORK}/readonly-root"
+  mkdir -p "${ro_root}/tools/blood"
+  cp "${ROOT}/workspace.blood" "${ROOT}/package.json" "${ro_root}/"
+  cp "${ROOT}/tools/blood/toolchain.env" "${ro_root}/tools/blood/"
+  chmod 0555 "${ro_root}"
+  ro_home="${WORK}/home-ro-root"
+  make_home "${ro_home}"
+  ro_port="$(find_free_port)"
+  run_capture "${out_file}" base_env "${ro_home}" "${fake_blood_dir}:${BASE_PATH}" \
+    "${DEV}" --native --root "${ro_root}" --port "${ro_port}" --no-frontend --no-demo-plugin setup
+  chmod 0755 "${ro_root}"
+  [[ "${RC}" -eq 0 ]] || fail "read-only checkout setup expected exit 0, got ${RC}"
+  expected_home="${ro_home}/.local/state/zerodeck/dev-home"
+  [[ -f "${expected_home}/dev.env" ]] || fail "XDG state dev home was not created at ${expected_home}"
+  [[ ! -e "${ro_root}/.dev-home" ]] || fail "setup wrote a dev home into the read-only checkout"
+fi
+
+# --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
+restricted_bin="${WORK}/restricted-bin"
+make_filtered_bin "${restricted_bin}" clang clang-\* ld.lld lld lld-\* llvm-\* docker blood
+boot_fail_home="${WORK}/home-boot-fail"
+make_home "${boot_fail_home}"
+run_capture "${out_file}" base_env "${boot_fail_home}" "${restricted_bin}" \
+  "${DEV}" --native --home "${boot_fail_home}/devhome" --port "$(find_free_port)" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 1 ]] || fail "bootstrap without compiler expected exit 1, got ${RC}"
+assert_mentions "ZeroDeck bootstrap" "Workspace:" "Data:" "Cache:" "Logs:" \
+  "cannot bootstrap natively on this host" "clang >= 16" "lld" \
+  "Docker" "Distrobox" "prebuilt Blood-era release archive" "next:"
+assert_not_mentions "pacman" "steamos-readonly" "apt install" "apt-get install"
+[[ ! -e "${boot_fail_home}/.local/share/zerodeck/bin/blood" ]] || fail "failed bootstrap installed Blood"
+
+pin_sha="$(sed -n 's/^BLOOD_SHA256_AMD64=//p' "${ROOT}/tools/blood/toolchain.env" | head -n 1)"
+if [[ "$(uname -m)" != "x86_64" && "$(uname -m)" != "amd64" ]]; then
+  pin_sha="$(sed -n 's/^BLOOD_SHA256_ARM64=//p' "${ROOT}/tools/blood/toolchain.env" | head -n 1)"
+fi
+
+checksum_home="${WORK}/home-boot-checksum"
+make_home "${checksum_home}"
+bad_tarball="${WORK}/bad-blood.tar.gz"
+printf 'not a real Blood archive\n' > "${bad_tarball}"
+bad_out="${WORK}/out-bad-checksum"
+rm -f "${bad_out}"
+set +e
+env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+  HOME="${checksum_home}" XDG_CACHE_HOME="${checksum_home}/.cache" XDG_DATA_HOME="${checksum_home}/.local/share" \
+  XDG_STATE_HOME="${checksum_home}/.local/state" PATH="${BASE_PATH}" \
+  ZERODECK_BLOOD_TARBALL="${bad_tarball}" \
+  "${DEV}" --native --home "${checksum_home}/devhome" --port "$(find_free_port)" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only >"${bad_out}" 2>&1
+RC=$?
+set -e
+OUT="$(cat "${bad_out}")"
+[[ "${RC}" -eq 1 ]] || fail "tampered Blood tarball expected exit 1, got ${RC}"
+assert_mentions "SHA-256 verification failed" "refusing to install unverified Blood"
+[[ ! -e "${checksum_home}/.local/share/zerodeck/bin/blood" ]] || fail "tampered tarball installed Blood"
+
+good_home="${WORK}/home-boot-good"
+make_home "${good_home}"
+tar_root="${WORK}/tar-root"
+mkdir -p "${tar_root}/blood-0.0.25/std-store/v1"
+write_fake_blood "${tar_root}/blood-0.0.25/blood"
+printf 'store\n' > "${tar_root}/blood-0.0.25/std-store/v1/marker"
+good_tarball="${WORK}/good-blood.tar.gz"
+tar -czf "${good_tarball}" -C "${tar_root}" .
+stub_bin="${WORK}/sha-stub"
+mkdir -p "${stub_bin}"
+cat > "${stub_bin}/sha256sum" <<EOF
+#!/bin/sh
+echo "${pin_sha}  \${1:-}"
+EOF
+chmod +x "${stub_bin}/sha256sum"
+boot_log="${WORK}/boot-blood.log"
+good_port="$(find_free_port)"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+  HOME="${good_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
+  XDG_STATE_HOME="${good_home}/.local/state" PATH="${stub_bin}:${BASE_PATH}" \
+  ZERODECK_BLOOD_TARBALL="${good_tarball}" FAKE_BLOOD_LOG="${boot_log}" \
+  "${DEV}" --native --home "${good_home}/devhome" --port "${good_port}" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 0 ]] || fail "user-space bootstrap expected exit 0, got ${RC}"
+assert_mentions "installed Blood 0.0.25" "build-only"
+data_root="${good_home}/.local/share/zerodeck"
+[[ -x "${data_root}/bin/blood" ]] || fail "bootstrap did not install ${data_root}/bin/blood"
+[[ -d "${data_root}/std-store" && -f "${data_root}/std-store/v1/marker" ]] || fail "bootstrap did not install std-store"
+grep -q "pkg ${data_root}/std-store" "${boot_log}" || fail "BLOOD_STD_STORE was not exported to Blood (log: $(cat "${boot_log}"))"
+grep -q '^export ZERODECK_READY_URL=' "${good_home}/devhome/dev.env" || fail "bootstrap dev.env missing ZERODECK_READY_URL"
+grep -q "http://127.0.0.1:${good_port}" "${good_home}/devhome/dev.env" || fail "bootstrap dev.env READY_URL has wrong port"
+grep -q '^export ZERODECK_PYTHON_BIN=' "${good_home}/devhome/dev.env" || fail "bootstrap dev.env missing ZERODECK_PYTHON_BIN"
+if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootstrap dev.env still exports ZERODECK_DEV_PORT"; fi
+[[ ! -e "${good_home}/devhome/homebrew" ]] || fail "bootstrap created unused homebrew directory"
+
+# --- Readiness without curl/wget and worker-failure reporting --------------------------------
+http_bin="${WORK}/http-bin"
+make_filtered_bin "${http_bin}" curl wget docker blood
+[[ ! -e "${http_bin}/curl" && ! -e "${http_bin}/wget" ]] || fail "restricted bin still has curl/wget"
+run_home="${WORK}/home-run"
+make_home "${run_home}"
+mkdir -p "${run_home}/devhome/bin"
+cat > "${run_home}/devhome/bin/zerodeckd" <<'PY'
+#!/usr/bin/env python3
+import http.server
+import signal
+import sys
+
+if "--healthcheck" in sys.argv:
+    sys.exit(1)
+port = 1337
+args = sys.argv[1:]
+for index, value in enumerate(args):
+    if value == "--port" and index + 1 < len(args):
+        port = int(args[index + 1])
+
+print("zerodeckd worker failed plugin=CI Echo error=boom", file=sys.stderr, flush=True)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        paths = {
+            "/healthz": (200, b"ok"),
+            "/auth/token": (200, b"test-token"),
+            "/readyz": (200, b'{"python_host_ready":true,"frontend_ready":true}'),
+        }
+        code, body = paths.get(self.path, (404, b""))
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        return
+
+def stop(*_args):
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+for b in zerodeck zerodeckctl; do
+  printf '#!/bin/sh\nexit 0\n' > "${run_home}/devhome/bin/${b}"
+done
+chmod +x "${run_home}/devhome/bin/zerodeckd" "${run_home}/devhome/bin/zerodeck" "${run_home}/devhome/bin/zerodeckctl"
+touch -d "+1 hour" "${run_home}/devhome/bin/zerodeckd" "${run_home}/devhome/bin/zerodeck" "${run_home}/devhome/bin/zerodeckctl"
+run_port="$(find_free_port)"
+run_out="${WORK}/run-out.log"
+env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u GIT_CONFIG_GLOBAL \
+  HOME="${run_home}" XDG_CACHE_HOME="${run_home}/.cache" XDG_DATA_HOME="${run_home}/.local/share" \
+  XDG_STATE_HOME="${run_home}/.local/state" PATH="${fake_blood_dir}:${http_bin}" \
+  "${DEV}" --native --home "${run_home}/devhome" --port "${run_port}" \
+  --no-frontend --no-demo-plugin --no-cef-check run >"${run_out}" 2>&1 &
+dev_pid=$!
+PIDS+=("${dev_pid}")
+ready_seen=0
+for _ in $(seq 1 100); do
+  if ! kill -0 "${dev_pid}" 2>/dev/null; then
+    OUT="$(cat "${run_out}")"
+    fail "run exited before reporting readiness"
+  fi
+  if grep -q 'ZeroDeck is reachable' "${run_out}" 2>/dev/null; then
+    ready_seen=1
+    break
+  fi
+  sleep 0.1
+done
+OUT="$(cat "${run_out}")"
+[[ "${ready_seen}" -eq 1 ]] || fail "dev run did not report reachable readiness without curl/wget"
+assert_mentions "plugin worker failed during startup" "ZeroDeck is reachable, but plugin workers failed" "worker failed plugin=CI Echo"
+assert_not_mentions "ZeroDeck is ready"
+kill -TERM "${dev_pid}" 2>/dev/null || true
+set +e
+wait "${dev_pid}"
+run_rc=$?
+set -e
+[[ "${run_rc}" -eq 0 ]] || fail "dev run after SIGTERM exited ${run_rc}"
+grep -q 'worker failed plugin=CI Echo' "${run_home}/devhome/logs/daemon.log" || fail "daemon.log missing worker failed line"
+
+printf 'dev-bootstrap: PASS\n'

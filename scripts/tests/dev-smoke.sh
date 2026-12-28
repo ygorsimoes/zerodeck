@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Smoke test for scripts/dev.sh:
 #   - `dev.sh --build-only` produces all three binaries, frontend/dist, dev.env and bin/zd
+#   - dev-cli-contracts.sh checks the delegated CLI contracts against the built binaries
 #   - a short `dev.sh run` session serves /healthz, /readyz (python_host_ready + frontend_ready)
 #     and /frontend/index.js; `zd status` and `zd doctor` run against the dev home
 #
 # Runtime selection: `ZERODECK_SMOKE_RUNTIME=auto|native|docker` or argv[1] = native|docker.
 #
 # Runnable from a checkout inside the pinned images:
-#   # Host with Docker and zerodeck-blood-dev:<pin>-verify + zerodeck-dev:local images:
+#   # Host with Docker and zerodeck-blood-dev:0.0.25 + zerodeck-frontend-build:local images:
 #   ZERODECK_SMOKE_RUNTIME=docker bash scripts/tests/dev-smoke.sh
 #   # Inside the dev image (native Blood + Node/pnpm; writable checkout mount for frontend/dist):
 #   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
@@ -122,6 +123,8 @@ grep -q "http://127.0.0.1:${PORT}" "${HOME_DIR}/dev.env" || fail "dev.env ZERODE
 grep -q '^export ZERODECK_PYTHON_BIN=' "${HOME_DIR}/dev.env" || fail "dev.env does not export ZERODECK_PYTHON_BIN"
 if grep -q 'ZERODECK_DEV_PORT' "${HOME_DIR}/dev.env"; then fail "dev.env still exports dead ZERODECK_DEV_PORT"; fi
 [[ ! -e "${HOME_DIR}/frontend-src" ]] || fail "staged frontend-src was not removed after build"
+
+bash "${ROOT}/scripts/tests/dev-cli-contracts.sh" "${HOME_DIR}"
 
 "${ROOT}/scripts/dev.sh" run --home "${HOME_DIR}" --port "${PORT}" --no-cef-check "${DEV_ARGS[@]}" >"${RUN_LOG}" 2>&1 &
 DEV_PID=$!

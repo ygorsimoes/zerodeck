@@ -65,6 +65,7 @@ base_env() {
   local home="$1" path="$2"; shift 2
   env -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME \
     -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE \
+    -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE \
     -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
     HOME="${home}" XDG_CACHE_HOME="${home}/.cache" XDG_DATA_HOME="${home}/.local/share" \
     XDG_STATE_HOME="${home}/.local/state" PATH="${path}" "$@"
@@ -270,7 +271,7 @@ marker2="${WORK}/docker-invoked-frontend"
 run_capture "${out_file}" env \
   -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
   -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u GIT_CONFIG_GLOBAL \
+  -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
   HOME="${frontend_home}" XDG_CACHE_HOME="${frontend_home}/.cache" XDG_DATA_HOME="${frontend_home}/.local/share" \
   XDG_STATE_HOME="${frontend_home}/.local/state" PATH="${poison_dir}:${fake_blood_dir}:${BASE_PATH}" \
   DOCKER_MARKER="${marker2}" FAKE_BLOOD_LOG="${fake_log}" \
@@ -491,6 +492,124 @@ grep -q "http://127.0.0.1:${good_port}" "${good_home}/devhome/dev.env" || fail "
 grep -q '^export ZERODECK_PYTHON_BIN=' "${good_home}/devhome/dev.env" || fail "bootstrap dev.env missing ZERODECK_PYTHON_BIN"
 if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootstrap dev.env still exports ZERODECK_DEV_PORT"; fi
 [[ ! -e "${good_home}/devhome/homebrew" ]] || fail "bootstrap created unused homebrew directory"
+
+# --- User-space Node.js + pnpm download (checksum-verified) ----------------------------------
+node_version="$(sed -n 's/^NODE_VERSION=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+node_pin_sha="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+if [[ "$(uname -m)" != "x86_64" && "$(uname -m)" != "amd64" ]]; then
+  node_pin_sha="$(sed -n 's/^NODE_SHA256_ARM64=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+fi
+node_root="${WORK}/node-tar-root"
+mkdir -p "${node_root}/node-v${node_version}/bin"
+cat > "${node_root}/node-v${node_version}/bin/node" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then echo "v${node_version}"; exit 0; fi
+exit 0
+EOF
+cat > "${node_root}/node-v${node_version}/bin/npm" <<'EOF'
+#!/bin/sh
+log="${FAKE_NPM_LOG:-/dev/null}"
+printf '%s\n' "$*" >> "${log}"
+prefix=""
+for arg in "$@"; do
+  if [ "${arg}" = "--prefix" ]; then
+    prefix="next"
+    continue
+  fi
+  if [ "${prefix}" = "next" ]; then
+    prefix="${arg}"
+    break
+  fi
+done
+if [ -z "${prefix}" ]; then exit 1; fi
+mkdir -p "${prefix}/bin"
+cat > "${prefix}/bin/pnpm" <<'PNPM'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "@@PNPM_VERSION@@"; exit 0; fi
+if [ "${1:-}" = "--dir" ]; then
+  mkdir -p frontend/dist
+  printf 'console.log("stub");\n' > frontend/dist/index.js
+fi
+exit 0
+PNPM
+chmod 0755 "${prefix}/bin/pnpm"
+exit 0
+EOF
+chmod 0755 "${node_root}/node-v${node_version}/bin/node" "${node_root}/node-v${node_version}/bin/npm"
+node_pnpm_version="$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([^"]*\)".*/\1/p' "${ROOT}/package.json" | head -n 1)"
+sed -i "s/@@PNPM_VERSION@@/${node_pnpm_version}/" "${node_root}/node-v${node_version}/bin/npm"
+node_tarball="${WORK}/node-v${node_version}.tar.xz"
+tar -cJf "${node_tarball}" -C "${node_root}" "node-v${node_version}"
+node_sha_bin="${WORK}/node-sha-bin"
+mkdir -p "${node_sha_bin}"
+cat > "${node_sha_bin}/sha256sum" <<EOF
+#!/bin/sh
+echo "${node_pin_sha}  \${1:-}"
+EOF
+chmod 0755 "${node_sha_bin}/sha256sum"
+node_npm_log="${WORK}/node-npm.log"
+node_port="$(find_free_port)"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  HOME="${good_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
+  XDG_STATE_HOME="${good_home}/.local/state" PATH="${node_sha_bin}:${BASE_PATH}" \
+  ZERODECK_NODE_TARBALL="${node_tarball}" FAKE_NPM_LOG="${node_npm_log}" \
+  "${DEV}" --native --home "${good_home}/devhome" --port "${node_port}" \
+  --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 0 ]] || fail "user-space Node/pnpm bootstrap expected exit 0, got ${RC}"
+assert_mentions "installed pinned Node.js ${node_version}" "installed pnpm ${node_pnpm_version}"
+[[ -x "${good_home}/.local/share/zerodeck/node/node-v${node_version}/bin/node" ]] \
+  || fail "bootstrap did not install the pinned Node.js"
+[[ -x "${good_home}/.local/share/zerodeck/pnpm/bin/pnpm" ]] \
+  || fail "bootstrap did not install pnpm into user space"
+[[ -f "${good_home}/devhome/frontend-dist/index.js" ]] \
+  || fail "user-space frontend build did not produce frontend-dist/index.js"
+grep -q "pnpm@${node_pnpm_version}" "${node_npm_log}" || fail "pinned Node.js npm did not install pnpm@${node_pnpm_version}: $(cat "${node_npm_log}")"
+
+# A missing user-space Blood can also be built from scratch when Node is fetched; here we only
+# verify the tampered Node archive fails closed.
+bad_node_home="${WORK}/home-bad-node"
+make_home "${bad_node_home}"
+mkdir -p "${bad_node_home}/.local/share/zerodeck/bin" "${bad_node_home}/.local/share/zerodeck/std-store"
+write_fake_blood "${bad_node_home}/.local/share/zerodeck/bin/blood"
+printf 'not a real Node archive\n' > "${WORK}/bad-node.tar.xz"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  HOME="${bad_node_home}" XDG_CACHE_HOME="${bad_node_home}/.cache" XDG_DATA_HOME="${bad_node_home}/.local/share" \
+  XDG_STATE_HOME="${bad_node_home}/.local/state" PATH="${BASE_PATH}" \
+  ZERODECK_NODE_TARBALL="${WORK}/bad-node.tar.xz" \
+  "${DEV}" --native --home "${bad_node_home}/devhome" --port "$(find_free_port)" \
+  --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 1 ]] || fail "tampered Node tarball expected exit 1, got ${RC}"
+assert_mentions "SHA-256 verification failed for Node.js" "refusing to install unverified Node.js"
+[[ ! -e "${bad_node_home}/.local/share/zerodeck/node/node-v${node_version}" ]] \
+  || fail "tampered Node tarball installed Node.js"
+[[ ! -e "${bad_node_home}/devhome/frontend-dist/index.js" ]] \
+  || fail "tampered Node tarball produced a frontend bundle"
+
+# An already installed user-space toolchain is reused by a fresh dev home without downloading.
+reuse_home="${WORK}/home-reuse-node"
+make_home "${reuse_home}"
+reuse_port="$(find_free_port)"
+reuse_marker="${WORK}/reuse-docker-marker"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  HOME="${reuse_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
+  XDG_STATE_HOME="${reuse_home}/.local/state" PATH="${poison_dir}:${BASE_PATH}" \
+  DOCKER_MARKER="${reuse_marker}" FAKE_BLOOD_LOG="${fake_log}" \
+  "${DEV}" --native --home "${reuse_home}/devhome" --port "${reuse_port}" \
+  --no-demo-plugin setup
+[[ "${RC}" -eq 0 ]] || fail "reuse of user-space Node/pnpm expected exit 0, got ${RC}"
+assert_mentions "using user-space Node.js ${node_version} and pnpm ${node_pnpm_version}"
+[[ -f "${reuse_home}/devhome/frontend-dist/index.js" ]] \
+  || fail "reuse of user-space toolchain did not build frontend-dist/index.js"
+[[ ! -e "${reuse_marker}" ]] || fail "user-space frontend build invoked docker"
 
 # --- Readiness without curl/wget and worker-failure reporting --------------------------------
 http_bin="${WORK}/http-bin"

@@ -1,4 +1,6 @@
 /// `zerodeck-policy` entry point.
+///
+/// Human-mode graph failures include the next command instead of only a bare diagnostic.
 namespace policy
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -10,6 +12,11 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     } catch {
         std.sys.IoError { .. } => {}
     }
+}
+
+/// Human-mode diagnostic for a graph root without any `package.blood` manifest.
+pub fn graph_missing_manifest_text() -> str {
+    "check-graph: no package.blood found\n  next: run from the ZeroDeck checkout or pass --root <checkout>"
 }
 
 priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -40,7 +47,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, s
                 write_stdout_line(format_graph_json(report))
                 if report.is_ok() { EXIT_OK } else { EXIT_POLICY }
             } else if report.no_manifests {
-                std.sys.Stdio.eprintln("check-graph: no package.blood found")
+                std.sys.Stdio.eprintln(graph_missing_manifest_text())
                 EXIT_POLICY
             } else if report.is_ok() {
                 write_stdout_line(format_graph_human_ok(report.packages))

@@ -92,3 +92,17 @@ test "nested subcommand help covers versions check/sync/bump and archive/provena
         .None => std.test.fail_msg("missing help for docs-links check"),
     }
 }
+
+test "release help lists exit codes and CLI validation helpers reject unknown flags" {
+    let root_help = help_text()
+    assert root_help.contains("Exit codes:")
+    assert root_help.contains("  2  Usage error")
+    assert root_help.contains("Run 'zerodeck-release <COMMAND> --help'")
+    assert first_unknown_release_arg("doctor", ["--bogus".clone()]) == .Some("--bogus".clone())
+    assert first_unknown_release_arg("doctor", ["--dist".clone(), "/tmp".clone()]) is .None
+    assert first_unknown_release_arg("assets", ["--dist".clone(), "/tmp".clone(), "--bogus=x".clone()]) == .Some("--bogus".clone())
+    let missing = assets_missing_args(["--dist".clone(), "/tmp".clone()])
+    assert missing.len() == 2u64
+    assert missing[0u64] == "--tag"
+    assert missing[1u64] == "--output"
+}

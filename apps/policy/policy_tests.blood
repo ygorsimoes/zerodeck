@@ -221,3 +221,10 @@ test "real repository package.lock and package-licenses.json pass" {
         assert format_license_human_ok(report.checked) == "check-license: ok (6 locked dependencies, licenses and origins verified)"
     }
 }
+
+test "graph missing-manifest guidance names checkout and --root" {
+    let text = graph_missing_manifest_text()
+    assert std.text.contains(text.clone(), "check-graph: no package.blood found")
+    assert std.text.contains(text.clone(), "next:")
+    assert std.text.contains(text.clone(), "--root")
+}

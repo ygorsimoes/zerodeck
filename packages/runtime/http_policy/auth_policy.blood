@@ -8,7 +8,7 @@ namespace http_policy
 pub const STEAM_ORIGIN: str = "https://steamloopback.host"
 /// Header carrying the ephemeral per-process authentication token.
 pub const AUTH_HEADER: str = "X-Decky-Auth"
-/// Request header advertising gateway capabilities.
+/// Response header advertising gateway capabilities.
 pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
 /// Advertised capability list (`full-sync-at-most-once,qam-status-v2`).
 pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"

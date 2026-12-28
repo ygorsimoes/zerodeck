@@ -640,8 +640,9 @@ pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.N
     }
 }
 
-/// Probes `GET /healthz` on the configured host/port and returns the process exit code
-/// (`0` when the response reports `200` and `ok`, `1` on connect, parse or response failure).
+/// Probes `GET /healthz` on the configured host/port and returns `0` when the response text
+/// contains `200` and `ok`, else `1` (invalid address, connect failure, or unexpected/empty
+/// response). `send_from`/`recv_upto` errors are ignored; there is no HTTP status parsing.
 pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
     let probe_host = healthcheck_probe_host(host)
     let host_header = healthcheck_host_header(host, port)

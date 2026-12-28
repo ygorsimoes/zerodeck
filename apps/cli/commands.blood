@@ -177,6 +177,9 @@ pub enum HelpTarget {
     Restore,
     Uninstall,
     Completions,
+    Bootstrap,
+    Url,
+    Token,
 }
 
 /// Maps a help topic name (including the `tui` alias for `dashboard`) to its `HelpTarget`.
@@ -198,6 +201,9 @@ pub fn HelpTarget.parse(raw: str) -> Option<HelpTarget> {
         "restore" => .Some(.Restore),
         "uninstall" => .Some(.Uninstall),
         "completions" => .Some(.Completions),
+        "bootstrap" => .Some(.Bootstrap),
+        "url" => .Some(.Url),
+        "token" => .Some(.Token),
         _ => .None,
     }
 }
@@ -230,6 +236,7 @@ pub struct GlobalFlags {
     pub check: bool,
     pub yes: bool,
     pub offline: bool,
+    pub no_sudo: bool,
     pub root: str,
     pub controller: str,
 }
@@ -244,6 +251,7 @@ pub fn GlobalFlags.from_defaults(defaults: EnvDefaults) -> GlobalFlags {
         check: false,
         yes: false,
         offline: false,
+        no_sudo: false,
         root: defaults.root.clone(),
         controller: defaults.controller.clone(),
     }
@@ -268,6 +276,9 @@ pub enum Command {
     Restore { flags: GlobalFlags, archive: str, sha256: str, homebrew: str },
     Uninstall { flags: GlobalFlags },
     Completions { flags: GlobalFlags, shell: Shell },
+    Bootstrap { flags: GlobalFlags, docker: bool, native: bool, port: Option<u16> },
+    Url { flags: GlobalFlags },
+    Token { flags: GlobalFlags },
     Help { flags: GlobalFlags, target: HelpTarget },
     Version { flags: GlobalFlags },
 }
@@ -291,6 +302,9 @@ pub fn Command.name(cmd: Command) -> str {
         .Restore { .. } => "restore",
         .Uninstall { .. } => "uninstall",
         .Completions { .. } => "completions",
+        .Bootstrap { .. } => "bootstrap",
+        .Url { .. } => "url",
+        .Token { .. } => "token",
         .Help { .. } => "help",
         .Version { .. } => "version",
     }
@@ -315,6 +329,9 @@ pub fn Command.flags(cmd: Command) -> GlobalFlags {
         .Restore { flags, .. } => flags.clone(),
         .Uninstall { flags } => flags.clone(),
         .Completions { flags, .. } => flags.clone(),
+        .Bootstrap { flags, .. } => flags.clone(),
+        .Url { flags } => flags.clone(),
+        .Token { flags } => flags.clone(),
         .Help { flags, .. } => flags.clone(),
         .Version { flags } => flags.clone(),
     }
@@ -339,6 +356,9 @@ pub fn Command.help_target(cmd: Command) -> HelpTarget {
         .Restore { .. } => .Restore,
         .Uninstall { .. } => .Uninstall,
         .Completions { .. } => .Completions,
+        .Bootstrap { .. } => .Bootstrap,
+        .Url { .. } => .Url,
+        .Token { .. } => .Token,
         .Help { target, .. } => target,
         .Version { .. } => .Root,
     }

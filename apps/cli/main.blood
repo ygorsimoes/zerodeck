@@ -39,13 +39,8 @@ fn emit_outcome(outcome: ExecOutcome) needs { std.sys.Stdio, std.sys.Process } {
     }
 }
 
-fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
-    let d = EnvDefaults.default()
-    EnvDefaults {
-        root: std.sys.Env.var("ZERODECK_UPDATE_ROOT").unwrap_or(d.root),
-        controller: std.sys.Env.var("ZERODECK_CONTROLLER").unwrap_or(d.controller),
-        homebrew: std.sys.Env.var("UNPRIVILEGED_PATH").unwrap_or(d.homebrew),
-    }
+fn read_env_defaults() -> EnvDefaults needs { std.sys.Env, std.sys.Fs } {
+    load_env_defaults()
 }
 
 /// Entry point for `zerodeck`: parses argv with environment-backed defaults, serves
@@ -57,7 +52,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
     let env = read_env_defaults()
     match parse_with_env(args.view_of(), env) {
         .Ok(.Help { target, .. }) => {
-            write_stdout_line(help_text(target))
+            write_stdout_line(help_text_with_defaults(target, env))
         }
         .Ok(.Version { .. }) => {
             write_stdout_line(version_text(contracts.version.DECLARED_VERSION))

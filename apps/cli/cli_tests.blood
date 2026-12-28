@@ -392,7 +392,8 @@ test "json with value is rejected and unknown commands and flags fail with exit 
     let unk_cmd = parse_err(["frobnicate"])
     assert unk_cmd.kind == .UnknownCommand
     assert unk_cmd.exit_code.code() == 2u8
-    assert usage_error(unk_cmd) == "zerodeck: unrecognized subcommand 'frobnicate'"
+    assert usage_error(unk_cmd).starts_with("zerodeck: unrecognized subcommand 'frobnicate'")
+    assert usage_error(unk_cmd).contains("Run 'zerodeck --help' for usage.")
 
     let unk_flag = parse_err(["--bogus", "status"])
     assert unk_flag.kind == .UnknownFlag

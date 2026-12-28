@@ -1,10 +1,14 @@
 /// Low-level `std.sys.Fs` primitives for durable copies, privilege checks, ownership and boot id.
 namespace host_fs
 
+/// Maximum attempts to create a unique durable temporary sibling file.
 pub const MAX_DURABLE_TEMP_ATTEMPTS: u64 = 16u64
+/// Chunk size used for streaming durable file copies (64 KiB).
 pub const COPY_CHUNK_BYTES: u64 = 65536u64
+/// Kernel boot id source used on Linux.
 pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
+/// Human-readable detail text for an I/O error kind.
 pub fn io_detail(err: std.sys.IoError) -> str {
     match err.kind {
         .NotFound => "not found",
@@ -23,15 +27,18 @@ pub fn io_detail(err: std.sys.IoError) -> str {
     }
 }
 
+/// Converts an I/O error into `HostFsError::Io` using `path` when non-empty.
 pub fn io_error(path: str, err: std.sys.IoError) -> HostFsError {
     let target = if path.len() > 0u64 { path.clone() } else { err.path.clone() }
     .Io { path: target, detail: io_detail(err) }
 }
 
+/// Returns the current effective uid, or `.None` when the platform cannot report it.
 pub fn current_euid() -> Option<u32> {
     std.os.current_euid()
 }
 
+/// True when the process runs with effective uid 0 (fails closed when euid is unknown).
 pub fn is_root() -> bool {
     match std.os.current_euid() {
         .Some(uid) => uid == 0u32,
@@ -50,6 +57,7 @@ pub fn require_root(requires_root: bool) -> Result<(), HostFsError> {
     .Ok(())
 }
 
+/// Wall-clock time in Unix seconds, clamped to 0 for non-positive timestamps.
 pub fn now_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {
@@ -58,6 +66,7 @@ pub fn now_secs() -> u64 needs { std.sys.Clock } {
     (ns / 1_000_000_000i64).to_u64()
 }
 
+/// Wall-clock time in Unix nanoseconds, clamped to 0 for non-positive timestamps.
 pub fn now_ns() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {
@@ -66,6 +75,7 @@ pub fn now_ns() -> u64 needs { std.sys.Clock } {
     ns.to_u64()
 }
 
+/// Stats `path` without following symlinks; `.NotFound` maps to `.Ok(.None)`.
 pub fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, HostFsError> needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.lstat(path)?
@@ -75,6 +85,7 @@ pub fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, HostFsError> ne
     }
 }
 
+/// True when `path` exists without following symlinks; other I/O errors propagate.
 pub fn path_exists(path: str) -> Result<bool, HostFsError> needs { std.sys.Fs } {
     let res = lstat_optional(path.clone())
     match move res {
@@ -321,6 +332,7 @@ pub fn write_file_durable(
     sync_dir(parent)
 }
 
+/// Durably writes a secret file with mode `0600` (fsync, exclusive temp, atomic rename).
 pub fn write_secret(path: str, bytes: [u8]) -> Result<(), HostFsError> needs { std.sys.Fs } {
     write_file_durable(path, bytes, 0o600u32, true)
 }

@@ -1,9 +1,7 @@
 /// Selection-state predicates and pure validation helpers.
 namespace selection
 
-// --- Pure helper utilities ---
-
-/// Creates an empty v2 `SelectionState` (`state.rs:116-133`).
+/// Creates an empty v2 `SelectionState`.
 pub fn empty_selection_state() -> SelectionState {
     SelectionState {
         schema: UPDATE_STATE_SCHEMA,
@@ -19,13 +17,13 @@ pub fn empty_selection_state() -> SelectionState {
     }
 }
 
-/// Returns the active confirmed generation (`select_generation`, `state.rs:137-142`).
+/// Returns the active confirmed generation.
 pub fn select_generation(state: SelectionState) -> Option<ConfirmedGeneration> {
     state.confirmed.clone()
 }
 
 /// Whether `switch <channel>` is an offline no-op because the confirmed generation already
-/// follows `channel` (`tests/preview_switch.rs:285-315`).
+/// follows `channel`.
 pub fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channel) -> bool {
     match state.preview {
         .Some(_) => return false,
@@ -40,7 +38,7 @@ pub fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channe
     }
 }
 
-/// Automatic upgrades refuse a pinned selection (`ADR 0018`, `tests/preview_switch.rs:356-380`).
+/// Automatic upgrades refuse a pinned selection (ADR 0018).
 pub fn can_auto_upgrade(state: SelectionState) -> bool {
     match state.confirmed {
         .Some(c) => match c.selection {
@@ -94,7 +92,7 @@ priv fn is_safe_segment(seg: str) -> bool {
     true
 }
 
-/// Validates `<tag>/<asset>` with no traversal or special bytes (`catalog.rs:733-745`).
+/// Validates `<tag>/<asset>` with no traversal or special bytes.
 priv fn is_safe_target(target: str) -> bool {
     let slash_idx = 0u64
     let slashes = 0u64

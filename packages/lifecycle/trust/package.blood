@@ -1,3 +1,4 @@
+/// Pure monotonic trust state, signed channel/descriptor admission, and revocation rules (`caps: []`).
 Package {
     name: "trust"
     version: "0.1.0"

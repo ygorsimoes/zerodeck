@@ -5,20 +5,28 @@
 /// `state/last-committed` with mode `0600` and stable sync, and restores backups on failure.
 namespace host_fs
 
+/// Relative path of the recovery journal under the update root.
 pub const JOURNAL_FILE: str = "state/recovery-journal.json"
+/// Relative path of the durable commit marker under the update root.
 pub const MARKER_FILE: str = "state/last-committed"
+/// Relative directory holding per-transaction backup snapshots.
 pub const RECOVERY_DIR: str = "state/recovery"
+/// Maximum recovery journal size (1 MiB).
 pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
+/// Maximum update state file size accepted by the adapter (512 MiB).
 pub const MAX_UPDATE_FILE: u64 = 512u64 * 1024u64 * 1024u64
 
+/// Returns the recovery journal path under `root`.
 pub fn journal_path(root: str) -> str {
     host.path_join(root, JOURNAL_FILE)
 }
 
+/// Returns the commit marker path under `root`.
 pub fn marker_path(root: str) -> str {
     host.path_join(root, MARKER_FILE)
 }
 
+/// Returns the backup directory for transaction `id` under `root`.
 pub fn recovery_dir(root: str, id: std.Uuid) -> str {
     host.path_join(host.path_join(root, RECOVERY_DIR), id.text())
 }
@@ -50,6 +58,7 @@ fn validate_root(root: str) -> Result<(), HostFsError> {
     .Ok(())
 }
 
+/// Reads the trimmed commit marker text, or `.None` when absent; refuses symlinks and non-files.
 pub fn read_marker(root: str) -> Result<Option<str>, HostFsError> needs { std.sys.Fs } {
     let path = marker_path(root)
     let observed = lstat_optional(path.clone())
@@ -78,6 +87,7 @@ pub fn read_marker(root: str) -> Result<Option<str>, HostFsError> needs { std.sy
     .Ok(.Some(text.trim().clone()))
 }
 
+/// Reads and parses the recovery journal under `root`, or `.None` when absent.
 pub fn read_journal(root: str) -> Result<Option<journal.Journal>, HostFsError> needs { std.sys.Fs } {
     let path = journal_path(root)
     let observed = lstat_optional(path.clone())

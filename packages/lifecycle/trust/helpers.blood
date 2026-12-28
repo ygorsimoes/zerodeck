@@ -88,8 +88,7 @@ priv fn parse_u64_strict(raw: str) -> Option<u64> {
     .Some(val)
 }
 
-/// Validates a preview revocation entry `<pr>/<64-char-lowercase-hex>`
-/// (`crates/zerodeck-protocol/src/preview.rs:201-212`).
+/// Validates a preview revocation entry `<pr>/<64-char-lowercase-hex>`.
 pub fn is_valid_revocation(value: str) -> bool {
     let slash_idx = 0u64
     let found = false

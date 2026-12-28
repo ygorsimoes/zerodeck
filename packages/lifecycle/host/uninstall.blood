@@ -1,23 +1,22 @@
 /// Pure uninstall planning, ordering, preservation, and confirmation rules.
 ///
-/// Rewritten in Blood from:
-/// - `crates/zerodeck-updater/src/uninstall.rs`
-/// - `crates/zerodeck-updater/src/main.rs:589-595,3065-3130`
-///
 /// Zero I/O (`caps: []`). Preserves `/home/deck/homebrew` (plugins, settings, user data) and the
 /// retained generations tree. Missing confirmation returns exit code `2`
-/// (`EXIT_REQUIRES_CONFIRMATION`, `main.rs:592`).
+/// (`EXIT_REQUIRES_CONFIRMATION`).
 namespace host
 
-// `crates/zerodeck-updater/src/main.rs:589-595`.
+/// Exit code for a successful or no-op uninstall.
 pub const EXIT_OK: i32 = 0i32
+/// Exit code for a refused or failed uninstall.
 pub const EXIT_ERROR: i32 = 1i32
+/// Exit code when an interactive uninstall awaits confirmation.
 pub const EXIT_REQUIRES_CONFIRMATION: i32 = 2i32
-// `crates/zerodeck-updater/src/uninstall.rs:321,344`.
+/// Schema version of the uninstall sidecar intent file.
 pub const UNINSTALL_INTENT_SCHEMA: u32 = 1u32
+/// Maximum wait for the apply service to stop during uninstall (240 s).
 pub const UNINSTALL_APPLY_WAIT_NS: u64 = 240u64 * 1000000000u64
 
-/// Saved intent sidecar allowing an interrupted uninstall to resume (`uninstall.rs:116-122`).
+/// Saved intent sidecar allowing an interrupted uninstall to resume.
 @derive(Eq)
 pub struct UninstallIntent {
     pub schema: u32,
@@ -26,7 +25,7 @@ pub struct UninstallIntent {
     pub created_at: u64,
 }
 
-/// Ordered removal steps executed during uninstall (`main.rs:3114-3116`, `uninstall.rs:351-419`).
+/// Ordered removal steps executed during uninstall.
 @derive(Copy, Eq)
 pub enum UninstallStep {
     CleanupUserIntegrationAsDesktopUser,
@@ -46,6 +45,7 @@ pub enum UninstallStep {
     RemoveSidecarIntent,
 }
 
+/// Returns the canonical ordered list of uninstall steps.
 pub fn uninstall_step_order() -> Vec<UninstallStep> {
     let steps = Vec.with_capacity<UninstallStep>(15u64)
     steps.push(.CleanupUserIntegrationAsDesktopUser)
@@ -66,7 +66,7 @@ pub fn uninstall_step_order() -> Vec<UninstallStep> {
     steps
 }
 
-/// Validated, side-effect-free host uninstall plan (`uninstall.rs:42-56`).
+/// Validated, side-effect-free host uninstall plan.
 @derive(Eq)
 pub struct UninstallPlan {
     pub root: str,
@@ -83,7 +83,7 @@ pub struct UninstallPlan {
     pub clear_stale_sidecar: bool,
 }
 
-/// Typed refusals for uninstall (`uninstall.rs:129-325,356-382`).
+/// Typed refusals for uninstall.
 @derive(Eq)
 pub enum UninstallRefusal {
     NotRoot,
@@ -100,6 +100,7 @@ pub enum UninstallRefusal {
     ServiceStillActive,
 }
 
+/// Stable machine-readable code for an uninstall refusal.
 pub fn UninstallRefusal.code(r: UninstallRefusal) -> str {
     match r {
         .NotRoot => "not_root",
@@ -117,7 +118,7 @@ pub fn UninstallRefusal.code(r: UninstallRefusal) -> str {
     }
 }
 
-/// Inputs for pure uninstall planning and confirmation (`uninstall.rs:30-39`, `main.rs:3065-3115`).
+/// Inputs for pure uninstall planning and confirmation.
 @derive(Eq)
 pub struct UninstallRequest {
     pub euid: u32,
@@ -158,19 +159,19 @@ pub enum UninstallDecision {
     Refuse { exit_code: i32, reason: UninstallRefusal },
 }
 
-/// Computes the sidecar intent path next to `root` (`uninstall.rs:297-302`).
+/// Computes the sidecar intent path next to `root`.
 pub fn uninstall_sidecar_path(root: str) -> str {
     let name = path_basename(root)
     let parent = path_parent(root)
     path_join(parent, ".$name.uninstall.json")
 }
 
-/// Computes the Polkit policy path derived from `config_dir` (`uninstall.rs:185-189`).
+/// Computes the Polkit policy path derived from `config_dir`.
 pub fn polkit_policy_path(config_dir: str) -> str {
     path_join(path_parent(config_dir), "polkit-1/actions/com.zerodeck.admin.policy")
 }
 
-/// Decides whether interactive/flag confirmation is satisfied (`main.rs:3096-3112`).
+/// Decides whether interactive/flag confirmation is satisfied.
 pub fn is_uninstall_confirmed(confirmed_yes: bool, is_tty: bool, user_answer: Option<str>) -> bool {
     if confirmed_yes {
         return true
@@ -184,7 +185,7 @@ pub fn is_uninstall_confirmed(confirmed_yes: bool, is_tty: bool, user_answer: Op
     }
 }
 
-/// Builds the full uninstall plan and decision (`uninstall.rs:129-252`, `main.rs:3065-3115`).
+/// Builds the full uninstall plan and decision.
 pub fn decide_uninstall(req: UninstallRequest) -> UninstallDecision {
     if req.euid != 0u32 {
         return .Refuse { exit_code: EXIT_ERROR, reason: .NotRoot }
@@ -286,7 +287,7 @@ pub fn decide_uninstall(req: UninstallRequest) -> UninstallDecision {
         }
     }
 
-    // Ignore a stale sidecar from an earlier uninstall followed by a reinstall (`uninstall.rs:230-237`).
+    // Ignore a stale sidecar from an earlier uninstall followed by a reinstall.
     let clear_stale_sidecar = req.root_exists && req.sidecar_exists && req.sidecar_retain_exists
     let retain: Option<str> = .None
     if req.root_exists {

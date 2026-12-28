@@ -120,7 +120,8 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     && clang --version | sed -n '1p' \
     && ld.lld --version | sed -n '1p' \
     && python3 --version \
-    && ldd --version | sed -n '1p'
+    && ldd --version | sed -n '1p' \
+    && rm -f /tmp/blood-toolchain.env
 
 # Prebuilt gh CLI (pinned and verified fail-closed) for `gh attestation verify`.
 RUN arch="$(dpkg --print-architecture)" \

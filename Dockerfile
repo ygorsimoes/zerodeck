@@ -97,7 +97,8 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     && chmod -R a+rX /opt/blood \
     && BLOOD_STD_STORE=/opt/blood/std-store /opt/blood/bin/blood --version \
     && clang --version | sed -n '1p' \
-    && ld.lld --version | sed -n '1p'
+    && ld.lld --version | sed -n '1p' \
+    && rm -f /tmp/blood-toolchain.env
 
 RUN printf '%s\n' \
         'export BLOOD_STD_STORE=/opt/blood/std-store' \

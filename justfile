@@ -58,8 +58,8 @@ blood-pin-check:
 # Upgrade the pinned Blood toolchain (rewrites the pin, workspace.blood and prose allowlist)
 [group('dev')]
 [positional-arguments]
-blood-upgrade version:
-    python3 tools/blood-pin.py upgrade "{{ version }}"
+blood-upgrade version *args:
+    python3 tools/blood-pin.py upgrade "{{ version }}" {{ args }}
 
 # Build the pinned dev and Blood images and install workspace dependencies (run once per toolchain change)
 [group('dev')]

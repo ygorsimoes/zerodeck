@@ -1,3 +1,11 @@
+/**
+ * Single state authority for QAM system status, polling, mutations and reconciliation.
+ *
+ * Requests carry an epoch that advances on every mutation, disconnect and reconnect, so a late
+ * reply cannot overwrite newer state. A mutation with an unknown transport outcome stays pending
+ * until reconciliation succeeds; only a fresh snapshot enables further privileged actions.
+ */
+
 import { ProtocolValidationError, type SystemApi } from './api.ts';
 import {
   describeSystemError,
@@ -30,8 +38,10 @@ import type {
   SystemStatus,
 } from './types.ts';
 
+/** Operations serialized by the controller that may advance the request epoch. */
 export type SystemMutation = 'check' | 'plan' | 'authorize' | 'apply' | 'cancel' | 'reconcile';
 
+/** Dependencies, clock and initial connectivity for one controller instance. */
 export interface SystemControllerOptions {
   api: Pick<
     SystemApi,

@@ -1,3 +1,11 @@
+/**
+ * Clean-room `@decky/api` connectivity layer for plugin bundles.
+ *
+ * Builds the stable per-plugin facade passed to `connect(version, pluginName)` and to legacy IIFE
+ * bundles. Mutating calls, listeners and pickers are scoped to one plugin activation so unloading
+ * releases them; APIs this runtime does not implement fail explicitly.
+ */
+
 import type { ComponentType, ReactNode } from 'react';
 import {
   bindPickerRequestOwner,
@@ -20,6 +28,7 @@ export interface RouterLike {
   removeEventListener(event: string, listener: (...args: unknown[]) => unknown): void;
 }
 
+/** Host dependencies injected into the loader API for one plugin activation. */
 export interface LoaderApiOptions {
   /** Daemon origin used for the fetch proxy and external resource URLs. */
   origin: string;
@@ -31,6 +40,7 @@ export interface LoaderApiOptions {
   pickerOwner?: object;
 }
 
+/** Toast payload accepted by `toaster.toast`; extra plugin keys are preserved. */
 export interface ToastData {
   title?: ReactNode;
   body?: ReactNode;
@@ -41,11 +51,16 @@ export interface ToastData {
   [key: string]: unknown;
 }
 
+/** Handle for one active toast; dismissing it removes only that toast. */
 export interface ToastNotification {
   data: ToastData;
   dismiss: () => void;
 }
 
+/**
+ * Decky's router hook surface. This clean-room runtime does not patch Steam's router, so mutation
+ * methods throw `UnsupportedFeatureError` and `waitForUnlock` resolves immediately.
+ */
 export interface RouterHook {
   addRoute(path: string, component: ComponentType<never>): void;
   addPatch<T>(path: string, patch: T): T;
@@ -56,6 +71,7 @@ export interface RouterHook {
   waitForUnlock(): Promise<void>;
 }
 
+/** Public `@decky/api` surface exposed to a plugin module. */
 export interface DeckyApi {
   _version: number;
   call<Args extends unknown[] = [], Return = void>(route: string, ...args: Args): Promise<Return>;
@@ -456,6 +472,10 @@ export interface LegacyPluginApi {
   removeCssFromTab(tab: string, cssId: string): void;
 }
 
+/**
+ * Builds the compatibility API handed to legacy IIFE plugin bundles: plugin- and server-scoped
+ * calls, pickers, tab helpers and CSS injection. Private or empty utility routes are rejected.
+ */
 export function createLegacyPluginApi(
   router: RouterLike,
   pluginName: string,

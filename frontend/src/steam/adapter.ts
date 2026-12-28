@@ -6,8 +6,10 @@
  * `SP_JSX` and `SP_REACTDOM` are available, regardless of how the page produced them.
  */
 
+/** Module system detected in the running Steam client. */
 export type SteamClientMode = 'webpack' | 'esm' | 'unknown';
 
+/** Read-only capabilities observed on the Steam page during bootstrap. */
 export interface SteamEnvironment {
   mode: SteamClientMode;
   hasReactGlobals: boolean;
@@ -15,6 +17,7 @@ export interface SteamEnvironment {
   hasEsmLibrary: boolean;
 }
 
+/** Browser globals inspected for Steam runtime detection. */
 export interface AdapterScope {
   SP_REACT?: unknown;
   SP_REACTDOM?: unknown;
@@ -45,6 +48,7 @@ export function detectSteamEnvironment(
   };
 }
 
+/** Bootstrap path selected for the detected environment. */
 export type BootstrapStrategy = 'globals' | 'webpack' | 'esm' | 'unknown';
 
 /** Chooses the bootstrap path that can actually run in the detected page. */

@@ -1,3 +1,10 @@
+/**
+ * Shared Quick Access Menu visibility signal owned by the panel host.
+ *
+ * Exposes the clean-room implementation of `@decky/api`'s `useQuickAccessVisible` hook so plugins
+ * observe host visibility changes without a second source of truth.
+ */
+
 import { useEffect, useState } from 'react';
 
 let quickAccessVisible = false;

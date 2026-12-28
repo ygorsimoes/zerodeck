@@ -1,9 +1,14 @@
-// Fallback shown when the loader cannot initialize. Keep this module dependency-free: it must work
-// without Steam React globals.
+/**
+ * Dependency-free fallback entry shown when the loader cannot initialize.
+ *
+ * Must work without Steam React globals. A delayed module from an obsolete CEF attempt refuses to
+ * paint over the current page, keeping the failure visible only for the active attempt/context.
+ */
 import { type CefInjectionInfo, isSuperseded, readInjection } from './cef-attempt.ts';
 import { renderFallback } from './fallback-banner.ts';
 import { discoverVisibleContext, type SurfaceGlobalScope } from './qam/context.ts';
 
+/** Bootstrap state fields the fallback reads without trusting a stale attempt's globals. */
 export interface FallbackBootstrapState {
   status?: 'pending' | 'loading' | 'failed' | 'active';
   attempt?: string;
@@ -12,6 +17,7 @@ export interface FallbackBootstrapState {
   mount?: string;
 }
 
+/** Global scope carrying the injected CEF tuple, bootstrap state and teardown marker. */
 export interface FallbackScope extends SurfaceGlobalScope {
   __zerodeckCef?: Partial<CefInjectionInfo>;
   __zerodeckBootstrap?: FallbackBootstrapState;
@@ -19,6 +25,7 @@ export interface FallbackScope extends SurfaceGlobalScope {
   __zerodeckTeardown?: () => void;
 }
 
+/** Chooses the user-facing failure message for the detected bootstrap strategy (default global). */
 export function fallbackMessage(strategy?: string): string {
   const resolved = strategy ?? (globalThis as FallbackScope).__zerodeckSteamStrategy;
   return resolved === 'esm'
@@ -55,6 +62,7 @@ export function shouldRenderFallback(scope: FallbackScope, injection: CefInjecti
   return true;
 }
 
+/** Renders the fallback banner when the injected attempt is still current; returns whether shown. */
 export function showFallback(
   scope: FallbackScope = globalThis as FallbackScope,
   moduleUrl: string = import.meta.url,

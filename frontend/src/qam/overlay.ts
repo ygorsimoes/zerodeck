@@ -1,6 +1,14 @@
+/**
+ * Page-overlay surface adapter for the QAM panel.
+ *
+ * Mounts a dedicated container into the visible Steam document using Steam's ReactDOM; a failed
+ * render releases the root and leaves no orphan host element.
+ */
+
 import type { QamContext } from './context.ts';
 import type { QamSurfaceAdapter, SteamReactDom } from './surface.ts';
 
+/** Target context, panel factory and optional injected ReactDOM/container id. */
 export interface OverlaySurfaceOptions {
   context: QamContext;
   panel: () => unknown;

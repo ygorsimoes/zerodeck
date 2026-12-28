@@ -1,9 +1,14 @@
 /** Bounded guard that stops retrying a structurally incompatible Steam build. */
 
+/** Failure budget for one Steam build; defaults to two attempts. */
 export interface QamGuardOptions {
   maxFailures?: number;
 }
 
+/**
+ * Remembers repeated native injection failures for the observed Steam build. A different build
+ * resets the history; success clears the failure count without unblocking another build.
+ */
 export class QamGuard {
   private readonly maxFailures: number;
   private failures = 0;

@@ -1,3 +1,4 @@
+/// `contracts`: dependency-free wire DTOs, route/limit tables, and protocol errors (`caps: []`).
 Package {
     name: "contracts"
     version: "0.1.0"

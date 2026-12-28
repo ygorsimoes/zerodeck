@@ -1,20 +1,18 @@
 /// Neutral plugin manifest, inventory, health, privilege and install-source DTOs.
-/// Authority: `crates/zerodeck-protocol/src/plugin.rs`, `crates/zerodeck-protocol/src/manifest.rs`,
-/// `crates/zerodeck-platform/src/privilege.rs:15-20`, `crates/zerodeck-server/src/ws/dispatch.rs:181-199`,
-/// `crates/zerodeck-core/src/installer.rs:34-43,179-215`.
+/// Field names and serialized forms are the `/ws` and `plugin.json`/`package.json`
+/// wire contract, so they must match the daemon, frontend and plugin-host parsers.
 /// Data only: no manifest/archive parsing, no filesystem access, no `caps`.
 namespace contracts.plugin
 
-/// Privilege drop target for a plugin worker.
-/// `crates/zerodeck-platform/src/privilege.rs:15-20`.
+/// Privilege drop target for a plugin worker: run as the unprivileged host user or as root
+/// (only plugins declaring the `"root"` flag).
 @derive(Copy, Eq, Show)
 pub enum PrivilegeTarget {
     HostUser
     Root
 }
 
-/// Worker lifecycle state on the wire (`#[serde(rename_all = "PascalCase")]`).
-/// `crates/zerodeck-protocol/src/plugin.rs:12-25`.
+/// Worker lifecycle state on the wire, serialized in `PascalCase`.
 @std.Json(rename_all: "PascalCase")
 @derive(std.Json, Copy, Eq, Show)
 pub enum PluginState {
@@ -26,13 +24,13 @@ pub enum PluginState {
     Stopping
 }
 
-/// Frontend bundle loading mode (`PluginLoadType`, `crates/zerodeck-protocol/src/manifest.rs:5-30`),
-/// serialized as the integer `0` or `1`.
+/// Frontend bundle loading mode: legacy `eval` IIFE, serialized as integer `0`.
 pub const PLUGIN_LOAD_TYPE_LEGACY_EVAL_IIFE: u8 = 0
+/// Frontend bundle loading mode: ES module v1, serialized as integer `1`.
 pub const PLUGIN_LOAD_TYPE_ES_MODULE_V1: u8 = 1
 
-/// Parsed `plugin.json` manifest; wire field names are snake_case.
-/// `crates/zerodeck-protocol/src/manifest.rs:34-58`.
+/// Parsed `plugin.json` manifest; wire field names are snake_case and `backend` is optional
+/// (present as `null` when absent).
 @derive(std.Json, Eq, Show)
 pub struct PluginManifest {
     pub name: str
@@ -42,8 +40,7 @@ pub struct PluginManifest {
     pub backend: Option<str>
 }
 
-/// One external binary described by `package.json` `remote_binary`.
-/// `crates/zerodeck-protocol/src/manifest.rs:80-87`.
+/// One external binary described by `package.json` `remote_binary`; `sha256hash` is optional.
 @derive(std.Json, Eq, Show)
 pub struct RemoteBinarySpec {
     pub name: str
@@ -52,7 +49,6 @@ pub struct RemoteBinarySpec {
 }
 
 /// Optional `package.json` metadata; wire `type` comes from `package_type`.
-/// `crates/zerodeck-protocol/src/manifest.rs:62-78`.
 @derive(std.Json, Eq, Show)
 pub struct PackageManifest {
     pub version: Option<str>
@@ -61,8 +57,7 @@ pub struct PackageManifest {
     pub remote_binary: Vec<RemoteBinarySpec>
 }
 
-/// One plugin entry from `loader/get_plugins` (`PluginSummary`,
-/// `crates/zerodeck-protocol/src/plugin.rs:29-54`). Optional fields are `null` on the wire,
+/// One plugin entry from `loader/get_plugins`. Optional fields are `null` on the wire,
 /// and a missing `state` defaults to `Stopped`, never `Running`.
 @derive(std.Json, Eq, Show)
 pub struct PluginEntry {
@@ -77,7 +72,7 @@ pub struct PluginEntry {
     pub revision: Option<str>
 }
 
-/// `loader/get_plugins` with `{"include_revision": true}` (`dispatch.rs:181-199`).
+/// `loader/get_plugins` response when `{"include_revision": true}` is passed.
 /// Without that argument the route returns a bare `PluginEntry[]` instead.
 @derive(std.Json, Eq, Show)
 pub struct InventorySnapshot {
@@ -85,8 +80,7 @@ pub struct InventorySnapshot {
     pub plugins: Vec<PluginEntry>
 }
 
-/// One plugin health entry from `zerodeck/health`
-/// (`PluginHealthEntry`, `crates/zerodeck-protocol/src/plugin.rs:57-70`).
+/// One plugin health entry from `zerodeck/health`; unavailable metrics are `null`.
 @derive(std.Json, Show)
 pub struct PluginHealthEntry {
     pub name: str
@@ -96,15 +90,15 @@ pub struct PluginHealthEntry {
     pub cpu_seconds: Option<f64>
 }
 
-/// Parsed install source produced by `parse_install_source`
-/// (`crates/zerodeck-core/src/installer.rs:34-43,179-215`), retained as neutral data.
+/// Parsed install source produced by `parse_install_source`, retained as neutral data.
+/// Local archives carry `user_confirmed`; remote archives may pin an optional `sha256`.
 @derive(Eq, Show)
 pub enum InstallSource {
     RemoteZip { url: str, sha256: Option<str> }
     LocalZip { path: str, sha256: Option<str>, user_confirmed: bool }
 }
 
-/// Install type hint accepted alongside an install source (`installer.rs:170-174`).
+/// Install type hint accepted alongside an install source, restricting the accepted source kind.
 @derive(Copy, Eq, Show)
 pub enum InstallTypeHint {
     Any

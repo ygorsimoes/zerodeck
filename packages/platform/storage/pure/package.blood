@@ -1,3 +1,4 @@
+/// `storage_pure`: pure path-jail, ownership, generation and privilege rules (no caps, no I/O).
 Package {
     name: "storage_pure"
     version: "0.1.0"

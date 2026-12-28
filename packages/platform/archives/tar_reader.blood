@@ -1,30 +1,29 @@
 /// Incremental TAR (USTAR/PAX/GNU) reader, optionally wrapped in gzip.
 ///
-/// The accepted entry policy mirrors release staging in
-/// `crates/zerodeck-release/src/archive.rs`: the module header (`:1-4`) accepts only regular
-/// files and directories, rejects links (`:276-283`), rejects devices/FIFOs and every other
-/// unsupported type (`:284-291`), rejects duplicate entries (`:293-296`), validates normalized
-/// paths (`:235-250`), and refuses group/other-writable modes (`:297-309`). The resource ceilings
-/// reuse the project archive bounds (`crates/zerodeck-core/src/archive.rs:12-16` and
-/// `crates/zerodeck-core/src/installer.rs:26-27`): 10,000 entries, 64 MiB per entry, and 512 MiB
-/// total uncompressed content.
+/// The accepted entry policy mirrors release staging: only regular files and directories are
+/// accepted, links, devices/FIFOs, sparse entries and every other unsupported type are rejected,
+/// duplicate entries are rejected, paths are normalized and validated, and group/other-writable
+/// modes are refused. The resource ceilings reuse the project archive bounds: 10,000 entries,
+/// 64 MiB per entry, and 512 MiB total uncompressed content.
 ///
 /// Every byte is pulled incrementally from the open descriptor; gzip input is decoded through
 /// `std.compress.gzip.Decoder` with a bounded step, and `TarCounters` accounts for ordinary
 /// headers, metadata extension blocks (PAX `x`/`g` and GNU `L`/`K`), and file content separately.
 namespace archives
 
+/// TAR block size in bytes (`512`).
 pub const TAR_BLOCK_SIZE: u64 = 512u64
 priv const TAR_READ_CHUNK: u64 = 65_536u64
-/// 10,000 entries: `crates/zerodeck-core/src/archive.rs:15-16`.
+/// Maximum entries accepted in a TAR archive: 10,000.
 pub const DEFAULT_MAX_TAR_ENTRIES: u64 = 10_000u64
-/// 512 MiB total uncompressed: `crates/zerodeck-core/src/archive.rs:12-13`.
+/// Maximum total uncompressed bytes across all entries: 512 MiB.
 pub const DEFAULT_MAX_TAR_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
-/// 64 MiB per entry: `pkg/zip` reference cap carried over as the archive entry ceiling.
+/// Per-entry uncompressed size limit: 64 MiB (same ceiling as ZIP entries).
 pub const DEFAULT_MAX_TAR_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 /// Bound on one PAX/GNU metadata payload, matching `pkg/tar`'s 64 KiB extension cap.
 pub const DEFAULT_MAX_TAR_METADATA_BYTES: u64 = 65_536u64
 
+/// TAR reader limits and mode policy; defaults match the `DEFAULT_MAX_TAR_*` constants.
 @derive(Eq, Show, Copy)
 pub struct TarLimits {
     pub max_entries: u64 = DEFAULT_MAX_TAR_ENTRIES
@@ -34,6 +33,7 @@ pub struct TarLimits {
     pub allow_writable_modes: bool = false
 }
 
+/// Returns the project default TAR limits.
 pub fn TarLimits.default() -> TarLimits { TarLimits {} }
 
 /// Accepted entry types: staging rejects links, devices, FIFOs and sparse entries.

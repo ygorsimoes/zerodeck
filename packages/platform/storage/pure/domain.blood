@@ -1,9 +1,7 @@
-/// Pure domain rules ported from `crates/zerodeck-platform/src/` and the generation / ownership
-/// rules around it. No `needs`, no `caps`, no filesystem: every OS fact (`stat`, `lstat`, env
-/// lookup, passwd text) is passed in by an adapter in `packages/platform/storage/`.
-///
-/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
-/// this is a clean-room Blood restatement of the public contracts.
+/// Pure domain rules for path-jail component classification, ownership decisions, generation
+/// layout/identity validation, path fallback, and privilege-target resolution.
+/// No `needs`, no `caps`, no filesystem: every OS fact (`stat`, `lstat`, env lookup, passwd and
+/// group text) is passed in by an adapter in `packages/platform/storage/`.
 namespace storage_pure
 
 // ---------------------------------------------------------------------------
@@ -13,11 +11,8 @@ namespace storage_pure
 /// Rejects NUL bytes, POSIX absolute paths, backslashes, Windows drive/UNC prefixes and `..`,
 /// then returns the normalized non-empty component names (`.` and repeated separators removed).
 ///
-/// Sources: `crates/zerodeck-platform/src/safe_path.rs:78-90` (`resolve`),
-/// `crates/zerodeck-platform/src/safe_path.rs:117-131` (`open`), which reject
-/// `Component::Prefix(_) | Component::RootDir | Component::ParentDir` and allow
-/// `Component::CurDir | Component::Normal(_)`. Backslashes are rejected everywhere (fail closed)
-/// so Windows-separator traversals cannot diverge between ZIP/TAR and filesystem paths.
+/// Backslashes are rejected everywhere (fail closed) so Windows-separator traversals cannot
+/// diverge between ZIP/TAR and filesystem paths.
 pub fn relative_components(rel: str) -> Option<Vec<str>> {
     if rel.len() == 0u64 || has_nul(rel) {
         return .None
@@ -47,19 +42,15 @@ pub fn relative_components(rel: str) -> Option<Vec<str>> {
     .Some(out)
 }
 
-/// Equivalent of `zip::ZipFile::enclosed_name()` used at
-/// `crates/zerodeck-core/src/archive.rs:204-206` (Zip-Slip check before extraction).
-///
-/// Returns the normalized relative path when every component stays below the extraction root,
-/// or `.None` for absolute names, Windows prefixes, `..`, NUL, and empty results. The ZIP crate
-/// uses host `Path` components; rejecting `\` and drive prefixes on every host is fail-closed.
+/// Zip-Slip guard for archive entries: returns the normalized relative path when every component
+/// stays below the extraction root, or `.None` for absolute names, Windows prefixes, `..`, NUL,
+/// and empty results. Rejecting `\` and drive prefixes on every host is fail-closed.
 pub fn enclosed(name: str) -> Option<str> {
     let .Some(parts) = relative_components(name) else { return .None }
     .Some(std.text.join(parts, "/"))
 }
 
-/// Windows drive (`C:...`) or UNC (`\\server\share`) prefix, mirroring `Component::Prefix(_)` in
-/// `crates/zerodeck-platform/src/safe_path.rs:82` and `crates/zerodeck-platform/src/safe_path.rs:122`.
+/// True for a Windows drive (`C:...`) or UNC (`\\server\share`) prefix.
 pub fn has_win_prefix(path: str) -> bool {
     if path.len() >= 2u64
         && std.text.is_ascii_alpha(std.text.byte(path, 0u64))
@@ -74,8 +65,8 @@ fn has_nul(s: str) -> bool {
     std.text.find_byte_in(s, 0u64, std.text.len(s), 0u8) < std.text.len(s)
 }
 
-/// Component-wise prefix containment used by `SafePath::resolve` (`safe_path.rs:98`) and
-/// `SafePathSet::resolve` (`safe_path.rs:316`): `/a/b` contains `/a/b/c` but not `/a/bc`.
+/// Component-wise prefix containment used by `SafePath.resolve` and `SafePathSet.resolve`:
+/// `/a/b` contains `/a/b/c` but not `/a/bc`.
 pub fn is_under(path: str, root: str) -> bool {
     let p = trim_seps(path)
     let r = trim_seps(root)
@@ -101,8 +92,7 @@ fn trim_seps(path: str) -> str {
 // Ownership decision from a caller-supplied `lstat` snapshot
 // ---------------------------------------------------------------------------
 
-/// The `lstat` fields an ownership check looks at
-/// (`crates/zerodeck-platform/src/ownership.rs:10-16`).
+/// The `lstat` fields an ownership check looks at.
 @derive(Copy, Eq)
 pub struct EntryMeta {
     pub uid: u32
@@ -110,8 +100,7 @@ pub struct EntryMeta {
     pub is_symlink: bool
 }
 
-/// Why an entry is not safe to run as root
-/// (`crates/zerodeck-platform/src/ownership.rs:18-30`).
+/// Why an entry is not safe to run as root.
 @derive(Eq)
 pub enum ViolationKind {
     NotRootOwned { uid: u32 }
@@ -120,7 +109,7 @@ pub enum ViolationKind {
     Unreadable { detail: str }
 }
 
-/// `crates/zerodeck-platform/src/ownership.rs:32-43` (`Display for ViolationKind`).
+/// Formats a `ViolationKind` as its stable reason phrase.
 pub fn violation_message(kind: ViolationKind) -> str {
     match kind {
         .NotRootOwned { uid } => "owned by uid ${uid}, not root",
@@ -130,14 +119,14 @@ pub fn violation_message(kind: ViolationKind) -> str {
     }
 }
 
-/// Exact original message from `crates/zerodeck-platform/src/ownership.rs:47`
-/// (`#[error("`{path}` is not safe to run as root: {kind}")]`).
+/// Formats the stable ownership violation message
+/// (`` `path` is not safe to run as root: <kind> ``).
 pub fn ownership_violation_message(path: str, kind: ViolationKind) -> str {
     "`${path}` is not safe to run as root: ${violation_message(kind)}"
 }
 
-/// Exact priority from `crates/zerodeck-platform/src/ownership.rs:56-68`: symlink first, then
-/// `uid != 0`, then group/world write bits `0o022`.
+/// Checks an `lstat` snapshot in priority order: symlink first, then `uid != 0`, then
+/// group/world write bits `0o022`.
 pub fn check_entry(meta: EntryMeta) -> Option<ViolationKind> {
     if meta.is_symlink {
         return .Some(.Symlink)
@@ -153,10 +142,9 @@ pub fn check_entry(meta: EntryMeta) -> Option<ViolationKind> {
 
 /// Adopt / refuse / quarantine decision over the same `lstat` snapshot.
 ///
-/// `check_entry` (`ownership.rs:56-68`) only returns a violation; the recovery policy in
-/// `crates/zerodeck-platform/src/ownership.rs:3-4` (a `"root"` plugin must live in a tree only root
-/// can change) and `crates/zerodeck-platform/src/privilege.rs:254-256` (refuse to follow symlinks
-/// when adopting a directory) gives the three-way action:
+/// `check_entry` only returns a violation; the recovery policy (a `"root"` plugin must live in a
+/// tree only root can change, and adopting a directory must never follow a symlink) gives the
+/// three-way action:
 /// - `.Adopt`: root-owned, regular, not group/world writable;
 /// - `.Refuse`: wrong owner or group/world writable — an existing entry may not be trusted;
 /// - `.Quarantine`: symlink or uninspectable entry — active redirection or fail-closed error.
@@ -167,6 +155,7 @@ pub enum OwnershipDecision {
     Quarantine { kind: ViolationKind }
 }
 
+/// Decides whether to adopt, refuse or quarantine an entry from its `lstat` snapshot.
 pub fn decide_ownership(meta: EntryMeta) -> OwnershipDecision {
     let .Some(kind) = check_entry(meta) else { return .Adopt }
     match kind {
@@ -178,7 +167,7 @@ pub fn decide_ownership(meta: EntryMeta) -> OwnershipDecision {
 }
 
 fn fmt_octal(mode: u32) -> str {
-    // Rust `{mode:#o}` for the small permission words checked here.
+    // Format the permission word as an octal `0o...` literal for stable messages.
     let digits = std.text.with_capacity(8u64)
     std.text.push(mut digits, "0o")
     let n = mode
@@ -202,15 +191,21 @@ fn fmt_octal(mode: u32) -> str {
 // Generation layout validation from caller-supplied `lstat` snapshots
 // ---------------------------------------------------------------------------
 
+/// Relative path of the daemon binary inside a generation (`bin/zerodeckd`).
 pub const DAEMON: str = "bin/zerodeckd"
+/// Relative path of the optional controller binary inside a generation.
 pub const CONTROLLER: str = "bin/zerodeckctl"
+/// Relative path of the Python host directory inside a generation.
 pub const PYTHON_DIR: str = "python"
+/// Relative path of the frontend bundle directory inside a generation.
 pub const FRONTEND_DIR: str = "frontend"
+/// Relative path of the generation's release manifest (`release.json`).
 pub const RELEASE_MANIFEST: str = "release.json"
+/// Maximum accepted `release.json` size in bytes (64 KiB).
 pub const MAX_RELEASE_MANIFEST_BYTES: u64 = 65536u64
 
-/// `crates/zerodeck-platform/src/generation.rs:17-40` (`LayoutError`), omitting `Manifest`
-/// (manifest parsing belongs to the release-contract crate) and representing `Io` details as `str`.
+/// Generation tree validation failure, omitting manifest schema parsing (that belongs to the
+/// release contract) and representing I/O details as `str`.
 @derive(Eq)
 pub enum LayoutError {
     Missing { entry: str }
@@ -219,7 +214,7 @@ pub enum LayoutError {
     Io { path: str, detail: str }
 }
 
-/// Original messages from `crates/zerodeck-platform/src/generation.rs:20-39`.
+/// Formats a `LayoutError` as its stable human-readable message.
 pub fn layout_error_message(err: LayoutError) -> str {
     match err {
         .Missing { entry } => "generation is missing `${entry}`",
@@ -229,8 +224,8 @@ pub fn layout_error_message(err: LayoutError) -> str {
     }
 }
 
-/// `crates/zerodeck-platform/src/generation.rs:185-197`: `mode & 0o111 != 0` and
-/// `mode & 0o022 == 0` (executable, not group/world writable).
+/// Executable permission check: `mode & 0o111 != 0` and `mode & 0o022 == 0`
+/// (executable, not group/world writable).
 pub fn is_valid_executable_mode(mode: u32) -> bool {
     mode & 0o111u32 != 0u32 && mode & 0o022u32 == 0u32
 }
@@ -263,11 +258,10 @@ pub struct GenerationEntryStats {
     pub bin_parent: EntryStat
 }
 
-/// Validates the immutable generation entries in the exact order of
-/// `crates/zerodeck-platform/src/generation.rs:60-97`:
+/// Validates the immutable generation entries in order:
 /// `bin/zerodeckd` (required + executable), optional `bin/zerodeckctl` (executable when present),
 /// `python`, `frontend`, `release.json`. Parent components below the root must be real
-/// directories (`generation.rs:147-164`), and symlinks are `BadEntry` (`generation.rs:166-183`).
+/// directories, and symlinks are `BadEntry`.
 pub fn check_generation_entries(s: GenerationEntryStats) -> Option<LayoutError> {
     match s.bin_parent.kind {
         .Dir => {}
@@ -313,8 +307,7 @@ pub fn check_generation_entries(s: GenerationEntryStats) -> Option<LayoutError> 
 // Generation identity, current reference and quarantine rules
 // ---------------------------------------------------------------------------
 
-/// Lowercase 64-character SHA-256 hex digest
-/// (`crates/zerodeck-updater/src/generation.rs:192-204`).
+/// True for a lowercase 64-character hexadecimal SHA-256 digest.
 pub fn is_valid_generation_id(id: str) -> bool {
     if id.len() != 64u64 {
         return false
@@ -330,12 +323,12 @@ pub fn is_valid_generation_id(id: str) -> bool {
     true
 }
 
-/// `current` reference trim (`crates/zerodeck-updater/src/generation.rs:394-406`).
+/// Trims whitespace from a `current` reference file value.
 pub fn normalize_current_reference(raw: str) -> str {
     std.text.trim(raw)
 }
 
-/// Deduped quarantine list (`crates/zerodeck-updater/src/state.rs:262-266`).
+/// Appends a generation ID to a deduplicated quarantine list, preserving existing order.
 pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
     let out = Vec.new<str>()
     let found = false
@@ -355,10 +348,7 @@ pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
 // PlatformPaths environment fallback chain
 // ---------------------------------------------------------------------------
 
-/// `(user_home, unprivileged_root, privileged_root)` from injected `(key, value)` pairs.
-/// Sources: `crates/zerodeck-platform/src/paths.rs:20-42`: empty values are skipped,
-/// `DECKY_USER_HOME` -> `HOME` -> `/home/deck`; `UNPRIVILEGED_PATH` -> `DECKY_HOME` ->
-/// `<user_home>/homebrew`; `PRIVILEGED_PATH` -> `<unprivileged_root>`.
+/// Looks up `key` in injected `(key, value)` environment pairs, returning the first match.
 pub fn lookup_env(entries: [(str, str)], key: str) -> Option<str> {
     for (k, v) in entries {
         if k == key {
@@ -375,6 +365,10 @@ fn non_empty_env(entries: [(str, str)], key: str) -> Option<str> {
     }
 }
 
+/// Resolves `(user_home, unprivileged_root, privileged_root)` from injected `(key, value)`
+/// pairs. Empty values are skipped in the fallback chain: `DECKY_USER_HOME` -> `HOME` ->
+/// `/home/deck`; `UNPRIVILEGED_PATH` -> `DECKY_HOME` -> `<user_home>/homebrew`;
+/// `PRIVILEGED_PATH` -> `<unprivileged_root>`.
 pub fn resolve_paths(entries: [(str, str)]) -> (str, str, str) {
     let user_home = match non_empty_env(entries, "DECKY_USER_HOME") {
         .Some(v) => v,
@@ -397,8 +391,7 @@ pub fn resolve_paths(entries: [(str, str)]) -> (str, str, str) {
     (user_home, unprivileged_root, privileged_root)
 }
 
-/// Sorted, deduplicated filepicker roots
-/// (`crates/zerodeck-platform/src/paths.rs:86-97`).
+/// Sorted, deduplicated filepicker roots (`user_home`, `/run/media`, `unprivileged_root`).
 pub fn filepicker_roots(user_home: str, unprivileged_root: str) -> Vec<str> {
     let roots = [user_home.clone(), "/run/media", unprivileged_root.clone()]
     let sorted = Vec.new<str>()
@@ -416,22 +409,22 @@ pub fn filepicker_roots(user_home: str, unprivileged_root: str) -> Vec<str> {
 }
 
 // ---------------------------------------------------------------------------
-// Privilege target and host-user identity (pure part of privilege.rs)
+// Privilege target and host-user identity (pure part of privilege)
 // ---------------------------------------------------------------------------
 
-/// `crates/zerodeck-platform/src/privilege.rs:13-38`.
+/// Privilege drop target for a plugin worker: `HostUser` or `Root`.
 @derive(Copy, Eq)
 pub enum PrivilegeTarget {
     HostUser
     Root
 }
 
+/// Returns `.Root` when `requires_root` is true, otherwise `.HostUser`.
 pub fn privilege_target_for_root(requires_root: bool) -> PrivilegeTarget {
     if requires_root { .Root } else { .HostUser }
 }
 
-/// Identity of the running process passed in by the OS adapter
-/// (`crates/zerodeck-platform/src/privilege.rs:40-48`).
+/// Identity of the running process passed in by the OS adapter (`uid`, `euid`, `gid`, `egid`).
 @derive(Copy, Eq)
 pub struct ProcessIdentity {
     pub uid: u32
@@ -440,6 +433,7 @@ pub struct ProcessIdentity {
     pub egid: u32
 }
 
+/// Resolved non-root host user identity used for plugin worker privilege drop.
 @derive(Eq)
 pub struct HostUserIdentity {
     pub username: str
@@ -456,7 +450,8 @@ struct PasswdEntry {
     home_dir: str
 }
 
-/// `crates/zerodeck-platform/src/privilege.rs:183-210`.
+/// Parses `/etc/passwd`-format text into entries, skipping empty, comment and malformed lines;
+/// uid/gid values outside `u32` are skipped.
 pub fn parse_passwd(contents: str) -> Vec<PasswdEntry> {
     let out = Vec.new<PasswdEntry>()
     for raw in std.text.lines(contents) {
@@ -488,7 +483,8 @@ pub fn parse_passwd(contents: str) -> Vec<PasswdEntry> {
     out
 }
 
-/// `crates/zerodeck-platform/src/privilege.rs:212-240`.
+/// Parses `/etc/group`-format text and returns sorted, deduplicated supplemental gids for
+/// `username`, excluding `primary_gid`; malformed lines are skipped.
 pub fn parse_supplemental_groups(contents: str, username: str, primary_gid: u32) -> Vec<u32> {
     let gids = Vec.new<u32>()
     for raw in std.text.lines(contents) {
@@ -528,10 +524,10 @@ fn list_contains_trimmed(members: str, username: str) -> bool {
     false
 }
 
-/// `crates/zerodeck-platform/src/privilege.rs:125-180`: unprivileged bypasses `/etc/passwd`;
-/// root skips uid 0 everywhere and falls back `DECKY_USER` -> home owner uid -> `deck`, failing
-/// closed with `"set DECKY_USER or DECKY_USER_HOME to a non-root user"` when no non-root user is
-/// found (`privilege.rs:166-170`, `error.rs:24-25`).
+/// Resolves the host user for privilege dropping. An unprivileged process bypasses `/etc/passwd`
+/// and uses `DECKY_USER` or `uid-<uid>`. Root skips uid 0 everywhere and falls back `DECKY_USER`
+/// -> home owner uid -> `deck`, failing closed with `"set DECKY_USER or DECKY_USER_HOME to a
+/// non-root user"` when no non-root user is found.
 pub fn resolve_host_user_from(
     user_home: str,
     current: ProcessIdentity,

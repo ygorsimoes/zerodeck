@@ -1,7 +1,7 @@
 name: CI
 
 # Every job runs the same `just` recipe a developer runs locally. Blood verification runs inside
-# the pinned `tools/blood/Dockerfile` image (`zerodeck-blood-dev:0.0.24`); the remaining jobs use
+# the pinned `tools/blood/Dockerfile` image (`zerodeck-blood-dev:0.0.25`); the remaining jobs use
 # the `dev` image built by .github/actions/dev-image or their own pinned tools. Branch protection
 # keeps the required ids `blood`, `infra`, `python`, `frontend` and `docker` stable: `blood` is the
 # Blood verification (including the package graph, version and lock license/source policy), and

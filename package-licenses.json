@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "license_source": "Upstream package metadata from the pinned Blood repository (https://github.com/anomalyco/blood.git, MIT) at commit 41b020de0f8213cccfbd1d538d937ca0eb4b9c1a; package.blood carries no license field, so this sidecar records the reviewed SPDX license for each package.lock entry.",
+  "license_source": "Upstream package metadata from the pinned Blood repository (https://github.com/anomalyco/blood.git, MIT) at commit 427981f4d5a53da52eaa1f70b75170bd23c2de46; package.blood carries no license field, so this sidecar records the reviewed SPDX license for each package.lock entry.",
   "packages": {
     "html": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",
-      "commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
       "hash": "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7",
       "path": "pkg/html",
       "license": "MIT"
@@ -13,7 +13,7 @@
     "http": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",
-      "commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
       "hash": "blake3:3b9ff866b1360c009a7e267d965ff1ec76434ab76fa3a07d026cbb3b4ef9ee95",
       "path": "pkg/http",
       "license": "MIT"
@@ -21,7 +21,7 @@
     "schedule": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",
-      "commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
       "hash": "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b",
       "path": "pkg/schedule",
       "license": "MIT"
@@ -29,7 +29,7 @@
     "tls": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",
-      "commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
       "hash": "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136",
       "path": "pkg/tls",
       "license": "MIT"
@@ -37,7 +37,7 @@
     "tls.io": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",
-      "commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
       "hash": "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c",
       "path": "pkg/tls/io",
       "license": "MIT"
@@ -45,7 +45,7 @@
     "verify": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",
-      "commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
       "hash": "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a",
       "path": "pkg/verify",
       "license": "MIT"

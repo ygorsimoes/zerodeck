@@ -1,9 +1,8 @@
 /// Semantic version, release tag (`v<SemVer>`), and reserved beta number rules.
 ///
-/// Pure port of `crates/zerodeck-release/src/tag.rs`, SemVer checks in
-/// `crates/zerodeck-release/src/archive.rs` (`SEMVER_PATTERN`), strict release version rules in
-/// `crates/zerodeck-release/src/release.rs:1686-1688`, and reserved beta rules in
-/// `crates/zerodeck-release/src/release.rs:1027-1047,1172-1176`.
+/// Parses strict SemVer, enforces the `X.Y.Z` / `X.Y.Z-(alpha|beta|rc).N` release version
+/// contract without build metadata, and tracks reserved beta numbers so beta tags are never
+/// reused or skipped.
 namespace release
 
 /// Parsed semantic version (numeric core plus optional prerelease/build metadata).
@@ -93,7 +92,7 @@ priv fn valid_ident_list(s: str) -> bool {
     true
 }
 
-/// Parses a strict SemVer string matching `SEMVER_PATTERN` from `archive.rs`.
+/// Parses strict SemVer: numeric core without leading zeros plus optional prerelease/build identifiers.
 pub fn parse_semver(text: str) -> Option<SemVer> {
     if text.len == 0u64 {
         return .None
@@ -144,7 +143,7 @@ pub fn is_valid_semver(text: str) -> bool {
     parse_semver(text) is .Some(_)
 }
 
-/// Checks the strict release version contract from `release.rs:1686-1688`:
+/// Checks the strict release version contract:
 /// `X.Y.Z` or `X.Y.Z-(alpha|beta|rc).N` where `N >= 1` and there are no leading zeros.
 pub fn is_valid_release_version(text: str) -> bool {
     let .Some(v) = parse_semver(text) else { return false }
@@ -214,8 +213,8 @@ pub fn next_beta_version(tags: [str], base: str) -> str {
     "${base}-beta.${next}"
 }
 
-/// Validates an explicit beta version against `base` and already-reserved beta numbers
-/// (`crates/zerodeck-release/src/release.rs:1027-1047`).
+/// Validates an explicit beta version against `base` and already-reserved beta numbers;
+/// an existing matching tag stays valid.
 pub fn validate_explicit_beta(version: str, base: str, tags: [str]) -> Result<u64, str> {
     let .Some(number) = parse_beta_number(version, base) else {
         return .Err("an explicit beta version must be ${base}-beta.N, got ${version}")

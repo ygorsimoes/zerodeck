@@ -26,6 +26,7 @@ pub const WORKER_SATURATION_HEADROOM: u64 = 0u64
 pub const WORKER_DEGRADED_AFTER_NS: u64 = 5_000_000_000u64
 /// Stable structured log event and code for hung-worker saturation observability.
 pub const EVENT_WORKER_DEGRADED: str = "worker.degraded"
+/// Stable telemetry code reported when timed-out work exceeds saturation headroom.
 pub const CODE_WORKER_HUNG_SATURATION: str = "worker_hung_saturation"
 
 /// Discovered plugin metadata from `UNPRIVILEGED_PATH/plugins/<dir>`.
@@ -135,7 +136,9 @@ pub linear struct PluginWorker {
     pub startup_expected_uid: u32 = 0u32,
 }
 
+/// Maximum size of a plugin `plugin.json` or `package.json` manifest read (64 KiB).
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
+/// Maximum size of a `.zerodeck-revision` marker file (256 bytes).
 pub const MAX_PLUGIN_REVISION_BYTES: u64 = 256u64
 
 /// Reads a bounded regular file without following symlinks, returning UTF-8 text.
@@ -452,10 +455,12 @@ pub enum PythonHostProbe {
     ImportFailed { exit_code: i32, stderr: str },
 }
 
+/// True only when the probe reached `.Ready`.
 pub fn PythonHostProbe.is_ready(p: PythonHostProbe) -> bool {
     p is .Ready
 }
 
+/// Human-readable reason for a probe outcome, used in diagnostics and startup logs.
 pub fn PythonHostProbe.describe(p: PythonHostProbe) -> str {
     match p {
         .Ready => "ready".clone(),
@@ -2047,9 +2052,9 @@ pub fn update_worker_degradation(
 
 /// Queues a plugin method IPC call onto `worker` (non-blocking).
 ///
-/// `CallCoordinator` is the single source of truth for `WORKER_MAX_CONCURRENT_CALLS` (mirroring
-/// Rust `supervisor.rs` where dropping a timed-out call's permit allows new calls while the old
-/// worker method finishes). `w.in_flight_calls` tracks physical unanswered wire IPC frames, and
+/// `CallCoordinator` is the single source of truth for `WORKER_MAX_CONCURRENT_CALLS`: dropping a
+/// timed-out call's permit allows new calls while the old worker method finishes.
+/// `w.in_flight_calls` tracks physical unanswered wire IPC frames, and
 /// `WORKER_MAX_QUEUED_CALL_BYTES` bounds outbound socket buffering.
 pub fn PluginWorker.enqueue_call(
     mut w: PluginWorker,

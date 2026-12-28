@@ -1,3 +1,4 @@
+/// Pure v1 recovery-journal schema, parser, serializer, and crash-recovery decisions (`caps: []`).
 Package {
     name: "journal"
     version: "0.1.0"

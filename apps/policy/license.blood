@@ -3,20 +3,25 @@
 /// Mirrors the fail-closed rules and diagnostics of `tools/check-license.sh`.
 namespace policy
 
+/// Result of checking `package.lock` and `package-licenses.json`: number of verified locked
+/// dependencies plus any violation diagnostics.
 @derive(Eq)
 pub struct LicenseReport {
     pub checked: u64,
     pub errors: Vec<str>,
 }
 
+/// True when no license or origin violations were recorded.
 pub fn LicenseReport.is_ok(r: LicenseReport) -> bool {
     r.errors.len() == 0u64
 }
 
+/// Success line for human-readable output reporting `count` verified dependencies.
 pub fn format_license_human_ok(count: u64) -> str {
     "check-license: ok (${count} locked dependencies, licenses and origins verified)"
 }
 
+/// Formats violation lines with the `check-license` prefix and a trailing problem count.
 pub fn format_license_human_errors(errors: [str]) -> Vec<str> {
     let lines: Vec<str> = []
     for err in errors {
@@ -26,6 +31,7 @@ pub fn format_license_human_errors(errors: [str]) -> Vec<str> {
     lines
 }
 
+/// Serializes `report` as the machine-readable `ok`/`checked`/`errors` JSON object.
 pub fn format_license_json(report: LicenseReport) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()

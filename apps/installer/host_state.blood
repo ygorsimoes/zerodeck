@@ -93,8 +93,8 @@ fn journal_flags(root: str) -> (bool, bool) needs { std.sys.Fs } {
                 .Err(_) => return (false, true),
             }
             match journal.decide(journal.State { journal: j, marker }) {
-                // A committed leftover is cleaned by the next `begin_journal`, exactly like
-                // Rust `RecoveryJournal::begin`; only an uncommitted/ambiguous journal blocks.
+                // A committed leftover is cleaned by the next `begin_journal`; only an
+                // uncommitted or ambiguous journal blocks the host transaction.
                 .CleanupOnly => (false, false),
                 .RestoreBackups => (false, true),
                 .Nothing => (false, true),

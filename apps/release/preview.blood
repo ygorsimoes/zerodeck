@@ -1,16 +1,19 @@
 /// Signed preview descriptors, preview index and the manual preview publisher.
 ///
-/// Clean-room Blood port of `crates/zerodeck-release/src/preview.rs` and
-/// `preview_publish.rs` (schema 1/2 descriptors, monotonic signed index, revocations,
-/// immutable preview releases and index-last publication).
+/// Implements schema 1/2 preview descriptors (managed-only vs full asset table), a monotonic
+/// signed index with revocations, immutable preview prerelease publication and index-last
+/// updates. Descriptors and indexes are authenticated before any field is trusted; see
+/// `docs/architecture/preview-descriptors.md`.
 namespace release
 
+/// One preview asset bound by name, SHA-256 digest and byte size.
 pub struct PreviewAsset {
     pub name: str,
     pub digest: str,
     pub size: u64,
 }
 
+/// Full-preview asset table (managed, manual, installer, recover and units digest).
 pub struct PreviewAssets {
     pub managed: PreviewAsset,
     pub manual: PreviewAsset,
@@ -19,6 +22,7 @@ pub struct PreviewAssets {
     pub units: str,
 }
 
+/// Inputs for building a preview descriptor: PR, commit, run and artifact identity plus assets.
 pub struct DescriptorInput {
     pub pr: u64,
     pub head_sha: str,
@@ -39,6 +43,8 @@ pub struct DescriptorInput {
     pub expires: u64,
 }
 
+/// Signed preview descriptor binding PR/run/artifact identity, expiry and exact assets.
+/// Schema 1 is managed-only; schema 2 carries the full asset table.
 pub struct PreviewDescriptor {
     pub schema: u32,
     pub pr: u64,
@@ -58,6 +64,7 @@ pub struct PreviewDescriptor {
     pub expires: u64,
 }
 
+/// One preview index entry selecting a published preview release and its descriptor assets.
 pub struct PreviewIndexEntry {
     pub pr: u64,
     pub tag: str,
@@ -75,6 +82,7 @@ pub struct PreviewIndexEntry {
     pub expires: u64,
 }
 
+/// Signed preview index: monotonic sequence, expiry, revocations and active preview entries.
 pub struct PreviewIndex {
     pub schema: u32,
     pub sequence: u64,
@@ -83,12 +91,14 @@ pub struct PreviewIndex {
     pub entries: Vec<PreviewIndexEntry>,
 }
 
+/// Paths and tag written by `preview-prepare`: descriptor, detached signature and preview tag.
 pub struct PreviewPrepareOutcome {
     pub descriptor: str,
     pub signature: str,
     pub tag: str,
 }
 
+/// Inputs for publishing an immutable preview release and updating the signed index.
 pub struct PreviewPublishOptions {
     pub tag: str,
     pub release_id: Option<u64>,
@@ -102,6 +112,7 @@ pub struct PreviewPublishOptions {
     pub expires: u64,
 }
 
+/// Result of preview publication: tag, release id and whether the signed index changed.
 pub struct PreviewPublishOutcome {
     pub tag: str,
     pub release_id: u64,
@@ -179,6 +190,7 @@ fn prv_assets_to_json(mut w: std.json.Writer, a: PreviewAssets) {
     w.end_object()
 }
 
+/// Serializes a preview descriptor as JSON with a trailing newline; these exact bytes are signed.
 pub fn preview_descriptor_to_json(d: PreviewDescriptor) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -230,6 +242,7 @@ pub fn preview_descriptor_to_json(d: PreviewDescriptor) -> str {
     out
 }
 
+/// Serializes a `preview-prepare` input document using camelCase JSON keys.
 pub fn descriptor_input_to_json(d: DescriptorInput) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -344,6 +357,7 @@ priv fn prv_opt_asset(v: std.json.Value, key: str, label: str) -> Result<Option<
     }
 }
 
+/// Parses preview descriptor JSON, rejecting malformed types; semantic checks are separate.
 pub fn parse_preview_descriptor_text(text: str) -> Result<PreviewDescriptor, str> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
@@ -405,6 +419,7 @@ pub fn parse_preview_descriptor_text(text: str) -> Result<PreviewDescriptor, str
     })
 }
 
+/// Parses a `preview-prepare` input document with camelCase keys and optional assets.
 pub fn parse_descriptor_input_text(text: str) -> Result<DescriptorInput, str> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
@@ -441,6 +456,8 @@ pub fn parse_descriptor_input_text(text: str) -> Result<DescriptorInput, str> {
     })
 }
 
+/// Builds a schema 1 managed or schema 2 full descriptor, rejecting incomplete identity or
+/// missing full-preview assets.
 pub fn preview_descriptor_from_input(input: DescriptorInput) -> Result<PreviewDescriptor, str> {
     if input.pr == 0u64 || input.run_id == 0u64 || input.run_attempt == 0u64 || input.artifact_id == 0u64
         || input.head_sha.len != 40u64 || input.tested_sha.len != 40u64 || input.base_sha.len != 40u64
@@ -512,6 +529,7 @@ pub fn write_descriptor_input_file(path: str, input: DescriptorInput) -> Result<
     prv_write_text(path, descriptor_input_to_json(input))
 }
 
+/// Builds and signs a preview descriptor from an input file and returns its preview tag.
 pub fn prepare_preview(
     input_path: str,
     key: str,
@@ -545,6 +563,7 @@ priv fn prv_validate_asset_shape(asset: PreviewAsset, label: str) -> Result<(), 
     .Ok(())
 }
 
+/// Validates schema/scope consistency, identity, expiry (`expires > now`) and asset shapes.
 pub fn validate_preview_descriptor(d: PreviewDescriptor, now: u64) -> Result<(), str> {
     if d.schema != 1u32 && d.schema != 2u32 {
         return .Err("unsupported preview descriptor schema")
@@ -615,6 +634,7 @@ pub fn verify_descriptor_with_key(
     .Ok(descriptor)
 }
 
+/// Serializes the preview index as JSON with a trailing newline; these exact bytes are signed.
 pub fn preview_index_to_json(index: PreviewIndex) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -677,6 +697,7 @@ pub fn preview_index_to_json(index: PreviewIndex) -> str {
     out
 }
 
+/// Parses schema 1 preview index JSON, rejecting malformed revocations and entries.
 pub fn parse_preview_index_text(text: str) -> Result<PreviewIndex, str> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
@@ -773,6 +794,7 @@ priv fn prv_revocation_valid(value: str) -> bool {
     is_lower_hex_sha256(digest) && digest.len == 64u64
 }
 
+/// Validates schema, sequence floor, expiry, revocation syntax and duplicate entry keys.
 pub fn validate_preview_index(index: PreviewIndex, sequence_floor: u64, now: u64) -> Result<(), str> {
     if index.schema != 1u32 {
         return .Err("unsupported preview index schema ${index.schema}")
@@ -807,6 +829,7 @@ pub fn validate_preview_index(index: PreviewIndex, sequence_floor: u64, now: u64
     .Ok(())
 }
 
+/// Validates an index, writes JSON to `output` and signs it to `<output>.sig`.
 pub fn write_signed_index(index: PreviewIndex, key: str, output: str) -> Result<(), str>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
@@ -880,6 +903,7 @@ pub fn revoke_preview(
     .Ok(true)
 }
 
+/// Builds an index entry from a verified descriptor and the chosen asset/tag/descriptor names.
 pub fn preview_index_entry(
     descriptor: PreviewDescriptor,
     managed_name: str,
@@ -926,6 +950,8 @@ priv fn prv_entry_equal(a: PreviewIndexEntry, b: PreviewIndexEntry) -> bool {
         && a.descriptor_signature == b.descriptor_signature && a.expires == b.expires
 }
 
+/// Inserts or replaces the `(pr, digest)` entry, advancing sequence/expiry monotonically and
+/// returning `(index, changed)`; an identical existing entry is left unchanged.
 pub fn preview_upsert_entry(
     index_in: PreviewIndex,
     entry: PreviewIndexEntry,
@@ -977,6 +1003,7 @@ priv fn prv_verify_one_asset(asset: PreviewAsset, paths: Vec<str>) -> Result<(),
     .Ok(())
 }
 
+/// Verifies asset paths match the signed descriptor's expected names, exact set, sizes and digests.
 pub fn verify_descriptor_assets(
     descriptor: PreviewDescriptor,
     paths: Vec<str>,

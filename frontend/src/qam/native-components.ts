@@ -1,5 +1,8 @@
+/** Stable React fallbacks for native QAM primitives when Steam components are unavailable. */
+
 import { createElement, type ReactNode } from 'react';
 
+/** Props accepted by the native fallback wrappers; unknown attributes forward to the element. */
 export interface NativeFocusableProps {
   children?: ReactNode;
   [key: string]: unknown;

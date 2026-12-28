@@ -111,8 +111,7 @@ priv fn emit_copied_members(
     }
 }
 
-/// Produces a deliberately broken copy of an archive for negative validation tests
-/// (`crates/zerodeck-release/src/archive.rs:902-1070`).
+/// Produces a deliberately broken copy of an archive for negative validation tests.
 pub fn mutate_archive(
     source: str,
     destination: str,
@@ -231,8 +230,8 @@ pub struct LocalPackageOptions {
     pub outdir: str,
 }
 
-/// Produces the deterministic release archive pair, `install.sh.sha256`, and `SHA256SUMS.txt`
-/// matching `package.rs` layout and asset names.
+/// Produces the deterministic release archive pair, `install.sh.sha256` and `SHA256SUMS.txt`
+/// using the shared release layout and asset names.
 pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     verify_tag_matches_version(opts.tag, opts.version)?
     verify_build_id_for_tag(opts.tag, opts.build_id)?

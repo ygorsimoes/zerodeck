@@ -1,28 +1,26 @@
 /// Pure durable `UpdateState` schema v2 model, codec, v1 migration and confirmation.
 ///
-/// Mirrors `crates/zerodeck-updater/src/state.rs:11-630` and the durable `state/update.json`
-/// document written by `SchemaFile<UpdateState>`:
-/// - schema `2`, field order and `serde` defaults (`schema` defaults to 0, `data_schema` to 1);
+/// Covers the durable `state/update.json` document:
+/// - schema `2`, field order and defaults (`schema` defaults to 0, `data_schema` to 1);
 /// - `PendingOperation` externally tagged as `runtime` / `host` / `host_and_runtime`;
 /// - `Selection` as `"unknown"` or `{"follow": ...}` / `{"pinned": {...}}`;
-/// - `PreviewSession` (`crates/zerodeck-updater/src/preview.rs:53-83`) including assets, anchor,
-///   anchor host, anchor host backup and previous preview;
+/// - `PreviewSession` including assets, anchor, anchor host, anchor host backup and previous
+///   preview;
 /// - `HostIdentity`, `last_committed_transaction`, `rollback_selection`,
 ///   `rollback_data_schema`, `last_result` and `last_error`;
-/// - v1 → v2 migration with the externally observed `current` generation
-///   (`state.rs:278-430`);
-/// - `UpdateState::confirm` (`state.rs:168-261`) plus `revert` and quarantine semantics.
+/// - v1 → v2 migration with the externally observed `current` generation;
+/// - confirmation plus `revert` and quarantine semantics.
 ///
 /// Pure domain package (`caps: []`, no filesystem, clock, network or RNG).
 namespace state
 
-/// Current on-disk `UpdateState` schema (`state.rs:12`).
+/// Current on-disk `UpdateState` schema.
 pub const UPDATE_STATE_SCHEMA: u32 = 2u32
-/// Data schema understood by this controller (`state.rs:19`).
+/// Data schema understood by this controller.
 pub const CURRENT_DATA_SCHEMA: u32 = 1u32
-/// Schema of a durable preview session (`preview.rs:50`).
+/// Schema of a durable preview session.
 pub const PREVIEW_SESSION_SCHEMA: u32 = 1u32
-/// Legacy v1 state schema migrated on read (`state.rs:278`).
+/// Legacy v1 state schema migrated on read.
 pub const LEGACY_UPDATE_STATE_SCHEMA: u32 = 1u32
 
 const U32_MAX: u64 = 4294967295u64
@@ -39,6 +37,7 @@ pub enum StateError {
     InvalidVersion { field: str, value: str },
 }
 
+/// Stable machine-readable code for a state parse or migration failure.
 pub fn StateError.code(err: StateError) -> str {
     match err {
         .MalformedJson => "malformed_json",
@@ -51,7 +50,7 @@ pub fn StateError.code(err: StateError) -> str {
     }
 }
 
-/// Validated lowercase 64-character SHA-256 generation digest (`generation.rs:190-215`).
+/// Validated lowercase 64-character SHA-256 generation digest.
 @derive(Eq)
 pub struct GenerationId {
     pub value: str,
@@ -61,6 +60,7 @@ fn is_lower_hex_byte(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
 }
 
+/// True when `value` is a 64-character lowercase hexadecimal SHA-256 digest.
 pub fn valid_generation_id(value: str) -> bool {
     if value.len() != 64u64 {
         return false
@@ -73,6 +73,7 @@ pub fn valid_generation_id(value: str) -> bool {
     true
 }
 
+/// Parses a validated lowercase SHA-256 generation digest, failing closed to `.None`.
 pub fn parse_generation_id(value: str) -> Option<GenerationId> {
     if valid_generation_id(value) {
         .Some(GenerationId { value: value.clone() })
@@ -81,11 +82,12 @@ pub fn parse_generation_id(value: str) -> Option<GenerationId> {
     }
 }
 
+/// Returns the generation digest text.
 pub fn GenerationId.as_str(id: GenerationId) -> str {
     id.value.clone()
 }
 
-/// Release channel (`catalog.rs:38-68`).
+/// Release channel.
 @derive(Copy, Eq)
 pub enum Channel {
     Stable,
@@ -93,6 +95,7 @@ pub enum Channel {
     Testing,
 }
 
+/// Stable lowercase wire name for `Channel`.
 pub fn Channel.as_str(channel: Channel) -> str {
     match channel {
         .Stable => "stable",
@@ -101,14 +104,14 @@ pub fn Channel.as_str(channel: Channel) -> str {
     }
 }
 
-/// Expected release identity for a generation (`service.rs:274-283`).
+/// Expected release identity for a generation.
 @derive(Eq)
 pub struct ReleaseIdentity {
     pub version: str,
     pub build_id: str,
 }
 
-/// Operator selection policy (`state.rs:48-60`).
+/// Operator selection policy.
 @derive(Eq)
 pub enum Selection {
     Unknown,
@@ -116,7 +119,7 @@ pub enum Selection {
     Pinned { identity: ReleaseIdentity },
 }
 
-/// One confirmed generation plus the selection policy that produced it (`state.rs:23-34`).
+/// One confirmed generation plus the selection policy that produced it.
 @derive(Eq)
 pub struct ConfirmedGeneration {
     pub generation: GenerationId,
@@ -124,7 +127,7 @@ pub struct ConfirmedGeneration {
     pub data_schema: u32,
 }
 
-/// Installed host transaction identity (`state.rs:63-75`).
+/// Installed host transaction identity.
 @derive(Eq)
 pub struct HostIdentity {
     pub version: str,
@@ -133,14 +136,14 @@ pub struct HostIdentity {
     pub min_controller: str,
 }
 
-/// What a preview replaces (`preview.rs` protocol `PreviewScope`).
+/// What a preview replaces.
 @derive(Copy, Eq)
 pub enum PreviewScope {
     Managed,
     Full,
 }
 
-/// One exact archive of a full preview (`crates/zerodeck-protocol/src/preview.rs:34-44`).
+/// One exact archive of a full preview.
 @derive(Eq)
 pub struct PreviewAsset {
     pub name: str,
@@ -148,7 +151,7 @@ pub struct PreviewAsset {
     pub size: u64,
 }
 
-/// Full-scope preview asset table (`crates/zerodeck-protocol/src/preview.rs:46-60`).
+/// Full-scope preview asset table.
 @derive(Eq)
 pub struct PreviewAssets {
     pub managed: PreviewAsset,
@@ -158,7 +161,7 @@ pub struct PreviewAssets {
     pub units: str,
 }
 
-/// Durable preview session (`preview.rs:53-83`).
+/// Durable preview session.
 @derive(Eq)
 pub struct PreviewSession {
     pub schema: u32,
@@ -177,7 +180,7 @@ pub struct PreviewSession {
     pub expires: u64,
 }
 
-/// Durable transaction phases (`state.rs:576-602`).
+/// Durable transaction phases.
 @derive(Copy, Eq)
 pub enum TransactionPhase {
     Prepared,
@@ -190,6 +193,7 @@ pub enum TransactionPhase {
     Reverting,
 }
 
+/// Stable lowercase wire name for `TransactionPhase`.
 pub fn TransactionPhase.as_str(phase: TransactionPhase) -> str {
     match phase {
         .Prepared => "prepared",
@@ -203,6 +207,7 @@ pub fn TransactionPhase.as_str(phase: TransactionPhase) -> str {
     }
 }
 
+/// Debug label for `TransactionPhase` used in diagnostics.
 pub fn TransactionPhase.debug_name(phase: TransactionPhase) -> str {
     match phase {
         .Prepared => "Prepared",
@@ -216,7 +221,7 @@ pub fn TransactionPhase.debug_name(phase: TransactionPhase) -> str {
     }
 }
 
-/// What a pending transaction is allowed to change (`state.rs:434-466`).
+/// What a pending transaction is allowed to change.
 @derive(Eq)
 pub enum PendingOperation {
     Runtime {
@@ -235,7 +240,7 @@ pub enum PendingOperation {
     },
 }
 
-/// One durable activation attempt (`state.rs:469-506`).
+/// One durable activation attempt.
 @derive(Eq)
 pub struct PendingTransaction {
     pub id: std.Uuid,
@@ -250,7 +255,7 @@ pub struct PendingTransaction {
     pub preview_exit: bool,
 }
 
-/// Durable update state schema v2 (`state.rs:77-112`).
+/// Durable update state schema v2.
 @derive(Eq)
 pub struct UpdateState {
     pub schema: u32,
@@ -267,7 +272,7 @@ pub struct UpdateState {
     pub last_error: Option<str>,
 }
 
-/// Creates an empty v2 state document (`state.rs:116-133`).
+/// Creates an empty v2 state document.
 pub fn empty() -> UpdateState {
     UpdateState {
         schema: UPDATE_STATE_SCHEMA,
@@ -285,7 +290,7 @@ pub fn empty() -> UpdateState {
     }
 }
 
-/// Builds a confirmed generation with unknown selection (`state.rs:37-45`).
+/// Builds a confirmed generation with unknown selection.
 pub fn confirmed_unknown(generation: GenerationId) -> ConfirmedGeneration {
     ConfirmedGeneration {
         generation: generation.clone(),
@@ -294,7 +299,7 @@ pub fn confirmed_unknown(generation: GenerationId) -> ConfirmedGeneration {
     }
 }
 
-/// Creates a runtime transaction (`state.rs:509-529`).
+/// Creates a runtime transaction.
 pub fn runtime_pending(
     id: std.Uuid,
     previous: Option<GenerationId>,
@@ -315,7 +320,7 @@ pub fn runtime_pending(
     }
 }
 
-/// The runtime candidate of a pending transaction (`state.rs:540-548`).
+/// The runtime candidate of a pending transaction.
 pub fn PendingTransaction.runtime_candidate(pending: PendingTransaction) -> Option<GenerationId> {
     match pending.operation.clone() {
         .Runtime { candidate, .. } => .Some(candidate.clone()),
@@ -342,7 +347,7 @@ pub fn PendingTransaction.host_candidate(pending: PendingTransaction) -> Option<
     }
 }
 
-/// Records a rejected digest without duplicating it (`state.rs:298-303`).
+/// Records a rejected digest without duplicating it.
 pub fn UpdateState.quarantine(state: UpdateState, generation: GenerationId) -> UpdateState {
     let next = state.clone()
     if !contains_generation(next.quarantined.clone(), generation.clone()) {
@@ -360,7 +365,7 @@ fn contains_generation(items: Vec<GenerationId>, needle: GenerationId) -> bool {
     false
 }
 
-/// Abandons a failed/interrupted trial without changing confirmed/rollback (`state.rs:264-266`).
+/// Abandons a failed/interrupted trial without changing confirmed/rollback.
 pub fn UpdateState.revert(state: UpdateState) -> UpdateState {
     let next = state.clone()
     next.pending = .None

@@ -6,12 +6,11 @@
 /// `std.sys.Process` (never a shell), captures stdout/stderr, and returns the child exit code
 /// (including controller exit 75 "start required" and installer/controller arbitrary codes).
 ///
-/// Elevation mirrors `crates/zerodeck-updater/src/bin/zerodeck.rs` only: `sudo` when the
-/// command needs root state (`needs_privilege`) and `euid != 0`; repair uses `sudo` for the
-/// non-root caller while the given installer is already the pinned helper; restart uses
-/// `sudo -- /usr/bin/systemctl ...` outside root. No `pkexec`, polkit call or shell is
-/// synthesized here: admin authorization remains the controller's own contract
-/// (`crates/zerodeck-updater/src/admin/authorize.rs`).
+/// Elevation is limited to `sudo` when the command needs root state (`needs_privilege`) and
+/// `euid != 0`; repair uses `sudo` for the non-root caller while the given installer is already
+/// the pinned helper; restart uses `sudo -- /usr/bin/systemctl ...` outside root. No `pkexec`,
+/// polkit call or shell is synthesized here: admin authorization remains the controller's own
+/// contract.
 namespace zerodeck_cli
 
 /// Executable and directory paths resolved from the environment before target selection.
@@ -41,6 +40,7 @@ pub enum TargetRole {
     Systemd,
 }
 
+/// Program name reported for a delegated target role.
 pub fn TargetRole.as_str(role: TargetRole) -> str {
     match role {
         .Controller => "zerodeckctl",
@@ -87,14 +87,14 @@ priv fn failure(message: str) -> ExecOutcome {
     }
 }
 
-/// True when `--quiet` suppresses child stdout for `cmd` (Rust `suppress` rule).
+/// True when `--quiet` suppresses child stdout for `cmd` without hiding JSON output.
 pub fn quiet_suppresses(cmd: Command) -> bool {
     let flags: GlobalFlags = cmd.flags()
     flags.quiet && !flags.json && !keeps_stdout(cmd)
 }
 
-/// Derives the pinned installer path exactly as `zerodeck.rs::repair` does:
-/// `controller.parent()/zerodeck-install`, falling back to `<root>/bin/zerodeck-install`.
+/// Derives the pinned installer path as `controller.parent()/zerodeck-install`, falling back to
+/// `<root>/bin/zerodeck-install` when the controller has no parent directory.
 pub fn repair_installer_path(flags: GlobalFlags) -> str {
     let parent_res: Result<str, NotFound> = try std.path.parent(flags.controller)
     match parent_res {
@@ -170,8 +170,7 @@ priv fn restart_invocation(systemctl: str, euid: u32) -> Invocation {
 
 /// Pure target selection for every public subcommand.
 ///
-/// The returned `Invocation` argv is byte-for-byte the Rust contract in `zerodeck.rs`:
-/// global flags are resolved during parsing, `--root` is always last for controller and
+/// Global flags are resolved during parsing, `--root` is always last for controller and
 /// installer commands, and no argument is ever shell-interpolated.
 pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ResolvedTarget {
     let flags: GlobalFlags = cmd.flags()
@@ -210,8 +209,8 @@ pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Resol
     }
 }
 
-/// Builds a child environment that preserves the active environment while forcing
-/// `NO_COLOR=1` (matching `Command::env("NO_COLOR", "1")` in `zerodeck.rs`).
+/// Builds a child environment that preserves the active environment while forcing `NO_COLOR=1`;
+/// callers only use this when the target should not emit ANSI colors.
 priv fn child_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = Vec.new()
     let raw: Vec<(str, str)> = std.sys.Env.vars()
@@ -384,8 +383,8 @@ priv fn report_name_greater(a: str, b: str) -> bool {
     }
 }
 
-/// Mirrors `install_log.rs::reports_in` naming (`install-<millis>-<uuid>.log`), accepting the
-/// numeric timestamp prefix and `.log` suffix; junk files are ignored.
+/// Recognizes `install-<millis>-<uuid>.log` report names by their numeric timestamp prefix and
+/// `.log` suffix; junk files are ignored.
 priv fn is_install_report_name(name: str) -> bool {
     if name.len <= 12u64 || !name.starts_with("install-") || !name.ends_with(".log") {
         return false
@@ -468,10 +467,9 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
 /// Executes one parsed command through the selected target.
 ///
 /// This function only produces the streams/status; `main` writes them and calls `exit` with
-/// `exit_code`. A spawn/setup failure becomes `error_message` with exit code `1`, matching
-/// `zerodeck: <error>` in the Rust binary. A child's nonzero status is propagated verbatim
-/// for controller and installer targets (including 75); restart mirrors Rust's exit 1
-/// "daemon restart failed".
+/// `exit_code`. A spawn/setup failure becomes `error_message` with exit code `1`. A child's
+/// nonzero status is propagated verbatim for controller and installer targets (including 75);
+/// a failed daemon restart reports exit code `1` with `daemon restart failed`.
 pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ExecOutcome
     needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     match resolve_target(cmd, paths, env) {

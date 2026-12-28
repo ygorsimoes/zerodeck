@@ -35,7 +35,7 @@ pub fn is_valid_sha256(value: str) -> bool {
     true
 }
 
-/// Lowercases and trims an expected SHA-256 string (`backup.rs:281-286`).
+/// Lowercases and trims an expected SHA-256 string.
 priv fn normalize_expected_sha256(raw: str) -> Result<str, BackupError> {
     let trimmed = raw.trim().clone()
     if trimmed.len() != 64u64 {
@@ -57,8 +57,7 @@ priv fn normalize_expected_sha256(raw: str) -> Result<str, BackupError> {
     .Ok(out_str)
 }
 
-/// Rejects absolute, empty, traversal (`..`), backslash, NUL, or `.` archive paths
-/// (`crates/zerodeck-updater/src/backup.rs:1525-1556`).
+/// Rejects absolute, empty, traversal (`..`), backslash, NUL, or `.` archive paths.
 pub fn is_valid_relative_path(path: str) -> bool {
     if path.is_empty() || path.starts_with("/") || path.ends_with("/") {
         return false
@@ -148,13 +147,12 @@ pub fn validate_manifest(manifest: Manifest) -> Result<(), BackupError> {
     }
     let covered = validate_root_list(manifest.roots)?
     if manifest.schema == LEGACY_BACKUP_SCHEMA {
-        // Rust tolerates an unused/default `root_states` field on schema 1 manifests
-        // (`backup.rs:54-62`); restore ignores it for legacy schema 1.
+        // An unused/default `root_states` field is tolerated on schema 1 manifests; restore
+        // ignores it for legacy schema 1.
         return .Ok(())
     }
 
-    // Schema 2: exactly one state per covered root, no uncovered or repeated states
-    // (`crates/zerodeck-updater/src/backup.rs:342-364`).
+    // Schema 2: exactly one state per covered root, no uncovered or repeated states.
     let covered_set = std.Set.new<str>()
     for root in covered {
         let _ = covered_set.insert_str_view(root)

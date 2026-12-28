@@ -175,6 +175,7 @@ pub fn WsCdpClient.open(
     })
 }
 
+/// Closes the underlying socket if still open; idempotent for an already-closed client.
 pub fn WsCdpClient.close(c: WsCdpClient) needs { std.sys.Net } {
     match c.fd {
         .Some(f) => close_raw(f),

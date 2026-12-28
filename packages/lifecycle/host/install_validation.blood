@@ -1,7 +1,7 @@
 /// Space requirements and pre-mutation validation for a full host install.
 namespace host
 
-/// Required temporary filesystem space (`host.rs:119-125`).
+/// Required temporary filesystem space.
 pub fn required_temp_bytes(
     manual_archive_bytes: u64,
     managed_archive_bytes: u64,
@@ -13,8 +13,7 @@ pub fn required_temp_bytes(
     sat_add(sat_add(archives, extracted), SPACE_SAFETY_MARGIN_BYTES)
 }
 
-/// Required update-root filesystem space for staging and optional repair backup
-/// (`host.rs:1244-1260`).
+/// Required update-root filesystem space for staging and optional repair backup.
 pub fn required_root_bytes(
     managed_bytes: u64,
     existing_bytes: u64,
@@ -31,7 +30,7 @@ pub fn required_root_bytes(
     }
 }
 
-/// Ensures the private work directory is root-owned, non-symlink, and mode `0700` (`host.rs:1357`).
+/// Ensures the private work directory is root-owned, non-symlink, and mode `0700`.
 pub fn validate_work_dir(fact: WorkDirFact) -> Result<(), InstallRefusal> {
     if fact.is_symlink {
         return .Err(.WorkDirSymlink)
@@ -45,8 +44,7 @@ pub fn validate_work_dir(fact: WorkDirFact) -> Result<(), InstallRefusal> {
     .Ok(())
 }
 
-/// Validates an archive's origin safety, SHA-256, structural limits, and required contents
-/// (`host.rs:108-167,1084-1210`).
+/// Validates an archive's origin safety, SHA-256, structural limits, and required contents.
 pub fn validate_archive(label: str, fact: ArchiveFact, is_manual: bool) -> Result<ReleaseIdentity, InstallRefusal> {
     if fact.is_symlink {
         return .Err(.ArchiveSymlink { label: label.clone() })
@@ -94,8 +92,8 @@ pub fn validate_archive(label: str, fact: ArchiveFact, is_manual: bool) -> Resul
     .Ok(identity)
 }
 
-/// Verifies manual and managed identities match each other and the signed descriptor expectations
-/// (`host.rs:967-995`).
+/// Verifies manual and managed identities match each other and the signed descriptor
+/// expectations.
 pub fn verify_identities(
     manual: ReleaseIdentity,
     managed: ReleaseIdentity,
@@ -124,7 +122,7 @@ pub fn verify_identities(
     .Ok(managed.clone())
 }
 
-/// Verifies authenticated readiness of the new unit before confirming (`ADR 0017`, `service.rs`).
+/// Verifies authenticated readiness of the new unit before confirming (ADR 0017).
 pub fn verify_readiness_fact(
     expected: ReleaseIdentity,
     fact: ReadinessFact,
@@ -142,7 +140,7 @@ pub fn verify_readiness_fact(
     .Ok(())
 }
 
-/// Validates every pre-mutation condition of a full host installation (`host.rs:104-265`).
+/// Validates every pre-mutation condition of a full host installation.
 pub fn validate_host_install(req: HostInstallRequest) -> Result<ValidatedInstall, InstallRefusal> {
     validate_work_dir(req.work_dir)?
 
@@ -171,7 +169,7 @@ pub fn validate_host_install(req: HostInstallRequest) -> Result<ValidatedInstall
     if !is_valid_sha256(req.generation_id) {
         return .Err(.InvalidGenerationId)
     }
-    // Check-only stops after verifying archives and identities without mutating anything (`host.rs:175-181`).
+    // Check-only stops after verifying archives and identities without mutating anything.
     let existing = req.disk.has_current || req.disk.has_controller_bin
     if existing && !req.convert && !req.check_only {
         return .Err(.ExistingInstallRequiresConvert)

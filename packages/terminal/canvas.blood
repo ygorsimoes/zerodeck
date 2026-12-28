@@ -1,12 +1,14 @@
 /// Fixed-size cell canvas for deterministic headless UI snapshots and ANSI frames.
 namespace terminal
 
+/// One canvas cell: a single Unicode scalar (code point) and its semantic text style.
 @derive(Copy, Eq)
 pub struct Cell {
     pub cp: u32,
     pub style: Style,
 }
 
+/// Axis-aligned rectangle in canvas cells; out-of-bounds coordinates are clipped by operations.
 @derive(Copy, Eq)
 pub struct Rect {
     pub x: u64,
@@ -110,6 +112,7 @@ pub struct Canvas {
     pub cells: Vec<Cell>,
 }
 
+/// Allocates a `cols`×`rows` grid pre-filled with unstyled spaces.
 pub fn Canvas.new(cols: u64, rows: u64) -> Canvas {
     let cells = Vec.with_capacity(cols * rows)
     let i = 0u64
@@ -120,10 +123,12 @@ pub fn Canvas.new(cols: u64, rows: u64) -> Canvas {
     Canvas { cols, rows, cells }
 }
 
+/// Zero-sized canvas with no cells.
 pub fn Canvas.empty() -> Canvas {
     Canvas { cols: 0u64, rows: 0u64, cells: Vec.new<Cell>() }
 }
 
+/// Writes one glyph at `(x, y)`; coordinates outside the grid are ignored.
 pub fn Canvas.set(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
     if x >= c.cols || y >= c.rows {
         return
@@ -132,6 +137,7 @@ pub fn Canvas.set(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
     c.cells[idx] = Cell { cp, style }
 }
 
+/// Reads the cell at `(x, y)`, returning an unstyled space for out-of-bounds coordinates.
 pub fn Canvas.get(c: Canvas, x: u64, y: u64) -> Cell {
     if x >= c.cols || y >= c.rows {
         return Cell { cp: SPACE, style: .Normal }
@@ -166,7 +172,7 @@ pub fn Canvas.put_line(mut c: Canvas, x: u64, y: u64, max_w: u64, text: str, sty
     x + used
 }
 
-/// Writes a label + value field clipped to `max_w`; returns cells used.
+/// Writes a label + value field clipped to `max_w`; returns the next cursor x after the value.
 pub fn Canvas.put_field(
     mut c: Canvas,
     x: u64,
@@ -287,9 +293,15 @@ pub fn Canvas.to_ansi(c: Canvas, theme: Theme) -> str {
     out
 }
 
+/// Code point for the solid bullet glyph (`●`).
 pub fn glyph_bullet_dot() -> u32 { BULLET_DOT }
+/// Code point for the small bullet glyph (`•`).
 pub fn glyph_bullet_small() -> u32 { BULLET_SMALL }
+/// Code point for the middle dot glyph (`·`).
 pub fn glyph_middle_dot() -> u32 { MIDDLE_DOT }
+/// Code point for the em dash glyph (`—`).
 pub fn glyph_em_dash() -> u32 { EM_DASH }
+/// Code point for the ellipsis glyph (`…`).
 pub fn glyph_ellipsis() -> u32 { ELLIPSIS }
+/// Code point for the right-pointing triangle glyph (`▶`).
 pub fn glyph_arrow_right() -> u32 { ARROW_RIGHT }

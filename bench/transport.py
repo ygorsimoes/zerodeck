@@ -77,6 +77,8 @@ def redact(text: str, token: str | None = None) -> str:
 
 
 class TransportError(Exception):
+    """Base categorized transport error carrying `error_class` and a message."""
+
     def __init__(self, error_class: str, message: str) -> None:
         super().__init__(message)
         self.error_class = error_class
@@ -84,16 +86,22 @@ class TransportError(Exception):
 
 
 class WsClosed(TransportError):
+    """WebSocket is closed or unusable; maps to `error_class="closed"`."""
+
     def __init__(self, message: str = "websocket closed") -> None:
         super().__init__("closed", message)
 
 
 class WsTimeout(TransportError):
+    """Operation deadline elapsed; maps to `error_class="timeout"`."""
+
     def __init__(self, message: str = "timed out") -> None:
         super().__init__("timeout", message)
 
 
 class WsProtocolError(TransportError):
+    """Malformed or unsafe wire data/handshake; maps to `error_class="protocol"`."""
+
     def __init__(self, message: str) -> None:
         super().__init__("protocol", message)
 
@@ -401,6 +409,7 @@ class WsSession:
         self.timed_out_set: set[int] = set()
 
     def is_open(self) -> bool:
+        """True while a WebSocket socket is currently open."""
         return self.sock is not None
 
     def _record_timed_out_id(self, ws_id: int) -> None:
@@ -434,6 +443,12 @@ class WsSession:
                 pass
 
     def open(self, port: int, token: str, session: str | None, timeout_ms: int) -> int:
+        """Connect to loopback `port` and perform a verified RFC 6455 handshake.
+
+        Closes any previous socket first and resets session request/timed-out state. Returns the
+        handshake elapsed time in nanoseconds. Raises `WsProtocolError` for invalid parameters or
+        failed handshake checks, `WsTimeout` on deadline expiry, and `TransportError` on I/O errors.
+        """
         self.close()
         if not isinstance(token, str) or not token or _RE_CONTROL_CHARS.search(token):
             raise WsProtocolError("invalid auth token parameter")
@@ -558,6 +573,7 @@ class WsSession:
             pass
 
     def close(self) -> None:
+        """Send a best-effort close frame (idempotent) and reset socket/session state."""
         if self.sock is not None:
             self._send_close_frame()
         self._reset_socket()
@@ -787,6 +803,12 @@ class WsSession:
     def call(
         self, caller_id: Any, route: str, args: list[Any], timeout_ms: int
     ) -> dict[str, Any]:
+        """Send one RPC call frame and wait for its REPLY/ERROR/DISCARD response.
+
+        Returns an adapter-shaped result dict (`ok`, `id`, cached `elapsed_ns`, plus `value` or
+        `error_class`/message) and never raises for transport/protocol errors; auth tokens in
+        messages are redacted. Unexpected reply ids raise `WsProtocolError`.
+        """
         if not self.is_open():
             return {
                 "ok": False,
@@ -904,6 +926,12 @@ class WsSession:
     def pipeline(
         self, requests: list[Any], max_in_flight: int, timeout_ms: int
     ) -> dict[str, Any]:
+        """Send calls on this connection with bounded in-flight concurrency.
+
+        Returns `{"ok": True, "results": [...], "window_ns": int}` with one result per request in
+        input order. Handles out-of-order replies, per-request timeouts, discard/timeout ACKs and
+        stream-level protocol/closed failures; `window_ns` is the measured execution span.
+        """
         if not isinstance(requests, list):
             raise WsProtocolError("requests must be a JSON array")
         if isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or max_in_flight < 1:
@@ -1154,6 +1182,8 @@ class WsSession:
 
 
 class Adapter:
+    """JSONL request dispatcher over one `WsSession` shared across adapter operations."""
+
     def __init__(self) -> None:
         self.ws = WsSession()
 
@@ -1906,6 +1936,7 @@ def _run_self_test() -> int:
 
 
 def main() -> int:
+    """CLI entry point: run `--self-test` or serve the stdin/stdout JSONL adapter protocol."""
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         return _run_self_test()
     if len(sys.argv) > 1:

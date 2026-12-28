@@ -536,9 +536,9 @@ priv fn check_app_sources_and_consumption(root: str, version: str, mut problems:
     .Ok(())
 }
 
-/// Cross-checks `VERSION`, Blood manifests/generated constants/app sources, `Cargo.toml`,
-/// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile`, `crates/*/Cargo.toml`,
-/// `Cargo.lock`, and `fuzz/Cargo.lock`, returning every mismatch found.
+/// Cross-checks `VERSION`, Blood manifests/generated constants/app sources,
+/// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile` and legacy Cargo
+/// manifests/lockfiles when present, returning every mismatch found.
 pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
     let version: str = match resolve_authoritative_version(root) {
         .Ok(v) => v,
@@ -778,9 +778,9 @@ pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs
     }
 }
 
-/// Cross-checks `VERSION`, Blood manifests/generated constants/app sources, `Cargo.toml`,
-/// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile`, `crates/*/Cargo.toml`,
-/// `Cargo.lock`, and `fuzz/Cargo.lock` purely as text.
+/// Cross-checks `VERSION`, Blood manifests/generated constants/app sources,
+/// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile` and legacy Cargo
+/// manifests/lockfiles purely as text.
 pub fn check_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
     match check_versions_all(root) {
         .Ok(v) => .Ok(v),

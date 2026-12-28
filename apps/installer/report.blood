@@ -1,15 +1,19 @@
 /// Structured installation reports and the `ZERODECK_INSTALL_REPORT` sentinel.
 ///
-/// Mirrors `crates/zerodeck-updater/src/install_log.rs` and
-/// `crates/zerodeck-updater/src/bin/zerodeck-install.rs:218-271,773-822`: bounded report fields,
-/// sanitized desktop report files under `$XDG_STATE_HOME/zerodeck/logs` (or
-/// `$HOME/.local/state/zerodeck/logs`), mode `0600`, newest ten retained.
+/// Report fields are bounded and sanitized: desktop report files live under
+/// `$XDG_STATE_HOME/zerodeck/logs` (or `$HOME/.local/state/zerodeck/logs`) with mode `0600`,
+/// and only the newest ten files are retained. Preserves the pre-Blood installer's field
+/// bounds and sentinel contract for consumers that parse stderr.
 namespace installer
 
+/// Prefix of the machine-readable child report line emitted on stderr.
 pub const REPORT_SENTINEL: str = "ZERODECK_INSTALL_REPORT "
+/// Maximum length of a sentinel line so stderr consumers stay bounded.
 pub const MAX_REPORT_LINE_BYTES: u64 = 16u64 * 1024u64
+/// Number of sanitized desktop report files retained when pruning.
 pub const MAX_REPORT_ENTRIES: u64 = 10u64
 
+/// Terminal outcome of an installation attempt.
 @derive(Copy, Eq)
 pub enum InstallResult {
     Success,
@@ -18,6 +22,7 @@ pub enum InstallResult {
     Failure,
 }
 
+/// Stable lowercase string representation of an `InstallResult` used in reports.
 pub fn InstallResult.as_str(r: InstallResult) -> str {
     match r {
         .Success => "success",
@@ -27,6 +32,8 @@ pub fn InstallResult.as_str(r: InstallResult) -> str {
     }
 }
 
+/// Bounded structured report of one installer operation; optional fields identify the
+/// failure stage, target build and recovery result, and `warnings` carries non-fatal issues.
 @derive(Eq)
 pub struct Report {
     pub result: InstallResult,
@@ -40,6 +47,7 @@ pub struct Report {
     pub warnings: Vec<str>,
 }
 
+/// Creates an empty report for `result` with all optional fields unset.
 pub fn Report.empty(result: InstallResult) -> Report {
     Report {
         result,
@@ -54,6 +62,8 @@ pub fn Report.empty(result: InstallResult) -> Report {
     }
 }
 
+/// Returns `r` annotated with the failing `stage` and optional `error_code`, preserving all
+/// other fields so callers can report where an operation stopped.
 pub fn Report.with_stage(r: Report, stage: str, code: Option<str>) -> Report {
     Report {
         result: r.result,
@@ -119,7 +129,7 @@ pub fn report_json(r: Report) -> str {
     w.finish().clone()
 }
 
-/// Emits the internal sentinel line on stderr (bounded to 16 KiB like Rust).
+/// Emits the internal sentinel line on stderr only when the JSON payload fits the 16 KiB bound.
 pub fn emit_child_report(r: Report) needs { std.sys.Stdio } {
     let json = report_json(r)
     if json.len() <= MAX_REPORT_LINE_BYTES {
@@ -127,6 +137,7 @@ pub fn emit_child_report(r: Report) needs { std.sys.Stdio } {
     }
 }
 
+/// Current wall-clock time in milliseconds since the Unix epoch, or `0` if unavailable.
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {

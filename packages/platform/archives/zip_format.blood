@@ -1,28 +1,28 @@
 /// Pure ZIP container metadata parser plus the limits/errors shared with `zip_reader`.
 ///
-/// Limits and their Rust origins:
-/// - compressed archive cap 128 MiB: `DEFAULT_MAX_ZIP_DOWNLOAD_BYTES` in
-///   `crates/zerodeck-core/src/installer.rs:26-27`.
-/// - entry cap 10,000: `DEFAULT_MAX_ARCHIVE_ENTRIES` in
-///   `crates/zerodeck-core/src/archive.rs:15-16`.
-/// - total uncompressed cap 512 MiB: `DEFAULT_MAX_ARCHIVE_BYTES` in
-///   `crates/zerodeck-core/src/archive.rs:12-13`.
-/// - per-entry cap 64 MiB and the 16,384-entry reference ceiling come from the Blood
-///   `pkg/zip` README table (`std/compress` reference reader, `pkg/zip/README.md`) and are
-///   enforced as defence in depth; the project defaults above are tighter.
+/// Limits:
+/// - compressed download cap 128 MiB (`DEFAULT_MAX_ARCHIVE_BYTES`),
+/// - entry cap 10,000 (`DEFAULT_MAX_ENTRIES`),
+/// - total uncompressed cap 512 MiB (`DEFAULT_MAX_TOTAL_BYTES`),
+/// - per-entry cap 64 MiB and the 16,384-entry reference ceiling from the Blood `pkg/zip`
+///   reference reader (`pkg/zip/README.md`), enforced as defence in depth; the project defaults
+///   above are tighter.
 namespace archives
 
+/// Local file header signature (`PK\x03\x04`).
 pub const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
+/// Central directory header signature (`PK\x01\x02`).
 pub const ZIP_SIG_CENTRAL: u32 = 0x0201_4b50u32
+/// End-of-central-directory record signature (`PK\x05\x06`).
 pub const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
 
-/// `installer.rs:27`: remote plugin ZIP download limit (128 MiB).
+/// Remote plugin ZIP download limit (128 MiB).
 pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
-/// `archive.rs:16`: maximum entries accepted in a plugin archive.
+/// Maximum entries accepted in a plugin archive.
 pub const DEFAULT_MAX_ENTRIES: u64 = 10_000u64
-/// `archive.rs:13`: maximum total uncompressed bytes across all entries (512 MiB).
+/// Maximum total uncompressed bytes across all entries (512 MiB).
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
-/// `pkg/zip` reference limit: one entry's declared uncompressed size (64 MiB).
+/// Per-entry declared uncompressed size limit (64 MiB).
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 /// `pkg/zip` reference ceiling (16,384 entries); kept as a named constant for parity checks.
 pub const PKG_ZIP_REFERENCE_MAX_ENTRIES: u64 = 16_384u64
@@ -36,6 +36,7 @@ pub struct ZipLimits {
     pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
 }
 
+/// Returns the project default limits (`DEFAULT_MAX_*` above).
 pub fn ZipLimits.default() -> ZipLimits { ZipLimits {} }
 
 /// Compression methods supported by the streaming reader. ZIP64 and other methods are refused.
@@ -172,9 +173,8 @@ priv fn unsupported_flags(flags: u16) -> bool {
 }
 
 /// Parses and validates every central-directory header without touching entry payloads.
-/// Duplicate names are accepted (matching Rust `zip::ZipArchive` / `validate_entries` in
-/// `crates/zerodeck-core/src/archive.rs:191-217`, which has no duplicate check); TAR release
-/// staging rejects duplicates instead (`crates/zerodeck-release/src/archive.rs:293-296`).
+/// Duplicate names are accepted here (matching the pre-Blood ZIP reader); TAR release staging
+/// rejects duplicates instead.
 pub fn parse_central_directory(cd: [u8], eocd: ZipEocd, limits: ZipLimits) -> Result<Vec<ZipEntry>, ZipError> {
     let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(eocd.entries)
     let pos: u64 = 0u64

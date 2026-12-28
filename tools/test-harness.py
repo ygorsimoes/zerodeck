@@ -67,6 +67,8 @@ DEFAULT_ALLOWED_SKIP_REASONS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class SkipRecord:
+    """One runtime-skipped test with its raw server reason and derived category."""
+
     test: str
     category: str
     reason: str
@@ -74,6 +76,8 @@ class SkipRecord:
 
 @dataclass(frozen=True)
 class HarnessOptions:
+    """Parsed harness CLI options and the `blood test` arguments to forward."""
+
     blood_args: list[str]
     allowed_reasons: frozenset[str]
     fail_on_unexpected: bool
@@ -84,6 +88,8 @@ class HarnessOptions:
 
 @dataclass(frozen=True)
 class ProcessResult:
+    """Rewritten `blood test` output plus the skips observed and the resulting exit code."""
+
     lines: list[str]
     skipped: list[SkipRecord]
     unexpected: list[SkipRecord]
@@ -92,6 +98,7 @@ class ProcessResult:
 
 
 def strip_ansi(text: str) -> str:
+    """Removes ANSI SGR/CSI escape sequences before matching markers and summaries."""
     return ANSI_RE.sub("", text)
 
 
@@ -289,6 +296,7 @@ def process_output(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Runs `blood test` (or reads stdin), rewrites skip rows and returns the fail-closed code."""
     try:
         opts = parse_harness_args(sys.argv[1:] if argv is None else argv)
     except ValueError as err:

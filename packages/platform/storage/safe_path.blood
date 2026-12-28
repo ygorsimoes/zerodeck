@@ -2,18 +2,15 @@
 ///
 /// Built on `std.sys.Fs` (`caps: [.Fs, .Clock, .Env]`) plus the narrow descriptor-relative
 /// `openat` helper in `safe_open.c` for native layers; delegates pure component validation to
-/// `storage_pure`.
-///
-/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
-/// this is a clean-room Blood restatement of the public contracts.
+/// `storage_pure`. All path decisions are fail-closed: traversal, absolute or Windows prefixes,
+/// NUL bytes and symlinks escaping the jail are rejected before any filesystem access.
 namespace storage
 
 // ---------------------------------------------------------------------------
-// Platform errors (`crates/zerodeck-platform/src/error.rs:6-34`)
+// Platform errors
 // ---------------------------------------------------------------------------
 
-/// Errors returned by OS path, filesystem, and privilege operations
-/// (`crates/zerodeck-platform/src/error.rs:6-34`).
+/// Errors returned by OS path, filesystem, and privilege operations.
 @derive(Eq)
 pub enum PlatformError {
     /// Target path attempts to escape its allowed jail root.
@@ -28,7 +25,8 @@ pub enum PlatformError {
     Io { path: str, detail: str }
 }
 
-/// Exact error messages from `crates/zerodeck-platform/src/error.rs:9-33`.
+/// Formats the stable human-readable message for a `PlatformError`; callers surface it
+/// directly in CLI and daemon errors.
 pub fn platform_error_message(err: PlatformError) -> str {
     match err {
         .PathEscape { candidate, root } =>
@@ -68,6 +66,8 @@ pub fn io_error_detail(err: std.sys.IoError) -> str {
     }
 }
 
+/// Maps an I/O failure to `PlatformError.Io`, falling back to the OS error's path when `path`
+/// is empty.
 pub fn io_error(path: str, err: std.sys.IoError) -> PlatformError {
     let target = if path.len() > 0u64 { path.clone() } else { err.path.clone() }
     .Io { path: target, detail: io_error_detail(err) }
@@ -105,14 +105,15 @@ fn same_file_id(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
 }
 
-/// Equivalent of `zip::ZipFile::enclosed_name()` used at
-/// `crates/zerodeck-core/src/archive.rs:204-206` (Zip-Slip check before extraction).
+/// Zip-Slip guard for archive entry names: returns the normalized relative path when every
+/// component stays below the extraction root, or `None` for absolute names, Windows prefixes,
+/// `..`, NUL, and empty results.
 pub fn enclosed(name: str) -> Option<str> {
     storage_pure.enclosed(name)
 }
 
 // ---------------------------------------------------------------------------
-// OpenedPath (`crates/zerodeck-platform/src/safe_path.rs:7-31`)
+// OpenedPath
 // ---------------------------------------------------------------------------
 
 /// A regular file opened through `SafePath.open`, holding the exact validated descriptor, its
@@ -155,17 +156,17 @@ pub fn OpenedPath.close(move o: OpenedPath) needs { std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------------------
-// SafePath (`crates/zerodeck-platform/src/safe_path.rs:34-252`)
+// SafePath
 // ---------------------------------------------------------------------------
 
 /// Canonicalized single-root directory jail that prevents traversal and symlink escapes.
 ///
-/// Records `(dev, inode, inode_hi)` of the canonical root at construction (`safe_path.rs:45-64`).
-/// On native filesystems `open` opens the root with `O_DIRECTORY | O_NOFOLLOW`, checks
-/// `fstat` device/inode against the recorded root, and walks every component with `openat`
-/// relative to the previous directory descriptor (`O_DIRECTORY | O_NOFOLLOW` for parents,
-/// `O_NOFOLLOW | O_NONBLOCK` for the leaf), matching `safe_path.rs:165-245`. Virtual layers
-/// (`MemFs`, whose descriptors are not kernel descriptors) keep the pure `lstat` path walk.
+/// Records `(dev, inode, inode_hi)` of the canonical root at construction. On native
+/// filesystems `open` opens the root with `O_DIRECTORY | O_NOFOLLOW`, checks `fstat`
+/// device/inode against the recorded root, and walks every component with `openat` relative
+/// to the previous directory descriptor (`O_DIRECTORY | O_NOFOLLOW` for parents,
+/// `O_NOFOLLOW | O_NONBLOCK` for the leaf). Virtual layers (`MemFs`, whose descriptors are
+/// not kernel descriptors) keep the pure `lstat` path walk.
 @derive(Eq)
 pub struct SafePath {
     canonical_root: str
@@ -174,7 +175,8 @@ pub struct SafePath {
     root_inode_hi: u64
 }
 
-/// Creates a new `SafePath` jail anchored at `root` (`safe_path.rs:45-65`).
+/// Creates a new `SafePath` jail anchored at `root`; rejects empty/NUL roots and
+/// non-directory targets.
 pub fn SafePath.new(root: str) -> Result<SafePath, PlatformError> needs { std.sys.Fs } {
     if root.len() == 0u64 || has_nul(root) {
         return .Err(.Io { path: root.clone(), detail: "invalid root path" })
@@ -200,13 +202,13 @@ pub fn SafePath.new(root: str) -> Result<SafePath, PlatformError> needs { std.sy
     })
 }
 
-/// Returns the canonicalized root directory (`safe_path.rs:69-72`).
+/// Returns the canonicalized root directory.
 pub fn SafePath.root(j: SafePath) -> str {
     j.canonical_root.clone()
 }
 
 /// Resolves `relative` inside this jail, rejecting traversal, absolute paths, NUL bytes,
-/// Windows drive/UNC prefixes, and escaping symlinks (`safe_path.rs:75-106`).
+/// Windows drive/UNC prefixes, and escaping symlinks.
 pub fn SafePath.resolve(j: SafePath, relative: str) -> Result<str, PlatformError> needs { std.sys.Fs } {
     if is_only_dot_or_slash(relative) {
         let canonical = try {
@@ -254,8 +256,8 @@ fn root_layer_is_native(root: str) -> Result<bool, PlatformError> needs { std.sy
     .Ok(native)
 }
 
-/// Classifies an `openat` failure like `safe_path.rs:185-201`: a broken symlink is `Io`
-/// (`NotFound`), while a live symlink or non-directory component is `PathEscape`.
+/// Classifies an `openat` failure: a broken symlink is `Io` (`NotFound`), while a live
+/// symlink or non-directory component is `PathEscape`.
 fn open_component_error(code: i32, path: str, root: str) -> PlatformError needs { std.sys.Fs } {
     if code == std.os.ELOOP {
         let broken: bool = try {
@@ -275,7 +277,7 @@ fn open_component_error(code: i32, path: str, root: str) -> PlatformError needs 
     .Io { path: path.clone(), detail: io_error_detail(std.sys.io_of(code, path)) }
 }
 
-/// Race-free descriptor-relative walk for native layers (`safe_path.rs:165-245`).
+/// Race-free descriptor-relative walk for native layers.
 fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError>
     needs { std.sys.Fs, SafeFs }
 {
@@ -342,8 +344,7 @@ fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError
     })
 }
 
-/// Opens `relative` inside this jail and returns the exact validated regular file descriptor
-/// (`safe_path.rs:116-247`).
+/// Opens `relative` inside this jail and returns the exact validated regular file descriptor.
 ///
 /// Rejects traversal, absolute paths, NUL bytes, Windows prefixes, symlinked roots, symlinked
 /// parent components, and live leaf symlinks with `PlatformError.PathEscape`. A dangling
@@ -370,8 +371,7 @@ pub fn SafePath.open(j: SafePath, relative: str) -> Result<OpenedPath, PlatformE
 
 /// Path walk used only by virtual layers (`MemFs`) that have no kernel descriptor to `openat`.
 fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError> needs { std.sys.Fs } {
-    // Verify the jail root itself was not replaced or turned into a symlink
-    // (`safe_path.rs:189-203`).
+    // Verify the jail root itself was not replaced or turned into a symlink.
     let root_st = try {
         std.sys.Fs.lstat(j.canonical_root)?
     } catch {
@@ -388,8 +388,7 @@ fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformErro
         })
     }
 
-    // Walk intermediate components with lstat; refuse symlinks and non-directories
-    // (`safe_path.rs:208-221`).
+    // Walk intermediate components with lstat; refuse symlinks and non-directories.
     let cur = j.canonical_root.clone()
     let count = parts.len()
     for i in 0u64..count {
@@ -401,8 +400,7 @@ fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformErro
             e => return .Err(io_error(cur, e)),
         }
         if st.kind is .Symlink {
-            // Broken symlink is classified as missing (`Io`), not an escape attempt
-            // (`safe_path.rs:165-171`, which checks `fs::metadata(&path)`).
+            // Broken symlink is classified as missing (`Io`), not an escape attempt.
             let broken = try {
                 let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cur))?
                 false
@@ -424,7 +422,7 @@ fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformErro
             return .Err(.Io { path: cur, detail: "path is not a regular file" })
         }
 
-        // Open leaf with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC (`safe_path.rs:212-218`).
+        // Open leaf with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC.
         let fd = try {
             std.sys.Fs.open(cur, .ReadNonBlockNoFollow)?
         } catch {
@@ -467,7 +465,7 @@ fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformErro
 }
 
 // ---------------------------------------------------------------------------
-// SafePathSet (`crates/zerodeck-platform/src/safe_path.rs:268-325`)
+// SafePathSet
 // ---------------------------------------------------------------------------
 
 /// Multi-root canonical path jail (e.g. for `filepicker` browsing across `$HOME` and `/run/media`).
@@ -476,8 +474,7 @@ pub struct SafePathSet {
     roots: Vec<str>
 }
 
-/// Creates a `SafePathSet` requiring all provided roots to exist and canonicalize
-/// (`safe_path.rs:274-288`).
+/// Creates a `SafePathSet` requiring all provided roots to exist and canonicalize.
 pub fn SafePathSet.new(roots: Vec<str>) -> Result<SafePathSet, PlatformError> needs { std.sys.Fs } {
     if roots.len() == 0u64 {
         return .Err(.EmptyRootSet)
@@ -493,7 +490,7 @@ pub fn SafePathSet.new(roots: Vec<str>) -> Result<SafePathSet, PlatformError> ne
             e => return .Err(io_error(root.clone(), e)),
         }
         // `Fs.resolve` keeps missing trailing components after an existing prefix, so check
-        // existence explicitly (matching `fs::canonicalize` failing ENOENT on missing roots).
+        // existence explicitly or a missing root would be accepted.
         let _ = try {
             std.sys.Fs.lstat(canonical)?
         } catch {
@@ -504,8 +501,8 @@ pub fn SafePathSet.new(roots: Vec<str>) -> Result<SafePathSet, PlatformError> ne
     .Ok(SafePathSet { roots: canonical_roots })
 }
 
-/// Creates a `SafePathSet` from whichever configured roots currently exist on disk
-/// (`safe_path.rs:291-303`).
+/// Creates a `SafePathSet` from whichever configured roots currently exist on disk; fails
+/// with `EmptyRootSet` when none exist.
 pub fn SafePathSet.from_existing(roots: Vec<str>) -> Result<SafePathSet, PlatformError> needs { std.sys.Fs } {
     let canonical_roots = Vec.new<str>()
     for root in roots {
@@ -539,7 +536,7 @@ pub fn SafePathSet.roots(s: SafePathSet) -> Vec<str> {
 }
 
 /// Resolves an arbitrary candidate path and verifies it falls inside at least one allowed
-/// root (`safe_path.rs:306-324`).
+/// root; rejects NUL bytes and paths outside every root.
 pub fn SafePathSet.resolve(s: SafePathSet, candidate: str) -> Result<str, PlatformError> needs { std.sys.Fs } {
     if has_nul(candidate) {
         return .Err(.Io { path: candidate.clone(), detail: "path contains NUL byte" })

@@ -1,8 +1,7 @@
 /// Minimal SemVer parser and ordering for manifest checks.
 namespace host
 
-// --- Minimal SemVer parser and ordering (`major.minor.patch[-pre][+build]`) ---
-
+/// Parsed SemVer version (`major.minor.patch[-pre]`, build metadata ignored).
 @derive(Eq)
 pub struct SemVer {
     pub major: u64,

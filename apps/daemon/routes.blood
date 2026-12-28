@@ -1,7 +1,7 @@
 /// Contract-backed WebSocket route table and argument parsers for the daemon.
 ///
 /// The 25 route names mirror `packages/contracts/routes.blood::WS_ROUTES` one-for-one.
-/// Argument validation mirrors `crates/zerodeck-server/src/ws/args.rs` (error messages included).
+/// Argument validation error names and messages are frozen wire contract; keep them stable.
 namespace daemon
 
 /// Exact 25 WS route names from `packages/contracts/routes.blood`, in declaration order.
@@ -86,6 +86,8 @@ priv fn opt_string_field(val: Option<std.json.Value>, label: str) -> Result<Opti
     }
 }
 
+/// Reads an optional boolean field, using `default` when absent or `null` and rejecting other
+/// types with a contract error naming `label`.
 pub fn opt_bool_field(val: Option<std.json.Value>, default: bool, label: str) -> Result<bool, str> {
     match val {
         .None => .Ok(default),
@@ -101,6 +103,8 @@ pub fn opt_bool_field(val: Option<std.json.Value>, default: bool, label: str) ->
     }
 }
 
+/// Reads an optional non-negative integer field, using `default` when absent or `null` and
+/// rejecting negative or non-numeric values with a contract error naming `label`.
 pub fn opt_usize_field(val: Option<std.json.Value>, default: u64, label: str) -> Result<u64, str> {
     match val {
         .None => .Ok(default),
@@ -119,6 +123,8 @@ pub fn opt_usize_field(val: Option<std.json.Value>, default: u64, label: str) ->
     }
 }
 
+/// Reads an optional array of strings, returning an empty vector when absent or `null` and a
+/// contract error naming `label` when the shape or any element is wrong.
 pub fn opt_string_vec_field(val: Option<std.json.Value>, label: str) -> Result<Vec<str>, str> {
     match val {
         .None => .Ok(Vec.new<str>()),
@@ -142,7 +148,8 @@ pub fn opt_string_vec_field(val: Option<std.json.Value>, label: str) -> Result<V
     }
 }
 
-/// Parses `utilities/filepicker` arguments exactly like `ws/args.rs::parse_filepicker_query`.
+/// Parses `utilities/filepicker` arguments from an object or positional array, applying the frozen
+/// defaults (files and folders included, hidden entries excluded).
 pub fn parse_filepicker_query(args_json: str) -> Result<inventory.FilePickerQuery, str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
@@ -367,6 +374,8 @@ pub fn parse_plugin_name_arg(args_json: str) -> Result<str, str> {
     .Ok(name)
 }
 
+/// Parses `loader/uninstall_plugin` arguments (object or positional) into
+/// `(plugin_name, purge_data)`.
 pub fn parse_uninstall_args(args_json: str) -> Result<(str, bool), str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
@@ -396,6 +405,7 @@ pub fn parse_uninstall_args(args_json: str) -> Result<(str, bool), str> {
     .Ok((name, purge))
 }
 
+/// Parses `loader/set_plugin_order` arguments (object or positional) into the ordered plugin names.
 pub fn parse_plugin_order_args(args_json: str) -> Result<Vec<str>, str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
@@ -421,6 +431,7 @@ pub fn parse_plugin_order_args(args_json: str) -> Result<Vec<str>, str> {
     opt_string_vec_field(.Some(first), "plugin_order")
 }
 
+/// Parses `loader/get_settings` arguments into the optional dotted settings key.
 pub fn parse_get_settings_key(args_json: str) -> Result<Option<str>, str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
@@ -430,6 +441,7 @@ pub fn parse_get_settings_key(args_json: str) -> Result<Option<str>, str> {
     opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "key")
 }
 
+/// Parses `loader/set_setting` arguments into `(key, value)` from an object or positional pair.
 pub fn parse_set_setting_args(args_json: str) -> Result<(str, std.json.Value), str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {

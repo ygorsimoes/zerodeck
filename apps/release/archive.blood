@@ -1,22 +1,24 @@
 /// Deterministic release archive writer, validator, mutator, and local packager.
 ///
-/// Clean-room Blood port of `crates/zerodeck-release/src/archive.rs`, the layout and packaging
-/// rules of `crates/zerodeck-release/src/package.rs:220-240,368-393`, `SHA256SUMS.txt`,
-/// `candidate.json` (`release.rs:1603-1616`), and `units_digest` (`zerodeck-protocol/src/preview.rs`).
+/// Owns the manual and managed archive layouts (`SHA256SUMS.txt`, `release.json`,
+/// `candidate.json`, systemd units), canonical POSIX permissions (`0755`/`0644`, never `0777`)
+/// and path-traversal validation. Untrusted archives are read through `archives.TarReader` from
+/// `packages/platform/archives`; because `pkg/tar` is not in `package.lock`, this module builds a
+/// minimal deterministic GNU/USTAR tar stream compressed with `std.compress.gzip.compress_level` (canonical
+/// header: `MTIME=0`, `OS=3`).
 ///
-/// Reading and untrusted archive validation reuse `archives.TarReader` from
-/// `packages/platform/archives`. Because `packages/platform/archives` is read-only and `pkg/tar` is
-/// not in `package.lock`, this module implements a minimal deterministic GNU/USTAR tar writer
-/// compressed with `std.compress.gzip.compress_level` (canonical header: `MTIME=0`, `OS=3`).
-///
-/// Docker image extraction (`docker create`/`docker cp`) and `node --check` frontend verification
-/// live in `docker_package.blood`; GitHub upload/publish, archive attestation and Ed25519 signing
-/// live in the dedicated release modules.
+/// Docker image extraction and `node --check` frontend verification live in
+/// `docker_package.blood`; GitHub upload/publish, archive attestation and Ed25519 signing live in
+/// the dedicated release modules.
 namespace release
 
+/// Size in bytes of one POSIX tar block used by the deterministic writer and validator.
 pub const TAR_BLOCK_SIZE: u64 = 512u64
+/// File-name suffix of managed-generation release archives.
 pub const MANAGED_SUFFIX: str = ".managed.tar.gz"
+/// File-name suffix of manual diagnostic release archives.
 pub const ARCHIVE_SUFFIX: str = ".tar.gz"
+/// Default gzip compression level used when writing release archives.
 pub const DEFAULT_GZIP_LEVEL: u8 = 6u8
 
 /// Documentation shipped in every current manual archive. Paths mirror the repository so relative
@@ -43,7 +45,7 @@ pub const CURRENT_MANUAL_DOCS: [str; 19] = [
     "frontend/src/protocol/README.md",
 ]
 
-/// Systemd units that every manual archive must ship (`archive.rs:34-41`).
+/// Systemd units that every manual archive must ship.
 pub const REQUIRED_UNITS: [str; 6] = [
     "zerodeck.service",
     "zerodeck-apply.service",
@@ -53,10 +55,10 @@ pub const REQUIRED_UNITS: [str; 6] = [
     "zerodeck-check.timer",
 ]
 
-/// Top-level entries that every managed archive must contain (`archive.rs:44`).
+/// Top-level entries that every managed archive must contain.
 pub const MANAGED_TOP_LEVEL: [str; 4] = ["bin", "frontend", "python", "release.json"]
 
-/// Binaries shipped in every manual archive (`package.rs:220-235`).
+/// Binaries shipped in every manual archive.
 pub const MANUAL_BINARIES: [str; 5] = [
     "zerodeckd",
     "zerodeckctl",
@@ -72,6 +74,7 @@ pub enum ArchiveMode {
     Manual,
 }
 
+/// Returns the wire/file name (`managed` or `manual`) for an archive mode.
 pub fn ArchiveMode.as_str(m: ArchiveMode) -> str {
     match m {
         .Managed => "managed",
@@ -79,6 +82,7 @@ pub fn ArchiveMode.as_str(m: ArchiveMode) -> str {
     }
 }
 
+/// Parses an archive mode name, rejecting anything other than `managed` or `manual`.
 pub fn ArchiveMode.parse(s: str) -> Result<ArchiveMode, str> {
     if s == "managed" {
         .Ok(.Managed)
@@ -89,7 +93,7 @@ pub fn ArchiveMode.parse(s: str) -> Result<ArchiveMode, str> {
     }
 }
 
-/// Packaging mode (`package.rs:14-35`).
+/// Packaging mode: manual only, managed only, or both.
 @derive(Copy, Eq, Show)
 pub enum PackageMode {
     Manual,
@@ -97,6 +101,7 @@ pub enum PackageMode {
     All,
 }
 
+/// Parses `manual`, `managed` or `all`; returns `None` for unknown names.
 pub fn PackageMode.parse(s: str) -> Option<PackageMode> {
     if s == "manual" {
         .Some(.Manual)
@@ -125,7 +130,7 @@ pub struct ArchiveMember {
     pub data: Vec<u8>,
 }
 
-/// Asset record for `candidate.json` (`github.rs:374-379`).
+/// Asset record for `candidate.json` (name, SHA-256 hex digest and byte size).
 @derive(Eq, Show)
 pub struct AssetRecord {
     pub name: str,
@@ -167,7 +172,7 @@ pub fn canonical_mode(is_dir: bool, raw_mode: u32) -> u32 {
     }
 }
 
-/// Validates and normalizes an archive entry path (`archive.rs:235-250`).
+/// Rejects absolute or `..`-traversing paths and normalizes separators, `.` segments and empty parts.
 pub fn normalized_entry_name(name: str) -> Result<str, str> {
     if name.starts_with("/") {
         return .Err("absolute archive path: '${name}'")

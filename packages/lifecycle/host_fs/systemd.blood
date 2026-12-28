@@ -1,6 +1,7 @@
 /// `systemctl` adapter via `std.sys.Process` and pure output interpretation.
 namespace host_fs
 
+/// Systemd identity snapshot for one managed unit.
 @derive(Eq)
 pub struct SystemctlState {
     pub unit: str,
@@ -86,7 +87,7 @@ pub fn parse_active_text(text: str) -> Option<bool> {
 }
 
 /// Interpret `systemctl is-active --quiet -- <unit>`: exit 0 active, 3/4 inactive/unknown,
-/// other non-zero is an error (`crates/zerodeck-updater/src/service.rs:149-165`).
+/// other non-zero is an error.
 pub fn interpret_is_active(
     status: std.sys.Exit,
     stdout: str,
@@ -297,11 +298,13 @@ pub fn query_state(binary: str, unit: str) -> Result<SystemctlState, HostFsError
     })
 }
 
+/// Runs `systemctl daemon-reload`, failing on any non-zero exit.
 pub fn daemon_reload(binary: str) -> Result<(), HostFsError> needs { std.sys.Process } {
     let args: Vec<str> = ["daemon-reload"]
     run_checked(binary, "", "daemon-reload", args)
 }
 
+/// Enables every unit in `units`, failing on any non-zero exit.
 pub fn enable(binary: str, units: Vec<str>) -> Result<(), HostFsError> needs { std.sys.Process } {
     let args = Vec.with_capacity<str>(units.len() + 1u64)
     args.push("enable")
@@ -311,11 +314,13 @@ pub fn enable(binary: str, units: Vec<str>) -> Result<(), HostFsError> needs { s
     run_checked(binary, "", "enable", args)
 }
 
+/// Stops `unit`, failing on any non-zero exit.
 pub fn stop(binary: str, unit: str) -> Result<(), HostFsError> needs { std.sys.Process } {
     let args: Vec<str> = ["stop", unit.clone()]
     run_checked(binary, unit, "stop", args)
 }
 
+/// Resets failed state and starts `unit` without blocking for readiness.
 pub fn start(binary: str, unit: str) -> Result<(), HostFsError> needs { std.sys.Process } {
     let reset: Vec<str> = ["reset-failed", unit.clone()]
     let _ = run_captured(binary.clone(), reset)

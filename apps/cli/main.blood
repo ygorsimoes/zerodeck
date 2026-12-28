@@ -48,6 +48,9 @@ fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
     }
 }
 
+/// Entry point for `zerodeck`: parses argv with environment-backed defaults, serves help and
+/// version locally, and delegates all other commands via `execute_command`, exiting with the
+/// resulting status code.
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Tty } {
     let args = std.os.args()
     let env = read_env_defaults()

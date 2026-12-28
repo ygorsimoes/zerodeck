@@ -1,16 +1,14 @@
 /// Pure settings dotted-path navigation, update preparation, and plugin-schema
 /// validation/normalization.
 ///
-/// Rewritten in Blood from:
-/// - `crates/zerodeck-core/src/settings.rs`
-/// - `crates/zerodeck-core/src/manager.rs:930-942` (managed lifecycle keys)
-///
 /// Zero I/O (`caps: []`).
 namespace inventory
 
-// Managed `loader.json` root keys (`crates/zerodeck-core/src/manager.rs:25-27,930-937`).
+/// Managed `loader.json` root key for plugin display order.
 pub const SETTINGS_PLUGIN_ORDER_KEY: str = "pluginOrder"
+/// Managed `loader.json` root key for the disabled plugin list.
 pub const SETTINGS_DISABLED_PLUGINS_KEY: str = "disabledPlugins"
+/// Legacy `loader.json` root key for the disabled plugin list.
 pub const SETTINGS_LEGACY_DISABLED_KEY: str = "disabled_plugins"
 
 /// Key-value pair in a JSON-like settings object.
@@ -80,7 +78,7 @@ pub enum SettingsError {
     LengthExceeded { key: str, max_len: u64, actual_len: u64 },
 }
 
-/// Splits and validates a dotted key path (`crates/zerodeck-core/src/settings.rs:195-208`).
+/// Splits and validates a dotted key path.
 ///
 /// Rejects empty strings and empty segments (`""`, `"a..b"`, `".a"`, `"a."`).
 pub fn parse_dotted_segments(dotted_key: str) -> Result<Vec<str>, SettingsError> {
@@ -100,7 +98,7 @@ pub fn parse_dotted_segments(dotted_key: str) -> Result<Vec<str>, SettingsError>
     .Ok(segments)
 }
 
-/// True when `dotted_key` targets a loader lifecycle-managed key (`manager.rs:930-942`).
+/// True when `dotted_key` targets a loader lifecycle-managed key.
 pub fn is_managed_loader_key(dotted_key: str) -> bool {
     let root = dotted_key
     for part in dotted_key.split(".") {
@@ -166,7 +164,7 @@ pub fn object_remove(
     (out, removed)
 }
 
-/// Reads a value by dotted key path (`crates/zerodeck-core/src/settings.rs:73-82`).
+/// Reads a value by dotted key path.
 ///
 /// Returns `None` when missing, malformed, or traversing a non-object intermediate value.
 pub fn get_path(entries: Vec<SettingEntry>, dotted_key: str) -> Option<SettingValue> {
@@ -215,7 +213,7 @@ priv fn set_insert_at(
     .Ok(object_set(entries, key, .Object { entries: updated_child }))
 }
 
-/// Sets a value by dotted key path, creating missing intermediate objects (`settings.rs:88-93,163-193`).
+/// Sets a value by dotted key path, creating missing intermediate objects.
 ///
 /// Rejects empty segments and non-object intermediate values without mutating the input list.
 pub fn set_path(
@@ -227,7 +225,7 @@ pub fn set_path(
     set_insert_at(entries, segments, 0u64, value, dotted_key, "")
 }
 
-/// Like `set_path`, but also rejects lifecycle-managed keys in `loader.json` (`manager.rs:930-942`).
+/// Like `set_path`, but also rejects lifecycle-managed keys in `loader.json`.
 pub fn set_loader_setting_path(
     entries: Vec<SettingEntry>,
     dotted_key: str,
@@ -239,7 +237,7 @@ pub fn set_loader_setting_path(
     set_path(entries, dotted_key, value)
 }
 
-/// Pure `prepare_update` semantics (`settings.rs:116-143`): returns `None` when the proposed
+/// Pure update-planning semantics: returns `None` when the proposed
 /// map equals the current map, so adapters skip disk writes on no-ops.
 pub fn prepare_update_diff(
     current: Vec<SettingEntry>,
@@ -344,7 +342,7 @@ priv fn set_validate_value(spec: SettingFieldSpec, value: SettingValue) -> Resul
 }
 
 /// Validates and normalizes a plugin settings object against `schema`:
-/// - rejects non-object root values (`settings.rs:28-31`)
+/// - rejects non-object root values
 /// - rejects unknown keys when `!schema.allow_unknown`
 /// - fills missing fields from `default_value` when provided
 /// - rejects missing required fields without defaults

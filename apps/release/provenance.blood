@@ -1,14 +1,15 @@
-/// Build and qualification provenance policy (`provenance.rs`).
+/// Build and qualification provenance policy.
 ///
-/// Verification delegates to the configured `gh` CLI (`gh attestation verify`) exactly like the
-/// Rust contract; the CLI binary defaults to `gh` (`GH_BIN`/`--gh` can override it for tests and
-/// offline fixtures).
+/// Verification delegates to the configured `gh` CLI (`gh attestation verify`); the CLI binary
+/// defaults to `gh` (`GH_BIN`/`--gh` can override it for tests and offline fixtures).
 namespace release
 
+/// GitHub attestation predicate type URI for release qualification (`{repo}` substituted).
 pub const QUALIFICATION_PREDICATE_TYPE: str =
     "https://github.com/{repo}/attestations/release-qualification/v2"
 
 @derive(Eq)
+/// One historical qualification allowlist entry bound to exact tag, commit and archive digests.
 pub struct AllowlistEntry {
     pub tag: str,
     pub source_sha: str,
@@ -17,11 +18,13 @@ pub struct AllowlistEntry {
     pub profile: str,
 }
 
+/// Schema 1 qualification allowlist containing historical entries that skip qualification.
 pub struct Allowlist {
     pub schema: u32,
     pub releases: Vec<AllowlistEntry>,
 }
 
+/// Release identity a qualification attestation must match; optional fields are checked when set.
 pub struct QualificationExpectation {
     pub source_sha: str,
     pub source_ref: str,
@@ -30,11 +33,13 @@ pub struct QualificationExpectation {
 }
 
 @derive(Eq)
+/// Provenance verification failure: invalid input/claim or a missing qualification attestation.
 pub enum ProvenanceError {
     Invalid { message: str },
     QualificationMissing { message: str },
 }
 
+/// Returns the human-readable message for either provenance error variant.
 pub fn ProvenanceError.message(e: ProvenanceError) -> str {
     match e {
         .Invalid { message } => message.clone(),
@@ -42,6 +47,7 @@ pub fn ProvenanceError.message(e: ProvenanceError) -> str {
     }
 }
 
+/// True when the failure is a missing qualification attestation rather than invalid data.
 pub fn ProvenanceError.is_missing(e: ProvenanceError) -> bool {
     match e {
         .QualificationMissing { .. } => true,
@@ -284,7 +290,7 @@ pub fn verify_qualification_provenance(
     if !out.success() {
         let stderr: str = out.stderr.trim().clone()
         let attestations: str = "/repos/${repo}/attestations/"
-        // Match the Rust policy: a missing attestation endpoint is a policy skip, not an error.
+        // A missing attestation endpoint is a policy skip, not an error.
         if (stderr.contains("HTTP 404") && stderr.contains(attestations))
             || stderr.contains("no attestations found")
         {

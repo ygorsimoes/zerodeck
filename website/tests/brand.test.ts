@@ -119,7 +119,7 @@ const PALETTE = {
     '#e7d3d6',
     '#fdf7f7',
   ],
-  badge: ['#0a0507', '#c1121f', '#f4e9ea'],
+  badge: ['#000', '#010101', '#0a0507', '#aaa', '#c1121f', '#f4e9ea', '#fff'],
 };
 
 const hexColors = (svg: string): string[] =>

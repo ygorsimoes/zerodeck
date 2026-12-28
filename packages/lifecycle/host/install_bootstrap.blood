@@ -1,14 +1,14 @@
 /// Two-phase bootstrap prepare and confirm decisions.
 namespace host
 
-// --- Two-phase bootstrap decisions (`crates/zerodeck-updater/src/bootstrap.rs`) ---
-
+/// Durable phase of a pending host transaction during two-phase bootstrap.
 @derive(Copy, Eq)
 pub enum PendingTxPhase {
     Prepared,
     Switched,
 }
 
+/// Inputs to the pure bootstrap prepare decision.
 @derive(Eq)
 pub struct BootstrapPrepareInput {
     pub generation_id: str,
@@ -25,6 +25,7 @@ pub struct BootstrapPrepareInput {
     pub existing_rollback_target: Option<str>,
 }
 
+/// Result of either bootstrap prepare or confirm.
 @derive(Eq)
 pub struct BootstrapOutcome {
     pub generation: str,
@@ -34,7 +35,7 @@ pub struct BootstrapOutcome {
     pub confirmed: bool,
 }
 
-/// Validates and computes a bootstrap prepare step (`bootstrap.rs:43-190`).
+/// Validates and computes a bootstrap prepare step.
 pub fn decide_bootstrap_prepare(inp: BootstrapPrepareInput) -> Result<BootstrapOutcome, InstallRefusal> {
     if inp.has_unconsumed_apply_request {
         return .Err(.PendingApplyRequest)
@@ -49,7 +50,7 @@ pub fn decide_bootstrap_prepare(inp: BootstrapPrepareInput) -> Result<BootstrapO
         return .Err(.PendingActivation)
     }
 
-    // Same generation already active: idempotent (`bootstrap.rs:79-116`).
+    // Same generation already active: idempotent.
     let gen_id = inp.generation_id.clone()
     if inp.current_generation == .Some(gen_id.clone()) {
         let already_confirmed = inp.confirmed_generation == .Some(gen_id.clone())
@@ -111,6 +112,7 @@ pub fn decide_bootstrap_prepare(inp: BootstrapPrepareInput) -> Result<BootstrapO
     })
 }
 
+/// Inputs to the pure bootstrap confirm decision.
 @derive(Eq)
 pub struct BootstrapConfirmInput {
     pub current_generation: Option<str>,
@@ -121,7 +123,7 @@ pub struct BootstrapConfirmInput {
     pub rollback_target: Option<str>,
 }
 
-/// Validates and computes a bootstrap confirm step (`bootstrap.rs:202-279`).
+/// Validates and computes a bootstrap confirm step.
 pub fn decide_bootstrap_confirm(inp: BootstrapConfirmInput) -> Result<BootstrapOutcome, InstallRefusal> {
     let candidate = match inp.pending_candidate {
         .Some(c) => c.clone(),

@@ -131,6 +131,10 @@ pub struct ManifestRemovalPlan {
     pub preserved: Vec<str>,
 }
 
+/// Plans removal of observed files by matching each fact to its manifest entry.
+///
+/// Only managed files matching their recorded owner, mode and digest are removed; every other
+/// path is collected in `preserved` for reporting.
 pub fn plan_manifest_removal(
     entries: Vec<InstalledFileEntry>,
     facts: Vec<FileFact>,

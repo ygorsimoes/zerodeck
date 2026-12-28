@@ -3,7 +3,7 @@
 /// plugins with exponential backoff and a crash-loop circuit breaker (no reactor sleeps).
 namespace daemon
 
-/// Crash-loop window matching Rust `SupervisorConfig::default` (60 s).
+/// Crash-loop window for worker restart tracking (60 s).
 pub const PLUGIN_CRASH_WINDOW_NS: u64 = 60_000_000_000u64
 /// Maximum crashes/startup failures allowed within `PLUGIN_CRASH_WINDOW_NS`.
 pub const PLUGIN_MAX_CRASHES_IN_WINDOW: u64 = 5u64
@@ -200,7 +200,6 @@ pub fn record_plugin_crash(
 }
 
 /// Returns `true` when any descriptor field of the catalog entry differs from the running worker.
-/// Mirrors Rust `metadata_changed = refreshed != existing` (`manager.rs:477`).
 pub fn plugin_descriptor_changed(running: DiscoveredPlugin, catalog: DiscoveredPlugin) -> bool {
     running != catalog
 }
@@ -340,6 +339,7 @@ pub fn advance_starting_workers(
     }
 }
 
+/// True when any live worker is still in the asynchronous `starting` phase.
 pub fn has_starting_workers(workers: Vec<PluginWorker>) -> bool {
     for i in 0u64..workers.len_linear() {
         if workers.items[i].state == "starting" && !workers.items[i].dead {

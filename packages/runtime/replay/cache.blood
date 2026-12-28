@@ -1,24 +1,22 @@
 /// Bounded, TTL-expiring replay cache for in-flight and completed unacknowledged WS RPC calls.
 ///
 /// Authority:
-/// - `crates/zerodeck-server/src/ws_sync.rs:58-348` (`WsSyncCache`, `CacheEntry`, eviction, TTL)
-/// - `crates/zerodeck-server/src/state.rs:107-111` (default capacity 256, TTL 300 s,
-///   in-flight 64, queued 1024, global in-flight 256)
-/// - `packages/contracts/limits.blood:11-33` (mirrored limit constants)
+/// - `docs/architecture/wire-protocol.md` (replay cache, eviction, and TTL rules)
+/// - `packages/contracts/limits.blood` (mirrored default limit constants: capacity 256,
+///   TTL 300 s, in-flight 64, queued 1024, global in-flight 256)
 ///
 /// Invariants:
 /// 1. Only `Completed` entries expire; TTL starts at **completion** (`stored_at_ns`), not admission.
-/// 2. Expiry boundary matches `ws_sync.rs:321`: `now_ns - stored_at_ns < ttl_ns` stays alive;
+/// 2. Expiry boundary: `now_ns - stored_at_ns < ttl_ns` stays alive;
 ///    at exactly `ttl_ns` (300 s) the entry is expired and pruned lazily on lookup or on completion.
 /// 3. Only `Completed` entries count toward `capacity` (default 256). Under pressure, the
 ///    oldest `Completed` entry (lowest `seq`) is evicted from the FIFO order queue in O(1)
 ///    amortized time without cloning surviving entries.
 /// 4. `InFlight` entries NEVER expire and are NEVER evicted for capacity.
-/// 5. `capacity == 0` completes and notifies waiters without retaining a `Completed` entry
-///    (`ws_sync.rs:289-293`).
+/// 5. `capacity == 0` completes and notifies waiters without retaining a `Completed` entry.
 /// 6. `evict_id(scope, id)` removes ONLY `Completed` entries matching `(scope, id)` across all
 ///    routes and `args_key`s via the `completed_by_id` index, leaving `InFlight` entries and
-///    other scopes untouched (`ws_sync.rs:241-246`).
+///    other scopes untouched.
 ///
 /// Complexity:
 /// - Key lookups, inserts, and removals are O(1) average via `std.Map`.
@@ -29,29 +27,27 @@
 /// Pure domain module (`caps: []`, no clock, no sockets, no `needs`).
 namespace replay
 
-/// Default completed-entry retention capacity (`crates/zerodeck-server/src/state.rs:107`).
+/// Default completed-entry retention capacity.
 pub const DEFAULT_CACHE_CAPACITY: u64 = 256u64
 
-/// Default TTL for completed entries: 300 s in nanoseconds
-/// (`crates/zerodeck-server/src/state.rs:108`).
+/// Default TTL for completed entries: 300 s in nanoseconds.
 pub const DEFAULT_CACHE_TTL_NS: u64 = 300_000_000_000u64
 
-/// Default per-connection executing call cap (`crates/zerodeck-server/src/state.rs:109`).
+/// Default per-connection executing call cap.
 pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
 
-/// Default per-connection waiting call cap (`crates/zerodeck-server/src/state.rs:110`).
+/// Default per-connection waiting call cap.
 pub const DEFAULT_MAX_WAITING: u64 = 1024u64
 
-/// Default global executing call cap across all connections
-/// (`crates/zerodeck-server/src/state.rs:111`).
+/// Default global executing call cap across all connections.
 pub const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
 
 /// Default global byte ceiling for retained completed replies in one replay cache.
-/// Bounds the worst case flagged by §5.4 (256 × 16 MiB) to a single 64 MiB budget.
+/// Bounds the 256 × 16 MiB worst case to a single 64 MiB budget.
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Largest single completed reply retained by the cache. Aligned with the 16 MiB WS message
-/// ceiling (`crates/zerodeck-server/src/state.rs:95`); larger replies are delivered to waiters
+/// ceiling; larger replies are delivered to waiters
 /// but never retained for replay.
 pub const DEFAULT_MAX_REPLY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
@@ -205,7 +201,7 @@ pub fn ReplayCache.with_limits(
     )
 }
 
-/// Creates a `ReplayCache` with production defaults (`state.rs:107-111`).
+/// Creates a `ReplayCache` with production defaults.
 pub fn ReplayCache.default() -> ReplayCache {
     ReplayCache.with_limits(
         DEFAULT_CACHE_CAPACITY,
@@ -221,7 +217,7 @@ pub fn ReplayCache.retained_bytes(cache: ReplayCache) -> u64 {
     cache.cache_bytes
 }
 
-/// Maximum per-connection pending calls (`max_executing + max_waiting`, `ws/socket.rs:197-205`).
+/// Maximum per-connection pending calls (`max_executing + max_waiting`).
 pub fn ReplayCache.pending_limit(cache: ReplayCache) -> u64 {
     sat_add(cache.max_executing, cache.max_waiting)
 }
@@ -421,7 +417,7 @@ pub fn ReplayCache.is_in_flight(cache: ReplayCache, key: DedupKey) -> bool {
 
 /// Evicts the oldest `Completed` entries (smallest `seq`) from the front of `completed_order`
 /// until both entry capacity and global byte ceiling are satisfied. `InFlight` entries are never
-/// evicted (`crates/zerodeck-server/src/ws_sync.rs:326-347`).
+/// evicted.
 pub fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
     let total = cache.completed_order.len()
     while (cache.completed.len() > cache.capacity || cache.cache_bytes > cache.max_cache_bytes)
@@ -470,7 +466,7 @@ pub fn ReplayCache.add_waiter(mut cache: ReplayCache, key: DedupKey) -> bool {
 }
 
 /// Marks a waiter (leader or joined) as having stopped waiting (e.g. client deadline expired or
-/// disconnected) WITHOUT aborting the `InFlight` entry (`crates/zerodeck-server/src/ws/socket.rs:344-349`).
+/// disconnected) WITHOUT aborting the `InFlight` entry.
 /// Releases one pending waiting slot when a waiter was actually detached.
 pub fn ReplayCache.detach_waiter(
     mut cache: ReplayCache,
@@ -546,7 +542,7 @@ pub fn ReplayCache.try_acquire_permit(mut cache: ReplayCache, key: DedupKey) -> 
 }
 
 /// Undoes an `InFlight` reservation (e.g. permit exhaustion before execution, or leader abort).
-/// Never removes a `Completed` entry (`crates/zerodeck-server/src/ws_sync.rs:310-315`).
+/// Never removes a `Completed` entry.
 /// Releases any permit and pending waiting slots held by that `InFlight` entry.
 pub fn ReplayCache.abort_in_flight(mut cache: ReplayCache, key: DedupKey) -> bool {
     let .Some(.InFlight { has_permit, leader_waiting, joined_waiters }) = cache.in_flight.remove(key) else {
@@ -599,7 +595,7 @@ priv fn ReplayCache.store_completed(
 /// Completes a call at `now_ns`: prunes expired entries from the front of the completion queue,
 /// starts the TTL clock at `now_ns` (completion time), enforces the capacity and byte ceilings
 /// by evicting oldest `Completed` entries in O(1) amortized time, and releases the leader's
-/// permit and waiter slots (`crates/zerodeck-server/src/ws_sync.rs:280-308`).
+/// permit and waiter slots.
 ///
 /// When `capacity == 0`, when the reply exceeds `max_reply_bytes`, or when it cannot fit within
 /// `max_cache_bytes`, removes the `InFlight` marker without storing a `Completed` reply (the
@@ -665,8 +661,7 @@ pub fn ReplayCache.complete(
 }
 
 /// Evicts ONLY `Completed` entries matching `(scope, id)` (across all routes and `args_key`s,
-/// including ids reused with different arguments) when the client sends `RECEIVED_RESPONSE`
-/// (`crates/zerodeck-server/src/ws_sync.rs:241-246`).
+/// including ids reused with different arguments) when the client sends `RECEIVED_RESPONSE`.
 /// Uses `completed_by_id` so cost is proportional to matches, not total cache size.
 pub fn ReplayCache.evict_id(mut cache: ReplayCache, scope: SyncScope, id: u64) -> u64 {
     let sid = ScopeIdKey { scope: scope.clone(), id }
@@ -687,7 +682,7 @@ pub fn ReplayCache.evict_id(mut cache: ReplayCache, scope: SyncScope, id: u64) -
 }
 
 /// Resets per-connection waiter counters on disconnect while keeping daemon-owned `InFlight`
-/// mutations and their global execution permits alive (`ws/socket.rs:344-349`).
+/// mutations and their global execution permits alive.
 pub fn ReplayCache.disconnect_connection(mut cache: ReplayCache) {
     let updated = std.Map.new<DedupKey, CacheEntryState>()
     cache.in_flight.for_each(|k: DedupKey, v: CacheEntryState| {

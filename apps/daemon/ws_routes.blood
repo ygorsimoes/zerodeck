@@ -1,6 +1,7 @@
 /// Contract WS route semantics beyond the four sync/plugin-RPC routes in `dispatch.blood`.
 namespace daemon
 
+/// Renders a boolean as the JSON literal `true` or `false`.
 pub fn json_bool(b: bool) -> str {
     if b { "true" } else { "false" }
 }
@@ -83,6 +84,9 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
     .Ok(ob.finish())
 }
 
+/// Sets dotted `key` to the parsed `value_json` in `settings_json` and returns the encoded updated
+/// object, creating nested objects as needed. Rejects invalid dotted paths or JSON and treats a
+/// non-object existing document as `{}`; unlike `settings_set`, it does not reject managed keys.
 pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
     let .Ok(segments) = inventory.parse_dotted_segments(key) else {
         return .Err("invalid setting: `${key}`")

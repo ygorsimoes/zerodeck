@@ -1,3 +1,10 @@
+"""Newline-delimited JSON transport between the plugin host/daemon and a plugin worker.
+
+Messages are single JSON lines over an inherited socket FD or Unix socket path. Outbound writes
+are serialized under one lock, and inbound dispatch is bounded by `max_in_flight` so a slow
+plugin applies backpressure instead of growing tasks without limit.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -52,6 +59,7 @@ class JsonLineTransport:
         *,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
     ) -> JsonLineTransport:
+        """Connects to an existing Unix domain socket path and takes ownership of the connection."""
         reader, writer = await asyncio.open_unix_connection(
             socket_path,
             limit=IPC_READER_LIMIT,
@@ -132,6 +140,7 @@ class JsonLineTransport:
                     await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
+        """Closes the writer and waits for the socket shutdown, ignoring already-closed errors."""
         self._writer.close()
         with suppress(OSError):
             await self._writer.wait_closed()

@@ -1,3 +1,10 @@
+/**
+ * Typed WebSocket client for the QAM administration routes.
+ *
+ * Every reply is parsed through the protocol validators before reaching the controller, so malformed
+ * or stale-schema payloads fail instead of becoming partially trusted state.
+ */
+
 import {
   parseAdminCancelResult,
   parseAdminCheckResult,

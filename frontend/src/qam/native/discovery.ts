@@ -1,7 +1,10 @@
+/** Discovers the single Steam QAM renderer export used by the native surface adapter. */
+
 import { findComponent } from '../../steam/discovery.ts';
 import type { ModuleRegistry } from '../../steam/registry.ts';
 import type { NativeQamRenderer } from './adapter.ts';
 
+/** Export names checked, in order, when searching Steam modules for the QAM renderer. */
 export const QAM_RENDERER_EXPORTS = ['QuickAccessMenuBrowserView', 'QuickAccessMenu'];
 
 /**

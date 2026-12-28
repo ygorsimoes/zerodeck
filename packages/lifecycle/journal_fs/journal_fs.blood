@@ -1,10 +1,9 @@
 /// Filesystem adapter for the pure v1 durable recovery-journal kernel (`packages/lifecycle/journal`).
 ///
-/// Contract & size-limit divergence note:
-/// - Controller (`crates/zerodeck-updater/src/journal.rs:24,93`): enforces
-///   `MAX_JOURNAL_BYTES = 1 MiB` before parsing. `read_journal` uses this exact bound.
-/// - Rust independent recoverer (`crates/zerodeck-recover/src/main.rs:88`): historically read the
-///   whole file with `fs::read(&journal_path)` with no upper bound.
+/// Contract & size-limit note:
+/// - The controller enforces `MAX_JOURNAL_BYTES = 1 MiB` before parsing. `read_journal` uses
+///   this exact bound.
+/// - The independent recoverer historically read the whole file with no upper bound.
 /// - This adapter ALWAYS reads through an open descriptor (`OpenHow.ReadNonBlockNoFollow`) with an
 ///   explicit `max_bytes` parameter (`read_journal_with_limit`). Callers that need the real-file
 ///   size bound can pass the stat size explicitly; the Blood `apps/recover` binary deliberately
@@ -21,12 +20,16 @@
 ///   with an explicit `std.os.SyncMode`.
 namespace journal_fs
 
+/// Relative state directory under the update root.
 pub const STATE_DIR: str = "state"
+/// Relative directory holding per-transaction backup snapshots.
 pub const RECOVERY_DIR: str = "state/recovery"
+/// Recovery journal filename inside `state/`.
 pub const JOURNAL_FILE: str = "recovery-journal.json"
+/// Commit marker filename inside `state/`.
 pub const COMMIT_MARKER_FILE: str = "last-committed"
 
-/// Controller journal size cap: 1 MiB (`crates/zerodeck-updater/src/journal.rs:24`).
+/// Controller journal size cap: 1 MiB.
 pub const CONTROLLER_MAX_JOURNAL_BYTES: u64 = journal.MAX_JOURNAL_BYTES
 
 /// Maximum size for `state/last-committed` (canonical UUID plus trailing newline).
@@ -67,22 +70,27 @@ pub fn DiskState.into_state(ds: DiskState) -> Option<journal.State> {
     }
 }
 
+/// Returns the `state` directory path under `root`.
 pub fn state_dir(root: str) -> str {
     std.path.join(root, STATE_DIR)
 }
 
+/// Returns the `state/recovery` directory path under `root`.
 pub fn recovery_dir(root: str) -> str {
     std.path.join(root, RECOVERY_DIR)
 }
 
+/// Returns the backup directory for transaction `tx_id` under `root`.
 pub fn transaction_backup_dir(root: str, tx_id: std.Uuid) -> str {
     std.path.join(recovery_dir(root), tx_id.text())
 }
 
+/// Returns the recovery journal path under `root`.
 pub fn journal_path(root: str) -> str {
     std.path.join(state_dir(root), JOURNAL_FILE)
 }
 
+/// Returns the commit marker path under `root`.
 pub fn marker_path(root: str) -> str {
     std.path.join(state_dir(root), COMMIT_MARKER_FILE)
 }
@@ -286,9 +294,9 @@ pub fn read_journal(root: str)
     read_journal_with_limit(root, CONTROLLER_MAX_JOURNAL_BYTES)
 }
 
-/// Reads the journal using the file's real observed size on disk (mirroring the Rust
-/// `zerodeck-recover` binary's unbounded `fs::read`), while still reading through a non-blocking
-/// `O_NOFOLLOW` descriptor and validating via `journal.parse_in_root`.
+/// Reads the journal using the file's real observed size on disk (supporting the stable
+/// recoverer's unbounded read), while still reading through a non-blocking `O_NOFOLLOW`
+/// descriptor and validating via `journal.parse_in_root`.
 ///
 /// Note: The controller enforces `CONTROLLER_MAX_JOURNAL_BYTES` (1 MiB). Prefer
 /// `read_journal` / `read_journal_with_limit` unless explicitly documenting unbounded recovery.

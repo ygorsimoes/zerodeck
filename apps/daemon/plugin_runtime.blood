@@ -3,7 +3,9 @@
 /// the pure `plugins` decision package.
 namespace daemon
 
+/// Maximum compressed plugin archive size accepted by installs (from `archives` defaults).
 pub const MAX_PLUGIN_ARCHIVE_BYTES: u64 = archives.DEFAULT_MAX_ARCHIVE_BYTES
+/// Maximum total uncompressed bytes extracted from one plugin archive.
 pub const MAX_PLUGIN_EXTRACT_BYTES: u64 = archives.DEFAULT_MAX_TOTAL_BYTES
 priv const HASH_CHUNK_BYTES: u64 = 65_536u64
 
@@ -104,9 +106,13 @@ priv fn allow_unverified_installs(settings_json: str) -> bool {
 
 /// Stable error/event codes for settings and uninstall failure telemetry (F37 slice).
 pub const CODE_SETTINGS_PERSIST_FAILED: str = "settings_persist_failed"
+/// Error code for a settings write whose rename committed but durability sync failed.
 pub const CODE_SETTINGS_PERSIST_INDETERMINATE: str = "settings_persist_indeterminate"
+/// Error code for an uninstall that could not purge every plugin-owned path.
 pub const CODE_UNINSTALL_PARTIAL_PURGE: str = "uninstall_partial_purge"
+/// Structured log event emitted when a dirty settings write is scheduled for retry.
 pub const EVENT_SETTINGS_PERSIST_RETRY: str = "settings_persist_retry"
+/// Structured log event emitted when a dirty settings write exhausts its attempt budget.
 pub const EVENT_SETTINGS_PERSIST_ABANDONED: str = "settings_persist_abandoned"
 
 /// Bounded retry state for the daemon tick's dirty-settings writer.
@@ -117,6 +123,7 @@ pub struct SettingsPersistRetry {
     pub abandoned_logged: bool,
 }
 
+/// Creates retry state with zero attempts and the base backoff delay.
 pub fn SettingsPersistRetry.new() -> SettingsPersistRetry {
     SettingsPersistRetry {
         attempts: 0u64,
@@ -126,8 +133,11 @@ pub fn SettingsPersistRetry.new() -> SettingsPersistRetry {
     }
 }
 
+/// Initial backoff before retrying a failed dirty-settings write (25 ms).
 pub const SETTINGS_PERSIST_BACKOFF_BASE_NS: u64 = 25_000_000u64
+/// Upper bound on dirty-settings retry backoff (1.6 s).
 pub const SETTINGS_PERSIST_BACKOFF_MAX_NS: u64 = 1_600_000_000u64
+/// Number of failed dirty-settings write attempts before giving up (5).
 pub const SETTINGS_PERSIST_MAX_ATTEMPTS: u64 = 5u64
 
 priv fn loader_settings_published(settings_dir: str, settings_json: str) -> bool needs { std.sys.Fs } {
@@ -664,6 +674,8 @@ priv fn open_private_downloaded_archive(
     .Ok(VerifiedArchive { fd, sha256: sha256.clone() })
 }
 
+/// Computes the lowercase SHA-256 hex digest of a bounded regular file opened without following
+/// symlinks; returns a wire `(error_name, message)` on failure.
 pub fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
     let verified = match open_verified_archive(path, max_bytes) {
         .Ok(v) => move v,
@@ -2000,6 +2012,8 @@ pub fn uninstall_plugin_managed(
     .Ok("true".clone())
 }
 
+/// Normalizes internal worker state spellings to the frozen wire enum (`Starting`, `Running`,
+/// `BackingOff`, `Failed`, `Stopping`, `Stopped`); unknown states map to `Stopped`.
 pub fn wire_plugin_state(raw: str) -> str {
     if raw == "starting" || raw == "Starting" {
         "Starting".clone()
@@ -2016,6 +2030,7 @@ pub fn wire_plugin_state(raw: str) -> str {
     }
 }
 
+/// Records or replaces the failure reason for plugin `name` in the coordinator's failure map.
 pub fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
     let next = Vec.new<(str, str)>()
     for i in 0u64..coord.plugin_failures.len() {
@@ -2028,6 +2043,7 @@ pub fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
     coord.plugin_failures = next
 }
 
+/// Removes the recorded failure reason for plugin `name`, if any.
 pub fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
     let next = Vec.new<(str, str)>()
     for i in 0u64..coord.plugin_failures.len() {
@@ -2039,6 +2055,7 @@ pub fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
     coord.plugin_failures = next
 }
 
+/// Returns the latest recorded failure reason for plugin `name`.
 pub fn plugin_failure_reason(coord: CallCoordinator, name: str) -> Option<str> {
     for i in 0u64..coord.plugin_failures.len() {
         let pair = coord.plugin_failures[i].clone()
@@ -2471,17 +2488,29 @@ pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>
 // Asynchronous plugin lifecycle jobs (Wave 4 P1-04/P1-06/P1-07)
 // ---------------------------------------------------------------------------
 
+/// Synthetic plugin name used to track asynchronous install calls in the pending-call coordinator.
 pub const PLUGIN_INSTALL_PLUGIN_NAME: str = "__install__";
+/// Install job phase: validate the install request, settings and source policy.
 pub const INSTALL_JOB_VALIDATE: u8 = 0u8;
+/// Install job phase: stream the remote archive into a private temp file.
 pub const INSTALL_JOB_DOWNLOAD: u8 = 1u8;
+/// Install job phase: copy a local archive into a private temp file.
 pub const INSTALL_JOB_COPY_LOCAL: u8 = 2u8;
+/// Install job phase: verify archive size and expected SHA-256, then create staging dirs.
 pub const INSTALL_JOB_VERIFY: u8 = 3u8;
+/// Install job phase: open the archive as bounded ZIP/TAR and prepare extraction.
 pub const INSTALL_JOB_EXTRACT_PREP: u8 = 4u8;
+/// Install job phase: extract archive entries into the staging tree under size limits.
 pub const INSTALL_JOB_EXTRACT: u8 = 5u8;
+/// Install job phase: locate the extracted plugin tree and validate its manifest.
 pub const INSTALL_JOB_STAGE: u8 = 6u8;
+/// Install job phase: fetch and SHA-256 verify declared remote binaries.
 pub const INSTALL_JOB_REMOTE_BINARIES: u8 = 7u8;
+/// Install job phase: swap the candidate tree into place and write the `published` journal.
 pub const INSTALL_JOB_ACTIVATE: u8 = 8u8;
+/// Install job phase: wait for the candidate worker startup readiness probe.
 pub const INSTALL_JOB_WAIT_WORKER: u8 = 9u8;
+/// Install job phase: durably write `confirmed` and remove the parked backup tree.
 pub const INSTALL_JOB_CONFIRM: u8 = 10u8;
 
 priv const INSTALL_COPY_CHUNK_BYTES: u64 = 262_144u64;
@@ -2533,6 +2562,8 @@ pub linear struct PluginInstallJob {
     pub remote_bin_temp: str = "",
 }
 
+/// Result of one bounded install-job step: keep advancing on a later turn, or finish with the
+/// encoded success payload to send to the waiting client.
 pub enum InstallJobDriver {
     Continue,
     Succeeded { outcome: str },

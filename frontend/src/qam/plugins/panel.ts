@@ -1,3 +1,8 @@
+/**
+ * Plugin area of the QAM: either the plugin list with local-install entry or the selected plugin's
+ * detail view.
+ */
+
 import { createElement, type ReactNode } from 'react';
 
 import type { QamPluginEntry, QamViewProps } from '../view.ts';

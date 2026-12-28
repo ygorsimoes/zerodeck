@@ -1,3 +1,4 @@
+/// Pure backup manifest, archive validation, restore planning, and transaction decisions (`caps: []`).
 Package {
     name: "backup"
     version: "0.1.0"

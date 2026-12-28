@@ -1,9 +1,9 @@
 /// Pure UpdateState confirmation and v1 -> v2 migration transitions.
 namespace state
 
-/// Commits the pending candidate as the healthy generation (`state.rs:168-261`).
+/// Commits the pending candidate as the healthy generation.
 ///
-/// Identical transitions to Rust `UpdateState::confirm`:
+/// Transition rules:
 /// - no pending or a host-only pending transaction: no-op (pending preserved);
 /// - `selection == Unknown` inherits the previous confirmed selection;
 /// - updates the host identity for host-bearing operations;
@@ -180,8 +180,7 @@ priv fn same_opt_generation(a: Option<GenerationId>, b: GenerationId) -> bool {
     }
 }
 
-/// Migrates schema v1 state bytes to v2, reconciling the externally read `current` generation
-/// exactly like `UpdateState::migrate_v1_at` (`state.rs:278-430`).
+/// Migrates schema v1 state bytes to v2, reconciling the externally read `current` generation.
 pub fn migrate_v1(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateState, StateError> {
     let value = parse_json(bytes)?
     if !value.is_object() {

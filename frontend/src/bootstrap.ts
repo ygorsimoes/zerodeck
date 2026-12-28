@@ -1,3 +1,12 @@
+/**
+ * Bootstrap entry injected for one CEF attempt.
+ *
+ * Claims page ownership, resolves and publishes Steam's React globals, validates the required
+ * contract, and hands the single ownership transaction to `index.js`. Any failure rolls back every
+ * publication before reporting, so a foreign loader is never overwritten and stale globals never
+ * leak into a newer attempt.
+ */
+
 import { readInjection } from './cef-attempt.ts';
 import { reportBootstrap } from './cef-report.ts';
 import { validateSteamGlobals } from './steam/contract.ts';

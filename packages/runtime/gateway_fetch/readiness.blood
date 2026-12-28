@@ -5,7 +5,9 @@
 /// reported identity against the systemd invocation and expected release identity.
 namespace gateway_fetch
 
+/// Maximum accepted `/readyz` response body size (64 KiB).
 pub const READY_MAX_BODY_BYTES: u64 = 64u64 * 1024u64
+/// Per-request timeout for readiness probe GETs (2 s).
 pub const READY_TIMEOUT_MS: u64 = 2000u64
 
 /// Identity reported by authenticated `GET /readyz`.
@@ -27,6 +29,7 @@ pub enum ReadyFetchError {
     Malformed { detail: str },
 }
 
+/// Human-readable diagnostic message for a readiness failure.
 pub fn ReadyFetchError.message(err: ReadyFetchError) -> str {
     match err {
         .InvalidEndpoint { detail } => "invalid readiness endpoint: ${detail}",

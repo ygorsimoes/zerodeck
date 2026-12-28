@@ -1,3 +1,4 @@
+/// Pure Steam/CEF supervision domain policy: QAM modes, CEF state machine, timing, and tab matching (`caps: []`).
 Package {
     name: "steam"
     version: "0.1.0"

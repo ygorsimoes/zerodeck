@@ -1,7 +1,8 @@
 /// Pure argument parser and delegation/privilege contract for the public `zerodeck` CLI.
 ///
-/// Mirrors `crates/zerodeck-updater/src/bin/zerodeck.rs` without performing any process,
-/// filesystem, network or terminal I/O. Execution is wired in a later block.
+/// Parses argv into the `Command` model and decides which commands delegate to `zerodeckctl`,
+/// which need elevation, and which flags each subcommand accepts. This module performs no
+/// process, filesystem, network, or terminal I/O; `apps/cli/exec.blood` executes the plan.
 namespace zerodeck_cli
 
 /// True if the command accepts `--json`.

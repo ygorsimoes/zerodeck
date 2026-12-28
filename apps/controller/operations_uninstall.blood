@@ -1,6 +1,10 @@
 /// Managed artifact uninstall/purge operation retaining plugin data.
 namespace controller
 
+/// Removes the installed managed artifacts (systemd units, config, keep-list entry, polkit
+/// policy, user link) according to the uninstall intent and `--yes`/retain options, while
+/// preserving plugin `settings`, `data` and optionally the generations directory. Never removes
+/// an unmanaged root and reports partial retention in JSON or text.
 pub fn op_uninstall(
     root: str,
     yes: bool,

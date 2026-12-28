@@ -1,12 +1,7 @@
 /// Pure plugin lifecycle state, ordering, snapshot revision, ESM cache invalidation,
 /// resync event construction, safe mode, and call-admission rules.
 ///
-/// Rewritten in Blood from:
-/// - `crates/zerodeck-core/src/manager.rs`
-/// - `crates/zerodeck-core/src/discovery.rs`
-/// - `crates/zerodeck-plugin-host/src/supervisor.rs`
-/// - `crates/zerodeck-plugin-host/src/error.rs`
-/// - `crates/zerodeck-server/src/ws/socket.rs:89-99`
+/// Authority:
 /// - `docs/architecture/adr/0001-confirmed-plugin-updates.md`
 /// - `docs/architecture/adr/0002-bounded-plugin-calls.md`
 /// - `docs/architecture/adr/0003-safe-mode.md`
@@ -14,28 +9,38 @@
 /// Zero I/O (`caps: []`).
 namespace plugins
 
-// Managed `loader.json` keys (`crates/zerodeck-core/src/manager.rs:25-27`).
+/// Managed `loader.json` key for the disabled plugin name list.
 pub const DISABLED_PLUGINS_KEY: str = "disabledPlugins"
+/// Legacy `loader.json` key for the disabled plugin list, read only when the current key is absent.
 pub const LEGACY_DISABLED_PLUGINS_KEY: str = "disabled_plugins"
+/// Managed `loader.json` key for the configured plugin display order.
 pub const PLUGIN_ORDER_KEY: str = "pluginOrder"
 
-// Revision marker cap (`crates/zerodeck-core/src/discovery.rs:130`).
+/// Maximum accepted length (in bytes) of a trimmed `.zerodeck-revision` marker.
 pub const MAX_REVISION_CHARS: u64 = 128u64
 
-// Bounded call limits (`docs/architecture/adr/0002-bounded-plugin-calls.md`, `supervisor.rs:28-36,97-115`).
+/// Per-connection cap on in-flight plugin calls (`docs/architecture/adr/0002-bounded-plugin-calls.md`).
 pub const WS_MAX_IN_FLIGHT_CALLS: u64 = 64u64
+/// Per-connection cap on queued plugin calls.
 pub const WS_MAX_QUEUED_CALLS: u64 = 1024u64
+/// Global cap on in-flight plugin calls across all connections.
 pub const GLOBAL_MAX_IN_FLIGHT_CALLS: u64 = 256u64
+/// Per-plugin cap on concurrent executing calls.
 pub const PLUGIN_MAX_CONCURRENT_CALLS: u64 = 16u64
+/// Per-plugin ceiling on queued call bytes (8 MiB).
 pub const PLUGIN_MAX_QUEUED_CALL_BYTES: u64 = 8388608u64 // 8 MiB
+/// Maximum encoded IPC line accepted from or sent to a plugin worker (4 MiB).
 pub const MAX_IPC_LINE_BYTES: u64 = 4194304u64           // 4 MiB
+/// Deadline for one plugin RPC call (60 s).
 pub const RPC_TIMEOUT_SECS: u64 = 60u64
+/// Overall deadline for one plugin install transaction (30 min).
 pub const INSTALL_TIMEOUT_SECS: u64 = 1800u64            // 30 min
+/// Per-host cap on concurrent calls into the Python plugin host.
 pub const PY_HOST_MAX_IN_FLIGHT_CALLS: u64 = 32u64
 
 const U64_MAX: u64 = 18446744073709551615u64
 
-/// Lifecycle state of a supervised plugin worker (`supervisor.rs:43-50`).
+/// Lifecycle state of a supervised plugin worker.
 @derive(Copy, Eq)
 pub enum PluginState {
     Stopped,
@@ -58,14 +63,14 @@ pub fn PluginState.as_str(state: PluginState) -> str {
     }
 }
 
-/// Frontend loading contract (`discovery.rs:116-119`).
+/// Frontend loading contract.
 @derive(Copy, Eq)
 pub enum PluginLoadType {
     LegacyEvalIife,
     EsModuleV1,
 }
 
-/// Target subdirectory scope for plugin static/data files (`manager.rs:51-57`).
+/// Target subdirectory scope for plugin static/data files.
 @derive(Copy, Eq)
 pub enum PluginFileScope {
     Dist,
@@ -74,7 +79,7 @@ pub enum PluginFileScope {
     FrontendBundle,
 }
 
-/// Administrative mutation kinds (`manager.rs:76-81`).
+/// Administrative mutation kinds.
 @derive(Copy, Eq)
 pub enum AdminOperationKind {
     Install,
@@ -82,7 +87,7 @@ pub enum AdminOperationKind {
     Reload,
 }
 
-/// Typed lifecycle refusal/error (`manager.rs`, `error.rs`, ADR 0002, ADR 0003).
+/// Typed lifecycle refusal/error (ADR 0002, ADR 0003).
 @derive(Eq)
 pub enum LifecycleError {
     SafeMode,
@@ -105,7 +110,7 @@ pub enum LifecycleError {
     EmptyStaticPath,
 }
 
-/// Minimal local discovered plugin record (`discovery.rs:17-29`).
+/// Minimal local discovered plugin record.
 @derive(Eq)
 pub struct PluginEntry {
     pub name: str,
@@ -127,7 +132,7 @@ pub struct PluginRuntimeStatus {
     pub failure_reason: Option<str>,
 }
 
-/// Public snapshot entry (`manager.rs:30-48`).
+/// Public snapshot entry.
 @derive(Eq)
 pub struct PluginSummary {
     pub name: str,
@@ -142,14 +147,14 @@ pub struct PluginSummary {
     pub revision: Option<str>,
 }
 
-/// Ordered inventory snapshot with strictly increasing revision (`manager.rs:1174-1180`).
+/// Ordered inventory snapshot with strictly increasing revision.
 @derive(Eq)
 pub struct InventorySnapshot {
     pub revision: u64,
     pub summaries: Vec<PluginSummary>,
 }
 
-/// Pure `zerodeck/resync` payload (`crates/zerodeck-server/src/ws/socket.rs:89-99`).
+/// Pure `zerodeck/resync` payload.
 @derive(Eq)
 pub struct ResyncEvent {
     pub event: str,
@@ -160,7 +165,7 @@ pub struct ResyncEvent {
     pub plugins: Vec<PluginSummary>,
 }
 
-/// In-flight admin operation slot (`manager.rs:85-90,282-322`).
+/// In-flight admin operation slot.
 @derive(Eq)
 pub struct ActiveOperation {
     pub id: str,
@@ -168,20 +173,23 @@ pub struct ActiveOperation {
     pub target: str,
 }
 
-/// Monotonic inventory revision counter (`manager.rs:152-156,1174-1180`).
+/// Monotonic inventory revision counter.
 @derive(Copy, Eq)
 pub struct RevisionCounter {
     value: u64,
 }
 
+/// Starts a revision counter at `0`.
 pub fn RevisionCounter.new() -> RevisionCounter {
     RevisionCounter { value: 0u64 }
 }
 
+/// Current revision value without advancing it.
 pub fn RevisionCounter.current(c: RevisionCounter) -> u64 {
     c.value
 }
 
+/// Advances the revision by one, saturating at `u64::MAX`, and returns the new value.
 pub fn RevisionCounter.next(mut c: RevisionCounter) -> u64 {
     if c.value < U64_MAX {
         c.value = c.value + 1u64
@@ -189,13 +197,13 @@ pub fn RevisionCounter.next(mut c: RevisionCounter) -> u64 {
     c.value
 }
 
-/// Effective permission to execute frontend/backend code (`manager.rs:1098`, ADR 0003).
+/// Effective permission to execute frontend/backend code (ADR 0003).
 /// Always false in safe mode while leaving the persisted `disabled` preference untouched.
 pub fn is_loadable(disabled: bool, safe_mode: bool) -> bool {
     !disabled && !safe_mode
 }
 
-/// Trims and bounds a `.zerodeck-revision` marker (`discovery.rs:128-131`).
+/// Trims and bounds a `.zerodeck-revision` marker, returning `None` when empty or over-long.
 pub fn normalize_revision(raw: Option<str>) -> Option<str> {
     let .Some(value) = raw else {
         return .None
@@ -208,7 +216,7 @@ pub fn normalize_revision(raw: Option<str>) -> Option<str> {
     }
 }
 
-/// True when the ESM bundle cache must be invalidated (ADR 0001, `manager.rs:47`, `tests/manager.rs:1080-1114`).
+/// True when the ESM bundle cache must be invalidated (ADR 0001).
 /// A reinstall of the same package version with a different artifact revision triggers invalidation.
 pub fn esm_cache_invalidated(previous_revision: Option<str>, current_revision: Option<str>) -> bool {
     let prev = normalize_revision(previous_revision)
@@ -254,7 +262,7 @@ priv fn lc_sort_entries_by_dir(entries: Vec<PluginEntry>) -> Vec<PluginEntry> {
 }
 
 /// Reads the effective disabled list preferring `disabledPlugins` over legacy `disabled_plugins`,
-/// preserving order and removing duplicates (`manager.rs:1453-1461,1551-1567`).
+/// preserving order and removing duplicates.
 pub fn resolve_disabled_list(primary: Option<Vec<str>>, legacy: Option<Vec<str>>) -> Vec<str> {
     let out = Vec.new<str>()
     let seen = std.Set.new<str>()
@@ -283,7 +291,7 @@ pub fn resolve_disabled_list(primary: Option<Vec<str>>, legacy: Option<Vec<str>>
 }
 
 /// Sorts discovered plugins by directory and drops later directories claiming an already-seen
-/// manifest name (`discovery.rs:64-82`). Returns `(kept, skipped_directories)`.
+/// manifest name. Returns `(kept, skipped_directories)`.
 pub fn dedup_discovered_plugins(entries: Vec<PluginEntry>) -> (Vec<PluginEntry>, Vec<str>) {
     let sorted = lc_sort_entries_by_dir(entries)
     let seen_names = std.Set.new<str>()
@@ -300,7 +308,7 @@ pub fn dedup_discovered_plugins(entries: Vec<PluginEntry>) -> (Vec<PluginEntry>,
     (kept, skipped)
 }
 
-/// Refuses reloading a plugin whose edited manifest claims another directory's name (`manager.rs:487-494`).
+/// Refuses reloading a plugin whose edited manifest claims another directory's name.
 pub fn check_reload_rename(
     existing_directory: str,
     refreshed_name: str,
@@ -317,8 +325,7 @@ pub fn check_reload_rename(
     .Ok(())
 }
 
-/// Orders plugins by configured `pluginOrder`, appending unlisted entries in sorted directory order
-/// (`manager.rs:1463-1492`).
+/// Orders plugins by configured `pluginOrder`, appending unlisted entries in sorted directory order.
 pub fn order_plugins(entries: Vec<PluginEntry>, configured_order: Vec<str>) -> Vec<PluginEntry> {
     let sorted = lc_sort_entries_by_dir(entries)
     if configured_order.is_empty() {
@@ -352,7 +359,7 @@ priv fn lc_find_status(statuses: Vec<PluginRuntimeStatus>, name: str) -> (Plugin
     (.Stopped, .None)
 }
 
-/// Builds an ordered `InventorySnapshot` with a strictly increasing revision (`manager.rs:1091-1116,1174-1180`).
+/// Builds an ordered `InventorySnapshot` with a strictly increasing revision.
 pub fn next_inventory_snapshot(
     mut counter: RevisionCounter,
     entries: Vec<PluginEntry>,
@@ -388,8 +395,7 @@ pub fn next_inventory_snapshot(
     InventorySnapshot { revision: rev, summaries }
 }
 
-/// Builds a `zerodeck/resync` event with origin, skipped count, revision, and plugin count
-/// (`crates/zerodeck-server/src/ws/socket.rs:89-99`).
+/// Builds a `zerodeck/resync` event with origin, skipped count, revision, and plugin count.
 pub fn build_resync_event(
     source: str,
     skipped: u64,
@@ -406,12 +412,12 @@ pub fn build_resync_event(
     }
 }
 
-/// Returns true only when `start_all` is allowed to spawn plugins (`manager.rs:394-397`, ADR 0003).
+/// Returns true only when `start_all` is allowed to spawn plugins (ADR 0003).
 pub fn can_start_all(safe_mode: bool) -> bool {
     !safe_mode
 }
 
-/// Refuses install/enable/reload mutations while safe mode is active (`manager.rs:467-469,558-560,845-847`).
+/// Refuses install/enable/reload mutations while safe mode is active.
 pub fn check_safe_mode_mutation(safe_mode: bool) -> Result<(), LifecycleError> {
     if safe_mode {
         .Err(.SafeMode)
@@ -420,7 +426,7 @@ pub fn check_safe_mode_mutation(safe_mode: bool) -> Result<(), LifecycleError> {
     }
 }
 
-/// Checks bundle/asset/data access under safe mode and disabled state (`manager.rs:1022-1029`, ADR 0003).
+/// Checks bundle/asset/data access under safe mode and disabled state (ADR 0003).
 /// Plugin `Data` remains accessible; `Dist`, `Assets`, and `FrontendBundle` require loadable state.
 pub fn check_file_scope_access(
     safe_mode: bool,
@@ -440,7 +446,7 @@ pub fn check_file_scope_access(
     .Ok(())
 }
 
-/// Filters debug plugins eligible for hot-reload watching (`manager.rs:1136-1143`, ADR 0003).
+/// Filters debug plugins eligible for hot-reload watching (ADR 0003).
 /// Returns an empty list in safe mode.
 pub fn debug_plugins_for_watch(
     entries: Vec<PluginEntry>,
@@ -459,7 +465,7 @@ pub fn debug_plugins_for_watch(
     out
 }
 
-/// Validates that a static relative path has no NUL, backslash, root prefix, or `..` (`manager.rs:1516-1531`).
+/// Validates that a static relative path has no NUL, backslash, root prefix, or `..`.
 pub fn validate_static_rel_path(rel_path: str) -> Result<(), LifecycleError> {
     if rel_path.is_empty() {
         return .Err(.EmptyStaticPath)
@@ -481,7 +487,7 @@ pub fn validate_static_rel_path(rel_path: str) -> Result<(), LifecycleError> {
     .Ok(())
 }
 
-/// True when `dotted_key` targets lifecycle-managed `loader.json` keys (`manager.rs:930-942`).
+/// True when `dotted_key` targets lifecycle-managed `loader.json` keys.
 pub fn is_managed_setting_key(dotted_key: str) -> bool {
     let root = dotted_key
     for part in dotted_key.split(".") {
@@ -493,7 +499,7 @@ pub fn is_managed_setting_key(dotted_key: str) -> bool {
         || root == LEGACY_DISABLED_PLUGINS_KEY
 }
 
-/// Inputs to pure spawn preflight (`manager.rs:1218-1234`, `supervisor.rs:902-915`).
+/// Inputs to pure spawn preflight.
 @derive(Eq)
 pub struct PreflightInput {
     pub name: str,
@@ -516,8 +522,7 @@ pub enum PreflightDecision {
     Refuse { error: LifecycleError },
 }
 
-/// Evaluates whether a plugin may be spawned (`manager.rs:1218-1234`, `supervisor.rs:902-915`,
-/// `error.rs:61-68`, ADR 0003, ADR 0007).
+/// Evaluates whether a plugin may be spawned (ADR 0003, ADR 0007).
 ///
 /// Order:
 /// 1. Safe mode refuses before any check.
@@ -556,7 +561,7 @@ pub fn check_preflight(input: PreflightInput) -> PreflightDecision {
     .Allow { require_root_ownership_check: need_ownership }
 }
 
-/// Refuses UI install/upgrade/uninstall of root plugins when the daemon runs as root (`manager.rs:1585-1597`).
+/// Refuses UI install/upgrade/uninstall of root plugins when the daemon runs as root.
 pub fn check_privileged_admin(
     daemon_is_root: bool,
     existing_requires_root: bool,
@@ -572,7 +577,7 @@ pub fn check_privileged_admin(
     .Ok(())
 }
 
-/// Pure call-admission check (`manager.rs:416-435`, `error.rs:10-42`, ADR 0002).
+/// Pure call-admission check (ADR 0002).
 pub fn check_call_allowed(
     plugin_name: str,
     plugin_found: bool,
@@ -619,7 +624,7 @@ pub fn check_call_allowed(
     .Ok(())
 }
 
-/// Registers an active administrative operation unless `target` already has one (`manager.rs:282-304`).
+/// Registers an active administrative operation unless `target` already has one.
 pub fn begin_operation(
     active: Vec<ActiveOperation>,
     kind: AdminOperationKind,
@@ -642,7 +647,7 @@ pub fn begin_operation(
     .Ok(next)
 }
 
-/// Releases an active administrative operation only if both `target` and `operation_id` match (`manager.rs:112-127`).
+/// Releases an active administrative operation only if both `target` and `operation_id` match.
 pub fn end_operation(
     active: Vec<ActiveOperation>,
     target: str,

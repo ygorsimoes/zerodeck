@@ -1,5 +1,6 @@
 /** The single ZeroDeck tab and its visibility contract. */
 
+/** Shape of the ZeroDeck tab injected into Steam's QAM tab list. */
 export interface NativeQamTab {
   id: string;
   title: string;
@@ -7,11 +8,13 @@ export interface NativeQamTab {
   qAMVisibilitySetter?: (visible: boolean) => void;
 }
 
+/** Content and visibility callback used to build the ZeroDeck tab. */
 export interface ZeroDeckTabOptions {
   content?: unknown;
   onVisibility?: (visible: boolean) => void;
 }
 
+/** Creates the single ZeroDeck tab with its stable id and optional visibility setter. */
 export function createZeroDeckTab(options: ZeroDeckTabOptions = {}): NativeQamTab {
   const tab: NativeQamTab = {
     id: 'zerodeck-qam',
@@ -45,6 +48,7 @@ export function removeTab(tabs: unknown[], id: string): unknown[] {
   return tabs.filter((item) => idOf(item) !== id);
 }
 
+/** Whether the array contains a tab object with the given id; non-arrays return false. */
 export function hasTab(tabs: unknown[], id: string): boolean {
   return Array.isArray(tabs) && tabs.some((item) => idOf(item) === id);
 }

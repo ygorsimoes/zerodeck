@@ -1,15 +1,18 @@
 /// Loopback HTTP/WebSocket URL validation, authority matching, and query encoding.
 namespace steam_bundle
 
-// --- Loopback URL parsing & validation (`crates/zerodeck-cef/src/tab.rs:8-81`) ---
-
+/// Parsed loopback host category; only `127.x.x.x`, `[::1]`, and `localhost` are accepted.
 @derive(Copy, Eq)
 pub enum LoopbackHostKind {
+    /// IPv4 loopback address; the first octet is always `127`.
     Ipv4 { a: u8, b: u8, c: u8, d: u8 },
+    /// Bracketed IPv6 loopback `[::1]`.
     Ipv6Loopback,
+    /// Case-insensitive `localhost` hostname.
     Localhost,
 }
 
+/// Parsed loopback endpoint with normalized scheme, host identity, port, and path.
 @derive(Eq)
 pub struct LoopbackEndpoint {
     pub scheme: str,
@@ -123,8 +126,7 @@ priv fn trim_trailing_slashes(s: str) -> str {
 }
 
 /// Parses a loopback URL with exact scheme (`"http"` or `"ws"`). Rejects TLS (`https`/`wss`),
-/// userinfo (`@`), non-loopback hosts, control bytes, and invalid ports
-/// (`crates/zerodeck-cef/src/tab.rs:8-31,52-61`).
+/// userinfo (`@`), non-loopback hosts, control bytes, and invalid ports.
 priv fn parse_loopback_endpoint(raw: str, expected_scheme: str) -> Result<LoopbackEndpoint, steam.CefError> {
     if has_ctl_bytes(raw) {
         return .Err(.InvalidConfig { detail: "URL contains control characters" })
@@ -226,24 +228,23 @@ priv fn parse_loopback_endpoint(raw: str, expected_scheme: str) -> Result<Loopba
     })
 }
 
-/// Parses a loopback `http://` endpoint (`crates/zerodeck-cef/src/tab.rs:17-22,52-61`).
+/// Parses a loopback `http://` endpoint.
 pub fn parse_loopback_http_endpoint(raw: str) -> Result<LoopbackEndpoint, steam.CefError> {
     parse_loopback_endpoint(raw, "http")
 }
 
-/// Parses a loopback `ws://` endpoint (`crates/zerodeck-cef/src/tab.rs:8-14`).
+/// Parses a loopback `ws://` endpoint.
 pub fn parse_loopback_ws_endpoint(raw: str) -> Result<LoopbackEndpoint, steam.CefError> {
     parse_loopback_endpoint(raw, "ws")
 }
 
-/// Returns `true` when `raw` is a loopback `http://` URL without userinfo
-/// (`crates/zerodeck-cef/src/tab.rs:17-22`).
+/// Returns `true` when `raw` is a loopback `http://` URL without userinfo.
 pub fn is_loopback_http_url(raw: str) -> bool {
     parse_loopback_http_endpoint(raw) is .Ok(_)
 }
 
 /// Returns `true` when `candidate_ws_url` is a loopback `ws://` URL matching the exact host
-/// and port of `debugger_base_url` (`crates/zerodeck-cef/src/tab.rs:63-81`).
+/// and port of `debugger_base_url`.
 /// Prevents a local process from redirecting injection to another port or scheme.
 pub fn allows_websocket_url(debugger_base_url: str, candidate_ws_url: str) -> bool {
     let .Ok(base) = parse_loopback_http_endpoint(debugger_base_url) else {

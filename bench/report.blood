@@ -8,21 +8,36 @@
 /// never contain auth tokens or secrets; retained logs and error details are sanitized first.
 namespace bench
 
+/// Schema version written to `environment.json` and `results.json`.
 pub const REPORT_SCHEMA_VERSION: u64 = 1u64
+/// Logical name of the deterministic echo fixture recorded in environment metadata.
 pub const BENCH_FIXTURE_NAME: str = "bench-echo"
+/// Version label of the echo fixture template recorded in environment metadata.
 pub const FIXTURE_TEMPLATE_VERSION: str = "0.1.0"
+/// Number of echo fixture copies installed for v1 runs.
 pub const FIXTURE_COUNT_V1: u64 = 1u64
+/// Identifier of the Python stdlib WebSocket/HTTP transport adapter.
 pub const TRANSPORT_BACKEND_NAME: str = "python-stdlib-websocket"
+/// Human-readable description of the transport adapter and where RTT is measured.
 pub const TRANSPORT_DESCRIPTION: str = "stdlib-only Python adapter; JSONL over stdio; loopback HTTP/WS with no TLS; RTT measured inside the adapter at the socket with time.monotonic_ns"
+/// Environment mode label: headless loopback with CEF disabled.
 pub const BENCH_MODE_HEADLESS: str = "headless-loopback"
+/// Environment scope label: each target runs in an isolated per-run scratch tree.
 pub const BENCH_SCOPE_ISOLATED: str = "single-target-isolated"
+/// Deterministic execution-order note recorded in reports.
 pub const BENCH_EXECUTION_ORDER: str = "targets in CLI order; scenarios startup -> idle -> rpc (deterministic)"
+/// Measurement notes recorded in `environment.json` and `report.md`.
 pub const BENCH_NOTES: str = "headless loopback; CEF disabled; startup measurement includes daemon readiness probe and transport adapter spawn/setup"
+/// Algorithm label recorded alongside the fixture fingerprint.
 pub const FIXTURE_FINGERPRINT_ALGORITHM: str = "fnv1a32 (non-cryptographic)"
 
+/// File mode (`0o644`) for generated report artifacts.
 pub const WRITE_MODE_RESULT: u32 = 0o644u32
+/// Directory mode (`0o755`) for generated run/log directories.
 pub const WRITE_MODE_DIR: u32 = 0o755u32
 
+/// Best-effort host facts captured for comparability; unavailable fields are `None` and listed in
+/// `missing` with an aggregated `reason`.
 @derive(Eq)
 pub struct HostInfo {
     pub kernel: Option<str>,
@@ -34,6 +49,8 @@ pub struct HostInfo {
     pub reason: Option<str>,
 }
 
+/// Versions of ZeroDeck, `zerodeck-bench` and Blood recorded for the run, with a reason when a
+/// lookup failed.
 @derive(Eq)
 pub struct ToolchainInfo {
     pub zerodeck_version: Option<str>,
@@ -42,6 +59,7 @@ pub struct ToolchainInfo {
     pub reason: Option<str>,
 }
 
+/// Recorded transport adapter backend, file path and description.
 @derive(Eq)
 pub struct TransportInfo {
     pub backend: str,
@@ -49,6 +67,7 @@ pub struct TransportInfo {
     pub description: str,
 }
 
+/// Recorded cgroup v2 availability, raw configured path (if any) and validation reason.
 @derive(Eq)
 pub struct CgroupEnvInfo {
     pub available: bool,
@@ -56,12 +75,14 @@ pub struct CgroupEnvInfo {
     pub reason: Option<str>,
 }
 
+/// Name and byte size of one file in the echo fixture fingerprint set.
 @derive(Eq)
 pub struct FixtureFile {
     pub name: str,
     pub bytes: u64,
 }
 
+/// Echo fixture identity, file sizes, fingerprint (if complete) and failure reason.
 @derive(Eq)
 pub struct FixtureInfo {
     pub name: str,
@@ -73,6 +94,7 @@ pub struct FixtureInfo {
     pub reason: Option<str>,
 }
 
+/// Full environment snapshot emitted to `environment.json` and used to derive `report.md`.
 @derive(Eq)
 pub struct EnvironmentInfo {
     pub run_id: str,
@@ -110,6 +132,7 @@ pub struct ContextKey {
     pub host_mem_total_kib: Option<u64>,
 }
 
+/// Comparison direction for a metric: lower/higher is better or neutral.
 @derive(Copy, Eq)
 pub enum BetterDirection {
     Lower,
@@ -117,6 +140,7 @@ pub enum BetterDirection {
     Neutral,
 }
 
+/// Returns the human-readable direction label used in Markdown tables.
 pub fn BetterDirection.as_str(direction: BetterDirection) -> str {
     match direction {
         .Lower => "lower is better",
@@ -125,6 +149,7 @@ pub fn BetterDirection.as_str(direction: BetterDirection) -> str {
     }
 }
 
+/// Resolved paths owned by one benchmark run directory.
 pub struct RunPaths {
     pub run_id: str,
     pub run_dir: str,
@@ -135,6 +160,7 @@ pub struct RunPaths {
     pub scratch_dir: str,
 }
 
+/// Successful run result: artifact paths, environment snapshot and scenario results.
 pub struct RunOutcome {
     pub paths: RunPaths,
     pub environment: EnvironmentInfo,
@@ -209,6 +235,7 @@ pub fn make_run_id(
     "${format_run_stamp(epoch_secs)}-${benchmark_slug(profile, targets, selection)}"
 }
 
+/// Returns current wall-clock time as Unix epoch seconds (0 if the clock reports non-positive).
 pub fn wall_epoch_secs() -> u64 needs { std.sys.Clock } {
     let ns: i64 = std.time.wall_ns()
     if ns <= 0i64 {
@@ -295,6 +322,8 @@ pub fn comparable(a: ContextKey, b: ContextKey) -> bool {
     comparable_reason(a, b) is .None
 }
 
+/// Builds the comparability context for `profile` from `env`, mapping missing fixture fingerprint
+/// values to the literal `"null"` so `results.json` records them deterministically.
 pub fn context_key(env: EnvironmentInfo, profile: Profile) -> ContextKey {
     ContextKey {
         profile: Profile.as_str(profile).clone(),
@@ -559,6 +588,7 @@ priv fn report_error(message: str) -> BenchError {
     BenchError.new(.Lifecycle, message)
 }
 
+/// Joins `base` and `child` with a single `/`; an empty `base` returns `child` unchanged.
 pub fn path_join(base: str, child: str) -> str {
     if base.len == 0u64 {
         return child.clone()
@@ -928,6 +958,8 @@ priv fn parse_mem_total_kib(text: str) -> Option<u64> {
     .None
 }
 
+/// Collects host kernel, OS, arch, CPU count and memory from procfs/uname on a best-effort basis;
+/// missing fields stay `None` with names and reasons recorded.
 pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process } {
     let missing: Vec<str> = []
     let reasons: Vec<str> = []
@@ -994,6 +1026,8 @@ pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process } {
     HostInfo { kernel, os, arch, cpus, mem_total_kib, missing, reason }
 }
 
+/// Collects ZeroDeck version from the repo-root `VERSION` file and `blood --version`, falling back
+/// to `None` plus a reason; the bench version always comes from contracts.
 pub fn collect_toolchain_info() -> ToolchainInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let reasons: Vec<str> = []
     // F7: VERSION is resolved from the deterministic repo root, never the caller's cwd.
@@ -1028,6 +1062,8 @@ pub fn collect_toolchain_info() -> ToolchainInfo needs { std.sys.Fs, std.sys.Env
     }
 }
 
+/// Describes `ZERODECK_BENCH_CGROUP` availability by validating it against the harness PID; never
+/// fails, recording the path and refusal/invalid reason instead.
 pub fn collect_cgroup_info() -> CgroupEnvInfo needs { std.sys.Env, std.sys.Fs } {
     let path: Option<str> = std.sys.Env.var_non_empty("ZERODECK_BENCH_CGROUP")
     let pid: u64 = std.os.current_pid().to_u64()
@@ -1089,6 +1125,8 @@ pub fn fnv1a32_hex(bytes: [u8]) -> str {
     "fnv1a32:${hex_u32(hash.to_u32())}"
 }
 
+/// Reads the three echo template files, records sizes and an FNV-1a 32 fingerprint over
+/// `name` + NUL + content; an unreadable file yields `fingerprint: None` and a reason.
 pub fn collect_fixture_info() -> FixtureInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let template_dir_res: Result<str, BenchError> = resolve_echo_template_dir()
     let template_dir: str = match template_dir_res {
@@ -1145,6 +1183,7 @@ pub fn collect_fixture_info() -> FixtureInfo needs { std.sys.Env, std.sys.Fs, st
     }
 }
 
+/// Captures all environment metadata needed to interpret and compare a run.
 pub fn collect_environment(
     config: Config,
     run_id: str,
@@ -1253,6 +1292,8 @@ priv fn pretty_finish(move w: std.json.Writer) -> str {
     "${pretty}\n"
 }
 
+/// Renders `EnvironmentInfo` as pretty JSON with `schema_version: 1`, sanitizing optional text
+/// fields and containing no auth tokens or secrets.
 pub fn render_environment_json(env: EnvironmentInfo) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -1511,6 +1552,8 @@ priv fn write_raw_json(mut w: std.json.Writer, raw: RawData) {
     w.end_object()
 }
 
+/// Renders scenario results as pretty JSON with `schema_version: 1`, embedded environment
+/// context per result, metrics and raw samples.
 pub fn render_results_json(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -1724,6 +1767,8 @@ priv fn append_comparison_pair(mut out: Vec<str>, env: EnvironmentInfo, referenc
     }
 }
 
+/// Renders the human-readable Markdown report from the same `EnvironmentInfo`/`ScenarioResult`
+/// data as the JSON artifacts, including per-scenario tables and comparable-run deltas.
 pub fn render_markdown(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> str {
     let md: Vec<str> = []
     md.push("# ZeroDeck benchmark report")
@@ -1825,6 +1870,8 @@ pub fn render_markdown(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> st
 // Artifact writing and human summary
 // ---------------------------------------------------------------------------
 
+/// Atomically writes `environment.json`, `results.json` and `report.md` into `paths` with
+/// `WRITE_MODE_RESULT`; returns a `Lifecycle` `BenchError` on any write failure.
 pub fn write_reports(
     paths: RunPaths,
     env: EnvironmentInfo,

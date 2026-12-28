@@ -13,9 +13,7 @@ HOME_SET=0
 PORT="${SERVER_PORT:-1337}"
 SUBCMD="run"
 MODE="${ZERODECK_DEV_RUNTIME:-auto}"
-BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:0.0.25}"
 DEV_IMAGE="${ZERODECK_DEV_IMAGE:-zerodeck-dev:local}"
-BLOOD_VERSION="0.0.25"
 PNPM_VERSION="12.29.0"
 BUILD_FRONTEND=1
 DEMO_PLUGIN=1
@@ -63,7 +61,7 @@ Run/setup options:
   --force-rebuild     Rebuild binaries and frontend even when up to date (run, setup)
   --rebuild           Alias for --force-rebuild (run, setup)
   --docker            Use the pinned Blood Docker image even if host Blood exists (run, setup, check, doctor)
-  --native            Use host Blood 0.0.25 and never start Docker (run, setup, check, doctor)
+  --native            Use host Blood matching tools/blood/toolchain.env and never start Docker (run, setup, check, doctor)
 
 Run options:
   --build-only        Prepare everything and exit without launching zerodeckd
@@ -162,6 +160,12 @@ case "${HOME_DIR}" in
   *) HOME_DIR="${PWD}/${HOME_DIR}" ;;
 esac
 HOME_DIR="$(canonical_path "${HOME_DIR}")"
+
+TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"
+[[ -f "${TOOLCHAIN_ENV}" ]] || die "missing Blood toolchain pin at ${TOOLCHAIN_ENV}" "restore tools/blood/toolchain.env"
+BLOOD_VERSION="$(sed -n 's/^BLOOD_VERSION=//p' "${TOOLCHAIN_ENV}" | head -n 1)"
+[[ -n "${BLOOD_VERSION}" ]] || die "BLOOD_VERSION is missing from ${TOOLCHAIN_ENV}" "set BLOOD_VERSION in tools/blood/toolchain.env"
+BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:${BLOOD_VERSION}}"
 
 tcp_open() {
   (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null

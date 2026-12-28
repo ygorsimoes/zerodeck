@@ -1,14 +1,16 @@
 # syntax=docker/dockerfile:1
 
-# Blood 0.0.25 development image for ZeroDeck (`zerodeck-blood-dev:0.0.25`).
+# Blood development image for ZeroDeck (`zerodeck-blood-dev:<version>`, tag derived from the pin).
 #
-# Why 0.0.25:
-#   `workspace.blood` pins `toolchain: "0.0.25"`. Blood is pre-alpha and moves quickly,
-#   so every build and worker must run against this exact compiler release.
+# Why the pin:
+#   `workspace.blood` and `tools/blood/toolchain.env` pin one exact Blood compiler release.
+#   Blood is pre-alpha and moves quickly, so every build and worker must run against this exact
+#   compiler release. Bump it with `just blood-upgrade <version>`; `just lint-infra` verifies
+#   every consumer reads the pin.
 #
 # Compiler tarball & SHA-256 (verified fail-closed before extraction):
-#   blood-0.0.25-linux-x86_64.tar.gz
-#   sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+#   values come from `tools/blood/toolchain.env`, copied into the build context as
+#   /tmp/blood-toolchain.env and sourced by the install RUN below.
 #
 # Why Ubuntu 26.04 (pinned digest):
 #   Blood requires Clang >= 16 to emit native code (the previous Debian bookworm-based
@@ -18,21 +20,18 @@
 #   `debian:bookworm-slim` (glibc 2.36, OpenSSL 3.0.22 exporting up to OPENSSL_3.0.9),
 #   `tools/check-symbol-floor.sh` enforces the ABI floor (GLIBC <= 2.36 with DT_RELR,
 #   OPENSSL <= 3.0.9, no GLIBCXX) using `readelf -V` on emitted release binaries
-#   (measured on Blood 0.0.25: GLIBC_2.34 + GLIBC_ABI_DT_RELR, OPENSSL_3.0.0; re-measure on
-#   each toolchain bump).
-#   Blood 0.0.25's `std-store` references `cfgetispeed`/`cfgetospeed`, which Ubuntu 26.04's
-#   glibc 2.43 resolves to GLIBC_2.42. The image therefore links through a pinned Debian
-#   bookworm sysroot (the `glibc-sysroot` stage) selected by `BLOOD_CC`; `BLOOD_DIRECT_LD=0`
-#   keeps Blood from bypassing that wrapper with direct `ld.lld`.
+#   (measured on the pinned release: GLIBC_2.34 + GLIBC_ABI_DT_RELR, OPENSSL_3.0.0; re-measure
+#   on each toolchain bump).
+#   The pinned release's `std-store` references `cfgetispeed`/`cfgetospeed`, which Ubuntu
+#   26.04's glibc 2.43 resolves to GLIBC_2.42. The image therefore links through a pinned
+#   Debian bookworm sysroot (the `glibc-sysroot` stage) selected by `BLOOD_CC`;
+#   `BLOOD_DIRECT_LD=0` keeps Blood from bypassing that wrapper with direct `ld.lld`.
 #
-# How to re-pin when `workspace.blood`'s `toolchain` changes:
-#   1. Update `BLOOD_VERSION` and `BLOOD_SHA256_AMD64` below (and the image tag in README).
-#   2. Rebuild the image and confirm `blood --version` matches the new release vintage.
-#   3. Run `blood pkg update` (updating `blood pkg lock` when packages are introduced) and
-#      inspect the diff across the 43/44 TS files and `pkg/*` APIs (`pkg/http`, `pkg/tui`,
-#      `pkg/verify`); defer if more than 2 modules break.
-#   4. Re-run `blood check`, `blood test --engine native`, `blood build`, and record the
-#      new `ldd` output and `GLIBC_` symbol floor.
+# How to re-pin:
+#   Run `just blood-upgrade <version>` (see `tools/blood/README.md`), rebuild the image and
+#   confirm `blood --version` matches the new release vintage, then run `blood pkg update` and
+#   re-verify `blood check`, `blood test --engine native`, `blood build`, `ldd`, and the
+#   `GLIBC_` symbol floor.
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS glibc-sysroot
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -45,8 +44,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
-ARG BLOOD_VERSION=0.0.25
-ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+COPY toolchain.env /tmp/blood-toolchain.env
+
 ARG GH_VERSION=2.106.1
 ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
 ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
@@ -88,8 +87,9 @@ RUN ln -s usr/lib /opt/glibc-sysroot/lib \
     && chmod 0755 /opt/glibc-sysroot/bin/clang \
     && chmod -R a+rX /opt/glibc-sysroot
 
-# Download and install Blood 0.0.25 with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
-RUN arch="$(dpkg --print-architecture)" \
+# Download and install Blood with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
+RUN set -eu; . /tmp/blood-toolchain.env; \
+    arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
         amd64) blood_arch="x86_64"; blood_sha="${BLOOD_SHA256_AMD64}" ;; \
         *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch}" >&2; exit 1 ;; \

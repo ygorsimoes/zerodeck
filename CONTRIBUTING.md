@@ -179,7 +179,7 @@ for branch protection, with the `blood` job running the Blood verification.
 | Job | Recipe | Required on `main` |
 |---|---|:---:|
 | `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check` | ✅ |
-| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
+| `infra` | `just lint-infra` — toolchain pins, tool unit tests, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires `python-tests` matrix `3.10–3.13`) | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | runtime image build, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
@@ -210,8 +210,8 @@ and `just test-qualification`. Packaged qualification also runs in `qualify-rele
 candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
 signed metadata and bounded downloads before the host transaction.
 
-The `infra` job runs `just lint-infra` (toolchain pin sync, glibc-sysroot sync, compose config,
-actionlint, zizmor and hadolint) without building a dev image. The `blood` job runs
+The `infra` job runs `just lint-infra` (Blood pin check, tool unit tests, glibc-sysroot sync,
+compose config, actionlint, zizmor and hadolint) without building a dev image. The `blood` job runs
 `just check-blood`: `_blood-lint` (`_policy-check` = `zerodeck-policy graph`,
 `zerodeck-policy license`, `zerodeck-release versions check` and `tools/test-check-symbol-floor.py`,
 plus `blood check`), `_blood-test` (native **and** VM lanes via `tools/test-harness.py`),
@@ -236,13 +236,34 @@ that disagrees with the lock.
   downloaded binaries, the matching `ARG …_SHA256_*` digest. The build fails closed on a mismatch.
   The duplicated `glibc-sysroot` stage and sysroot copy/rewrite block must stay in sync;
   `tools/check-sysroot-sync.sh` (run by `just lint-infra`) fails if they diverge.
-- **Blood:** change `toolchain` in [`workspace.blood`](workspace.blood) and `BLOOD_VERSION` /
-  `BLOOD_SHA256_AMD64` in `Dockerfile` and `tools/blood/Dockerfile` together, then re-run
-  `blood pkg update` and the native suite. **pnpm:** `package.json` (`packageManager`) and the
+- **Blood:** bump the single pin in [`tools/blood/toolchain.env`](tools/blood/toolchain.env) with
+  `just blood-upgrade <version>` (see
+  [Upgrading the pinned Blood toolchain](#upgrading-the-pinned-blood-toolchain)); never edit the
+  version or digest literals in `Dockerfile`, `tools/blood/Dockerfile`, `justfile`, `scripts/dev.sh`
+  or `.github/actions/blood-image` by hand. **pnpm:** `package.json` (`packageManager`) and the
   `Dockerfile`. **just:** `JUST_VERSION` and the `just@` pins in `.github/`. `just lint-infra` fails
   when these drift.
 - GitHub Actions are pinned by full commit SHA with the version in a comment, and workflow
   permissions are granted per job (`zizmor` enforces it).
+
+### Upgrading the pinned Blood toolchain
+
+[`tools/blood/toolchain.env`](tools/blood/toolchain.env) is the single source of truth for the
+pinned Blood compiler (version, x86_64/aarch64 SHA-256 digests and commit). Every consumer reads it
+and `just lint-infra` fails closed on drift. Bump it with the tested tool:
+
+```bash
+just blood-pin                    # show the pinned version, digests, commit and image tag
+just blood-upgrade 0.0.26         # rewrite the pin, workspace.blood and the prose allowlist
+# offline: python3 tools/blood-pin.py upgrade 0.0.26 --sums-file SHA256SUMS.txt
+```
+
+Then follow the printed next steps: rebuild both images (`just setup` or the two `docker build`
+commands), run `blood pkg update` in the new image, run
+`python3 tools/blood-pin.py sync-licenses`, run `just check-blood`, `just check-policy` and
+`just lint-infra`, and regenerate the badge (`node website/scripts/generate-badge.mjs`). See
+[`tools/blood/README.md`](tools/blood/README.md#re-pinning-the-toolchain) for what the tool rewrites,
+skips and reports as leftovers.
 
 ### Running natively
 

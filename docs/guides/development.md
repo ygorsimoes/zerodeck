@@ -145,6 +145,9 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | Recipe | What it runs |
 |---|---|
 | `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.25`, installs workspace deps |
+| `just blood-pin` | Prints the pinned Blood version, SHA-256 digests, commit and image tag from `tools/blood/toolchain.env` |
+| `just blood-upgrade <version>` | Upgrades the Blood pin, `workspace.blood` and prose allowlist, then prints the follow-up steps |
+| `just blood-pin-check` | Verifies every Blood toolchain pin consumer matches `tools/blood/toolchain.env` |
 | `just check` | Full PR gate: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend, website, release script checks |
 | `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` |
 | `just dev [args]` | Calls `./scripts/dev.sh run [args]` (e.g. `just dev --port 1400`) |
@@ -166,7 +169,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just check-release` | `check-release-scripts` + `blood test --engine native apps/release` |
 | `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `git_cliff_baseline.sh`, `release.sh --self-test` |
 | `just check-release-versions` | `zerodeck-release versions check` |
-| `just lint-infra` | Toolchain pin sync, `tools/check-sysroot-sync.sh`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
+| `just lint-infra` | Blood pin check, stdlib tool unit tests, toolchain pin sync, `tools/check-sysroot-sync.sh`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
 | `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and `packages/lifecycle/*` |
 | `just test-recovery` | Native Blood suites for `apps/recover`, `recover_reader`, `journal`, `journal_fs` |
 | `just test-privileged` | Root-only Docker tests (privilege drop, `security_w4_p0_02_cwd_probe.sh`, full native suite) |

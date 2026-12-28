@@ -1,6 +1,8 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
+import { readBloodToolchain } from '../src/lib/blood-version.ts';
 
 const BASE = '/zerodeck';
+const bloodVersion = readBloodToolchain();
 
 async function tabTo(page: Page, selector: string, max = 45): Promise<void> {
   for (let index = 0; index < max; index += 1) {
@@ -587,7 +589,7 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
   page,
 }) => {
   await page.goto(`${BASE}/`);
-  await expect(page.locator('body')).toContainText('Blood 0.0.25');
+  await expect(page.locator('body')).toContainText(`Blood ${bloodVersion}`);
   const compatibilityLink = page.getByRole('link', { name: 'compatibility matrix', exact: true });
   await expect(compatibilityLink).toHaveAttribute(
     'href',

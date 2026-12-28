@@ -1,8 +1,9 @@
 # ZeroDeck Blood Development Image
 
-This directory defines the pinned Blood `0.0.25` image (`zerodeck-blood-dev:0.0.25`) used to
-typecheck, test (native and VM lanes), and build ZeroDeck's Blood workspace. `blood lint` is advisory
-only on Blood 0.0.25 and is not part of the gate.
+This directory defines the pinned Blood image (`zerodeck-blood-dev:<version>`, derived from
+[`toolchain.env`](toolchain.env)) used to typecheck, test (native and VM lanes), and build
+ZeroDeck's Blood workspace. `blood lint` is advisory only on the pinned release and is not part of
+the gate.
 
 ## Base & Toolchain
 
@@ -14,8 +15,9 @@ only on Blood 0.0.25 and is not part of the gate.
     (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`)
   - **Python 3.14** (`>= 3.10` for Python host integration tests)
   - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
-- **Blood compiler:** `0.0.25` (`blood-0.0.25-linux-x86_64.tar.gz`, SHA-256 verified fail-closed
-  before extraction)
+- **Blood compiler:** the version, x86_64/aarch64 SHA-256 digests and commit from
+  [`toolchain.env`](toolchain.env) (copied into the build context and sourced by the install
+  `RUN`; SHA-256 verified fail-closed before extraction)
   - Installed at `/opt/blood/bin/blood`
   - Standard store at `/opt/blood/std-store`
   - Exported both via `ENV` and `/etc/profile.d/blood.sh` so login shells (`sh -lc`, `bash -l`)
@@ -23,9 +25,11 @@ only on Blood 0.0.25 and is not part of the gate.
 - **Default user:** unprivileged `dev` (UID/GID built from `DEV_UID`/`DEV_GID`, default `1000:1000`),
   working directory `/workspace`.
 
-## Native Blood 0.0.25 (Linux x86_64)
+## Native Blood (Linux x86_64)
 
-The pinned image downloads and verifies the same upstream release:
+The pinned image downloads and verifies the same upstream release (the concrete URLs and SHA-256
+below are kept in sync with [`toolchain.env`](toolchain.env) by `just blood-upgrade`; run
+`just blood-pin` for the live values):
 
 - URL: `https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz`
 - SHA-256: `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`
@@ -71,7 +75,8 @@ selects the bookworm sysroot through `BLOOD_CC=/opt/glibc-sysroot/bin/clang` and
 
 ```sh
 docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-  -t zerodeck-blood-dev:0.0.25 -f tools/blood/Dockerfile tools/blood
+  -t "zerodeck-blood-dev:$(python3 tools/blood-pin.py show version)" \
+  -f tools/blood/Dockerfile tools/blood
 ```
 
 `just setup` builds the same image with your host `DEV_UID`/`DEV_GID` (exported by the `justfile`).
@@ -176,6 +181,9 @@ The package graph, license/source and version policy now live in Blood tools:
 - `zerodeck-release versions check` (`apps/release`) checks the declared version markers;
   `just sync-release-locks` runs `zerodeck-release versions sync` after a manual `VERSION` change.
 - `python3 tools/test-check-symbol-floor.py` runs the ELF symbol-floor fixtures.
+- `python3 tools/blood-pin.py check` verifies every Blood toolchain pin consumer matches
+  `tools/blood/toolchain.env`; `python3 tools/test-blood-pin.py` unit-tests the pin tool (both run
+  through `just lint-infra` / `just _toolchain-sync` and `just _tools-tests`).
 
 Run them through `just check-policy` (also included in `just check` and `just check-blood`, with
 the required `blood` CI job running `just check-blood`). The tools build to `.blood/bin/zerodeck-policy`
@@ -184,9 +192,9 @@ and `.blood/bin/zerodeck-release`; `tools/check-symbol-floor.sh` and
 
 ## Pre-1.0 Upgrade Discipline & Empirical Notes
 
-Blood `0.0.25` is pre-1.0. Keep compiler upgrades isolated from functional pull requests, and
-never loosen `toolchain` in `workspace.blood`, `BLOOD_VERSION`, `BLOOD_SHA256_AMD64`, digest-pinned
-base images, `just lint-infra`, or `zerodeck-release versions check`.
+Blood is pre-1.0. Keep compiler upgrades isolated from functional pull requests, and never loosen
+`toolchain` in `workspace.blood`, [`toolchain.env`](toolchain.env), digest-pinned base images,
+`just lint-infra`, or `zerodeck-release versions check`.
 
 Empirical Blood `0.0.25` behavior observed in this repository:
 
@@ -218,14 +226,48 @@ Empirical Blood `0.0.25` behavior observed in this repository:
 
 ## Re-pinning the Toolchain
 
-When bumping `toolchain` in `workspace.blood`:
+[`toolchain.env`](toolchain.env) is the single source of truth for the pinned Blood compiler.
+Every consumer (`tools/blood/Dockerfile`, `Dockerfile` `blood` stage, `justfile`, `scripts/dev.sh`,
+`.github/actions/blood-image`, `tools/blood-pin.py`) reads it; `workspace.blood` must keep
+`toolchain: "<BLOOD_VERSION>"` in sync and `just lint-infra` verifies every consumer with
+`python3 tools/blood-pin.py check`.
 
-1. Update `BLOOD_VERSION` and `BLOOD_SHA256_AMD64` in `Dockerfile` and
-   `tools/blood/Dockerfile`, plus the tag examples in this README.
-2. Rebuild `zerodeck-blood-dev:<version>` and verify `blood --version`.
-3. Run `blood pkg update` (updating `blood pkg lock` once packages are declared), update the
-   reviewed license/source metadata in `package-licenses.json`, and review the diff across the
-   43 DTO files plus `index.ts` (44 generated TS files in `frontend/src/protocol/generated/`) and
-   any changed `pkg/*` APIs (`pkg/http`, `pkg/tui`, `pkg/verify`).
-4. Re-verify `blood check`, `blood test --engine native`, `blood build --release`, `ldd`, and the
-   `GLIBC_` symbol floor (`just check-policy` also runs `tools/test-check-symbol-floor.py`).
+Bump the pin with the tested upgrade tool instead of editing copied literals by hand:
+
+```bash
+just blood-pin                    # show version, digests, commit and image tag
+just blood-upgrade 0.0.26         # rewrite pin, workspace.blood and the prose allowlist
+# offline: python3 tools/blood-pin.py upgrade 0.0.26 --sums-file SHA256SUMS.txt
+just blood-pin-check              # verify consumers (also runs in `just lint-infra`)
+python3 tools/test-blood-pin.py   # pin tool unit tests
+```
+
+`tools/blood-pin.py upgrade <version>`:
+
+- validates the new version is strict SemVer greater than the current pin;
+- resolves both tarball digests from the release `SHA256SUMS.txt` (or `--sums-file PATH` offline;
+  explicit `--sha256-amd64`/`--sha256-arm64` are also accepted) and resolves the release tag commit
+  via GitHub when online (`--commit` overrides; offline or unknown keeps the recorded value and
+  prints a note);
+- rewrites only the values in `tools/blood/toolchain.env` and `toolchain` in `workspace.blood`;
+- replaces the old version in the live prose allowlist (`README.md`, `AGENTS.md`,
+  `CONTRIBUTING.md`, `bench/README.md`, `docs/**/*.md`, `tools/blood/README.md`,
+  `frontend/src/protocol/README.md`, `website/src/**/*.astro|ts`, `.github/**` templates/actions/
+  workflows and `Dockerfile` comments), prints per-file replacement counts, and lists leftovers to
+  review; fixture tests (`apps/policy/*_tests.blood`, `bench/tests/report_tests.blood`,
+  `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`) and `notes/` are never touched;
+- supports `--dry-run` to print the plan without writing.
+
+After the upgrade, follow the printed next steps:
+
+1. Rebuild both images (`just setup`, or the two `docker build` commands) and verify
+   `blood --version` matches `just blood-pin`.
+2. Run `blood pkg update` in the new image to refresh `package.lock`, and review the diff across
+   the 43 DTO files plus `index.ts` (44 generated TS files in `frontend/src/protocol/generated/`)
+   and any changed `pkg/*` APIs (`pkg/http`, `pkg/verify`).
+3. Run `python3 tools/blood-pin.py sync-licenses` to mirror the Blood commit into
+   `package-licenses.json` (including the top-level `license_source` sentence); a changed
+   `blake3:` hash is printed and fails closed unless reviewed and rerun with `--force-hashes`.
+4. Re-run the gates: `just check-blood`, `just check-policy` and `just lint-infra` (which includes
+   `tools/blood-pin.py check`), and re-measure `ldd` plus the `GLIBC_`/`OPENSSL_` symbol floor.
+5. Regenerate the badge with `node website/scripts/generate-badge.mjs`.

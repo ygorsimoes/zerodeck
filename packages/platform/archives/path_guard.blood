@@ -3,10 +3,8 @@
 /// Path normalization and lexical safety are delegated to `storage_pure` (the single path-policy
 /// authority, matching `SafePath`). This module adds only archive-specific limits: reject
 /// absolute paths, drive prefixes, `..`, backslashes, NUL, empty names, components over
-/// `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/` are normalized away, matching Rust
-/// `Path::components()` used by `zip::ZipFile::enclosed_name`
-/// (`crates/zerodeck-core/src/archive.rs:204`) and `normalized()` in release staging
-/// (`crates/zerodeck-release/src/archive.rs:235-250`).
+/// `NAME_MAX`, and paths over `PATH_MAX`. `.` and repeated `/` are normalized away, matching the
+/// pre-Blood archive path normalization so ZIP/TAR and filesystem paths agree.
 namespace archives
 
 /// POSIX `NAME_MAX`: longest accepted single path component in bytes.

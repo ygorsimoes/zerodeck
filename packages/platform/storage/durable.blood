@@ -43,17 +43,14 @@
 ///   The created directory is opened and `std.sys.set_file_mode(fd, mode)` applies the exact mode
 ///   so it survives `umask` as well.
 ///
-/// ## Mode fidelity vs Rust `crates/zerodeck-platform/src/fs.rs:58-63`
+/// ## Mode fidelity
 ///
-/// Rust's `atomic_write_mode` calls `fchmod` on the open descriptor so a requested `0644` survives
-/// `umask 077`, and mode-less `atomic_write` preserves an existing target's mode. Blood 0.0.24
+/// Requested explicit modes must survive a restrictive `umask` (`0644` must not be narrowed to
+/// `0600`), and a mode-less `write_durable` preserves an existing target's mode. Blood 0.0.24
 /// provides `std.sys.set_file_mode(fd, mode)` under `.Fs`; this file uses it on native
 /// descriptors (virtual layers have no POSIX mode bits and are left to `open_mode_os`). Explicit
 /// modes are applied before the first write, and a mode-less `write_durable` recomputes the
 /// existing regular file mode and writes with it.
-///
-/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
-/// this is a clean-room Blood restatement of the public contracts.
 namespace storage
 
 const MAX_TEMP_ATTEMPTS: u64 = 16u64
@@ -131,7 +128,7 @@ fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
 }
 
 /// Flushes directory metadata at `dir` so newly created or renamed directory entries survive a
-/// power loss (`crates/zerodeck-platform/src/fs.rs:84-91`).
+/// power loss.
 pub fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
     let target = if dir.len() == 0u64 { "." } else { dir }
     try {
@@ -142,12 +139,12 @@ pub fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
     }
 }
 
-/// Durably replaces `path` with `bytes` using `std.sys.Fs.write_durable`
-/// (`crates/zerodeck-platform/src/fs.rs:10-16`).
+/// Durably replaces `path` with `bytes` using `std.sys.Fs.write_durable`.
 ///
 /// Ensures the parent directory exists, then delegates to `Fs.write_durable` which performs:
 /// exclusive sibling temp (`O_EXCL`) -> `write_all` -> `sync(sync_mode)` -> close before rename
-/// -> atomic `rename` -> `sync_dir_os(parent)`.
+/// -> atomic `rename` -> `sync_dir_os(parent)`. If the target already exists as a regular file,
+/// its mode is preserved via `write_durable_mode`.
 pub fn write_durable(
     path: str,
     bytes: [u8],
@@ -170,20 +167,8 @@ pub fn write_durable(
     }
 }
 
-/// Durably replaces `path` with `bytes`, creating the sibling temp file with explicit POSIX
-/// `file_mode` via `std.sys.Fs.open_mode_os(tmp, .CreateNew, file_mode)` before any byte is
-/// written (`crates/zerodeck-platform/src/fs.rs:18-81`).
-///
-/// Steps:
-/// 1. `make_dir_all(parent)` so the sibling temp can be created.
-/// 2. `open_mode_os(tmp, .CreateNew, file_mode)` (`O_EXCL`, never follows a symlink, sets
-///    `file_mode` masked by `umask` before any byte is written).
-/// 3. `set_file_mode(fd, file_mode)` so the exact mode survives `umask`, then `write_all(fd, bytes)`.
-/// 4. `sync(fd, sync_mode)` (`Ordered` or `Stable`).
-/// 5. `close(move fd)` **before** renaming (so Windows can rename and descriptors never leak).
-/// 6. `rename_os(tmp, path)` (atomic replace, never follows a trailing symlink).
-/// 7. On any failure before step 6 finishes, unlink `tmp`.
-/// 8. `sync_dir_os(parent)` (if this fails, the published file at `path` is left intact).
+/// Opens an exclusive sibling temp file for `leaf` in `parent`, retrying up to
+/// `MAX_TEMP_ATTEMPTS` names with `O_EXCL`, and applies `file_mode` before any byte is written.
 fn open_unique_temp(
     parent: str,
     leaf: str,
@@ -252,6 +237,17 @@ fn write_sync_close_fd(
     .Ok(())
 }
 
+/// Durably replaces `path` with `bytes`, creating the sibling temp file with explicit POSIX
+/// `file_mode` before any byte is written.
+///
+/// Steps:
+/// 1. Create the parent directory so the sibling temp can exist.
+/// 2. Open the temp with `O_EXCL` (never follows a symlink) and `file_mode`.
+/// 3. Apply the exact `file_mode` (survives `umask`), write all bytes, then `sync(fd, sync_mode)`.
+/// 4. Close the descriptor **before** renaming (Windows can rename and descriptors never leak).
+/// 5. Atomically rename the temp over `path` (replacing a symlink without following it).
+/// 6. On any failure before the rename, unlink the temp; after the rename, sync the parent.
+///    A failed parent sync leaves the published file at `path` intact.
 pub fn write_durable_mode(
     path: str,
     bytes: [u8],
@@ -360,10 +356,9 @@ fn apply_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs { std
 }
 
 /// Creates `path` (and any missing intermediate directories) with explicit POSIX `mode`, refusing
-/// to follow a symlink at the target (`crates/zerodeck-platform/src/privilege.rs:254-325`, without
-/// `chown` because `std.sys.Fs` does not expose `fchown`).
+/// to follow a symlink at the target (no `chown` because `std.sys.Fs` does not expose `fchown`).
 pub fn create_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs { std.sys.Fs } {
-    // Reject symlink target without modifying its target (`lib.rs:416-439`).
+    // Reject symlink target without modifying its target.
     let existing: Option<std.sys.Stat> = try {
         let st = std.sys.Fs.lstat(path)?
         .Some(st)

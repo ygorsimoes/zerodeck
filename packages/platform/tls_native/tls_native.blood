@@ -33,14 +33,15 @@ priv const SHUTDOWN_TIMEOUT_MS: u64 = 500u64
 /// naming the package-private extern service.
 pub bundle TlsHost = { TlsSys }
 
-/// Pure non-FFI client TLS service port so runtime packages can propagate TLS needs without
-/// carrying `.Ffi`. Roots bind either `NativeTls` (over `TlsHost`) or `DisabledTls` (pure).
+/// Progress of one non-blocking TLS handshake step.
 pub enum TlsHandshakeStep {
     Done,
     WantRead,
     WantWrite,
 }
 
+/// Result of one non-blocking TLS read step: decrypted `Data`, clean `Eof`, or a `WantRead` /
+/// `WantWrite` retry signal.
 pub enum TlsReadStep {
     Data { bytes: Vec<u8> },
     Eof,
@@ -48,6 +49,8 @@ pub enum TlsReadStep {
     WantWrite,
 }
 
+/// Result of one non-blocking TLS write step: bytes accepted (`Wrote { n }`), `Closed`, or a
+/// `WantRead` / `WantWrite` retry signal.
 pub enum TlsWriteStep {
     Wrote { n: u64 },
     WantRead,
@@ -55,6 +58,8 @@ pub enum TlsWriteStep {
     Closed,
 }
 
+/// Pure non-FFI client TLS service port so runtime packages can propagate TLS needs without
+/// carrying `.Ffi`. Roots bind either `NativeTls` (over `TlsHost`) or `DisabledTls` (pure).
 pub shareable service TlsClient {
     fn connect_fd_with_ca(
         move fd: std.os.Fd,

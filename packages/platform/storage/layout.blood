@@ -2,14 +2,11 @@
 ///
 /// Pure path fallback, layout ordering, generation ID, `current` normalization, and quarantine
 /// deduplication live in `storage_pure/domain.blood`; this module wires them to `std.sys.Fs` and
-/// `std.sys.Env`.
-///
-/// Source citations name the Rust file and line of each ported rule. No Rust source was copied;
-/// this is a clean-room Blood restatement of the public contracts.
+/// `std.sys.Env` and validates managed generation trees without following symlinks.
 namespace storage
 
 // ---------------------------------------------------------------------------
-// PlatformPaths (`crates/zerodeck-platform/src/paths.rs:4-97`)
+// PlatformPaths
 // ---------------------------------------------------------------------------
 
 /// Resolved `ZeroDeck` filesystem hierarchy compatible with `decky-loader` (`~/homebrew`).
@@ -20,7 +17,8 @@ pub struct PlatformPaths {
     user_home: str
 }
 
-/// Resolves `ZeroDeck` directories from process environment variables (`paths.rs:14-16`).
+/// Resolves `ZeroDeck` directories from process environment variables
+/// (`DECKY_USER_HOME`, `HOME`, `UNPRIVILEGED_PATH`, `DECKY_HOME`, `PRIVILEGED_PATH`).
 pub fn PlatformPaths.from_env() -> PlatformPaths needs { std.sys.Env } {
     let keys = ["DECKY_USER_HOME", "HOME", "UNPRIVILEGED_PATH", "DECKY_HOME", "PRIVILEGED_PATH"]
     let entries = Vec.new<(str, str)>()
@@ -32,44 +30,44 @@ pub fn PlatformPaths.from_env() -> PlatformPaths needs { std.sys.Env } {
     PlatformPaths.from_lookup(entries)
 }
 
-/// Resolves `ZeroDeck` directories from injected `(key, value)` environment pairs
-/// (`paths.rs:20-42`). Empty values are skipped in the fallback chain.
+/// Resolves `ZeroDeck` directories from injected `(key, value)` environment pairs. Empty
+/// values are skipped in the fallback chain.
 pub fn PlatformPaths.from_lookup(entries: [(str, str)]) -> PlatformPaths {
     let (user_home, unprivileged_root, privileged_root) = storage_pure.resolve_paths(entries)
     PlatformPaths { unprivileged_root, privileged_root, user_home }
 }
 
-/// Root directory for unprivileged plugin data, settings, and logs (`paths.rs:46-48`).
+/// Root directory for unprivileged plugin data, settings, and logs.
 pub fn PlatformPaths.unprivileged_root(p: PlatformPaths) -> str {
     p.unprivileged_root.clone()
 }
 
-/// Root directory for privileged loader services and plugin installations (`paths.rs:52-54`).
+/// Root directory for privileged loader services and plugin installations.
 pub fn PlatformPaths.privileged_root(p: PlatformPaths) -> str {
     p.privileged_root.clone()
 }
 
-/// Home directory of the host user (`DECKY_USER_HOME`, `paths.rs:58-60`).
+/// Home directory of the host user (`DECKY_USER_HOME`).
 pub fn PlatformPaths.user_home(p: PlatformPaths) -> str {
     p.user_home.clone()
 }
 
-/// Directory containing installed plugins (`<privileged>/plugins`, `paths.rs:64-66`).
+/// Directory containing installed plugins (`<privileged>/plugins`).
 pub fn PlatformPaths.plugins_dir(p: PlatformPaths) -> str {
     std.path.join_in(.Posix, p.privileged_root, "plugins")
 }
 
-/// Directory containing loader and plugin settings (`<unprivileged>/settings`, `paths.rs:70-72`).
+/// Directory containing loader and plugin settings (`<unprivileged>/settings`).
 pub fn PlatformPaths.settings_dir(p: PlatformPaths) -> str {
     std.path.join_in(.Posix, p.unprivileged_root, "settings")
 }
 
-/// Directory containing plugin runtime data (`<unprivileged>/data`, `paths.rs:76-78`).
+/// Directory containing plugin runtime data (`<unprivileged>/data`).
 pub fn PlatformPaths.data_dir(p: PlatformPaths) -> str {
     std.path.join_in(.Posix, p.unprivileged_root, "data")
 }
 
-/// Directory containing plugin logs (`<unprivileged>/logs`, `paths.rs:82-84`).
+/// Directory containing plugin logs (`<unprivileged>/logs`).
 pub fn PlatformPaths.logs_dir(p: PlatformPaths) -> str {
     std.path.join_in(.Posix, p.unprivileged_root, "logs")
 }
@@ -90,17 +88,16 @@ pub fn PlatformPaths.plugin_logs_dir(p: PlatformPaths, plugin: str) -> str {
 }
 
 /// Sorted, deduplicated allowlisted roots exposed to the file picker
-/// (`$HOME`, `/run/media`, `DECKY_HOME`; `paths.rs:88-97`).
+/// (`$HOME`, `/run/media`, `DECKY_HOME`).
 pub fn PlatformPaths.filepicker_roots(p: PlatformPaths) -> Vec<str> {
     storage_pure.filepicker_roots(p.user_home, p.unprivileged_root)
 }
 
 // ---------------------------------------------------------------------------
-// GenerationLayout (`crates/zerodeck-platform/src/generation.rs:42-197`)
+// GenerationLayout
 // ---------------------------------------------------------------------------
 
-/// A validated immutable managed generation directory and the paths it owns
-/// (`crates/zerodeck-platform/src/generation.rs:42-50`).
+/// A validated immutable managed generation directory and the paths it owns.
 @derive(Eq)
 pub struct GenerationLayout {
     root: str
@@ -114,7 +111,7 @@ pub struct GenerationLayout {
 
 /// Canonicalizes and validates `root`: no symlinks, real `bin` parent directory, required
 /// entries present, executables executable and not group/world writable, and `release.json`
-/// bounded by `MAX_RELEASE_MANIFEST_BYTES` (`generation.rs:56-97`).
+/// bounded by `MAX_RELEASE_MANIFEST_BYTES`.
 ///
 /// Note: manifest JSON schema parsing lives in the release-contract package; this adapter
 /// returns the raw bounded bytes read via `read_regular_bounded_nofollow`.
@@ -179,7 +176,7 @@ pub fn GenerationLayout.open_with_mode_policy(
         return .Err(err)
     }
 
-    // Reject symlinked or oversized `release.json` before allocating (`generation.rs:73-84`).
+    // Reject symlinked or oversized `release.json` before allocating.
     let manifest_buf = try {
         std.sys.Fs.read_regular_bounded_nofollow(
             manifest_path,
@@ -206,12 +203,19 @@ pub fn GenerationLayout.open_with_mode_policy(
     })
 }
 
+/// Returns the canonical generation root directory.
 pub fn GenerationLayout.root(g: GenerationLayout) -> str { g.root.clone() }
+/// Returns the absolute path to `bin/zerodeckd` in this generation.
 pub fn GenerationLayout.daemon(g: GenerationLayout) -> str { g.daemon.clone() }
+/// Returns `bin/zerodeckctl` when present in this generation, otherwise `None`.
 pub fn GenerationLayout.controller(g: GenerationLayout) -> Option<str> { g.controller.clone() }
+/// Returns the absolute path to the generation's `python` directory.
 pub fn GenerationLayout.python_dir(g: GenerationLayout) -> str { g.python_dir.clone() }
+/// Returns the absolute path to the generation's `frontend` directory.
 pub fn GenerationLayout.frontend_dir(g: GenerationLayout) -> str { g.frontend_dir.clone() }
+/// Returns the absolute path to the generation's `release.json` file.
 pub fn GenerationLayout.manifest_path(g: GenerationLayout) -> str { g.manifest_path.clone() }
+/// Returns the raw bounded `release.json` bytes captured on open.
 pub fn GenerationLayout.manifest_bytes(g: GenerationLayout) -> Vec<u8> { g.manifest_bytes.clone() }
 
 fn with_exec_mode_if_virtual(s: storage_pure.EntryStat) -> storage_pure.EntryStat {
@@ -254,19 +258,17 @@ fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.Layou
 // Generation naming, `current` pointer, and quarantine rules
 // ---------------------------------------------------------------------------
 
-/// Lowercase 64-character SHA-256 hex digest
-/// (`crates/zerodeck-updater/src/generation.rs:192-204`).
+/// True for a lowercase 64-character hexadecimal SHA-256 digest.
 pub fn is_valid_generation_id(id: str) -> bool {
     storage_pure.is_valid_generation_id(id)
 }
 
-/// Normalizes a `current` reference file value (`crates/zerodeck-updater/src/generation.rs:394-406`).
+/// Trims whitespace from a `current` reference file value; validation is separate.
 pub fn normalize_current_reference(raw: str) -> str {
     storage_pure.normalize_current_reference(raw)
 }
 
-/// Appends a generation ID to a quarantine list without duplicates
-/// (`crates/zerodeck-updater/src/state.rs:262-266`).
+/// Appends a generation ID to a quarantine list without duplicates, preserving existing order.
 pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
     storage_pure.quarantine_add(list, generation)
 }

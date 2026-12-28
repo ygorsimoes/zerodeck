@@ -1,3 +1,5 @@
+/// `storage`: durable file/directory primitives, path jails and layout/ownership adapters; the
+/// only package using the narrow `safe_open.c` descriptor-relative FFI helpers.
 Package {
     name: "storage"
     version: "0.1.0"

@@ -28,6 +28,7 @@ PIN_REL = Path("tools/blood/toolchain.env")
 WORKSPACE_REL = Path("workspace.blood")
 PACKAGE_LOCK_REL = Path("package.lock")
 LICENSES_REL = Path("package-licenses.json")
+PACKAGE_JSON_REL = Path("package.json")
 BLOOD_REPO_NORMALIZED = "https://github.com/anomalyco/blood"
 BLOOD_RELEASES_URL = "https://github.com/anomalyco/blood/releases/download"
 BLOOD_API_COMMITS_URL = "https://api.github.com/repos/anomalyco/blood/commits"
@@ -90,6 +91,8 @@ WEBSITE_SOURCE_SUFFIXES = (".astro", ".ts", ".tsx")
 GITHUB_SOURCE_SUFFIXES = (".yml", ".yaml", ".md")
 LITERAL_TAG_RE = re.compile(r"zerodeck-blood-dev:\d+\.\d+")
 PIN_SOURCE_RE = re.compile(r"(?<!\S)\.\s+(?:/tmp/blood-toolchain\.env|toolchain\.env)(?=\s|;|$)")
+PNPM_ARG_RE = re.compile(r"(?m)^\s*ARG\s+PNPM_VERSION=(\S+)\s*$")
+PNPM_DEV_RE = re.compile(r'(?m)^\s*PNPM_VERSION="([^"]*)"\s*$')
 
 SKIP_DIRS = {
     ".git",
@@ -322,6 +325,50 @@ def run_check(repo_root: Path) -> int:
             errors.append("scripts/dev.sh does not reference BLOOD_VERSION from the pin")
     else:
         errors.append("missing scripts/dev.sh")
+
+    # pnpm version single source of truth: package.json packageManager, mirrored by Dockerfile
+    # ARG PNPM_VERSION and scripts/dev.sh so neither can drift silently.
+    pnpm_version: str | None = None
+    package_json_path = repo_root / PACKAGE_JSON_REL
+    if not package_json_path.is_file():
+        errors.append(f"missing {PACKAGE_JSON_REL}")
+    else:
+        try:
+            package_json = json.loads(read_text(package_json_path))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{PACKAGE_JSON_REL} is not valid JSON: {exc}")
+        else:
+            package_manager = package_json.get("packageManager") if isinstance(package_json, dict) else None
+            match = re.fullmatch(r"pnpm@(.+)", package_manager) if isinstance(package_manager, str) else None
+            if match is None:
+                errors.append(f"{PACKAGE_JSON_REL} must declare packageManager pnpm@<version>")
+            else:
+                pnpm_version = match.group(1)
+    if pnpm_version is not None:
+        dockerfile_path = repo_root / "Dockerfile"
+        if dockerfile_path.is_file():
+            docker_pnpm = PNPM_ARG_RE.findall(read_text(dockerfile_path))
+            if not docker_pnpm:
+                errors.append("Dockerfile must declare ARG PNPM_VERSION=<version> matching package.json")
+            for value in docker_pnpm:
+                if value != pnpm_version:
+                    errors.append(
+                        f"Dockerfile PNPM_VERSION {value!r} does not match package.json pnpm@{pnpm_version}"
+                    )
+        if dev_script.is_file():
+            dev_text = read_text(dev_script)
+            dev_pnpm = [value for value in PNPM_DEV_RE.findall(dev_text) if value]
+            if dev_pnpm:
+                for value in dev_pnpm:
+                    if value != pnpm_version:
+                        errors.append(
+                            f"scripts/dev.sh PNPM_VERSION {value!r} does not match package.json pnpm@{pnpm_version}"
+                        )
+            elif not all(token in dev_text for token in ("package.json", "packageManager", "PNPM_VERSION=")):
+                errors.append(
+                    'scripts/dev.sh must declare PNPM_VERSION="<version>" or read packageManager '
+                    'pnpm@<version> from package.json'
+                )
 
     action = repo_root / ".github/actions/blood-image/action.yml"
     if action.is_file():

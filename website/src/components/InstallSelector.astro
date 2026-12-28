@@ -37,8 +37,11 @@ const bloodVersion = readBloodToolchain();
   <p class="mt-3 text-sm leading-6 text-fd-muted-foreground">
     Source builds require Docker or Blood <code>{bloodVersion}</code> (with Clang,
     <code>lld</code>, <code>libsodium-dev</code>, <code>libssl-dev</code>, <code>git</code>,
-    <code>curl</code> or <code>wget</code>, and Python <code>3.10+</code>; frontend uses host
-    <code>pnpm@12.29.0</code> with Node <code>26+</code> or Docker). Stock SteamOS has neither —
+    <code>curl</code> or <code>wget</code>, and Python <code>3.10+</code>; Docker builds use the
+    Blood image (~1.54 GB) plus the lightweight <code>frontend-build</code> image (~456 MB
+    displayed / 115 MB content), while the native frontend path downloads the pinned Node.js
+    tarball from <code>tools/node-toolchain.env</code> and installs <code>pnpm@12.29.0</code> in
+    user space). Stock SteamOS has neither —
     do not disable <code>steamos-readonly</code>; use a prebuilt bundle path if neither is
     available. State lives in <code>./.dev-home</code> on <code>127.0.0.1:1337</code> without root.
     See the <a class="underline" href={DEV_SCRIPT_URL}>dev script</a> for details.

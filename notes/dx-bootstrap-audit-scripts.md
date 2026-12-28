@@ -1011,3 +1011,73 @@ explicitly creating scratch homes/caches. `DEBIAN` abbreviates
 | `bash scripts/tests/dev-options.sh` | `dev-options: PASS`, exit 0 |
 | `docker images` for pinned images | Blood 1.54 GB (content 414 MB), dev 4.03 GB (content 1.13 GB), sum 5.57 GB |
 | `sha256sum` downloaded Blood tarball | `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84` matches pin; tarball 140,098,080 bytes |
+
+---
+
+## Block A implementation status
+
+Mapping for the Area A findings (and the dev.sh-related Area B items) after the Block A changes:
+
+- DX-SCRIPTS-01 (P0, no one-command bootstrap): **fixed** - `./scripts/dev bootstrap` resolves
+  host Blood (exact version) -> reachable Docker -> user-space Blood tarball from
+  `tools/blood/toolchain.env` with fail-closed SHA-256 verification, installed into
+  `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck/{bin,std-store}` with `BLOOD_STD_STORE` exported;
+  no root or system package manager.
+- DX-SCRIPTS-02 (P0, tarball alone cannot compile): **partially fixed** - bootstrap checks
+  Clang >= 16, `ld.lld`, `libssl-dev` (`openssl/ssl.h`) and `libsodium-dev` (`sodium.h`) before any
+  download/install; missing prerequisites print the missing items plus Docker, Distrobox and the
+  prebuilt Blood-era release archive path, never `pacman`/`steamos-readonly`/`apt`. Deferred: a
+  bundled user-space Clang/sysroot and a downloadable prebuilt ZeroDeck release archive do not exist
+  in the repo yet; fabricating that path would be dishonest.
+- DX-SCRIPTS-03 (P1, `./scripts/dev` missing): **fixed** - executable `scripts/dev` is the
+  canonical entrypoint, `scripts/dev.sh` is an equivalent alias and `scripts/dev-run.sh` is a
+  forwarding compatibility shim; `--help` documents the choice and all three print the same usage.
+- DX-SCRIPTS-04 (P1, frontend needs Node/pnpm or 4 GB Docker image): **deferred** - a pinned
+  user-space Node/pnpm or prebuilt frontend bootstrap needs release artifacts/digests not present
+  here and overlaps the Dockerfile/image budget scope; native mode now fails early with an exact
+  message instead of invoking Docker. `PNPM_VERSION` is read from `package.json` so the pin is not
+  duplicated.
+- DX-SCRIPTS-05 (P1, `--native` starts Docker for frontend): **fixed** - native runtime (explicit
+  or auto) never invokes Docker; frontend build fails early with host toolchain guidance. Tests
+  poison `docker` in PATH and assert it is never called.
+- DX-SCRIPTS-06 (P1, runtime diagnostics collapsed): **fixed** - runtime detection now reports
+  distinct one-line reason + `next:` for no Blood on PATH, wrong Blood version, missing Docker CLI,
+  unreachable daemon, and Docker socket permission denied; doctor reports the same distinction and
+  never suggests a mode the user already selected.
+- DX-SCRIPTS-07 (P2, disk/network footprint not surfaced): **partially fixed** - doctor checks
+  free space and warns below 6 GiB; Docker Blood/dev image builds print approximate sizes and check
+  free space before building. Deferred: lightweight frontend image/persistent pnpm store needs
+  Dockerfile/CI changes (Block D) and a user-space frontend path (DX-SCRIPTS-04).
+- DX-SCRIPTS-08 (P2, CI never exercises clean-host failures): **fixed** - new
+  `scripts/tests/dev-bootstrap.sh`, invoked by `dev-smoke.sh`, covers the five runtime failure
+  diagnostics, `--native` Docker poisoning, doctor format/exit codes, pre-flight port failure,
+  cache hardening, read-only checkout home fallback, bootstrap missing-compiler and tampered
+  checksum failures, verified user-space install, and curl/wget-free readiness with worker-failure
+  reporting.
+- DX-SCRIPTS-09 (P2, doctor/prepare_all preflight gaps): **fixed** - `prepare_all` validates
+  runtime, port (run), `python3 >= 3.10`, runtime shared libraries, cache/lock writability and git
+  dubious ownership before any home/build side effect; doctor is a grouped English report with
+  `[ok]`/`[warn]`/`[fail]`/`[info]`, per-line `fix:` guidance, summary counts and non-zero exit on
+  any `[fail]`.
+- DX-SCRIPTS-10 (P2, `PNPM_VERSION` duplicated in `dev.sh`): **fixed in `dev.sh`** - the pnpm
+  version is parsed from `package.json` `packageManager`. Deferred: extending
+  `tools/blood-pin.py`/`_toolchain-sync` to assert the script consumer is outside Block A's files.
+
+Related Area B items handled here (details in `notes/dx-bootstrap-audit-B.md`):
+
+- DX-B-01: fixed by `bootstrap` + verified user-space Blood install (see DX-SCRIPTS-01).
+- DX-B-03: fixed - pre-flight before `prepare_home`; non-writable checkout defaults to
+  `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home`.
+- DX-B-04: fixed - `libssl.so.3`, `libcrypto.so.3`, `libsodium.so.23` checked in preflight/doctor.
+- DX-B-05: fixed - python3 `urllib.request` readiness fallback; doctor checks HTTP probe client.
+- DX-B-06: fixed - doctor rewrite with `fix:` hints, `flock`, disk, ownership, `/sbin/ldconfig`
+  probing, git exit 128 distinction; `die()` prints the doctor hint for run/setup/bootstrap.
+- DX-B-07: fixed - port checked in pre-flight before builds and demo-plugin install.
+- DX-B-08: fixed - daemon log scanned for `worker failed`; readiness reports worker failure.
+- DX-B-10/11: fixed in `dev.env` - exports `ZERODECK_READY_URL` and `ZERODECK_PYTHON_BIN`,
+  removes `ZERODECK_DEV_PORT`; CLI/daemon behavior changes remain with Block B.
+- DX-B-12: fixed - cache and lock parent ownership/writability checked with actionable `die()`.
+- DX-B-13: fixed - `ldconfig` is probed at `/sbin/ldconfig` and `/usr/sbin/ldconfig` first.
+- DX-B-14: fixed - `--home` builds `frontend/dist` under `<home>/frontend-dist`; unused
+  `homebrew/` removed; `clean` notes the retained Blood cache. Deferred: `*.js.map` trimming and
+  `zerodeck:runtime` image changes (Block B/D), `zd` dev-home command behavior (Block B).

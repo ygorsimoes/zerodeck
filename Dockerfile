@@ -4,6 +4,7 @@
 #   blood             pinned Blood toolchain (tools/blood/toolchain.env) + Clang/lld 21 (Ubuntu 26.04)
 #   toolchain / dev   Blood + Node/pnpm + lint/format tools used by `just` and CI
 #   fuzz              dev image for seeded Blood fuzz campaigns
+#   frontend-build    lightweight Node + pnpm tool image for local frontend builds
 #   frontend-builder, browser-harness-builder, blood-builder
 #                     release build of the frontend bundle and all 7 Blood app binaries
 #   runtime           the hardened image that ships (5 runtime binaries; `docker compose up`, ghcr.io)
@@ -18,6 +19,36 @@
 ARG PNPM_VERSION=12.29.0
 
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
+
+# Lightweight frontend build tool image. `scripts/dev` uses this (~400 MB) instead of the full
+# `dev` image (4.03 GB) to run the pnpm build, with the host pnpm store bind-mounted persistently
+# at `/pnpm-store`:
+#   build: docker build -f Dockerfile --target frontend-build -t zerodeck-frontend-build:local .
+#   run:   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+#            -v "$stage:/app" -v "${XDG_CACHE_HOME:-$HOME/.cache}/pnpm:/pnpm-store" \
+#            zerodeck-frontend-build:local
+# The default command installs `@zerodeck/frontend` dependencies and builds `frontend/dist`.
+# Node tarball SHA-256 pins for user-space downloads live in tools/node-toolchain.env.
+FROM node AS frontend-build
+ARG PNPM_VERSION
+ARG NODE_VERSION=26.15.1
+ARG NODE_SHA256_AMD64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+ARG NODE_SHA256_ARM64=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
+RUN test "$(node --version)" = "v${NODE_VERSION}" \
+    && test "${#NODE_SHA256_AMD64}" -eq 64 && test "${#NODE_SHA256_ARM64}" -eq 64 \
+    && case "${NODE_SHA256_AMD64}${NODE_SHA256_ARM64}" in *[!0-9a-f]*) exit 1 ;; esac \
+    && npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}" \
+    && npm cache clean --force \
+    && pnpm --version \
+    && mkdir -p /pnpm-store \
+    && chown node:node /pnpm-store
+COPY tools/frontend-build.sh /usr/local/bin/frontend-build
+RUN chmod 0755 /usr/local/bin/frontend-build
+ENV PNPM_CONFIG_STORE_DIR=/pnpm-store \
+    HOME=/tmp
+USER node
+WORKDIR /app
+CMD ["/usr/local/bin/frontend-build"]
 
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
@@ -71,7 +102,8 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
         amd64) blood_arch="x86_64"; blood_sha="${BLOOD_SHA256_AMD64}" ;; \
-        *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch}" >&2; exit 1 ;; \
+        arm64) echo "Blood ${BLOOD_VERSION} linux/arm64 native images are not supported yet: the pinned bookworm sysroot is x86_64-only; build on linux/amd64." >&2; exit 1 ;; \
+        *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch} (only linux/amd64 native images are supported)" >&2; exit 1 ;; \
     esac \
     && tmp="$(mktemp -d)" \
     && trap 'rm -rf "${tmp}"' EXIT \
@@ -184,15 +216,20 @@ ARG PLAYWRIGHT_VERSION=1.66.1
 RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
     && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright
-RUN if getent passwd ubuntu >/dev/null && [ "$(id -u ubuntu)" = "${DEV_UID}" ]; then \
+RUN dev_uid="${DEV_UID:-1000}"; dev_gid="${DEV_GID:-1000}"; \
+    case "${dev_uid}:${dev_gid}" in \
+        0:*|*:0) echo "warning: refusing DEV_UID/DEV_GID=0 for the unprivileged dev user; using 1000:1000 (pass --user 0:0 to run as root)" >&2; dev_uid=1000; dev_gid=1000 ;; \
+        *[!0-9:]*|:*|*:) echo "error: DEV_UID and DEV_GID must be numeric (got ${DEV_UID}:${DEV_GID})" >&2; exit 1 ;; \
+    esac; \
+    if getent passwd ubuntu >/dev/null && [ "$(id -u ubuntu)" = "${dev_uid}" ]; then \
         usermod -l dev -d /home/dev -m ubuntu && groupmod -n dev ubuntu; \
     else \
-        groupadd --non-unique --gid "${DEV_GID}" dev \
-        && useradd --non-unique --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home --shell /bin/bash dev; \
+        groupadd --non-unique --gid "${dev_gid}" dev \
+        && useradd --non-unique --uid "${dev_uid}" --gid "${dev_gid}" --create-home --shell /bin/bash dev; \
     fi \
     && mkdir -p /workspace/.blood /workspace/node_modules /workspace/frontend/node_modules \
         /workspace/website/node_modules /home/dev/.cache/blood /home/dev/.local/share/pnpm \
-    && chown -R dev:dev /workspace /home/dev
+    && chown -R "${dev_uid}:${dev_gid}" /workspace /home/dev
 ENV HOME=/home/dev \
     PATH=/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     BLOOD_STD_STORE=/opt/blood/std-store \
@@ -217,7 +254,10 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
 COPY frontend/ frontend/
 
 FROM frontend-source AS frontend-builder
-RUN pnpm --dir frontend build
+# Source maps are not shipped: they are ~81% of the bundle and only useful for local debugging.
+RUN pnpm --dir frontend build \
+    && find frontend/dist -type f -name '*.map' -delete \
+    && test -z "$(find frontend/dist -type f -name '*.map' -print -quit)"
 
 FROM frontend-source AS browser-harness-builder
 RUN pnpm --dir frontend build:e2e

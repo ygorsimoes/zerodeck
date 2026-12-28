@@ -42,13 +42,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         linux-libc-dev \
     && rm -rf /var/lib/apt/lists/*
 
-FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS blood-base
 
 COPY toolchain.env /tmp/blood-toolchain.env
 
-ARG GH_VERSION=2.106.1
-ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
-ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
 ARG DEV_UID=1000
 ARG DEV_GID=1000
 
@@ -92,7 +89,8 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
         amd64) blood_arch="x86_64"; blood_sha="${BLOOD_SHA256_AMD64}" ;; \
-        *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch}" >&2; exit 1 ;; \
+        arm64) echo "Blood ${BLOOD_VERSION} linux/arm64 native images are not supported yet: the pinned bookworm sysroot is x86_64-only; build on linux/amd64." >&2; exit 1 ;; \
+        *) echo "Unsupported architecture for Blood ${BLOOD_VERSION}: ${arch} (only linux/amd64 native images are supported)" >&2; exit 1 ;; \
     esac \
     && tmp="$(mktemp -d)" \
     && trap 'rm -rf "${tmp}"' EXIT \
@@ -123,22 +121,6 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     && ldd --version | sed -n '1p' \
     && rm -f /tmp/blood-toolchain.env
 
-# Prebuilt gh CLI (pinned and verified fail-closed) for `gh attestation verify`.
-RUN arch="$(dpkg --print-architecture)" \
-    && case "${arch}" in \
-        amd64) gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
-        arm64) gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
-        *) echo "Unsupported architecture for gh: ${arch}" >&2; exit 1 ;; \
-    esac \
-    && tmp="$(mktemp -d)" \
-    && trap 'rm -rf "${tmp}"' EXIT \
-    && curl -fsSL -o "${tmp}/gh.tar.gz" \
-        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
-    && echo "${gh_sha}  ${tmp}/gh.tar.gz" | sha256sum -c - \
-    && tar -xzf "${tmp}/gh.tar.gz" -C /usr/local/bin --strip-components=2 \
-        "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" \
-    && gh --version
-
 # Login shells (`sh -lc`, `bash -l`) reset PATH via /etc/profile before sourcing profile.d.
 RUN printf '%s\n' \
         'export BLOOD_STD_STORE=/opt/blood/std-store' \
@@ -149,15 +131,21 @@ RUN printf '%s\n' \
         > /etc/profile.d/blood.sh \
     && chmod 0644 /etc/profile.d/blood.sh
 
-# Provide unprivileged user `dev` (uid/gid 1000). Ubuntu 26.04 ships user `ubuntu` at 1000:1000.
-RUN if getent passwd ubuntu >/dev/null && [ "$(id -u ubuntu)" = "${DEV_UID}" ]; then \
+# Provide unprivileged user `dev` (uid/gid 1000 unless a non-root host UID/GID is passed).
+# Root is never accepted for the image's `dev` user: run privileged steps with `--user 0:0`.
+RUN dev_uid="${DEV_UID:-1000}"; dev_gid="${DEV_GID:-1000}"; \
+    case "${dev_uid}:${dev_gid}" in \
+        0:*|*:0) echo "warning: refusing DEV_UID/DEV_GID=0 for the unprivileged dev user; using 1000:1000 (pass --user 0:0 to run as root)" >&2; dev_uid=1000; dev_gid=1000 ;; \
+        *[!0-9:]*|:*|*:) echo "error: DEV_UID and DEV_GID must be numeric (got ${DEV_UID}:${DEV_GID})" >&2; exit 1 ;; \
+    esac; \
+    if getent passwd ubuntu >/dev/null && [ "$(id -u ubuntu)" = "${dev_uid}" ]; then \
         usermod -l dev -d /home/dev -m ubuntu && groupmod -n dev ubuntu; \
     else \
-        groupadd --non-unique --gid "${DEV_GID}" dev \
-        && useradd --non-unique --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home --shell /bin/bash dev; \
+        groupadd --non-unique --gid "${dev_gid}" dev \
+        && useradd --non-unique --uid "${dev_uid}" --gid "${dev_gid}" --create-home --shell /bin/bash dev; \
     fi \
     && mkdir -p /workspace \
-    && chown "${DEV_UID}:${DEV_GID}" /workspace
+    && chown "${dev_uid}:${dev_gid}" /workspace
 
 ENV PATH=/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     BLOOD_STD_STORE=/opt/blood/std-store \
@@ -166,3 +154,30 @@ ENV PATH=/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 
 USER dev
 WORKDIR /workspace
+
+# Release-only variant: adds the pinned gh CLI (`gh attestation verify` in provenance/signing
+# jobs). The default image (`dev`, below) omits gh to keep contributor downloads smaller.
+FROM blood-base AS release
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG GH_VERSION=2.106.1
+ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
+USER root
+RUN arch="$(dpkg --print-architecture)" \
+    && case "${arch}" in \
+        amd64) gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
+        arm64) echo "gh linux/arm64 is not built into this image yet (linux/amd64 only)" >&2; exit 1 ;; \
+        *) echo "Unsupported architecture for gh: ${arch}" >&2; exit 1 ;; \
+    esac \
+    && tmp="$(mktemp -d)" \
+    && trap 'rm -rf "${tmp}"' EXIT \
+    && curl -fsSL -o "${tmp}/gh.tar.gz" \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
+    && echo "${gh_sha}  ${tmp}/gh.tar.gz" | sha256sum -c - \
+    && tar -xzf "${tmp}/gh.tar.gz" -C /usr/local/bin --strip-components=2 \
+        "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" \
+    && gh --version
+USER dev
+
+# Default final stage: the slim contributor image without gh.
+FROM blood-base AS dev

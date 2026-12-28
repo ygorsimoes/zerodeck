@@ -23,7 +23,14 @@ the gate.
   - Exported both via `ENV` and `/etc/profile.d/blood.sh` so login shells (`sh -lc`, `bash -l`)
     keep `/opt/blood/bin` in `PATH` and `BLOOD_STD_STORE` set.
 - **Default user:** unprivileged `dev` (UID/GID built from `DEV_UID`/`DEV_GID`, default `1000:1000`),
-  working directory `/workspace`.
+  working directory `/workspace`. Building as root never creates `dev` as UID/GID 0: `DEV_UID=0` or
+  `DEV_GID=0` falls back to `1000:1000` with a warning; use `--user 0:0` for root runs.
+- **Stages:** the default `dev` stage is the slim contributor image (no `gh`); the `release` stage
+  adds the pinned `gh` CLI for provenance verification and channel signing jobs
+  (`.github/actions/blood-image` `target: release`).
+- **Architecture:** native Blood/glibc-sysroot images are built for `linux/amd64` only. The aarch64
+  pin in `toolchain.env` is used for user-space downloads; ARM64 native images are not supported yet
+  and the Dockerfile fails closed with that message.
 
 ## Native Blood (Linux x86_64)
 
@@ -79,8 +86,17 @@ docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
   -f tools/blood/Dockerfile tools/blood
 ```
 
-`just setup` builds the same image with your host `DEV_UID`/`DEV_GID` (exported by the `justfile`).
-Build it with your own UID/GID so the container's `dev` user and cache ownership match the host.
+`just setup` builds the same image with your host `DEV_UID`/`DEV_GID` (exported by the `justfile`;
+a root host uses `1000:1000`). Build it with your own UID/GID so the container's `dev` user and cache
+ownership match the host.
+
+CI jobs that call `gh attestation verify` (release pipeline, qualification, channel signing) build
+the `release` stage:
+
+```sh
+docker build --target release -t "zerodeck-blood-dev:$(python3 tools/blood-pin.py show version)" \
+  -f tools/blood/Dockerfile tools/blood
+```
 
 ## Usage
 

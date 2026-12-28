@@ -10,6 +10,12 @@ inputs:
     description: Restore the Blood package cache without saving new entries.
     required: false
     default: 'false'
+  target:
+    description: >-
+      Dockerfile stage to build: `dev` (default, slim contributor image without `gh`) or
+      `release` (adds pinned `gh` for provenance verification and channel signing jobs).
+    required: false
+    default: dev
 
 runs:
   using: composite
@@ -37,9 +43,13 @@ runs:
       shell: bash
       run: |
         mkdir -p "$HOME/.cache/blood"
+        uid="$(id -u)"
+        gid="$(id -g)"
+        if [[ "${uid}" == "0" ]]; then uid=1000; fi
+        if [[ "${gid}" == "0" ]]; then gid=1000; fi
         {
-          echo "uid=$(id -u)"
-          echo "gid=$(id -g)"
+          echo "uid=${uid}"
+          echo "gid=${gid}"
         } >>"${GITHUB_OUTPUT}"
 
     - name: Read Blood toolchain pin
@@ -62,6 +72,7 @@ runs:
       with:
         context: tools/blood
         file: tools/blood/Dockerfile
+        target: ${{ inputs.target }}
         load: true
         push: false
         tags: zerodeck-blood-dev:${{ steps.pin.outputs.version }}

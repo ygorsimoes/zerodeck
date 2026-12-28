@@ -32,7 +32,7 @@ x-dev: &dev
     # Build outputs and dependencies live in volumes, never in the host checkout: the host's own
     # `.blood/` and `node_modules/` (e.g. macOS binaries) must not leak into the Linux container.
     # CI points these at host directories it caches between runs, outside the checkout
-    # (`$HOME/.cache/zerodeck-ci`, managed by .github/actions/dev-image), because Blood 0.0.24
+    # (`$HOME/.cache/zerodeck-ci`, managed by .github/actions/dev-image), because Blood 0.0.25
     # rejects a package cache inside the checkout.
     - ${ZERODECK_BLOOD_WORKSPACE_CACHE:-blood-build}:/workspace/.blood
     - ${ZERODECK_BLOOD_CACHE:-blood-cache}:/home/dev/.cache/blood

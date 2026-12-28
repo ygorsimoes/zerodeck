@@ -587,7 +587,7 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
   page,
 }) => {
   await page.goto(`${BASE}/`);
-  await expect(page.locator('body')).toContainText('Blood 0.0.24');
+  await expect(page.locator('body')).toContainText('Blood 0.0.25');
   const compatibilityLink = page.getByRole('link', { name: 'compatibility matrix', exact: true });
   await expect(compatibilityLink).toHaveAttribute(
     'href',

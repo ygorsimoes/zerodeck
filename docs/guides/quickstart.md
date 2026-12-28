@@ -18,7 +18,7 @@ panel, CLI, controller, demo plugin, and logs. For full contributor workflows se
 ### Prerequisites
 
 - **Toolchain** (one of):
-  - **Native Blood `0.0.24`** on `PATH` (with `BLOOD_STD_STORE`, Clang >= 16, `lld`,
+  - **Native Blood `0.0.25`** on `PATH` (with `BLOOD_STD_STORE`, Clang >= 16, `lld`,
     `libsodium-dev`, `libssl-dev`, and `git`), **or**
   - **Docker** Engine with Compose v2.20+ (`scripts/dev.sh` invokes `docker` directly and has no
     Podman fallback).
@@ -56,7 +56,7 @@ that forwards to `./scripts/dev.sh run`.
 
 ### What `./scripts/dev.sh` does
 
-1. Detects host Blood `0.0.24` (or falls back to the pinned `zerodeck-blood-dev:0.0.24` Docker
+1. Detects host Blood `0.0.25` (or falls back to the pinned `zerodeck-blood-dev:0.0.25` Docker
    image).
 2. Creates `./.dev-home/` (gitignored) with `bin/`, `plugins/`, `homebrew/`, `data/`, `settings/`,
    `logs/`, and `update-root/`.
@@ -79,11 +79,11 @@ for the full task runner (optional for `./scripts/dev.sh`).
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-just setup          # optional: prebuilds dev (~3.86 GB) and Blood (~1.54 GB) images + deps
+just setup          # optional: prebuilds dev (~4.03 GB) and Blood (~1.54 GB) images + deps
 ./scripts/dev.sh    # or: just dev (forwards args, e.g. just dev --port 1400)
 ```
 
-Use `./scripts/dev.sh --docker` to force Docker when host Blood `0.0.24` is also installed, or
+Use `./scripts/dev.sh --docker` to force Docker when host Blood `0.0.25` is also installed, or
 `./scripts/dev.sh --native` to never start Docker. Note that the Blood container images are
 `linux/amd64` only.
 

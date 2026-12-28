@@ -1,5 +1,5 @@
 #!/bin/sh
-# Blood 0.0.24's std-store references cfgetispeed/cfgetospeed; without a sysroot Clang links
+# Blood 0.0.25's std-store references cfgetispeed/cfgetospeed; without a sysroot Clang links
 # them against the Ubuntu 26.04 host glibc (2.43 -> GLIBC_2.42) and violates the glibc 2.36 floor.
 # This wrapper is set as BLOOD_CC so every native compile/link uses the pinned Debian bookworm
 # sysroot (glibc 2.36, OpenSSL 3.0.22, libsodium 1.0.18) installed at /opt/glibc-sysroot.

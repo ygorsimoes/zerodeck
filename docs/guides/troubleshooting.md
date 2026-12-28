@@ -90,14 +90,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## SteamOS immutable root or missing toolchain
 
-- **Symptom:** `dev: error: no Blood 0.0.24 on PATH and no reachable Docker daemon`.
-- **Cause:** stock SteamOS ships neither Blood `0.0.24` nor Docker, and its root filesystem is
+- **Symptom:** `dev: error: no Blood 0.0.25 on PATH and no reachable Docker daemon`.
+- **Cause:** stock SteamOS ships neither Blood `0.0.25` nor Docker, and its root filesystem is
   read-only and reset across SteamOS updates.
 - **Fix:**
   - Do **not** run `steamos-readonly disable` just to install packages with `pacman`.
-  - **Option A — native Blood `0.0.24` in user space:** download
-    `blood-0.0.24-linux-x86_64.tar.gz` (SHA-256
-    `e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94`) from the Blood `v0.0.24`
+  - **Option A — native Blood `0.0.25` in user space:** download
+    `blood-0.0.25-linux-x86_64.tar.gz` (SHA-256
+    `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`) from the Blood `v0.0.25`
     release, verify the digest with `sha256sum -c`, put `blood` on `PATH`, and export
     `BLOOD_STD_STORE=<extracted>/std-store`. Native builds also need Clang >= 16, `lld`,
     `libsodium-dev`, `libssl-dev`, and `git`. See [`tools/blood/Dockerfile`](../../tools/blood/Dockerfile)
@@ -135,14 +135,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
     ```bash
     docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-      -t zerodeck-blood-dev:0.0.24 -f tools/blood/Dockerfile tools/blood
+      -t zerodeck-blood-dev:0.0.25 -f tools/blood/Dockerfile tools/blood
     ```
 
   - Never share the dev cache with `--user 0:0` (`just test-privileged` uses its own named volume).
 
 ### Cache inside the checkout rejected
 
-- **Cause:** Blood `0.0.24` rejects a package cache located inside the repository checkout.
+- **Cause:** Blood `0.0.25` rejects a package cache located inside the repository checkout.
 - **Fix:** keep `BLOOD_CACHE_DIR` / `ZERODECK_BLOOD_CACHE` outside the checkout (default
   `$HOME/.cache/blood`).
 
@@ -185,11 +185,11 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## High disk or RAM usage
 
-- **Observed footprint:** `just setup` builds `zerodeck-dev:local` (~3.86 GB) and
-  `zerodeck-blood-dev:0.0.24` (~1.54 GB) — about **5.4 GB** combined before Docker build cache and
+- **Observed footprint:** `just setup` builds `zerodeck-dev:local` (~4.03 GB) and
+  `zerodeck-blood-dev:0.0.25` (~1.54 GB) — about **5.6 GB** combined before Docker build cache and
   named volumes. `blood check` uses about **934 MiB RSS**.
 - **Fix:**
-  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.24` or pass
+  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.25` or pass
     `--no-frontend` to `./scripts/dev.sh` to avoid building `zerodeck-dev:local`.
   - Clean local state and compose volumes with `just clean` or `./scripts/dev.sh clean --yes`.
   - Inspect Docker usage with `docker system df`.

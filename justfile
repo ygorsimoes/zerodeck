@@ -2,7 +2,7 @@
 #
 # Docker is the default: each recipe below runs inside the pinned `dev` container (see compose.yaml
 # and the `dev` stage in the Dockerfile) or, for Blood-only checks, the pinned
-# `zerodeck-blood-dev:0.0.24` image (see tools/blood/Dockerfile). To run on this machine's own
+# `zerodeck-blood-dev:0.0.25` image (see tools/blood/Dockerfile). To run on this machine's own
 # toolchain instead, set ZERODECK_NATIVE=1 (e.g. `ZERODECK_NATIVE=1 just check`).
 #
 # Each public recipe forwards to a private `_recipe` that holds the actual commands, so the logic is
@@ -27,7 +27,7 @@ prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose r
 # Prefix that runs a Blood command in the pinned Blood dev image (`tools/blood/Dockerfile`).
 # The image has no `just`, so the wrapper calls `docker run` directly. Inside the dev container
 # (`ZERODECK_IN_CONTAINER=1`) or with ZERODECK_NATIVE=1 the local Blood toolchain is used.
-blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.24")
+blood_image := env("ZERODECK_BLOOD_IMAGE", "zerodeck-blood-dev:0.0.25")
 # The wrapper creates the host cache directory (owned by the invoking user) before Docker binds
 # it; otherwise Docker creates a missing bind source as root and Blood rejects it for `--user`.
 blood := if native == "true" { "" } else { "bash -c 'mkdir -p \"$0\" && exec docker run --rm --user \"${DEV_UID}:${DEV_GID}\" -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e GH_TOKEN -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_API_URL -e IMMUTABLE_RELEASES_CONFIRMED -e ZERODECK_API_BASE -e ZERODECK_UPLOAD_BASE -e ZERODECK_PREVIEW_PUBLIC_KEY -e GH_BIN -e ZERODECK_LIFECYCLE_MANUAL -e ZERODECK_LIFECYCLE_MANAGED -e ZERODECK_LIFECYCLE_MANUAL_SHA256 -e ZERODECK_LIFECYCLE_MANAGED_SHA256 -e ZERODECK_LIFECYCLE_PROFILE -e ZERODECK_LIFECYCLE_TAG -e ZERODECK_LIFECYCLE_RESULT_DIR -e ZERODECK_LIFECYCLE_ALLOW_NON_X86_64 -v \"$PWD:/workspace\" -v \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}:/home/dev/.cache/blood\" -w /workspace " + blood_image + " \"$@\"' \"${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}\"" }
@@ -1055,7 +1055,7 @@ _fuzz-all seconds:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ blood }} blood pkg fetch
-    # Blood 0.0.24 does not combine --seeds and --fuzz; targets with seed-only tests get a
+    # Blood 0.0.25 does not combine --seeds and --fuzz; targets with seed-only tests get a
     # --seeds START:COUNT lane alongside the VM --fuzz lane. Every lane runs independently so
     # a refusal or failure in one lane never hides the others.
     lanes=(

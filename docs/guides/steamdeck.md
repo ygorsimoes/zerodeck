@@ -49,10 +49,10 @@ cd zerodeck
 ./scripts/dev.sh
 ```
 
-`scripts/dev.sh` requires Docker or Blood `0.0.24` on `PATH`, `git`, `curl` or `wget`, and
+`scripts/dev.sh` requires Docker or Blood `0.0.25` on `PATH`, `git`, `curl` or `wget`, and
 `python3` 3.10 or newer; building `frontend/dist` needs host `pnpm@12.29.0` (Node >= 26) or Docker
 for the pinned `zerodeck-dev:local` image. The script detects the host, uses host Blood or the
-pinned `zerodeck-blood-dev:0.0.24` Docker image, builds `zerodeckd`, `zerodeck`, `zerodeckctl` and
+pinned `zerodeck-blood-dev:0.0.25` Docker image, builds `zerodeckd`, `zerodeck`, `zerodeckctl` and
 `frontend/dist`, installs the `ci-echo` demo plugin, and runs `zerodeckd` in the foreground on
 `http://127.0.0.1:1337` after `/healthz` and `/readyz` checks. Plugins, settings, data, logs,
 binaries, `dev.env` and the `bin/zd` CLI wrapper live in `./.dev-home` inside the checkout; no root

@@ -1,3 +1,4 @@
+/// Pure plugin lifecycle, install journal, privilege policy, and call-admission rules (`caps: []`).
 Package {
     name: "plugins"
     version: "0.1.0"

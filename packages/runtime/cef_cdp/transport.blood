@@ -1,9 +1,8 @@
 /// Loopback HTTP + RFC 6455 WebSocket CDP transport adapter for `packages/runtime/steam`.
 ///
 /// Contracts mirrored:
-/// - `crates/zerodeck-cef/src/driver.rs:27-127` (allowlist, `Runtime.evaluate`, timeout, typed errors)
-/// - `crates/zerodeck-cef/src/tab.rs:52-81,114-126` (loopback HTTP/WS validation & discovery)
-/// - `crates/zerodeck-cef/src/supervisor.rs:425-470` (discovery/injection loop mapping)
+/// - strict `Runtime.evaluate` allowlist, timeout, and typed errors
+/// - loopback HTTP/WS validation and discovery (`steam_bundle.loopback`)
 /// - `docs/architecture/adr/0008-cef-runtime-diagnostics.md` (typed diagnostics & incompatible probe)
 ///
 /// Security & capability invariants:
@@ -17,14 +16,20 @@
 ///   `Sec-WebSocket-Accept` framing check; no `std.crypto` dependency.
 namespace cef_cdp
 
+/// Default `/json` discovery timeout (5 s).
 pub const DEFAULT_DISCOVERY_TIMEOUT_NS: u64 = 5_000_000_000u64
+/// Default `Runtime.evaluate` command timeout (5 s).
 pub const DEFAULT_COMMAND_TIMEOUT_NS: u64 = 5_000_000_000u64
+/// Default maximum HTTP response body/head size (1 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+/// Default maximum CDP WebSocket message size (1 MiB).
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: u64 = 1_048_576u64
+/// Default maximum HTTP header block size (16 KiB).
 pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16_384u64
+/// Default socket read chunk size (16 KiB).
 pub const DEFAULT_IO_READ_CHUNK: u64 = 16_384u64
 
-// RFC 6455 §4.2.2 WebSocket GUID.
+/// RFC 6455 §4.2.2 WebSocket GUID used in the `Sec-WebSocket-Accept` derivation.
 pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 /// Configuration for the loopback CDP transport adapter.
@@ -38,6 +43,7 @@ pub struct CdpConfig {
     pub max_ws_message_bytes: u64,
 }
 
+/// Default loopback CDP configuration for the standard Steam ports.
 pub fn CdpConfig.default() -> CdpConfig {
     CdpConfig {
         debugger_base_url: "http://127.0.0.1:8080",
@@ -49,6 +55,7 @@ pub fn CdpConfig.default() -> CdpConfig {
     }
 }
 
+/// Validates that both configured base URLs are loopback `http://` endpoints.
 pub fn CdpConfig.validate(cfg: CdpConfig) -> Result<(), steam.CefError> {
     let _ = steam_bundle.parse_loopback_http_endpoint(cfg.debugger_base_url)?
     let _ = steam_bundle.parse_loopback_http_endpoint(cfg.frontend_base_url)?

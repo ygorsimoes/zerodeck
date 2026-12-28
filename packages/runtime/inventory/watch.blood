@@ -1,23 +1,24 @@
 /// Pure debug hot-reload watcher decisions: ignore filtering, event classification,
 /// debounce deadlines, due ordering, sweep gating, and snapshot diffing.
 ///
-/// Rewritten in Blood from `crates/zerodeck-core/src/watcher.rs`.
 /// Zero I/O (`caps: []`); the inotify/timer adapter belongs in the platform layer.
 namespace inventory
 
-// `crates/zerodeck-core/src/watcher.rs:16-21`.
+/// Debounce window before a pending reload is emitted (300 ms).
 pub const DEBOUNCE_DELAY_MS: u64 = 300u64
+/// Periodic snapshot sweep interval on Linux (inotify misses mtime/size changes) (2 s).
 pub const LINUX_SWEEP_INTERVAL_MS: u64 = 2000u64
+/// Periodic snapshot sweep interval on non-Linux hosts (500 ms).
 pub const NON_LINUX_SWEEP_INTERVAL_MS: u64 = 500u64
 
-/// Which plugin surface changed (`watcher.rs:110-114`).
+/// Which plugin surface changed.
 @derive(Copy, Eq)
 pub enum DirtyScope {
     Backend,
     Frontend,
 }
 
-/// Directory scope of a registered watch descriptor (`watcher.rs:505-510`).
+/// Directory scope of a registered watch descriptor.
 @derive(Copy, Eq)
 pub enum WatchScope {
     PluginRoot,
@@ -25,7 +26,7 @@ pub enum WatchScope {
     Dist,
 }
 
-/// Abstract filesystem event kind matching Linux `inotify` masks (`watcher.rs:692-763`).
+/// Abstract filesystem event kind matching Linux `inotify` masks.
 @derive(Copy, Eq)
 pub enum WatchEventKind {
     ModifyOrCreate,
@@ -45,7 +46,7 @@ pub enum EventDecision {
     InvalidateSubtree { dirty_scope: Option<DirtyScope>, resync_watches: bool },
 }
 
-/// Pending debounced reload entry (`watcher.rs:119,198-233`).
+/// Pending debounced reload entry.
 @derive(Eq)
 pub struct PendingDirty {
     pub directory: str,
@@ -60,7 +61,7 @@ pub struct DueReload {
     pub scope: DirtyScope,
 }
 
-/// Abstract file stamp for mtime/size sweep snapshots (`watcher.rs:94-100`).
+/// Abstract file stamp for mtime/size sweep snapshots.
 @derive(Eq)
 pub struct FileStamp {
     pub rel_path: str,
@@ -68,7 +69,7 @@ pub struct FileStamp {
     pub modified_ms: Option<u64>,
 }
 
-/// Pure ignore filter matching `watcher.rs:424-430`: dotfiles, `__pycache__`, and `.pyc`.
+/// Pure ignore filter: dotfiles, `__pycache__`, and `.pyc`.
 pub fn is_ignored_name(name: str) -> bool {
     if name.starts_with(".") || name == "__pycache__" {
         return true
@@ -91,7 +92,7 @@ pub fn is_ignored_name(name: str) -> bool {
     false
 }
 
-/// Classifies one raw watcher event into a pure adapter action (`watcher.rs:692-763`).
+/// Classifies one raw watcher event into a pure adapter action.
 pub fn classify_event(
     scope: WatchScope,
     kind: WatchEventKind,
@@ -170,7 +171,7 @@ pub fn classify_event(
     }
 }
 
-/// Records or resets the 300 ms debounce deadline for `(directory, scope)` (`watcher.rs:198-206`).
+/// Records or resets the 300 ms debounce deadline for `(directory, scope)`.
 pub fn mark_dirty(
     pending: Vec<PendingDirty>,
     directory: str,
@@ -198,7 +199,7 @@ pub fn mark_dirty(
     out
 }
 
-/// Removes pending debounce entries for directories no longer tracked (`watcher.rs:144-146`).
+/// Removes pending debounce entries for directories no longer tracked.
 pub fn retain_tracked(pending: Vec<PendingDirty>, tracked_dirs: Vec<str>) -> Vec<PendingDirty> {
     let tracked = std.Set.new<str>()
     for dir in tracked_dirs {
@@ -213,7 +214,7 @@ pub fn retain_tracked(pending: Vec<PendingDirty>, tracked_dirs: Vec<str>) -> Vec
     out
 }
 
-/// Returns the earliest pending debounce deadline (`watcher.rs:208-210`).
+/// Returns the earliest pending debounce deadline.
 pub fn next_deadline(pending: Vec<PendingDirty>) -> Option<u64> {
     let best: Option<u64> = .None
     for item in pending {
@@ -251,7 +252,7 @@ priv fn w_scope_order(scope: DirtyScope) -> u8 {
 }
 
 /// Extracts all due entries (`deadline_ms <= now_ms`), sorted by `(directory, Backend < Frontend)`
-/// so backend reloads settle before frontend notifications (`watcher.rs:212-233`).
+/// so backend reloads settle before frontend notifications.
 /// Returns `(due, remaining)`.
 pub fn take_due(pending: Vec<PendingDirty>, now_ms: u64) -> (Vec<DueReload>, Vec<PendingDirty>) {
     let due = Vec.new<DueReload>()
@@ -276,7 +277,7 @@ pub fn take_due(pending: Vec<PendingDirty>, now_ms: u64) -> (Vec<DueReload>, Vec
     (due, remaining)
 }
 
-/// Skips sweep timer ticks when no debug plugins are tracked (`watcher.rs:300-303`).
+/// Skips sweep timer ticks when no debug plugins are tracked.
 pub fn should_run_sweep(
     tracked_count: u64,
     last_sweep_ms: u64,
@@ -292,18 +293,18 @@ pub fn should_run_sweep(
     (now_ms - last_sweep_ms) >= interval_ms
 }
 
-/// Reloads are allowed only for enabled `"debug"` plugins outside safe mode (`manager.rs:1136-1143`, ADR 0003).
+/// Reloads are allowed only for enabled `"debug"` plugins outside safe mode (ADR 0003).
 pub fn should_trigger_reload(safe_mode: bool, is_debug: bool, disabled: bool) -> bool {
     !safe_mode && is_debug && !disabled
 }
 
-/// Returns true when two file-stamp snapshots differ (triggering a rescan/reload) (`watcher.rs:155-172`).
+/// Returns true when two file-stamp snapshots differ (triggering a rescan/reload).
 pub fn snapshot_changed(prev: Vec<FileStamp>, next: Vec<FileStamp>) -> bool {
     if prev.len() != next.len() {
         return true
     }
-    // Index by path once (first occurrence wins, matching the old nested loop); the old code
-    // cloned `next` for every `prev` entry and was O(n^2).
+    // Index by path once (first occurrence wins) so the comparison stays O(n) instead of
+    // cloning `next` for every `prev` entry.
     let by_path = std.Map.new<str, FileStamp>()
     for n in next {
         if !by_path.contains_str(n.rel_path) {

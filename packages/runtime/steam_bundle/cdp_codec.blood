@@ -1,10 +1,7 @@
 /// CDP command building, reply decoding, and `/json` tab/version codecs.
 namespace steam_bundle
 
-// --- CDP command & reply codecs (`crates/zerodeck-cef/src/driver.rs:76-127`) ---
-
-/// Rejects CDP methods outside the supervisor's strict allowlist
-/// (`crates/zerodeck-cef/src/driver.rs:76-85`).
+/// Rejects CDP methods outside the supervisor's strict allowlist.
 pub fn ensure_allowed_method(method: str) -> Result<(), steam.CefError> {
     if method == CDP_ALLOWED_METHOD {
         .Ok(())
@@ -13,8 +10,7 @@ pub fn ensure_allowed_method(method: str) -> Result<(), steam.CefError> {
     }
 }
 
-/// Builds a JSON-RPC `Runtime.evaluate` command after checking the strict method allowlist
-/// (`crates/zerodeck-cef/src/driver.rs:88-96`).
+/// Builds a JSON-RPC `Runtime.evaluate` command after checking the strict method allowlist.
 pub fn build_runtime_evaluate_command(
     id: u64,
     method: str,
@@ -97,8 +93,7 @@ priv fn format_exception_details(exc: std.json.Value) -> str {
 }
 
 /// Parses one text message from the CDP WebSocket.
-/// Returns `Ok(.None)` for unsolicited events or replies whose `id` does not match `expected_id`
-/// (`crates/zerodeck-cef/src/driver.rs:116-118`).
+/// Returns `Ok(.None)` for unsolicited events or replies whose `id` does not match `expected_id`.
 pub fn parse_cdp_evaluate_reply(
     expected_id: u64,
     raw: [u8],
@@ -176,8 +171,7 @@ priv fn optional_cdp_string(value: std.json.Value, field: str) -> Result<Option<
     }
 }
 
-/// Parses a CEF `/json/list` or `/json` JSON array into `Vec<steam.CdpTabDescriptor>`
-/// (`crates/zerodeck-cef/src/tab.rs:91-97,114-126`).
+/// Parses a CEF `/json/list` or `/json` JSON array into `Vec<steam.CdpTabDescriptor>`.
 pub fn parse_cdp_tabs_json(raw: [u8]) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError> {
     let root = parse_json_value(raw)?
     if !root.is_array() {

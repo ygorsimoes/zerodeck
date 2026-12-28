@@ -17,6 +17,7 @@ pub const WS_REFUSE_HTTP_STATUS: u16 = 503u16
 
 /// Stable RFC 6455 close code sent when a detached connection is refused after the 101 handshake.
 pub const WS_REFUSE_CLOSE_CODE: u16 = 1013u16
+/// Human-readable close reason sent with `WS_REFUSE_CLOSE_CODE`.
 pub const WS_REFUSE_CLOSE_REASON: str = "capacity exceeded"
 
 /// Why a multiplexed WebSocket connection ended.

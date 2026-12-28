@@ -1,6 +1,8 @@
 /// `update` and `upgrade` command entry points.
 namespace controller
 
+/// Runs `update`/`update --check-only` against the configured catalog endpoints; delegates to
+/// `op_update_with_urls` with no URL overrides.
 pub fn op_update(
     root: str,
     channel_req: Option<str>,
@@ -21,6 +23,10 @@ pub fn op_update(
     )
 }
 
+/// Evaluates update/upgrade eligibility: honors pinned selections, active previews and
+/// `--check-only`/`--offline` read-only paths, verifies signed catalog metadata over the given
+/// (or environment-configured) endpoints, and either reports the candidate or activates it when
+/// `apply` is set. Network writes are refused unless `read_only` permits skipping root creation.
 pub fn op_update_with_urls(
     root: str,
     channel_req: Option<str>,
@@ -233,6 +239,8 @@ pub fn op_update_with_urls(
     op_from_result(result)
 }
 
+/// One-shot upgrade: refuses to move an implicitly pinned selection, then runs `update` with
+/// `apply` and the requested start/channel behavior.
 pub fn op_upgrade(root: str, start: bool, channel: Option<str>, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost

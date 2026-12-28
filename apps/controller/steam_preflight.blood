@@ -281,6 +281,10 @@ fn sp_disable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.F
     .Ok(("removed".clone(), "ZeroDeck-created marker removed".clone()))
 }
 
+/// Inspects the desktop user's Steam root(s) and CEF remote-debugging marker, optionally
+/// creating or removing a ZeroDeck-owned marker (with provenance) when `--enable-marker` or
+/// `--disable-marker` is passed. Refuses to run as root and fails when no Steam root is
+/// unambiguous; emits the observed/action result as JSON or text.
 pub fn op_steam_preflight(cli: Cli) -> OpOutcome needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio
 } {

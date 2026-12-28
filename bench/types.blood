@@ -12,6 +12,7 @@ pub enum Profile {
     Quick,
 }
 
+/// Returns the stable lowercase CLI/JSON label for `profile`.
 pub fn Profile.as_str(profile: Profile) -> str {
     match profile {
         .Smoke => "smoke",
@@ -19,6 +20,7 @@ pub fn Profile.as_str(profile: Profile) -> str {
     }
 }
 
+/// Parses `"smoke"` or `"quick"` into a `Profile`; returns `None` for any other value.
 pub fn parse_profile(raw: str) -> Option<Profile> {
     match raw {
         "smoke" => .Some(.Smoke),
@@ -35,6 +37,7 @@ pub enum Scenario {
     Rpc,
 }
 
+/// Returns the stable lowercase CLI/JSON label for `scenario`.
 pub fn Scenario.as_str(scenario: Scenario) -> str {
     match scenario {
         .Startup => "startup",
@@ -43,6 +46,7 @@ pub fn Scenario.as_str(scenario: Scenario) -> str {
     }
 }
 
+/// Parses `"startup"`, `"idle"` or `"rpc"` into a `Scenario`; returns `None` otherwise.
 pub fn parse_scenario(raw: str) -> Option<Scenario> {
     match raw {
         "startup" => .Some(.Startup),
@@ -59,6 +63,7 @@ pub enum ScenarioSelection {
     Only(Scenario),
 }
 
+/// Returns `"all"` or the selected scenario's label for the CLI/JSON contract.
 pub fn ScenarioSelection.as_str(selection: ScenarioSelection) -> str {
     match selection {
         .All => "all",
@@ -66,6 +71,7 @@ pub fn ScenarioSelection.as_str(selection: ScenarioSelection) -> str {
     }
 }
 
+/// Parses `"all"` or a single scenario label; returns `None` for unknown or deferred scenarios.
 pub fn parse_scenario_selection(raw: str) -> Option<ScenarioSelection> {
     match raw {
         "all" => .Some(.All),
@@ -94,6 +100,7 @@ pub struct ProfileSpec {
     pub stop_timeout_ms: u64
 }
 
+/// Returns the fixed v1 numbers for `profile`; values are milliseconds and dimensionless counts.
 pub fn profile_spec(profile: Profile) -> ProfileSpec {
     match profile {
         .Smoke => ProfileSpec {
@@ -145,12 +152,14 @@ pub enum BenchErrorCode {
     Lifecycle,
 }
 
+/// Structured CLI/runtime error carrying a stable `BenchErrorCode` and human-readable message.
 @derive(Eq)
 pub struct BenchError {
     pub code: BenchErrorCode
     pub message: str
 }
 
+/// Constructs a `BenchError`, cloning `message` into owned storage.
 pub fn BenchError.new(code: BenchErrorCode, message: str) -> BenchError {
     BenchError {
         code,
@@ -158,6 +167,7 @@ pub fn BenchError.new(code: BenchErrorCode, message: str) -> BenchError {
     }
 }
 
+/// Maps `BenchErrorCode` to the process exit code: 2 for usage/preflight, 1 for runtime.
 pub fn BenchError.exit_code(err: BenchError) -> u8 {
     match err.code {
         .Usage | .TargetNotQualified => 2u8,
@@ -174,6 +184,7 @@ pub enum ResultStatus {
     NotComparable,
 }
 
+/// Returns the stable lowercase JSON status label for `status`.
 pub fn ResultStatus.as_str(status: ResultStatus) -> str {
     match status {
         .Ok => "ok",

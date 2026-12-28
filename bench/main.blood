@@ -22,6 +22,8 @@ priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
+/// Entry point: parses argv, runs preflight before touching disk, writes reports and exits 0/1/2
+/// according to `BenchError.exit_code` and scenario result status.
 pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let args: Vec<str> = std.os.args()
     let code: u8 = match parse_args(args.view_of()) {

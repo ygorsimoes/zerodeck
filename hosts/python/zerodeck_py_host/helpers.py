@@ -1,3 +1,9 @@
+"""Small `helpers` compatibility module imported by Decky plugins.
+
+Provides TLS context creation from the system CA bundle and reads of the injected host identity
+environment (`DECKY_HOME`, `DECKY_USER`).
+"""
+
 from __future__ import annotations
 
 import os

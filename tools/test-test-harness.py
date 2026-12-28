@@ -59,7 +59,10 @@ ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
 
 
 class TestHarnessTests(unittest.TestCase):
+    """Regression tests for skip classification, counter rewriting and allowlist enforcement."""
+
     def test_classify_skip_categories(self) -> None:
+        """Maps known skip reasons to root/platform/feature and unknown ones to other."""
         self.assertEqual(harness.classify_skip("requires root privileges"), "root")
         self.assertEqual(harness.classify_skip("requires non-root privileges"), "root")
         self.assertEqual(
@@ -77,6 +80,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertEqual(harness.classify_skip("missing optional frobnitz daemon"), "other")
 
     def test_parses_real_qualification_sample_and_rewrites_counters(self) -> None:
+        """Replaces a passing row containing a skip marker with explicit skipped output."""
         res = harness.process_output(QUALIFICATION_SKIP_SAMPLE.splitlines(), 0)
         self.assertEqual(res.exit_code, 0)
         self.assertEqual(res.unexpected, [])
@@ -103,6 +107,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("skip categories: feature=1", res.lines)
 
     def test_classifies_all_repo_categories_and_hides_passing_rows(self) -> None:
+        """Counts each repository skip category and omits unskipped passing rows by default."""
         res = harness.process_output(MIXED_ALL_CATEGORIES_SAMPLE.splitlines(), 0)
         self.assertEqual(res.exit_code, 0)
         self.assertEqual(res.unexpected, [])
@@ -117,6 +122,7 @@ class TestHarnessTests(unittest.TestCase):
         )
 
     def test_strips_ansi_sequences_around_marker_and_summary(self) -> None:
+        """Styled headers, markers and summaries are still matched after stripping ANSI."""
         sample = (
             "\x1b[1mboot_fs.real kernel boot_id\x1b[0m (depth 0, Direct) native\n"
             "  \x1b[32mpass cases=1\x1b[0m\n"
@@ -134,6 +140,7 @@ class TestHarnessTests(unittest.TestCase):
         )
 
     def test_multi_marker_single_test_does_not_double_decrement_counters(self) -> None:
+        """Two markers in one test block decrement executed/passed once but keep both reasons."""
         sample = (
             "pkg.two_guards (depth 0, Direct) native\n"
             "  pass cases=1\n"
@@ -152,6 +159,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("skip categories: root=1", res.lines)
 
     def test_skip_categories_counts_unique_tests_across_blocks(self) -> None:
+        """Category counts deduplicate tests that emit multiple markers in one block."""
         sample = (
             "pkg.first (depth 0, Direct) native\n"
             "  pass cases=1\n"
@@ -172,6 +180,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("skip categories: root=2", res.lines)
 
     def test_skipped_but_failed_test_keeps_failure_output_and_passed_count(self) -> None:
+        """A failing block that also skipped keeps its failure lines and non-zero exit code."""
         sample = (
             "pkg.partial_fail (depth 0, Direct) native\n"
             "  fail panic\n"
@@ -187,6 +196,7 @@ class TestHarnessTests(unittest.TestCase):
         )
 
     def test_orphaned_marker_outside_block_is_still_classified_and_enforced(self) -> None:
+        """A marker with no test header is recorded as `<unknown>` and still allowlist-checked."""
         sample = (
             "BLOOD_TEST_SKIP_V1 unexpected outside block\n"
             "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
@@ -199,6 +209,7 @@ class TestHarnessTests(unittest.TestCase):
         )
 
     def test_unknown_skip_fails_closed_by_default(self) -> None:
+        """An unlisted skip reason makes the CLI exit 1 and prints the failure summary."""
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--stdin", "--rc", "0"],
             input=UNKNOWN_SKIP_SAMPLE,
@@ -213,6 +224,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("unexpected skipped [other] demo.mystery test", proc.stderr)
 
     def test_near_miss_root_reason_is_rejected_by_exact_allowlist(self) -> None:
+        """Suffix-appended skip reasons do not match the exact allowlist entry."""
         sample = (
             "demo.spoof (depth 0, Direct) native\n"
             "  pass cases=1\n"
@@ -225,6 +237,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertEqual(len(res.unexpected), 1)
 
     def test_allow_skip_reason_cli_flag_extends_allowlist(self) -> None:
+        """`--allow-skip-reason` adds an exact reason on top of the default allowlist."""
         proc = subprocess.run(
             [
                 sys.executable,
@@ -245,6 +258,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("skipped [other] demo.mystery test", proc.stdout)
 
     def test_no_default_allowlist_enforces_lane_specific_reasons(self) -> None:
+        """`--no-default-allowlist` admits only explicitly supplied skip reasons."""
         fail_proc = subprocess.run(
             [
                 sys.executable,
@@ -283,6 +297,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("FAIL (unexpected skip(s): 1)", zero_skip_proc.stderr)
 
     def test_allow_unexpected_skips_opts_out_of_failure_exit(self) -> None:
+        """`--allow-unexpected-skips` keeps exit 0 while still reporting unexpected skips."""
         proc = subprocess.run(
             [
                 sys.executable,
@@ -302,6 +317,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertIn("skipped [other] demo.mystery test", proc.stdout)
 
     def test_preserves_nonzero_blood_exit_code_when_skips_allowed(self) -> None:
+        """A failing `blood test` exit code is forwarded unchanged when skips are allowed."""
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--stdin", "--rc", "2"],
             input=QUALIFICATION_SKIP_SAMPLE,
@@ -312,6 +328,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
 
     def test_parse_harness_args_strips_only_harness_flags(self) -> None:
+        """Harness flags are consumed; unknown flags and post-`--` tokens are forwarded."""
         opts = harness.parse_harness_args(
             [
                 "--allow-skip-reason=custom reason",
@@ -327,6 +344,7 @@ class TestHarnessTests(unittest.TestCase):
         self.assertTrue(opts.fail_on_unexpected)
 
     def test_parse_harness_args_rejects_missing_flag_values(self) -> None:
+        """Missing or non-integer values for harness flags raise ValueError."""
         with self.assertRaises(ValueError):
             harness.parse_harness_args(["--allow-skip-reason"])
         with self.assertRaises(ValueError):

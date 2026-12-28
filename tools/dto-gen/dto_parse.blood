@@ -1,8 +1,6 @@
 /// JSON parsing and validation of DTO specifications.
 namespace dto_gen
 
-// --- Serde metadata validation -------------------------------------------------
-
 priv fn ascii_is_upper(b: u8) -> bool {
     b >= 65u8 && b <= 90u8
 }
@@ -168,8 +166,6 @@ priv fn validate_field_metadata(
         doc: clone_strings(field.doc.view_of()),
     })
 }
-
-// --- JSON parsing --------------------------------------------------------------
 
 priv fn req_str(obj: std.json.Value, field: str, path: str) -> Result<str, GenError> {
     let .Some(v) = obj.get_view(field) else {
@@ -397,6 +393,10 @@ priv fn parse_variants_array(
     .Ok(out)
 }
 
+/// Parses and validates one DTO JSON document, reporting errors with the source `path`.
+///
+/// Enforces schema version, kind/tag/untagged consistency, rename rules and field nullability rules
+/// so malformed specs fail closed instead of generating mismatched TypeScript.
 pub fn parse_dto(text: str, path: str) -> Result<DtoSpec, GenError> {
     let root = try {
         std.json.Value.parse_bytes(std.bytes.of_str(text).view_of())?

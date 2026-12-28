@@ -1,5 +1,5 @@
 {
-  "version": "0.1.7",
-  "sha": "9e5c9477436109c601a613c5243d1587229091e5",
-  "reason": "0.1.5-0.1.7 were reserved by the previous release workflow but never published; 0.1.7 is the version floor and this commit is the changelog baseline."
+  "version": "0.1.0",
+  "sha": "8eeb0c6d511475d0fa408ddc0ef13fb18b3b3024",
+  "reason": "The first published Blood release is 0.1.0; the pre-Blood 0.1.5-0.1.8 line was never published (releases/tags dropped in #137) and remains only as a historical qualification bridge."
 }

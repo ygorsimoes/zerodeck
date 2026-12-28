@@ -1,9 +1,12 @@
 /// Release planning, cutting, remote channel verification and postcondition checks.
 ///
-/// Ports `crates/zerodeck-release/src/release.rs` (plan/cut/verify_postconditions) and the remote
-/// signed-channel check used by both `plan` and `verify`.
+/// Owns deterministic planning over immutable release tags (previews and mutable releases are
+/// ignored), tag-only cut commits with version/changelog updates, atomic tag push and draft
+/// creation, remote signed-channel verification used by `plan`/`verify`, and postcondition
+/// enforcement.
 namespace release
 
+/// Signed schema 1 channel document selecting a version and exact managed asset target.
 pub struct ChannelDocument {
     pub schema: u32,
     pub channel: str,
@@ -17,6 +20,7 @@ pub struct ChannelDocument {
     pub target: str,
 }
 
+/// Existing draft release observed during planning, including whether it can be resumed.
 pub struct ActiveDraft {
     pub id: u64,
     pub tag: str,
@@ -24,6 +28,8 @@ pub struct ActiveDraft {
     pub resumable: bool,
 }
 
+/// Deterministic release plan: source/channel identity, version and stable floors, computed
+/// version/tag, previous stable anchors, reserved beta number, active draft and block reason.
 pub struct ReleasePlan {
     pub schema: u32,
     pub channel: str,
@@ -44,6 +50,8 @@ pub struct ReleasePlan {
     pub blocked_reason: Option<str>,
 }
 
+/// Inputs for cutting a release: root, channel, operation (`release|prepare|publish`),
+/// optional SHA/version/tag, offline mode and `git-cliff` binary.
 pub struct CutOptions {
     pub root: str,
     pub channel: str,
@@ -55,6 +63,8 @@ pub struct CutOptions {
     pub cliff: str,
 }
 
+/// Result of a cut or publish dispatch: tag, optional version/source/resumed fields, release id
+/// and the workflow dispatch response.
 pub struct CutOutcome {
     pub tag: str,
     pub version: Option<str>,
@@ -211,6 +221,7 @@ priv fn ops_write_text_file(path: str, text: str) -> Result<(), str> needs { std
 
 // --- Git and subprocess helpers ---
 
+/// Runs `git -C root <args>`, returning stdout; non-zero exit becomes an error with stderr.
 pub fn git_run(root: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
     let full: Vec<str> = Vec.with_capacity(args.len() + 3u64)
     full.push("-C".clone())
@@ -309,6 +320,8 @@ priv fn ops_parse_json_bytes(bytes: [u8], label: str) -> Result<std.json.Value, 
 
 // --- Channel verification ---
 
+/// Fetches and verifies remote `<channel>.json` and `<channel>-install.json` signatures and
+/// identity, rejecting expired or inconsistent documents; returns `None` when absent.
 pub fn verify_channel_remote(
     cfg: ApiConfig,
     channel: str,
@@ -963,6 +976,8 @@ priv fn draft_source(cfg: ApiConfig, draft: GithubRelease, root: str) -> Result<
 
 // --- Plan ---
 
+/// Computes the release plan for `channel` from a `source` commit on `main`, deriving version
+/// floors, next stable/beta version, reserved beta and active-draft state from release history.
 pub fn compute_plan_remote(
     cfg: ApiConfig,
     root: str,
@@ -1349,6 +1364,7 @@ pub fn compute_plan_remote(
     })
 }
 
+/// Renders the plan as pretty-printed JSON with a trailing newline (compact if formatting fails).
 pub fn write_plan_json(plan: ReleasePlan) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -1736,6 +1752,8 @@ priv fn push_git_auth(mut args: Vec<str>, remote: str) -> Vec<str> needs { std.s
     args.clone()
 }
 
+/// Cuts a release, resumes a resumable draft, or dispatches publish; creates a tag-only release
+/// commit (version markers, lockfiles and stable changelog only) and pushes the tag atomically.
 pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
     needs {
         gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
@@ -1940,6 +1958,8 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
 
 // --- Postconditions ---
 
+/// Verifies remote postconditions: release/publish require a published immutable release
+/// selected by the channel; prepare requires an unpublished draft carrying `candidate.json`.
 pub fn verify_postconditions(
     cfg: ApiConfig,
     operation: str,
@@ -2020,6 +2040,7 @@ priv fn write_merged_value(mut w: std.json.Writer, value: std.json.Value) {
     }
 }
 
+/// Serializes a cut outcome (merging dispatch details) as JSON with a trailing newline.
 pub fn cut_outcome_json(outcome: CutOutcome) -> str {
     let w = std.json.Writer.new()
     w.begin_object()

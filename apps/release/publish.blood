@@ -1,6 +1,7 @@
 /// Release asset hashing, dist validation and idempotent GitHub draft upload/publish.
 namespace release
 
+/// Inputs for verifying, uploading and optionally publishing a release asset set.
 pub struct PublishOptions {
     pub release_id: u64,
     pub tag: str,
@@ -14,6 +15,7 @@ pub struct PublishOptions {
     pub source_sha: Option<str>,
 }
 
+/// Outcome of an upload/publish run: whether the release is published and whether it changed.
 pub struct PublishOutcome {
     pub published: bool,
     pub changed: bool,
@@ -65,7 +67,7 @@ pub fn expected_asset_names(dist: str, tag: str) -> Vec<str> needs { std.sys.Fs 
 }
 
 /// Builds the sorted asset table with SHA-256 and size for every release asset except
-/// `candidate.json` (mirrors Rust `publish::asset_table`; `SHA256SUMS.txt` is optional there).
+/// `candidate.json` (`SHA256SUMS.txt` is optional here).
 pub fn build_asset_table(dist: str, tag: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
     let names: Vec<str> = expected_asset_names(dist.clone(), tag.clone())
     let records: Vec<AssetRecord> = []

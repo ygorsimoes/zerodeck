@@ -1,4 +1,7 @@
 /// Post-publication image alias promotion through `docker buildx imagetools create`.
+///
+/// Computes the exact alias set (`<version>`, channel and series tags only when the published
+/// tag is the newest stable/prerelease release) and requires an immutable `sha256:` digest.
 namespace release
 
 priv fn promote_trimmed(text: str) -> str {
@@ -28,6 +31,7 @@ priv fn promote_is_hex_ascii(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
 }
 
+/// Validates `sha256:` followed by exactly 64 hexadecimal characters (any case).
 pub fn validate_image_digest(digest: str) -> Result<(), str> {
     if !digest.starts_with("sha256:") || digest.len != 71u64 {
         return .Err("invalid image digest: ${digest}")
@@ -207,6 +211,7 @@ pub fn promote_image_aliases_with(
     .Ok(())
 }
 
+/// Promotes a published digest to its channel/series aliases with the `docker` binary on `PATH`.
 pub fn promote_image_aliases(
     cfg: ApiConfig,
     tag: str,

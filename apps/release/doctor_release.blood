@@ -2,6 +2,7 @@
 /// consistency and detached signature checks.
 namespace release
 
+/// Inputs for `run_release_doctor`: dist layout checks and optional descriptor signature checks.
 pub struct ReleaseDoctorOptions {
     pub dist: Option<str>,
     pub tag: Option<str>,
@@ -11,6 +12,8 @@ pub struct ReleaseDoctorOptions {
     pub now_secs: u64,
 }
 
+/// Runs release diagnostics; `dist` requires `tag`, and any signature option requires all three
+/// of descriptor, signature and trusted root.
 pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, str>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {

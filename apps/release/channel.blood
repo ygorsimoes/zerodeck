@@ -1,21 +1,27 @@
 /// Signed channel documents, install manifests, release descriptors and channel reconciliation.
 ///
-/// Clean-room Blood port of `crates/zerodeck-release/src/channel.rs`:
-/// - `sign-channel` verifies exact archive identity + build/qualification provenance and writes
-///   signed `<channel>.json` and `<channel>-install.json`;
+/// - `sign-channel` verifies exact archive identity plus build/qualification provenance and
+///   writes signed `<channel>.json` and `<channel>-install.json`;
 /// - `update-channels` reconciles Stable/Beta/Testing from immutable release history, verifies
 ///   every existing document with `trusted-root.json`, keeps an authenticated monotonic sequence
 ///   and renews descriptors before expiry;
-/// - `verify-channel` authenticates a local checkout or the `channels` branch.
+/// - `verify-channel` authenticates a local checkout or the remote `channels` branch.
 namespace release
 
+/// Seconds in one day used for channel and descriptor expiry arithmetic.
 pub const CHANNEL_DAY: u64 = 86_400u64
+/// Lifetime of a renewed release install descriptor (180 days).
 pub const CHANNEL_DESCRIPTOR_LIFETIME: u64 = 180u64 * CHANNEL_DAY
+/// Renew release install descriptors when this much lifetime or less remains.
 pub const CHANNEL_DESCRIPTOR_RENEW: u64 = 30u64 * CHANNEL_DAY
+/// Consider channel documents stale when this much lifetime or less remains.
 pub const CHANNEL_RENEW: u64 = 30u64 * CHANNEL_DAY
+/// Default minimum updater version advertised in newly signed channel documents.
 pub const CHANNEL_MIN_UPDATER: str = contracts.version.MIN_UPDATER_VERSION
+/// Current schema version for channel documents and install manifests.
 pub const CHANNEL_SCHEMA: u32 = 1u32
 
+/// Signed install manifest pairing channel selection metadata with exact manual and managed assets.
 pub struct InstallManifestDocument {
     pub schema: u32,
     pub channel: str,
@@ -28,6 +34,7 @@ pub struct InstallManifestDocument {
     pub managed: NamedAsset,
 }
 
+/// Inputs for signing one release into a channel document and install manifest.
 pub struct SignChannelOptions {
     pub archive: str,
     pub manual: str,
@@ -42,6 +49,7 @@ pub struct SignChannelOptions {
     pub expires_days: u64,
 }
 
+/// Paths of the written channel document, its signature, install manifest and install signature.
 pub struct SignChannelOutcome {
     pub document: str,
     pub signature: str,
@@ -49,6 +57,7 @@ pub struct SignChannelOutcome {
     pub install_signature: str,
 }
 
+/// Inputs for reconciling channels: repository, directory, signing key, allowlist and trusted root.
 pub struct UpdateChannelsOptions {
     pub repository: str,
     pub directory: str,
@@ -57,6 +66,7 @@ pub struct UpdateChannelsOptions {
     pub trusted_root: str,
 }
 
+/// Result of channel reconciliation: selected tags per channel (if any) and whether files changed.
 pub struct UpdateChannelsOutcome {
     pub stable: Option<str>,
     pub beta: Option<str>,
@@ -82,6 +92,7 @@ priv fn ch_err(msg: str) -> ProvenanceError {
     ProvenanceError.Invalid { message: msg.clone() }
 }
 
+/// Current Unix time in seconds from the wall clock (clock seam used by expiry logic).
 pub fn ch_current_secs() -> u64 needs { std.sys.Clock } {
     wall_secs()
 }
@@ -144,6 +155,7 @@ priv fn ch_named_asset_to_json(mut w: std.json.Writer, a: NamedAsset) {
     w.end_object()
 }
 
+/// Serializes a channel document as JSON with a trailing newline; these exact bytes are signed.
 pub fn channel_document_to_json(d: ChannelDocument) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -173,6 +185,7 @@ pub fn channel_document_to_json(d: ChannelDocument) -> str {
     out
 }
 
+/// Serializes an install manifest as JSON with a trailing newline; these exact bytes are signed.
 pub fn install_manifest_to_json(d: InstallManifestDocument) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -244,6 +257,7 @@ priv fn ch_json_asset(v: std.json.Value, label: str, field: str) -> Result<Named
     .Ok(NamedAsset { name, digest, size })
 }
 
+/// Parses channel document JSON, rejecting missing or wrongly typed fields with a labeled error.
 pub fn parse_channel_document_text(text: str, label: str) -> Result<ChannelDocument, ProvenanceError> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
@@ -268,6 +282,7 @@ pub fn parse_channel_document_text(text: str, label: str) -> Result<ChannelDocum
     })
 }
 
+/// Parses install manifest JSON including its named manual and managed assets.
 pub fn parse_install_manifest_text(text: str, label: str) -> Result<InstallManifestDocument, ProvenanceError> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
@@ -318,6 +333,7 @@ priv fn ch_read_verified_text(path: str, keys: Vec<[u8; 32]>) -> Result<Option<s
     .Ok(.Some(text))
 }
 
+/// Loads and verifies `<path>.sig` over `<path>` before parsing the channel document.
 pub fn ch_read_verified_channel(path: str, keys: Vec<[u8; 32]>) -> Result<Option<ChannelDocument>, ProvenanceError>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
@@ -327,6 +343,7 @@ pub fn ch_read_verified_channel(path: str, keys: Vec<[u8; 32]>) -> Result<Option
     }
 }
 
+/// Loads and verifies `<path>.sig` over `<path>` before parsing the install manifest.
 pub fn ch_read_verified_install(path: str, keys: Vec<[u8; 32]>) -> Result<Option<InstallManifestDocument>, ProvenanceError>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
@@ -336,6 +353,7 @@ pub fn ch_read_verified_install(path: str, keys: Vec<[u8; 32]>) -> Result<Option
     }
 }
 
+/// Loads and verifies `<path>.sig` over `<path>` before parsing the release descriptor.
 pub fn ch_read_verified_descriptor(path: str, keys: Vec<[u8; 32]>) -> Result<Option<ReleaseDescriptor>, ProvenanceError>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
@@ -602,6 +620,7 @@ pub fn validate_channel_identity(document: ChannelDocument, install: InstallMani
     .Ok(())
 }
 
+/// Validates channel/manifest identity, expiry and optional expected tag; expired documents fail.
 pub fn validate_channel_pair(
     document: ChannelDocument,
     install: InstallManifestDocument,

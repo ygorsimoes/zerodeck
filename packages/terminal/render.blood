@@ -1,4 +1,4 @@
-/// Deterministic frame renderer: ratatui-equivalent layout/panels using a pure cell canvas.
+/// Deterministic frame renderer: tab/panel layout drawn onto a pure cell canvas.
 namespace terminal
 
 /// Renders the dashboard as plain text (no ANSI), dimensions taken from the machine.
@@ -57,7 +57,7 @@ fn push_pad4(mut s: str, n: u64) {
     push_pad2(mut s, n)
 }
 
-/// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS UTC` matching `ui.rs::format_timestamp`.
+/// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS UTC` (clamped so huge values stay printable).
 pub fn format_timestamp(seconds: u64) -> str {
     let days: i64 = if seconds / 86400u64 > 9223372036854775807u64 {
         9223372036854775807i64

@@ -326,3 +326,31 @@ No flags, no root, no `steamos-readonly disable`:
 - **Building from source on a stock 64 GB Steam Deck with zero prebuilt artifacts:** Risky and slow — native compilation requires Clang `>= 16`, `lld`, `glibc`/`OpenSSL`/`libsodium` dev headers (not present on immutable SteamOS without a large user-space sysroot ~700 MB+), and Docker builds require **~5.8 GB** of images/cache plus **~10 min** of CPU time. Prebuilt verified runtime artifacts (~10 MB) are far safer than promising fast on-Deck source builds.
 - **Replacing Decky Loader automatically on port `1337`:** Unsafe and forbidden by project policy — ZeroDeck must never stop or modify Decky Loader automatically.
 - **Zero-dependency `zerodeckctl` if `libsodium.so.23` is absent on the host:** Risky unless `libsodium.so.23` is bundled in user space with `$ORIGIN` RPATH or statically linked; `zerodeckctl` cannot run without it.
+
+## Delivery status
+
+Status after blocks A-D and INT-1 on `feat/dx-bootstrap`:
+
+- DX-B-01: **fixed** - `bootstrap` installs checksum-verified user-space Blood; INT adds the
+  checksum-verified user-space Node.js/pnpm path for native frontend builds. A prebuilt ZeroDeck
+  release archive remains deferred.
+- DX-B-02: **fixed** - Block D added the `frontend-build` target; INT wires it into
+  `prepare_frontend` with a persistent pnpm store (measured ~456 MB displayed / 115 MB content,
+  17 s cold build, 6 s first frontend build with an empty store) and removes the 4.03 GB
+  `zerodeck-dev:local` frontend path.
+- DX-B-03, DX-B-04, DX-B-05, DX-B-06, DX-B-07, DX-B-08: **fixed** by Block A (preflight order and
+  XDG fallback home, grouped doctor with `fix:` lines, runtime shared-library checks,
+  Python urllib readiness fallback, port preflight, worker-failure reporting).
+- DX-B-09: **fixed** by Block B/INT (XDG defaults, dev-home logs, managed-only repair message,
+  endpoint commands, next hints); INT adds `scripts/tests/dev-cli-contracts.sh` assertions.
+- DX-B-10: **fixed** - `dev.env` drops the dead `ZERODECK_DEV_PORT` and exports
+  `ZERODECK_READY_URL`; `ZERODECK_DEV_PORT` is honored by `zd url` and `zd reset-cef` (tested).
+- DX-B-11: **fixed** - `dev.env` exports `ZERODECK_PYTHON_BIN` and the daemon resolves Python from
+  `PATH` (Block B).
+- DX-B-12, DX-B-13: **fixed** by Block A (cache/lock ownership checks, `/sbin/ldconfig` probing).
+- DX-B-14: **fixed** by Block A (`--home` keeps frontend output under the dev home, removes unused
+  `homebrew/`, `clean` reports the retained cache); a `--all` purge flag was not added.
+- DX-B-15: **fixed** by Block D (`frontend-builder` strips `*.js.map`, CI checks the runtime image).
+- DX-B-16: **fixed** by Block D (dev image refuses `DEV_UID/GID=0`; `gh` is release-stage only).
+
+Shell verification recorded in `notes/dx-bootstrap-audit-scripts.md` (Integration status).

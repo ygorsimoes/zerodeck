@@ -297,3 +297,17 @@ With explicit, predictable overrides:
 - **Do not promise** `steamos-readonly disable` or `pacman -S` as a supported path (wiped by SteamOS updates).
 - **Do not promise** automatic Podman fallback or automatic detection/stopping of Decky Loader unless actually implemented and tested.
 - **Do not promise** managed `zerodeck update/upgrade/rollback` or native QAM tab support on a pre-release `main` build.
+
+## Delivery status
+
+Status after blocks A-D and INT-1 on `feat/dx-bootstrap`:
+
+- DX-DOCS-01, DX-DOCS-02, DX-DOCS-03, DX-DOCS-04, DX-DOCS-05, DX-DOCS-07, DX-DOCS-08, DX-DOCS-09:
+  **fixed** by the documentation commits (`c99ce89`, `59e01ec`, `420b3af`, `1753684`) aligned with
+  the `./scripts/dev` bootstrap flow and website/guide corrections.
+- DX-DOCS-06: **fixed in INT** - the stale `zerodeck-blood-dev:<pin>-verify` comment in
+  `scripts/tests/dev-smoke.sh` was replaced with the pinned image and `frontend-build` guidance.
+- DX-DOCS-10: **partially fixed** - CLI/controller now emit an actionable loader hint when a
+  delegated controller is missing `libsodium.so.23` (INT-tested via loader shim), but the
+  `libsodium.so.23` SONAME assumption against rolling SteamOS is still unverified and libsodium is
+  not bundled in user space. A documentation follow-up worker updates the remaining prose.

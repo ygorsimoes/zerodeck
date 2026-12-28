@@ -1081,3 +1081,30 @@ Related Area B items handled here (details in `notes/dx-bootstrap-audit-B.md`):
 - DX-B-14: fixed - `--home` builds `frontend/dist` under `<home>/frontend-dist`; unused
   `homebrew/` removed; `clean` notes the retained Blood cache. Deferred: `*.js.map` trimming and
   `zerodeck:runtime` image changes (Block B/D), `zd` dev-home command behavior (Block B).
+
+## Integration status (INT-1)
+
+Status after merging blocks A-D and the INT-1 wiring on `feat/dx-bootstrap`:
+
+- DX-SCRIPTS-04: **fixed** - `prepare_frontend` uses the host toolchain when present, then an
+  existing user-space toolchain, then (native) installs the pinned Node.js tarball from
+  `tools/node-toolchain.env` with fail-closed SHA-256 verification and `pnpm@<packageManager>`
+  through that Node's npm under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`; Docker builds use
+  the lightweight `frontend-build` image instead of the 4.03 GB `dev` image.
+- DX-SCRIPTS-05: **fixed** - `--native` never invokes Docker, including the user-space toolchain
+  install/reuse paths; tests poison `docker` in `PATH` and assert it is never called.
+- DX-SCRIPTS-07: **fixed** - the `frontend-build` image is ~456 MB displayed (115 MB content),
+  built cold in 17 s on this host, and mounts a persistent pnpm store under
+  `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm` (first frontend build with an empty store: 6 s, 108 MB
+  store); `dev.sh` prints the ~450 MB estimate and checks free space. The old
+  `zerodeck-dev:local` frontend fallback was removed.
+- DX-SCRIPTS-08: **extended** - `scripts/tests/dev-cli-contracts.sh` (run by `dev-smoke.sh`)
+  covers the Block B CLI contracts; `dev-bootstrap.sh` adds user-space Node checksum failure and
+  user-space toolchain reuse tests.
+- DX-SCRIPTS-10: **fixed** - Block D extended `tools/blood-pin.py` pnpm drift checks and
+  `_toolchain-sync` verifies the Node.js pin in `tools/node-toolchain.env` against the Dockerfile.
+- DX-DOCS-06: fixed in INT (removed the stale `-verify` comment in `scripts/tests/dev-smoke.sh`).
+
+Still open: a bundled user-space Clang/sysroot (DX-SCRIPTS-02) and a downloadable prebuilt
+ZeroDeck release archive remain deferred; native compilation still requires host Clang/lld/dev
+headers.

@@ -1388,3 +1388,34 @@ dev: ZeroDeck is ready.
 
 dev: stopped.
 ```
+
+## Delivery status
+
+Status after blocks A-D and INT-1 on `feat/dx-bootstrap`:
+
+- DX-C-01: **fixed** - `./scripts/dev bootstrap` implements user-space Blood and Node/pnpm
+  bootstrap; `zerodeck bootstrap` prints the honest shell handoff and clean-host CI exercises
+  first-run diagnostics.
+- DX-C-02: **fixed** - CLI/controller resolve XDG user paths with managed fallback and print
+  `next:` guidance naming the entrypoint/root.
+- DX-C-03: **partially fixed** - delegated loader failures (including `libsodium.so.23`) are
+  translated to an actionable `next:` hint by the public CLI; direct `zerodeckctl --help` still
+  fails in the dynamic loader before `main` (documented in `scripts/tests/dev-cli-contracts.sh`,
+  which tests the wrapper with a loader shim). Bundling libsodium statically or in user space
+  remains open.
+- DX-C-04: **fixed** - dev homes (`ZERODECK_DEV_HOME` or a `dev.env` marker) and `--no-sudo` never
+  elevate; INT tests `update`, `qam off` and `rollback` with a poisoned `sudo`.
+- DX-C-05: **fixed** - `ZERODECK_READY_URL`/`ZERODECK_DEV_PORT` drive `url`, `reset-cef` and the
+  other loopback endpoints; `dev.env` exports `ZERODECK_READY_URL`. INT tests both commands.
+- DX-C-06: **fixed** - endpoint errors include the resolved URL/port and `next:` auth/running hints.
+- DX-C-07: **fixed** - `logs` detects dev homes by env, explicit root or `dev.env` marker and reads
+  `<home>/logs/daemon.log`; INT tests the file and marker paths.
+- DX-C-08, DX-C-09, DX-C-10: **fixed** - parser suggestions/validation, help/flag consistency,
+  Privileges section and `--no-sudo`.
+- DX-C-11, DX-C-12: **fixed** - `logs --install` reports the searched directory; `repair` in a dev
+  home explains it is managed-only and points at `./scripts/dev.sh setup|doctor` (INT tested).
+- DX-C-13, DX-C-14, DX-C-15: **fixed** - release/policy/daemon error surfaces and exit-code help.
+- DX-C-16: **fixed** - dynamic help defaults and `dev.env` cleanup remove stale static defaults and
+  dead variables.
+- DX-C-17: **fixed** - `url` and `token` commands plus endpoint JSON contracts; INT tests `url`
+  and `reset-cef` against `ZERODECK_DEV_PORT`.

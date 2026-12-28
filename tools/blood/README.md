@@ -1,7 +1,7 @@
 # ZeroDeck Blood Development Image
 
 This directory defines the pinned Blood image (`zerodeck-blood-dev:<version>`, derived from
-[`toolchain.env`](toolchain.env)) used to typecheck, test (native and VM lanes), and build
+`toolchain.env`) used to typecheck, test (native and VM lanes), and build
 ZeroDeck's Blood workspace. `blood lint` is advisory only on the pinned release and is not part of
 the gate.
 
@@ -16,7 +16,7 @@ the gate.
   - **Python 3.14** (`>= 3.10` for Python host integration tests)
   - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
 - **Blood compiler:** the version, x86_64/aarch64 SHA-256 digests and commit from
-  [`toolchain.env`](toolchain.env) (copied into the build context and sourced by the install
+  `toolchain.env` (copied into the build context and sourced by the install
   `RUN`; SHA-256 verified fail-closed before extraction)
   - Installed at `/opt/blood/bin/blood`
   - Standard store at `/opt/blood/std-store`
@@ -28,7 +28,7 @@ the gate.
 ## Native Blood (Linux x86_64)
 
 The pinned image downloads and verifies the same upstream release (the concrete URLs and SHA-256
-below are kept in sync with [`toolchain.env`](toolchain.env) by `just blood-upgrade`; run
+below are kept in sync with `toolchain.env` by `just blood-upgrade`; run
 `just blood-pin` for the live values):
 
 - URL: `https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz`
@@ -193,7 +193,7 @@ and `.blood/bin/zerodeck-release`; `tools/check-symbol-floor.sh` and
 ## Pre-1.0 Upgrade Discipline & Empirical Notes
 
 Blood is pre-1.0. Keep compiler upgrades isolated from functional pull requests, and never loosen
-`toolchain` in `workspace.blood`, [`toolchain.env`](toolchain.env), digest-pinned base images,
+`toolchain` in `workspace.blood`, `toolchain.env`, digest-pinned base images,
 `just lint-infra`, or `zerodeck-release versions check`.
 
 Empirical Blood `0.0.25` behavior observed in this repository:
@@ -226,7 +226,7 @@ Empirical Blood `0.0.25` behavior observed in this repository:
 
 ## Re-pinning the Toolchain
 
-[`toolchain.env`](toolchain.env) is the single source of truth for the pinned Blood compiler.
+`toolchain.env` is the single source of truth for the pinned Blood compiler.
 Every consumer (`tools/blood/Dockerfile`, `Dockerfile` `blood` stage, `justfile`, `scripts/dev.sh`,
 `.github/actions/blood-image`, `tools/blood-pin.py`) reads it; `workspace.blood` must keep
 `toolchain: "<BLOOD_VERSION>"` in sync and `just lint-infra` verifies every consumer with

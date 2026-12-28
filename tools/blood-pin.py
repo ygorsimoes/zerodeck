@@ -19,6 +19,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -81,8 +82,14 @@ PROSE_FILES = (
     "tools/blood/README.md",
     "frontend/src/protocol/README.md",
 )
+# Files with measured-version prose: never auto-rewrite, report them as leftovers for manual review.
+REVIEW_MANUALLY_FILES = (
+    "docs/architecture/performance-budget.md",
+)
 WEBSITE_SOURCE_SUFFIXES = (".astro", ".ts", ".tsx")
 GITHUB_SOURCE_SUFFIXES = (".yml", ".yaml", ".md")
+LITERAL_TAG_RE = re.compile(r"zerodeck-blood-dev:\d+\.\d+")
+PIN_SOURCE_RE = re.compile(r"(?<!\S)\.\s+(?:/tmp/blood-toolchain\.env|toolchain\.env)(?=\s|;|$)")
 
 SKIP_DIRS = {
     ".git",
@@ -198,6 +205,32 @@ def is_denied(rel: str) -> bool:
     return rel in DENY_FILES or rel.startswith("notes/")
 
 
+def non_comment_lines(text: str) -> Iterator[str]:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            yield line
+
+
+def has_non_comment_reference(text: str, needle: str) -> bool:
+    return any(needle in line for line in non_comment_lines(text))
+
+
+def has_copy_line(text: str, source: str) -> bool:
+    for line in non_comment_lines(text):
+        tokens = line.split()
+        if not tokens or tokens[0].upper() != "COPY":
+            continue
+        args = [token for token in tokens[1:] if not token.startswith("--")]
+        if len(args) >= 2 and args[-2] == source:
+            return True
+    return False
+
+
+def sources_pin_file(text: str) -> bool:
+    return any(PIN_SOURCE_RE.search(line) for line in non_comment_lines(text))
+
+
 def normalize_repo_url(url: str) -> str:
     normalized = url.strip().rstrip("/")
     if normalized.endswith(".git"):
@@ -253,8 +286,19 @@ def run_check(repo_root: Path) -> int:
                 "tools/blood/toolchain.env instead"
             )
         expected_pin = "tools/blood/toolchain.env" if rel == "Dockerfile" else "toolchain.env"
-        if expected_pin not in text:
-            errors.append(f"{rel} must COPY {expected_pin}")
+        if not has_copy_line(text, expected_pin):
+            errors.append(f"{rel} must COPY {expected_pin} into the image")
+        if not sources_pin_file(text):
+            errors.append(
+                f"{rel} must source the copied pin file "
+                "(. /tmp/blood-toolchain.env or . toolchain.env)"
+            )
+
+    justfile_path = repo_root / "justfile"
+    if justfile_path.is_file() and not has_non_comment_reference(
+        read_text(justfile_path), "tools/blood/toolchain.env"
+    ):
+        errors.append("justfile must reference tools/blood/toolchain.env")
 
     for rel in LITERAL_TAG_FILES:
         path = repo_root / rel
@@ -262,9 +306,10 @@ def run_check(repo_root: Path) -> int:
             errors.append(f"missing {rel}")
             continue
         text = read_text(path)
-        if "zerodeck-blood-dev:0.0." in text:
+        tag_match = LITERAL_TAG_RE.search(text)
+        if tag_match is not None:
             errors.append(
-                f"{rel} contains a hardcoded zerodeck-blood-dev:0.0. image tag; "
+                f"{rel} contains a hardcoded {tag_match.group(0)} image tag; "
                 "derive it from tools/blood/toolchain.env"
             )
 
@@ -427,16 +472,27 @@ def version_regex(version: str) -> re.Pattern[str]:
     )
 
 
-def replace_in_dockerfile_comments(text: str, pattern: re.Pattern[str], replacement: str) -> tuple[str, int]:
+def rewrite_prose_text(
+    text: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+    sha_updates: list[tuple[str, str]],
+    comments_only: bool = False,
+) -> tuple[str, int]:
     output: list[str] = []
     total = 0
     for line in text.splitlines(keepends=True):
-        if line.lstrip().startswith("#"):
-            new_line, count = pattern.subn(replacement, line)
-            total += count
-            output.append(new_line)
-        else:
+        if comments_only and not line.lstrip().startswith("#"):
             output.append(line)
+            continue
+        new_line, count = pattern.subn(replacement, line)
+        for old_sha, new_sha in sha_updates:
+            occurrences = new_line.count(old_sha)
+            if occurrences:
+                new_line = new_line.replace(old_sha, new_sha)
+                count += occurrences
+        output.append(new_line)
+        total += count
     return "".join(output), total
 
 
@@ -462,7 +518,11 @@ def collect_allowlist(repo_root: Path) -> list[str]:
                 paths.add(path.relative_to(repo_root).as_posix())
     if (repo_root / "Dockerfile").is_file():
         paths.add("Dockerfile")
-    return sorted(path for path in paths if not is_denied(path))
+    return sorted(
+        path
+        for path in paths
+        if not is_denied(path) and path not in REVIEW_MANUALLY_FILES
+    )
 
 
 def scan_leftovers(
@@ -594,6 +654,11 @@ def run_upgrade(args: argparse.Namespace) -> int:
     new_workspace_text = rewrite_workspace_toolchain(old_workspace_text, new_version)
 
     pattern = version_regex(old_version)
+    sha_updates: list[tuple[str, str]] = []
+    if old_pin["BLOOD_SHA256_AMD64"] != amd64:
+        sha_updates.append((old_pin["BLOOD_SHA256_AMD64"], amd64))
+    if old_pin["BLOOD_SHA256_ARM64"] != arm64:
+        sha_updates.append((old_pin["BLOOD_SHA256_ARM64"], arm64))
     planned: dict[str, str] = {
         str(PIN_REL): new_pin_text,
         str(WORKSPACE_REL): new_workspace_text,
@@ -605,10 +670,13 @@ def run_upgrade(args: argparse.Namespace) -> int:
             old_text = read_text(path)
         except (OSError, UnicodeDecodeError):
             continue
-        if rel == "Dockerfile":
-            new_text, count = replace_in_dockerfile_comments(old_text, pattern, new_version)
-        else:
-            new_text, count = pattern.subn(new_version, old_text)
+        new_text, count = rewrite_prose_text(
+            old_text,
+            pattern,
+            new_version,
+            sha_updates,
+            comments_only=rel == "Dockerfile",
+        )
         if count:
             planned[rel] = new_text
             replacement_counts[rel] = count

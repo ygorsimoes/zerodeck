@@ -134,7 +134,21 @@ def make_upgrade_fixture(root: Path) -> Path:
         "docs/guides/dev.md",
         f"Image zerodeck-blood-dev:{OLD_VERSION} on host Blood {OLD_VERSION}.\n",
     )
-    write_file(root, "tools/blood/README.md", f"Pin {OLD_VERSION}.\n")
+    write_file(
+        root,
+        "docs/guides/checksums.md",
+        f"SHA-256: `{OLD_AMD64}` and `{OLD_ARM64}`.\n",
+    )
+    write_file(
+        root,
+        "docs/architecture/performance-budget.md",
+        f"Measured on Blood {OLD_VERSION} with digest {OLD_AMD64}.\n",
+    )
+    write_file(
+        root,
+        "tools/blood/README.md",
+        f"Pin {OLD_VERSION}.\nSHA-256: `{OLD_AMD64}` and `{OLD_ARM64}`.\n",
+    )
     write_file(root, "frontend/src/protocol/README.md", f"Host Blood {OLD_VERSION}.\n")
     write_file(root, "website/src/pages/index.astro", f"const v = 'Blood {OLD_VERSION}';\n")
     write_file(root, "website/src/lib/note.ts", f"// Blood {OLD_VERSION}\n")
@@ -359,17 +373,18 @@ class CheckTests(unittest.TestCase):
             "scripts/dev.sh",
             ".github/actions/blood-image/action.yml",
         ):
-            with self.subTest(file=rel):
-                path = self.root / rel
-                original = path.read_text(encoding="utf-8")
-                path.write_text(
-                    original + f"# zerodeck-blood-dev:{OLD_VERSION}\n",
-                    encoding="utf-8",
-                )
-                try:
-                    self.assert_fails(rel, "hardcoded")
-                finally:
-                    path.write_text(original, encoding="utf-8")
+            for version in (OLD_VERSION, "1.0.0"):
+                with self.subTest(file=rel, version=version):
+                    path = self.root / rel
+                    original = path.read_text(encoding="utf-8")
+                    path.write_text(
+                        original + f"# zerodeck-blood-dev:{version}\n",
+                        encoding="utf-8",
+                    )
+                    try:
+                        self.assert_fails(rel, "hardcoded")
+                    finally:
+                        path.write_text(original, encoding="utf-8")
 
     def test_dev_script_without_pin_reference_fails(self) -> None:
         write_file(self.root, "scripts/dev.sh", "#!/usr/bin/env bash\necho dev\n")
@@ -377,11 +392,54 @@ class CheckTests(unittest.TestCase):
 
     def test_dockerfile_without_pin_reference_fails(self) -> None:
         write_file(self.root, "Dockerfile", "FROM ubuntu:26.04 AS blood\nRUN true\n")
-        self.assert_fails("Dockerfile", "COPY tools/blood/toolchain.env")
+        self.assert_fails("Dockerfile", "COPY tools/blood/toolchain.env", "must source")
 
     def test_blood_dockerfile_without_pin_reference_fails(self) -> None:
         write_file(self.root, "tools/blood/Dockerfile", "FROM ubuntu:26.04\nRUN true\n")
-        self.assert_fails("tools/blood/Dockerfile", "COPY toolchain.env")
+        self.assert_fails("tools/blood/Dockerfile", "COPY toolchain.env", "must source")
+
+    def test_dockerfile_comment_only_pin_reference_fails(self) -> None:
+        write_file(
+            self.root,
+            "Dockerfile",
+            "FROM ubuntu:26.04 AS blood\n"
+            "# COPY tools/blood/toolchain.env /tmp/blood-toolchain.env\n"
+            "# RUN . /tmp/blood-toolchain.env\n"
+            "RUN true\n",
+        )
+        self.assert_fails("Dockerfile", "COPY tools/blood/toolchain.env", "must source")
+
+    def test_dockerfile_copy_without_source_line_fails(self) -> None:
+        write_file(
+            self.root,
+            "tools/blood/Dockerfile",
+            "FROM ubuntu:26.04\n"
+            "COPY toolchain.env /tmp/blood-toolchain.env\n"
+            "RUN true\n",
+        )
+        self.assert_fails("tools/blood/Dockerfile", "must source")
+
+    def test_dockerfile_source_without_copy_line_fails(self) -> None:
+        write_file(
+            self.root,
+            "Dockerfile",
+            "FROM ubuntu:26.04 AS blood\n"
+            "RUN set -eu; . /tmp/blood-toolchain.env; true\n",
+        )
+        self.assert_fails("Dockerfile", "COPY tools/blood/toolchain.env")
+
+    def test_justfile_without_pin_reference_fails(self) -> None:
+        write_file(self.root, "justfile", 'blood_image := "zerodeck-blood-dev:local"\n')
+        self.assert_fails("justfile", "tools/blood/toolchain.env")
+
+    def test_justfile_comment_pin_reference_fails(self) -> None:
+        write_file(
+            self.root,
+            "justfile",
+            "# tools/blood/toolchain.env\n"
+            'blood_image := "zerodeck-blood-dev:local"\n',
+        )
+        self.assert_fails("justfile", "tools/blood/toolchain.env")
 
     def test_action_without_pin_output_fails(self) -> None:
         action = self.root / ".github/actions/blood-image/action.yml"
@@ -427,6 +485,9 @@ class UpgradeTests(unittest.TestCase):
         ]
         before_deny = {rel: (self.root / rel).read_bytes() for rel in deny_rels}
         before_lock = (self.root / "package.lock").read_bytes()
+        before_performance = (
+            self.root / "docs/architecture/performance-budget.md"
+        ).read_bytes()
 
         result = run_cli(
             "upgrade",
@@ -477,6 +538,22 @@ class UpgradeTests(unittest.TestCase):
                 self.assertIn(NEW_VERSION, text)
                 self.assertNotIn(OLD_VERSION, text)
 
+        for rel in ("docs/guides/checksums.md", "tools/blood/README.md"):
+            with self.subTest(rel=rel):
+                text = (self.root / rel).read_text(encoding="utf-8")
+                self.assertIn(NEW_AMD64, text)
+                self.assertIn(NEW_ARM64, text)
+                self.assertNotIn(OLD_AMD64, text)
+                self.assertNotIn(OLD_ARM64, text)
+        self.assertIn("tools/blood/README.md (3 replacements)", result.stdout)
+        self.assertIn("docs/guides/checksums.md (2 replacements)", result.stdout)
+
+        self.assertEqual(
+            (self.root / "docs/architecture/performance-budget.md").read_bytes(),
+            before_performance,
+        )
+        self.assertIn("docs/architecture/performance-budget.md", result.stdout)
+
         dockerfile = (self.root / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn(f"# Blood {NEW_VERSION} comment", dockerfile)
         self.assertIn(f"RUN echo {OLD_VERSION}", dockerfile)
@@ -498,6 +575,23 @@ class UpgradeTests(unittest.TestCase):
             "website/scripts/generate-badge.mjs",
         ):
             self.assertIn(step, result.stdout)
+
+    def test_performance_budget_is_left_untouched_and_reported(self) -> None:
+        path = self.root / "docs/architecture/performance-budget.md"
+        before = path.read_bytes()
+        result = run_cli(
+            "upgrade",
+            NEW_VERSION,
+            "--sums-file",
+            str(self.sums),
+            "--commit",
+            NEW_COMMIT,
+            "--repo-root",
+            str(self.root),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIn("docs/architecture/performance-budget.md", result.stdout)
 
     def test_dry_run_changes_nothing_and_prints_plan(self) -> None:
         before = self.snapshot()

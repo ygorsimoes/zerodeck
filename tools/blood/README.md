@@ -237,6 +237,7 @@ Bump the pin with the tested upgrade tool instead of editing copied literals by 
 ```bash
 just blood-pin                    # show version, digests, commit and image tag
 just blood-upgrade 0.0.26         # rewrite pin, workspace.blood and the prose allowlist
+just blood-upgrade 0.0.26 --dry-run  # extra args are forwarded to tools/blood-pin.py
 # offline: python3 tools/blood-pin.py upgrade 0.0.26 --sums-file SHA256SUMS.txt
 just blood-pin-check              # verify consumers (also runs in `just lint-infra`)
 python3 tools/test-blood-pin.py   # pin tool unit tests
@@ -250,12 +251,14 @@ python3 tools/test-blood-pin.py   # pin tool unit tests
   via GitHub when online (`--commit` overrides; offline or unknown keeps the recorded value and
   prints a note);
 - rewrites only the values in `tools/blood/toolchain.env` and `toolchain` in `workspace.blood`;
-- replaces the old version in the live prose allowlist (`README.md`, `AGENTS.md`,
-  `CONTRIBUTING.md`, `bench/README.md`, `docs/**/*.md`, `tools/blood/README.md`,
-  `frontend/src/protocol/README.md`, `website/src/**/*.astro|ts`, `.github/**` templates/actions/
-  workflows and `Dockerfile` comments), prints per-file replacement counts, and lists leftovers to
-  review; fixture tests (`apps/policy/*_tests.blood`, `bench/tests/report_tests.blood`,
-  `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`) and `notes/` are never touched;
+- replaces the old version and `BLOOD_SHA256_AMD64`/`BLOOD_SHA256_ARM64` digests in the live prose
+  allowlist (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `bench/README.md`, `docs/**/*.md`,
+  `tools/blood/README.md`, `frontend/src/protocol/README.md`, `website/src/**/*.{astro,ts,tsx}`,
+  `.github/**` templates/actions/workflows and `Dockerfile` comments), prints per-file replacement
+  counts, and lists leftovers to review; fixture tests (`apps/policy/*_tests.blood`,
+  `bench/tests/report_tests.blood`, `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`)
+  and `notes/` are never touched, and measured-version prose in
+  `docs/architecture/performance-budget.md` is never rewritten (it is reported for manual review);
 - supports `--dry-run` to print the plan without writing.
 
 After the upgrade, follow the printed next steps:

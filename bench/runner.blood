@@ -6,6 +6,9 @@
 /// `environment.json`, `results.json` and `report.md` even when scenario results contain errors.
 namespace bench
 
+/// Runs the validated configuration end to end inside a fresh run directory, always attempting
+/// to retain failure logs, remove scratch data and write reports; returns `RunOutcome` or a
+/// `BenchError` after writing sanitized partial artifacts when execution fails.
 pub fn run_scenarios(
     config: Config,
 ) -> Result<RunOutcome, BenchError> needs {

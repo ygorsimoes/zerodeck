@@ -5,9 +5,7 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
 
 ## Port `1337` already in use (Decky Loader)
 
-- **Symptom:** `dev: error: port 1337 on 127.0.0.1 is already in use (Decky Loader or another
-  zerodeckd may be running)` or `zerodeckd port 127.0.0.1:1337 is already in use (stop Decky Loader or
-  another zerodeckd, or pass --port <N>)`.
+- **Symptom:** `dev: error: port 1337 on 127.0.0.1 is already in use (Decky Loader or another zerodeckd may be running)` (from `./scripts/dev`) or `port 127.0.0.1:1337 is already in use (stop Decky Loader or another zerodeckd, or pass --port <N>)` (from `zerodeckd`).
 - **Cause:** Decky Loader or another `zerodeckd` process is bound to `127.0.0.1:1337`. ZeroDeck
   never stops or modifies Decky Loader automatically.
 - **Fix:** stop Decky Loader / the stale `zerodeckd` process, or run on another port:
@@ -95,19 +93,28 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
 
 ## Frontend toolchain absent (`pnpm 12.29.0` / `Node >= 26`)
 
-- **Symptom:** `dev: error: frontend build needs pnpm 12.29.0 (with Node >= 26) or Docker` (or
-  `./scripts/dev doctor` reports a `[warn]` for the frontend toolchain).
+- **Symptom:** `./scripts/dev doctor` reports
+  `[warn] host toolchain: node and pnpm not found (need Node >= 26 and pnpm 12.29.0)`, or in
+  `--native` mode `./scripts/dev` fails with one of:
+  - `dev: error: frontend build requires Node.js >= 26 and pnpm 12.29.0 on PATH; downloading the pinned toolchain needs --yes (native mode never invokes Docker)`
+  - `dev: error: frontend build requires Node.js >= 26 and pnpm 12.29.0; the pinned download was declined (native mode never invokes Docker)`
+  - `dev: error: frontend build requires Node.js >= 26 and pnpm 12.29.0; tools/node-toolchain.env is missing the Node pin (native mode never invokes Docker)`
+  - `dev: error: frontend build in Docker failed` (when Docker frontend build fails).
 - **Cause:** `frontend/dist` is gitignored and missing/stale, and host `pnpm@12.29.0` with
-  Node `>= 26` is not installed (or `--native` prevented Docker fallback).
+  Node `>= 26` is not installed (and no user-space toolchain was installed yet).
 - **Fix:**
+  - In native mode, pass `--yes` with `bootstrap` (`./scripts/dev bootstrap --native --yes`) to
+    install the SHA-256-verified Node.js tarball from `tools/node-toolchain.env` (`26.15.1`) and
+    `pnpm@12.29.0` into `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`.
   - Pass `--no-frontend` for a backend-only run (HTTP/WS endpoints work, `/frontend/*` returns
     `404`).
-  - Pass `--docker` if Docker is available to build `frontend/dist` in the pinned container.
-  - Or install Node `>= 26` and `pnpm@12.29.0` in user space and rerun `./scripts/dev`.
+  - Pass `--docker` if Docker is available to build `frontend/dist` in the lightweight
+    `zerodeck-frontend-build:local` image (`~456 MB`).
+  - Or install Node `>= 26` and `pnpm@12.29.0` on `PATH` and rerun `./scripts/dev`.
 
 ## Daemon not reachable
 
-- **Symptom:** `dev: error: cannot reach the Docker daemon` or
+- **Symptom:** `dev: error: docker CLI found but the daemon is not reachable (<detail>)`,
   `failed to connect to the docker API at unix:///var/run/docker.sock; ... connect: no such file or directory`,
   or `zerodeck` reports `daemon not reporting` / `connection refused` on `127.0.0.1:1337`.
 - **Cause:**
@@ -124,7 +131,8 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
 
 ## Docker permission denied (`docker` group)
 
-- **Symptom:** `docker info` fails with:
+- **Symptom:** `dev: error: docker socket permission denied for <user> (<detail>)` or
+  `docker info` fails with:
   `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`.
 - **Cause:** your user lacks read/write access to `/var/run/docker.sock` (typically not a member of
   the `docker` group or the group membership has not been activated in the current login session).
@@ -155,19 +163,26 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## SteamOS immutable root or missing toolchain
 
-- **Symptom:** `dev: error: no Blood 0.0.25 on PATH and no reachable Docker daemon` (exact current
-  message in `scripts/dev.sh`; the bootstrap refactor refines this with per-runtime `fix:` hints
-  for missing CLI, stopped daemon, and socket permission denied).
+- **Symptom:** running `./scripts/dev` without Blood `0.0.25` or Docker exits `1` with:
+
+  ```text
+  dev: error: no Blood 0.0.25 on PATH; no Docker CLI on PATH
+    next: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.25 / Docker)
+    hint: run ./scripts/dev doctor for a full diagnostics report
+  ```
+
+  When running `./scripts/dev bootstrap` without host compilers (`Clang >= 16`, `lld`,
+  `libssl-dev`, `libsodium-dev`), it exits `1` with:
+  `bootstrap: error: cannot bootstrap natively on this host: missing build prerequisites: ...`.
 - **Cause:** stock SteamOS ships neither Blood `0.0.25` nor Docker, and its root filesystem is
   read-only and reset across SteamOS updates.
 - **Fix:**
   - Do **not** run `steamos-readonly disable` or `pacman -S`.
-  - **Option A — user-space bootstrap or native Blood `0.0.25`:** run `./scripts/dev bootstrap`
-    when available, or download `blood-0.0.25-linux-x86_64.tar.gz` (SHA-256
-    `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`) from the Blood `v0.0.25`
-    release, verify the digest with `sha256sum -c`, put `blood` on `PATH`, and export
-    `BLOOD_STD_STORE=<extracted>/std-store`. Native builds also need Clang >= 16, `lld`,
-    `libsodium-dev`, `libssl-dev`, and `git`. See the copy-paste user-space recipe in
+  - **Option A — user-space bootstrap or native Blood `0.0.25`:** when host Clang >= 16, `lld`,
+    `libssl-dev`, `libsodium-dev`, and `git` are present, run `./scripts/dev bootstrap` to verify
+    and install `blood-0.0.25-linux-x86_64.tar.gz` (SHA-256
+    `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`) under
+    `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`. See the copy-paste user-space recipe in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
   - **Option B — Docker on another machine (prebuilt bundle path):** build on a Linux `x86_64`
     host with Docker and copy the `~9.7 MB` payload (`zerodeckd`, `zerodeck`, `zerodeckctl`,
@@ -279,13 +294,15 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## High disk or RAM usage
 
-- **Observed footprint:** `just setup` builds `zerodeck-dev:local` (~4.03 GB) and
-  `zerodeck-blood-dev:0.0.25` (~1.54 GB) — about **5.6 GB** combined before Docker build cache and
-  named volumes. `blood check` uses about **934 MiB RSS**.
+- **Observed footprint:** `./scripts/dev` frontend builds in Docker use the lightweight
+  `zerodeck-frontend-build:local` image (`~456 MB` displayed / `~115 MB` content) with a persistent
+  pnpm store (`~108 MB` after first build), not `zerodeck-dev:local`. `just setup` builds
+  `zerodeck-dev:local` (~4.03 GB) and `zerodeck-blood-dev:0.0.25` (~1.54 GB) — about **5.6 GB**
+  combined before Docker build cache and named volumes. `blood check` uses about **934 MiB RSS**.
 - **Fix:**
   - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.25`, a prebuilt runtime
-    payload (`~9.7 MB`), or pass `--no-frontend` to `./scripts/dev` to avoid building
-    `zerodeck-dev:local`.
+    payload (`~9.7 MB`), or pass `--no-frontend` to `./scripts/dev` to skip building
+    `zerodeck-frontend-build:local`.
   - Clean local state and compose volumes with `just clean` or `./scripts/dev clean --yes`.
   - Remove bootstrapped user-space caches with `rm -rf ~/.local/share/zerodeck ~/.cache/zerodeck`.
   - Inspect Docker usage with `docker system df`.

@@ -58,11 +58,11 @@ cd zerodeck
   Building from source requires a compiler toolchain or Docker (`linux/amd64` images); without
   either, use a prebuilt user-space runtime payload (`~9.7 MB`: `zerodeckd`, `zerodeck`,
   `zerodeckctl`, `hosts/python`, `frontend/dist`) built on another Linux `x86_64` host.
-- Use `./scripts/dev bootstrap` to inspect or fetch pinned, SHA-256-verified user-space artifacts
-  once bootstrap bundles are configured, `./scripts/dev doctor` for flutter-doctor-style
-  diagnostics (`[ok]`/`[warn]`/`[fail]` with `fix:` lines), `--docker` to force container mode,
-  `--native` to never start Docker, `--port 1338` to coexist with Decky Loader, and
-  `./scripts/dev logs -f` to follow the daemon log.
+- Use `./scripts/dev bootstrap` to verify compiler prerequisites and install the pinned,
+  SHA-256-verified user-space Blood tarball (and, with `--native`, the pinned Node.js tarball and
+  `pnpm@12.29.0`), `./scripts/dev doctor` for grouped diagnostics (`[ok]`/`[warn]`/`[fail]`/`[info]`
+  with `fix:` lines), `--docker` to force container mode, `--native` to never start Docker,
+  `--port 1338` to coexist with Decky Loader, and `./scripts/dev logs -f` to follow the daemon log.
 - HTTP/WS endpoints run without Steam; the in-Steam QAM tab requires Steam CEF debugging
   (`~/.steam/steam/.cef-enable-remote-debugging`) and a Steam restart.
 - Plugins, settings, data, logs, binaries, `dev.env` and the `bin/zd` CLI wrapper live in
@@ -108,6 +108,8 @@ a usage error and `75` when a staged update requires starting the service.
 | Command | Needs `sudo`? | Effect |
 |---|---|---|
 | `zerodeck status`, `zerodeck status --json` | No | Read-only summary; private state is reported as not verified instead of guessed. |
+| `zerodeck url`, `zerodeck url --json` | No | Prints the resolved loopback daemon URL and health/ready/token endpoints (`ZERODECK_READY_URL`, then `ZERODECK_DEV_PORT`, then `http://127.0.0.1:1337`). |
+| `zerodeck token`, `zerodeck token --json` | No | Fetches the live daemon's ephemeral `X-Decky-Auth` token from `/auth/token`. |
 | `zerodeck restart` | Yes | Restarts the installed `zerodeck.service` through systemd. |
 | `zerodeck reset-cef`, `zerodeck reset-cef --json` | No | Resets CEF safe mode through the local daemon; accepts `--quiet` and `--json`. |
 | `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only diagnostics; exits `1` only when a check fails. |

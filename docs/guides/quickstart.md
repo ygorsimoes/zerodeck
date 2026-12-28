@@ -28,8 +28,10 @@ Be realistic about what `./scripts/dev` can do on a freshly formatted Deck with 
 - **Prebuilt bundle path:** if your Deck has neither a native compiler toolchain nor Docker, build
   on another Linux `x86_64` host (with Docker or native Blood `0.0.25`) and copy the `~9.7 MB`
   runtime payload (`zerodeckd`, `zerodeck`, `zerodeckctl`, `hosts/python`, `frontend/dist`, and a
-  plugin fixture) to `~/.local/share/zerodeck/`. Use `./scripts/dev bootstrap` when downloading
-  checksum-verified user-space artifacts once bootstrap bundles are available.
+  plugin fixture) to `~/.local/share/zerodeck/`. `./scripts/dev bootstrap` installs the pinned,
+  SHA-256-verified Blood tarball under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck` only after
+  confirming the host compiler prerequisites (Clang >= 16, `lld`, `libssl-dev`, `libsodium-dev`).
+  No prebuilt ZeroDeck release archive is published yet.
 - **Not a managed install:** a local `./scripts/dev` run does not create systemd units, Polkit
   authorization wrappers, root-owned `state/trust.json`, or signed update channels.
 - **QAM requires Steam CEF:** HTTP and WebSocket endpoints work without Steam running, but the
@@ -57,10 +59,10 @@ Common flags and subcommands:
 
 ```bash
 ./scripts/dev --port 1338     # coexist with Decky Loader on port 1337
-./scripts/dev bootstrap       # inspect/fetch pinned user-space toolchain artifacts (SHA-256 verified)
+./scripts/dev bootstrap       # verify prerequisites and install pinned user-space Blood (and Node/pnpm with --native)
 ./scripts/dev doctor          # check runtime, libs, ports, CEF, cache, and git status
 ./scripts/dev --docker        # force pinned Docker containers (zero host compilers needed)
-./scripts/dev --native        # use host toolchain only; never start Docker
+./scripts/dev --native        # use host/user-space toolchain only; never start Docker
 ./scripts/dev --no-frontend   # skip building frontend/dist (backend-only run)
 ./scripts/dev logs -f         # follow ./.dev-home/logs/daemon.log
 ./scripts/dev clean --yes     # stop the dev daemon and remove ./.dev-home
@@ -77,8 +79,13 @@ No root privileges are needed.
     `libsodium-dev`, `libssl-dev`, and `git` (see the copy-paste user-space Blood installer in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64)).
 - **`python3` >= 3.10** (runs the pure-stdlib Python worker host).
-- **Frontend toolchain:** `pnpm@12.29.0` with Node >= 26 (or Docker, which builds/uses the pinned
-  container image when host `pnpm` is absent).
+- **Frontend toolchain:** `pnpm@12.29.0` with Node >= 26. If absent:
+  - In **native** mode (`--native` / `bootstrap --native --yes`), `./scripts/dev` downloads the
+    SHA-256-verified Node.js tarball pinned in `tools/node-toolchain.env` (`26.15.1`) and installs
+    `pnpm@12.29.0` under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`.
+  - In **Docker** mode, `./scripts/dev` uses the lightweight `zerodeck-frontend-build:local` image
+    (`~456 MB` displayed / `~115 MB` content) with a persistent pnpm store under
+    `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm`.
 - **`curl` or `wget`** (for HTTP health/readiness checks) and **`git`**.
 - **Optional:** `flock` (serializes concurrent Blood cache access) and `just` >= 1.59.0 (only
   needed for the full task runner, not for `./scripts/dev`).
@@ -88,46 +95,92 @@ No root privileges are needed.
 | Path / Artifact | Approximate size | Notes |
 |---|---|---|
 | Blood `0.0.25` tarball | `~133.6 MiB` (`~257 MiB` extracted) | SHA-256 verified against `tools/blood/toolchain.env` |
+| Node.js `26.15.1` tarball (native frontend) | `~30 MB` (`~180 MB` extracted) | SHA-256 verified against `tools/node-toolchain.env`; installed with `pnpm@12.29.0` in user space |
 | Blood package cache | `~35 MB` fresh / `~238 MB` built | Stored outside the checkout (`${XDG_CACHE_HOME:-$HOME/.cache}/blood`) |
-| `zerodeck-blood-dev:0.0.25` | `~1.54 GB` displayed (`~414 MB` content) | Blood-only `linux/amd64` image |
-| `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image (`~5.6 GB` combined before build cache and named volumes) |
+| pnpm store (Docker frontend) | `~108 MB` after first frontend build | Persistent cache under `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm` |
+| `zerodeck-frontend-build:local` | `~456 MB` displayed (`~115 MB` content) | Lightweight Node/pnpm image used by `./scripts/dev` for Docker frontend builds |
+| `zerodeck-blood-dev:0.0.25` | `~1.54 GB` displayed (`~414 MB` content) | Blood-only `linux/amd64` image used by `./scripts/dev --docker` and `just check-blood` |
+| `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image for `just setup` / `just check` (`~5.6 GB` combined with Blood image before cache/volumes) |
 | Prebuilt runtime payload | `~9.7 MB` | `zerodeckd` (`3.0 MiB`), `zerodeckctl` (`2.5 MiB`), `zerodeck` (`896 KiB`), Python host, `frontend/dist` |
 
 ### What `./scripts/dev` does
 
 1. Detects host Blood `0.0.25` or a reachable Docker daemon (and surfaces distinct diagnostics for
    missing CLI, stopped daemon, or socket permission denied).
-2. Creates `./.dev-home/` (gitignored) with `bin/`, `plugins/`, `data/`, `settings/`, `logs/`, and
+2. Creates `./.dev-home/` (gitignored, or `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home`
+   when the checkout is read-only) with `bin/`, `plugins/`, `data/`, `settings/`, `logs/`, and
    `update-root/`.
-3. Builds `zerodeckd`, `zerodeck`, and `zerodeckctl` into `./.dev-home/bin/`.
-4. Builds `frontend/dist` (via host `pnpm@12.29.0` or Docker; skip with `--no-frontend`).
-5. Installs the `ci-echo` demo plugin into `./.dev-home/plugins/ci-echo/` (skip with
+3. Builds `zerodeckd`, `zerodeck`, and `zerodeckctl` into `<home>/bin/`.
+4. Builds `frontend/dist` (or `<home>/frontend-dist` when `--home` is set or the checkout is
+   read-only) via host `pnpm@12.29.0`, user-space Node/pnpm (`--native`), or
+   `zerodeck-frontend-build:local` (`~456 MB`, Docker); skip with `--no-frontend`.
+5. Installs the `ci-echo` demo plugin into `<home>/plugins/ci-echo/` (skip with
    `--no-demo-plugin`).
-6. Writes `./.dev-home/dev.env` and the `./.dev-home/bin/zd` wrapper.
+6. Writes `<home>/dev.env` (exporting `ZERODECK_READY_URL`, `ZERODECK_PYTHON_BIN`, and paths) and
+   the `<home>/bin/zd` wrapper.
 7. Runs `zerodeckctl steam-preflight` (skip with `--no-cef-check`).
-8. Launches `zerodeckd` on `127.0.0.1:<port>`, writes logs to `./.dev-home/logs/daemon.log`, and waits
+8. Launches `zerodeckd` on `127.0.0.1:<port>`, writes logs to `<home>/logs/daemon.log`, and waits
    for `/healthz`, `/readyz` (`python_host_ready` and `frontend_ready`), and `/frontend/index.js`.
 
 ## Check your environment with `./scripts/dev doctor`
 
-`./scripts/dev doctor` prints a flutter-doctor-style diagnostics report covering the runtime,
-prerequisites, shared libraries, port availability, Steam CEF state, dev home, and git status. Each
-check prints a status marker (`[ok]`, `[warn]`, or `[fail]`, with matching icons), non-passing
-checks include a `fix:` line with the exact command or action to resolve it, and the command exits
-non-zero whenever any `[fail]` check is reported.
+`./scripts/dev doctor` prints a grouped diagnostics report covering Runtime, Build tools, Runtime
+libraries, Frontend, Ports, Steam/QAM, Dev home, and Network. Each check prints `[ok]`, `[warn]`,
+`[fail]`, or `[info]`; non-passing checks include a `fix:` line with the exact command or action
+to resolve it, and the command exits `1` whenever any `[fail]` check is reported.
 
-Expected format (final output wording may be updated once the bootstrap script lands):
+Sample output captured in a bare Debian container (uid `1000`, read-only checkout, no Blood or
+Docker on `PATH`):
 
 ```text
-ZeroDeck dev doctor
-  ✅ [ok]   runtime: Blood 0.0.25 on PATH
-  ✅ [ok]   python3: Python 3.14.4 (>= 3.10)
-  ⚠️ [warn] frontend toolchain: pnpm 12.29.0 (Node >= 26) not found
-            fix: install pnpm@12.29.0 with Node >= 26, pass --no-frontend, or run with --docker
-  ⚠️ [warn] libsodium.so.23: not found on loader path (needed by zerodeckctl)
-            fix: run inside Docker (--docker) or install libsodium in your container/host runtime
-  ❌ [fail] port 1337: already in use on 127.0.0.1
-            fix: stop Decky Loader or another zerodeckd, or rerun with --port 1338
+ZeroDeck developer diagnostics
+Repository: /workspace
+Dev home:   /tmp/zd-home/.local/state/zerodeck/dev-home
+
+Runtime
+[warn] blood: Blood 0.0.25 not found on PATH
+       fix: run ./scripts/dev bootstrap
+[warn] docker: CLI not found on PATH
+       fix: run ./scripts/dev bootstrap --docker or install Docker
+[fail] runtime: no Blood 0.0.25 on PATH; no Docker CLI on PATH
+       fix: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.25 / Docker)
+
+Build tools
+[fail] python3: not found on PATH (need >= 3.10 for the Python worker host)
+       fix: put Python >= 3.10 first on PATH
+...
+[ok]   flock: present (/usr/bin/flock)
+
+Runtime libraries
+[fail] libssl.so.3: not found (zerodeckd and zerodeckctl link against it)
+       fix: provide the OpenSSL 3 runtime in the loader path (SteamOS ships libssl3) or use a container that has it
+...
+[fail] libsodium.so.23: not found (zerodeckctl links against it)
+       fix: provide libsodium.so.23 in the loader path (SteamOS ships libsodium23) or use a container that has it
+
+Frontend
+[warn] host toolchain: node and pnpm not found (need Node >= 26 and pnpm 12.29.0)
+       fix: run ./scripts/dev bootstrap --native --yes to install pinned Node.js 26.15.1 and pnpm@12.29.0 in user space, install Node >= 26 and pnpm@12.29.0, pass --no-frontend, or use --docker / Distrobox
+
+Ports
+[ok]   port: 1337 is free on 127.0.0.1
+
+Steam/QAM
+[info] steam cef marker: absent (/tmp/zd-home/.steam/steam/.cef-enable-remote-debugging); optional, needed for QAM
+[info] steam cef debugger: 127.0.0.1:8080 not reachable (QAM needs Steam running with remote debugging)
+
+Dev home
+[warn] workspace: /workspace is owned by uid 0 (you are uid 1000)
+       fix: use a checkout owned by your user or pass --home DIR (frontend/dist is built under the dev home when --home is set)
+...
+[ok]   blood cache: /tmp/zd-home/.cache/blood writable (lock /tmp/zd-home/.cache/zerodeck-dev.lock)
+[ok]   disk space: 15.9 GiB free at /tmp/zd-home/.local/state/zerodeck/dev-home
+
+Network
+[fail] http client: curl, wget and python3 fallback unavailable
+       fix: install curl or wget, or put python3 >= 3.10 on PATH
+
+doctor: 4 ok · 10 warn · 6 fail
 ```
 
 ## Desktop Linux or macOS (Docker)
@@ -169,6 +222,8 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:1337/frontend/index.
 
 # 5. CLI wrapper (sources ./.dev-home/dev.env automatically)
 ./.dev-home/bin/zd status
+./.dev-home/bin/zd url      # print loopback URL and health/ready/token endpoints
+./.dev-home/bin/zd token    # fetch the live daemon's ephemeral X-Decky-Auth token
 ```
 
 `./.dev-home/bin/zd doctor` is for managed installs and may exit `1` on a fresh dev home because no

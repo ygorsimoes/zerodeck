@@ -26,7 +26,10 @@ Key environment variables:
 | `ZERODECK_DEV_RUNTIME` | `./scripts/dev` runtime mode: `auto`, `native`, or `docker` | `auto` |
 | `ZERODECK_BLOOD_CACHE` | Host Blood package/workspace cache directory used by `just` and `./scripts/dev` | `$HOME/.cache/blood` |
 | `ZERODECK_BLOOD_IMAGE` | Override the Blood Docker image tag | `zerodeck-blood-dev:0.0.25` |
+| `ZERODECK_FRONTEND_IMAGE` | Override the lightweight frontend Docker image tag | `zerodeck-frontend-build:local` |
 | `ZERODECK_DEV_IMAGE` | Override the full dev Docker image tag | `zerodeck-dev:local` |
+| `ZERODECK_READY_URL` | Loopback daemon base URL exported in `dev.env` and read by `zerodeck url`/`token`/`reset-cef` | `http://127.0.0.1:<port>` |
+| `ZERODECK_DEV_PORT` | Fallback port read by `zerodeck url`/`token`/`reset-cef` when `ZERODECK_READY_URL` is unset | unset (`1337`) |
 | `SERVER_PORT` | Default loopback port for `./scripts/dev` and `zerodeckd` | `1337` |
 | `ZERODECK_PORT` | Port override for `just smoke` and `just check-runtime` | `1337` |
 | `ZERODECK_WEBSITE_PORT` | Host port for `just website` | `4321` |
@@ -52,8 +55,9 @@ Important notes:
 after the subcommand; flags that do not apply to the selected subcommand are rejected with exit
 code 2.
 
-> **Compatibility shims:** `scripts/dev.sh` and legacy `scripts/dev-run.sh` exist only as
-> compatibility shims forwarding to `./scripts/dev` (and `--check` is a legacy `dev-run.sh` alias
+> **Entrypoint and shims:** `./scripts/dev` is the canonical command (a thin wrapper that `exec`s
+> `scripts/dev.sh`). `./scripts/dev.sh` is an equivalent alias, and `./scripts/dev-run.sh` is a
+> legacy compatibility shim forwarding to `./scripts/dev` (`--check` is a legacy `dev-run.sh` alias
 > for `check`). Prefer `./scripts/dev` in all new docs and scripts.
 
 ### Subcommands
@@ -61,11 +65,11 @@ code 2.
 | Subcommand | Description |
 |---|---|
 | `./scripts/dev [run] [options]` | Build, prepare the dev home, run CEF preflight, and launch `zerodeckd` |
-| `./scripts/dev bootstrap [options]` | Inspect or fetch pinned, SHA-256-verified user-space toolchain artifacts |
+| `./scripts/dev bootstrap [options]` | Resolve or install a runtime without root (checks compiler prereqs, SHA-256-verified Blood and optional `--native` Node/pnpm), then build and run |
 | `./scripts/dev setup [options]` | Prepare cache, binaries, frontend, demo plugin, `dev.env`, and `bin/zd` without launching |
-| `./scripts/dev doctor` | Print flutter-doctor-style diagnostics (`[ok]`/`[warn]`/`[fail]` with `fix:` lines; non-zero exit on `[fail]`) |
+| `./scripts/dev doctor` | Print a grouped diagnostics report (`[ok]`/`[warn]`/`[fail]`/`[info]` with `fix:` lines; non-zero exit on `[fail]`) |
 | `./scripts/dev logs [-f]` | Show the last 100 lines of `<home>/logs/daemon.log` (or `-f` to follow) |
-| `./scripts/dev clean [--yes]` | Stop any running `zerodeckd` recorded in `daemon.pid` and remove `<home>` |
+| `./scripts/dev clean [--yes]` | Stop any running `zerodeckd` recorded in `daemon.pid` and remove `<home>` (keeps the shared Blood cache) |
 | `./scripts/dev check` | Run `blood pkg fetch`, `blood check`, `zerodeck-policy graph`, `zerodeck-policy license`, and `zerodeck-release versions check` |
 | `./scripts/dev --help` | Print usage |
 
@@ -73,19 +77,19 @@ code 2.
 
 | Flag | Applies to | Effect |
 |---|---|---|
-| `--port N` | `run`, `setup`, `doctor` | Loopback port for `zerodeckd` (`1`–`65535`, default `1337` or `$SERVER_PORT`) |
-| `--home DIR` | all | Dev home directory (default: `<repo>/.dev-home`) |
+| `--port N` | `run`, `setup`, `bootstrap`, `doctor` | Loopback port for `zerodeckd` (`1`–`65535`, default `1337` or `$SERVER_PORT`) |
+| `--home DIR` | all | Dev home directory (default: `<repo>/.dev-home` when writable, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home`) |
 | `--root DIR` | all | Repository root containing `workspace.blood` (default: script parent) |
-| `--no-frontend` | `run`, `setup` | Skip building `frontend/dist` |
-| `--no-demo-plugin` | `run`, `setup` | Do not install `ci-echo` into `<home>/plugins` |
-| `--no-cef-check` | `run`, `setup` | Skip the Steam/CEF preflight line before launch |
-| `--build-only` | `run` | Prepare everything and exit without launching `zerodeckd` |
-| `--force-rebuild`, `--rebuild` | `run`, `setup` | Rebuild binaries and frontend even when timestamps look up to date |
-| `--docker` | `run`, `setup`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.25` even if host Blood exists |
-| `--native` | `run`, `setup`, `check`, `doctor` | Use host Blood `0.0.25` and never start Docker |
-| `--check` | `run` | Legacy alias: runs `check` instead of launching |
+| `--no-frontend` | `run`, `setup`, `bootstrap` | Skip building `frontend/dist` |
+| `--no-demo-plugin` | `run`, `setup`, `bootstrap` | Do not install `ci-echo` into `<home>/plugins` |
+| `--no-cef-check` | `run`, `setup`, `bootstrap` | Skip the Steam/CEF preflight line before launch |
+| `--build-only` | `run`, `bootstrap` | Prepare everything and exit without launching `zerodeckd` |
+| `--force-rebuild`, `--rebuild` | `run`, `setup`, `bootstrap` | Rebuild binaries and frontend even when timestamps look up to date |
+| `--docker` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.25` even if host Blood exists |
+| `--native` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use host/user-space Blood `0.0.25` and never start Docker |
+| `--yes`, `-y` | `run`, `bootstrap`, `clean` | Non-interactive (bootstrap downloads, clean removal) |
+| `--check` | `run` | Legacy `dev-run.sh` alias: runs `check` instead of launching |
 | `-f`, `--follow` | `logs` | Follow `<home>/logs/daemon.log` |
-| `-y`, `--yes` | `clean` | Remove `<home>` without prompting |
 | `-h`, `--help` | all | Show help |
 
 ## Dev home layout
@@ -95,15 +99,14 @@ code 2.
 | Path | Contents |
 |---|---|
 | `.dev-home/bin/` | Built `zerodeckd`, `zerodeck`, `zerodeckctl`, and the generated `zd` wrapper |
-| `.dev-home/dev.env` | Generated env exports (`ZERODECK_DEV_HOME`, `UNPRIVILEGED_PATH`, `PRIVILEGED_PATH`, `DECKY_USER_HOME`, `ZERODECK_PYTHON_HOST`, `PYTHONPATH`, `ZERODECK_CONTROLLER`, `ZERODECK_UPDATE_ROOT`, `ZERODECK_DEV_PORT`, `PYTHONDONTWRITEBYTECODE`, and `ZERODECK_FRONTEND_DIR` when built) |
+| `.dev-home/dev.env` | Generated env exports (`ZERODECK_DEV_HOME`, `UNPRIVILEGED_PATH`, `PRIVILEGED_PATH`, `DECKY_USER_HOME`, `ZERODECK_PYTHON_HOST`, `PYTHONPATH`, `ZERODECK_PYTHON_BIN`, `ZERODECK_CONTROLLER`, `ZERODECK_UPDATE_ROOT`, `ZERODECK_READY_URL`, `PYTHONDONTWRITEBYTECODE`, and `ZERODECK_FRONTEND_DIR` when built) |
 | `.dev-home/bin/zd` | Sources `../dev.env` and `exec`s `zerodeck` with all arguments |
 | `.dev-home/logs/daemon.log` | Foreground daemon stdout/stderr written directly by `zerodeckd` |
 | `.dev-home/plugins/` | Local plugin directories (includes `ci-echo/` unless `--no-demo-plugin`) |
-| `.dev-home/homebrew/` | Compatibility directory in the dev home |
 | `.dev-home/data/`, `settings/` | Plugin runtime data and settings |
 | `.dev-home/update-root/` | Dev update root passed as `ZERODECK_UPDATE_ROOT` |
 | `.dev-home/daemon.pid` | PID file written while `./scripts/dev` is running |
-| `.dev-home/frontend-dist/` | Built frontend when the checkout root is read-only (temporary `frontend-src/` staging is removed) |
+| `.dev-home/frontend-dist/` | Built frontend when `--home` is set or the checkout root is read-only (temporary `frontend-src/` staging is removed) |
 
 Note the difference between local workflows:
 
@@ -118,15 +121,24 @@ Note the difference between local workflows:
 
 ## Frontend build path
 
-`./scripts/dev` builds the React/QAM bundle into `frontend/dist` (or `<home>/frontend-dist` if
-the checkout is read-only):
+`./scripts/dev` builds the React/QAM bundle into `frontend/dist` (or `<home>/frontend-dist` when
+`--home` is set or the checkout is read-only):
 
-1. If host `node` and exact `pnpm@12.29.0` are installed (and the checkout is writable), it runs
+1. If host `node` and exact `pnpm@12.29.0` are installed, it runs
    `pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false`
-   (only if `frontend/node_modules` is missing) followed by `pnpm --dir frontend build`.
-2. Otherwise, it stages frontend sources into `<home>/frontend-src`, builds inside
-   `zerodeck-dev:local` (building the image first if absent), copies `dist/` to the output
-   directory, and removes the temporary staging tree.
+   (only if `frontend/node_modules` is missing) followed by `pnpm --dir frontend build` (staging
+   into `<home>/frontend-src` when building outside the checkout).
+2. Otherwise, if a matching user-space Node.js/pnpm toolchain already exists under
+   `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`, it activates and reuses it.
+3. Otherwise, in `--native` mode, it downloads the SHA-256-verified Node.js tarball pinned in
+   `tools/node-toolchain.env` (`26.15.1`) and installs `pnpm@12.29.0` via its npm into user space
+   (requires `--yes` non-interactively; never invokes Docker).
+4. Otherwise (Docker mode), it builds or reuses the lightweight `zerodeck-frontend-build:local`
+   image (`Dockerfile` target `frontend-build`, `~456 MB` displayed / `~115 MB` content), stages
+   frontend sources into `<home>/frontend-src`, runs `/usr/local/bin/frontend-build`
+   (`tools/frontend-build.sh`) with a persistent pnpm store mounted at
+   `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm`, copies `dist/` to the output directory, and removes the
+   temporary staging tree.
 
 At runtime, `zerodeckd` resolves the frontend directory in `apps/daemon/config.blood`:
 

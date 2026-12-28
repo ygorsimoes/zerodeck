@@ -129,7 +129,7 @@ blood pkg fetch                               # populate the package cache when 
 just check-policy                             # zerodeck-policy graph/license, versions check, symbol-floor tests, badge check
 just check-release-versions                   # declared version markers (zerodeck-release versions check)
 just check-protocol                           # regenerate 44 TS DTO files and diff against committed goldens
-just test-lifecycle                           # packaged fixture with the real daemon and controller
+just test-lifecycle                           # native suites: apps/installer, apps/recover, 13/14 packages/lifecycle/* (omits state)
 just test-recovery                            # independent journal and zerodeck-recover tests
 just test-qualification                       # exact release archives; linux/x86_64 only
 just test-privileged                          # root-only tests (privilege drop, worker reaping, root plugin ownership)
@@ -201,7 +201,7 @@ for branch protection, with the `blood` job running the Blood verification.
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | runtime image build, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `website` | `ZERODECK_NATIVE=1 just check-website` | |
-| `lifecycle` (after `docker`) | `just test-lifecycle`, `just test-recovery` and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
+| `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, 13/14 `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |
 
 ### Other workflows
@@ -222,8 +222,9 @@ worker over the same WebSocket route the frontend uses, then repeats with a fixt
 must fail with its own exception. Daemon logs are printed when it fails. Archive packaging,
 qualification and the release / preview / channel publishing jobs are wired to `apps/release`.
 The CI `docker` job exports the packaged archives as the `ci-package` artifact; the `lifecycle`
-job downloads it, verifies `SHA256SUMS.txt`, and runs `just test-lifecycle`, `just test-recovery`
-and `just test-qualification`. Packaged qualification also runs in `qualify-release.yml` on the
+job downloads it, verifies `SHA256SUMS.txt`, and runs `just test-lifecycle` (unit/integration
+suites on `apps/installer`, `apps/recover`, and 13/14 `packages/lifecycle/*`, omitting `state`),
+`just test-recovery`, and `just test-qualification` (the packaged harness consuming `ci-package`). Packaged qualification also runs in `qualify-release.yml` on the
 candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
 signed metadata and bounded downloads before the host transaction.
 
@@ -294,7 +295,7 @@ ZERODECK_NATIVE=1 just check
 Native prerequisites:
 
 - **Blood `0.0.25`** (`blood-0.0.25-linux-x86_64.tar.gz`, verified against `BLOOD_SHA256_AMD64` in
-  `tools/blood/Dockerfile`; export `BLOOD_STD_STORE` pointing at the extracted `std-store`, see
+  `tools/blood/toolchain.env`; export `BLOOD_STD_STORE` pointing at the extracted `std-store`, see
   [`tools/blood/README.md`](tools/blood/README.md) and [`tools/blood/Dockerfile`](tools/blood/Dockerfile))
 - **`git`** (required by `blood pkg fetch`/`update`/`lock`)
 - **Clang >= 16** (with `lld`)

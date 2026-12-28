@@ -62,7 +62,10 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
   - Public `zerodeck` commands that read or mutate root-owned state (`qam`, `update`, `upgrade`,
     `switch`, `rollback`, `restore`, `uninstall`) invoke `sudo` when `euid != 0`.
   - `zerodeckctl`, `zerodeck-install`, `zerodeck-release`, and `zerodeck-signer` dynamically link
-    `libsodium.so.23` (whereas `zerodeckd`, `zerodeck`, and `zerodeck-recover` do not).
+    `libsodium.so.23` (the pinned Debian bookworm ABI target; rolling Arch-based SteamOS may ship a
+    newer SONAME, so host execution of `zerodeckctl` outside a container still awaits physical
+    Steam Deck verification). `zerodeckd`, `zerodeck`, and `zerodeck-recover` do not link
+    `libsodium.so.23`.
 - **Fix:**
   - Always use the generated wrapper `./.dev-home/bin/zd <command>` (it sources `dev.env`), or run
     `source ./.dev-home/dev.env` in your shell first.
@@ -100,8 +103,8 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
     `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`) from the Blood `v0.0.25`
     release, verify the digest with `sha256sum -c`, put `blood` on `PATH`, and export
     `BLOOD_STD_STORE=<extracted>/std-store`. Native builds also need Clang >= 16, `lld`,
-    `libsodium-dev`, `libssl-dev`, and `git`. See [`tools/blood/Dockerfile`](../../tools/blood/Dockerfile)
-    for the exact install layout.
+    `libsodium-dev`, `libssl-dev`, and `git`. See the copy-paste user-space recipe in
+    [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
   - **Option B — Docker on another machine (or user-space Docker):** build on a Linux x86_64 host
     with Docker and copy the binaries (`zerodeckd`, `zerodeck`, `zerodeckctl`), `hosts/python`, and
     `frontend/dist` to the Deck. Note `scripts/dev.sh` has no Podman fallback, and the Blood Docker
@@ -158,11 +161,16 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 - **Cause:** `just check-runtime <tag>` verifies the running container's `/readyz` `build_id`
   against `ZERODECK_EXPECTED_BUILD_ID` and expects `zerodeck:runtime` to already be built with that
   matching `ZERODECK_BUILD_ID`.
-- **Fix:** build the runtime image with an explicit build id, then export the same value:
+- **Fix:** build the runtime image directly with `--build-arg ZERODECK_BUILD_ID` (because
+  `compose.yaml` does not forward `ZERODECK_BUILD_ID` through `just build`), then pass the same
+  value to `just check-runtime`:
 
   ```bash
-  ZERODECK_BUILD_ID=local-dev just build
-  ZERODECK_EXPECTED_BUILD_ID=local-dev just check-runtime v0.1.0
+  ZERODECK_BUILD_ID="local-$(git rev-parse --short HEAD)"
+  docker build --target runtime -t zerodeck:runtime \
+    --build-arg ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
+    --build-arg ZERODECK_REQUIRE_BUILD_ID=1 .
+  ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.0
   ```
 
 ## `qam-probe` fails with `unknown argument: --` or cannot reach Steam

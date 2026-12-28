@@ -170,7 +170,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `git_cliff_baseline.sh`, `release.sh --self-test` |
 | `just check-release-versions` | `zerodeck-release versions check` |
 | `just lint-infra` | Blood pin check, stdlib tool unit tests, toolchain pin sync, `tools/check-sysroot-sync.sh`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
-| `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and `packages/lifecycle/*` |
+| `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and 13 of 14 `packages/lifecycle/*` packages (omits `packages/lifecycle/state`; does not consume `ci-package`) |
 | `just test-recovery` | Native Blood suites for `apps/recover`, `recover_reader`, `journal`, `journal_fs` |
 | `just test-privileged` | Root-only Docker tests (privilege drop, `security_w4_p0_02_cwd_probe.sh`, full native suite) |
 | `just test-qualification` | Packaged archive qualification (requires root + archive env vars; `linux/x86_64`) |

@@ -1,0 +1,401 @@
+/// DX bootstrap CLI surface tests: resolved defaults, bootstrap entry point, endpoint commands,
+/// parser suggestions, loader-failure hints, dev-home no-sudo and help metadata.
+namespace zerodeck_cli
+
+priv fn dx_write_exec(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.bytes.of_str(contents)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .ReadWriteCreateTrunc,
+        0o755u32,
+    )?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of())?
+}
+
+priv fn dx_parse_ok(args: [str]) -> Command needs { std.test.Asserts } {
+    match parse(args) {
+        .Ok(cmd) => cmd,
+        .Err(err) => {
+            std.test.fail_msg("expected parse ok, got: ${err.message}")
+            .Version { flags: GlobalFlags.from_defaults(EnvDefaults.default()) }
+        }
+    }
+}
+
+priv fn dx_parse_err(args: [str]) -> CliError needs { std.test.Asserts } {
+    match parse(args) {
+        .Ok(cmd) => {
+            std.test.fail_msg("expected parse err, got command: ${cmd.name()}")
+            CliError.new(.UnknownCommand, "unexpected ok", .Usage)
+        }
+        .Err(err) => err,
+    }
+}
+
+test "defaults resolve XDG user paths and managed fallback" {
+    let user = DefaultsInput {
+        euid: 1000u32,
+        home: "/home/deck".clone(),
+        xdg_data_home: .None,
+        xdg_cache_home: .None,
+        xdg_state_home: .None,
+        update_root: .None,
+        controller: .None,
+        unprivileged_path: .None,
+        dev_home: .None,
+        managed_root_exists: false,
+    }
+    let d = resolve_defaults(user)
+    assert d.root == "/home/deck/.local/share/zerodeck"
+    assert d.controller == "/home/deck/.local/share/zerodeck/bin/zerodeckctl"
+    assert d.homebrew == "/home/deck/.local/share/zerodeck"
+    assert resolve_user_cache_dir(user) == "/home/deck/.cache/zerodeck"
+    assert resolve_user_state_dir(user) == "/home/deck/.local/state/zerodeck"
+
+    let xdg = DefaultsInput {
+        euid: 1000u32,
+        home: "/home/deck".clone(),
+        xdg_data_home: .Some("/xdg/data".clone()),
+        xdg_cache_home: .Some("/xdg/cache".clone()),
+        xdg_state_home: .Some("/xdg/state".clone()),
+        update_root: .None,
+        controller: .None,
+        unprivileged_path: .None,
+        dev_home: .None,
+        managed_root_exists: false,
+    }
+    let dx = resolve_defaults(xdg)
+    assert dx.root == "/xdg/data/zerodeck"
+    assert resolve_user_cache_dir(xdg) == "/xdg/cache/zerodeck"
+    assert resolve_user_state_dir(xdg) == "/xdg/state/zerodeck"
+
+    let managed = DefaultsInput {
+        euid: 1000u32,
+        home: "/home/deck".clone(),
+        xdg_data_home: .None,
+        xdg_cache_home: .None,
+        xdg_state_home: .None,
+        update_root: .None,
+        controller: .None,
+        unprivileged_path: .None,
+        dev_home: .None,
+        managed_root_exists: true,
+    }
+    let dm = resolve_defaults(managed)
+    assert dm.root == "/home/.zerodeck"
+    assert dm.controller == "/home/.zerodeck/bin/zerodeckctl"
+    assert dm.homebrew == "/home/deck/homebrew"
+
+    let dev = DefaultsInput {
+        euid: 1000u32,
+        home: "/home/deck".clone(),
+        xdg_data_home: .None,
+        xdg_cache_home: .None,
+        xdg_state_home: .None,
+        update_root: .None,
+        controller: .None,
+        unprivileged_path: .None,
+        dev_home: .Some("/work/.dev-home".clone()),
+        managed_root_exists: true,
+    }
+    let dd = resolve_defaults(dev)
+    assert dd.root == "/work/.dev-home/update-root"
+    assert dd.controller == "/work/.dev-home/bin/zerodeckctl"
+    assert dd.homebrew == "/work/.dev-home"
+}
+
+test "help prints resolved defaults and lists bootstrap url token and privileges" {
+    let env = EnvDefaults {
+        root: "/devhome/update-root".clone(),
+        controller: "/devhome/bin/zerodeckctl".clone(),
+        homebrew: "/devhome".clone(),
+    }
+    let status_help = help_text_with_defaults(.Status, env.clone())
+    assert status_help.contains("[default: /devhome/update-root]")
+    assert status_help.contains("[default: /devhome/bin/zerodeckctl]")
+    assert !status_help.contains("[default: /home/.zerodeck]")
+
+    let root = help_text_with_defaults(.Root, env)
+    assert root.contains("  bootstrap    ")
+    assert root.contains("  url          ")
+    assert root.contains("  token        ")
+    assert root.contains("Privileges:")
+    assert root.contains("--no-sudo")
+    assert !root.contains("except `repair`")
+    assert root.contains("X-Decky-Auth")
+    let backup_env = EnvDefaults {
+        root: "/devhome/update-root".clone(),
+        controller: "/devhome/bin/zerodeckctl".clone(),
+        homebrew: "/devhome".clone(),
+    }
+    assert help_text_with_defaults(.Backup, backup_env).contains("[default: /devhome]")
+    assert help_text(.Backup).contains("[default: /home/deck/homebrew]")
+
+    let bootstrap_help = help_text(.Bootstrap)
+    assert bootstrap_help.contains("Usage: zerodeck bootstrap")
+    assert bootstrap_help.contains("./scripts/dev.sh bootstrap")
+    let url_help = help_text(.Url)
+    assert url_help.contains("Usage: zerodeck url")
+    assert url_help.contains("--json")
+    let token_help = help_text(.Token)
+    assert token_help.contains("Usage: zerodeck token")
+    assert token_help.contains("X-Decky-Auth")
+    assert help_text(.Restart).contains("--controller")
+    assert help_text(.Restart).contains("--root")
+    assert help_text(.Completions).contains("--controller")
+    assert help_text(.Completions).contains("--root")
+}
+
+test "bootstrap is a first-run command and never claims success" {
+    let cmd = dx_parse_ok(["bootstrap"])
+    assert cmd is .Bootstrap { .. }
+    assert controller_args(cmd) is .None
+    let outcome = execute_bootstrap(cmd)
+    assert outcome.exit_code != 0u8
+    let text = outcome.error_message ?? ""
+    assert text.contains("./scripts/dev.sh bootstrap")
+    assert text.contains("./scripts/dev.sh")
+}
+
+test "url renders the endpoint locally and token delegates to the controller" {
+    let url = dx_parse_ok(["--json", "url"])
+    assert !needs_privilege(url)
+    let paths = TargetPaths { config_dir: "/etc/zerodeck", systemctl: "/usr/bin/systemctl", logs_dir: "" }
+    let env = TargetEnv {
+        euid: 1000u32,
+        ready_url: "http://127.0.0.1:1400".clone(),
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: false,
+        stdout_tty: false,
+    }
+    match resolve_target(url, paths, env) {
+        .Url { json, base } => {
+            assert json
+            assert base == "http://127.0.0.1:1400"
+        }
+        _ => assert false,
+    }
+    let token = dx_parse_ok(["token", "--json"])
+    assert supports_json(token)
+    let .Some(token_args) = controller_args(token) else { assert false; return }
+    assert std.text.join(token_args, " ").starts_with("token --json --root ")
+    assert dx_parse_err(["url", "extra"]).kind == .UnexpectedArgument
+    assert dx_parse_err(["token", "extra"]).kind == .UnexpectedArgument
+}
+
+test "unknown subcommands suggest near matches and --help does not mask them" {
+    let typo = dx_parse_err(["statu"])
+    assert typo.kind == .UnknownCommand
+    assert typo.message.contains("did you mean")
+    assert typo.message.contains("status")
+    assert typo.message.contains("--help")
+    let updat = dx_parse_err(["updat"])
+    assert updat.message.contains("update")
+    let unknown_help = dx_parse_err(["frobnicate", "--help"])
+    assert unknown_help.kind == .UnknownCommand
+    assert unknown_help.message.contains("unrecognized subcommand 'frobnicate'")
+    let typo_help = dx_parse_err(["statu", "--help"])
+    assert typo_help.kind == .UnknownCommand
+    assert typo_help.message.contains("status")
+    let missing = dx_parse_err([])
+    assert missing.kind == .MissingSubcommand
+    assert missing.message.contains("--help")
+}
+
+test "no-sudo suppresses elevation and dev homes never invoke sudo" {
+    let cmd = dx_parse_ok(["--no-sudo", "update"])
+    assert cmd.flags().no_sudo
+    let .Some(inv) = invocation_for(cmd, 1000u32) else { assert false; return }
+    assert inv.program == "/home/.zerodeck/bin/zerodeckctl"
+    assert !inv.display().starts_with("sudo ")
+
+    let paths = TargetPaths {
+        config_dir: "/etc/zerodeck",
+        systemctl: "/usr/bin/systemctl",
+        logs_dir: "",
+    }
+    let env = TargetEnv {
+        euid: 1000u32,
+        ready_url: DEFAULT_READY_URL,
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: false,
+        stdout_tty: false,
+        dev_home: .Some("/devhome".clone()),
+    }
+    let dev_update = dx_parse_ok(["update", "--channel", "stable"])
+    let .External { invocation, .. } = resolve_target(dev_update, paths.clone(), env.clone()) else {
+        assert false; return
+    }
+    assert invocation.program != "sudo"
+    let dev_rollback = dx_parse_ok(["rollback"])
+    let .External { invocation: rollback_inv, .. } = resolve_target(dev_rollback, paths, env) else {
+        assert false; return
+    }
+    assert rollback_inv.program != "sudo"
+}
+
+test "loader failures translate exit 127 into a next hint naming the library" {
+    let translated = translate_loader_failure(
+        "zerodeckctl: error while loading shared libraries: libsodium.so.23: cannot open shared object file: No such file or directory\n",
+        127u8,
+    )
+    assert translated.contains("libsodium.so.23")
+    assert translated.contains("next:")
+    assert translated.contains("./scripts/dev.sh doctor")
+    assert translated.contains("Docker")
+    assert translated.contains("docs/guides/quickstart.md#prerequisites")
+}
+
+test "repair in a dev home explains managed-only repair" {
+    let paths = TargetPaths {
+        config_dir: "/etc/zerodeck",
+        systemctl: "/usr/bin/systemctl",
+        logs_dir: "",
+    }
+    let env = TargetEnv {
+        euid: 1000u32,
+        ready_url: DEFAULT_READY_URL,
+        metadata_url: .None,
+        targets_url: .None,
+        stdin_tty: false,
+        stdout_tty: false,
+        dev_home: .Some("/devhome".clone()),
+    }
+    let cmd = dx_parse_ok(["--check", "--controller", "/devhome/bin/zerodeckctl", "--root", "/devhome/update-root", "repair"])
+    let outcome: ExecOutcome = provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        execute_command(cmd, paths, env)
+    }
+    assert outcome.exit_code == 1u8
+    let msg = outcome.error_message ?? ""
+    assert msg.contains("repair is for managed installs")
+    assert msg.contains("./scripts/dev.sh setup")
+    assert msg.contains("./scripts/dev.sh doctor")
+    assert !msg.contains("install.sh --force-reinstall")
+}
+
+test "bootstrap parses docker native and port flags" {
+    let cmd = dx_parse_ok(["bootstrap", "--docker", "--port", "1400"])
+    match cmd {
+        .Bootstrap { docker, native, port, .. } => {
+            assert docker
+            assert !native
+            assert port == .Some(1400u16)
+        }
+        _ => assert false,
+    }
+    assert dx_parse_ok(["bootstrap", "--native"]) is .Bootstrap { .. }
+    assert dx_parse_err(["bootstrap", "--docker", "--native"]).kind == .Conflict
+    assert dx_parse_err(["bootstrap", "--port", "99999"]).kind == .InvalidValue
+    assert dx_parse_err(["bootstrap", "extra"]).kind == .UnexpectedArgument
+}
+
+test "execute_command in a dev home invokes the controller directly even as non-root" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-devhome")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let controller = std.path.join(dir, "zerodeckctl")
+        let recorded = std.path.join(dir, "args.txt")
+        dx_write_exec(controller.clone(), "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${recorded}'\nprintf 'ok'\n")?
+        let paths = TargetPaths { config_dir: "/etc/zerodeck", systemctl: "/usr/bin/systemctl", logs_dir: "" }
+        let env = TargetEnv {
+            euid: 1000u32,
+            ready_url: DEFAULT_READY_URL,
+            metadata_url: .None,
+            targets_url: .None,
+            stdin_tty: false,
+            stdout_tty: false,
+            dev_home: .Some(dir.clone()),
+        }
+        let cmd = dx_parse_ok(["--controller", controller, "--root", dir.clone(), "update", "--channel", "stable"])
+        let outcome = execute_command(cmd, paths, env)
+        if outcome.exit_code != 0u8 {
+            std.test.fail_msg("dev execute failed exit=${outcome.exit_code} err=${outcome.error_message ?? ""} stderr=${outcome.stderr}")
+            return
+        }
+        assert outcome.stdout == "ok"
+        let args = std.sys.Fs.read_text(recorded)?
+        assert std.text.contains(args.clone(), "update")
+        assert !std.text.contains(args.clone(), "sudo")
+    }
+}
+
+test "load_target_env consumes ZERODECK_DEV_PORT when READY_URL is unset" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Null } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-port")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(std.r#test.TempDir.path(td), "config")
+        std.sys.Fs.make_dir_all(cfg.clone())?
+        let map = std.sys.EnvMap.from([
+            ("ZERODECK_CONFIG_DIR", cfg),
+            ("ZERODECK_DEV_PORT", "1400"),
+            ("ZERODECK_DEV_HOME", "/devhome"),
+        ])?
+        provide { std.sys.Env.Fixed(move map) } {
+            let paths = load_target_paths()
+            let env = load_target_env(paths)
+            assert env.ready_url == "http://127.0.0.1:1400"
+            assert env.dev_home == .Some("/devhome".clone())
+            assert !env.stdin_tty && !env.stdout_tty
+        }
+    }
+}
+
+test "dev.env marker suppresses sudo without ZERODECK_DEV_HOME in the environment" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-marker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let home = std.path.join(base, "devhome")
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Fs.write(std.path.join(home.clone(), "dev.env"), std.bytes.of_str("export ZERODECK_DEV_HOME=${home}\n"))?
+        let root = std.path.join(home.clone(), "update-root")
+        let controller = std.path.join(home.clone(), "zerodeckctl")
+        dx_write_exec(controller.clone(), "#!/bin/sh\nprintf 'ok'\n")?
+        let paths = TargetPaths { config_dir: "/etc/zerodeck", systemctl: "/usr/bin/systemctl", logs_dir: "" }
+        let env = TargetEnv {
+            euid: 1000u32,
+            ready_url: DEFAULT_READY_URL,
+            metadata_url: .None,
+            targets_url: .None,
+            stdin_tty: false,
+            stdout_tty: false,
+        }
+        let cmd = dx_parse_ok(["--controller", controller, "--root", root, "update"])
+        let outcome = execute_command(cmd, paths, env)
+        if outcome.exit_code != 0u8 {
+            std.test.fail_msg("marker dev execute failed: exit=${outcome.exit_code} err=${outcome.error_message ?? ""}")
+            return
+        }
+        assert outcome.stdout == "ok"
+    }
+}
+
+test "execute_command translates a delegated loader crash into a next hint" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-loader")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let controller = std.path.join(dir, "zerodeckctl")
+        dx_write_exec(controller.clone(), "#!/bin/sh\nprintf 'zerodeckctl: error while loading shared libraries: libsodium.so.23: cannot open shared object file: No such file or directory\\n' >&2\nexit 127\n")?
+        let paths = TargetPaths { config_dir: "/etc/zerodeck", systemctl: "/usr/bin/systemctl", logs_dir: "" }
+        let env = TargetEnv {
+            euid: 0u32,
+            ready_url: DEFAULT_READY_URL,
+            metadata_url: .None,
+            targets_url: .None,
+            stdin_tty: false,
+            stdout_tty: false,
+        }
+        let cmd = dx_parse_ok(["--controller", controller, "--root", dir, "status"])
+        let outcome = execute_command(cmd, paths, env)
+        assert outcome.exit_code == 127u8
+        assert std.text.contains(outcome.stderr.clone(), "libsodium.so.23")
+        assert std.text.contains(outcome.stderr.clone(), "next:")
+        assert std.text.contains(outcome.stderr.clone(), "Docker")
+        assert std.text.contains(outcome.stderr.clone(), "docs/guides/quickstart.md#prerequisites")
+    }
+}

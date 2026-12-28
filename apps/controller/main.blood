@@ -146,9 +146,10 @@ fn main_env(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
-fn main_defaults() -> Cli needs { std.sys.Env } {
+fn main_defaults() -> Cli needs { std.sys.Env, std.sys.Fs } {
+    let defaults = load_controller_defaults()
     Cli {
-        root: main_env("ZERODECK_UPDATE_ROOT") ?? DEFAULT_ROOT.clone(),
+        root: defaults.root.clone(),
         json: false,
         json_before: false,
         yes: false,
@@ -157,7 +158,7 @@ fn main_defaults() -> Cli needs { std.sys.Env } {
         check: false,
         offline: false,
         verbose: false,
-        controller: main_env("ZERODECK_CONTROLLER") ?? DEFAULT_CONTROLLER.clone(),
+        controller: defaults.controller.clone(),
         help: false,
         version: false,
         subcommand: "".clone(),
@@ -172,7 +173,7 @@ fn main_defaults() -> Cli needs { std.sys.Env } {
         start: false,
         full: false,
         output: .None,
-        homebrew: main_env("UNPRIVILEGED_PATH") ?? DEFAULT_HOMEBREW.clone(),
+        homebrew: defaults.homebrew.clone(),
         archive: .None,
         sha256: .None,
         retain: .None,
@@ -260,7 +261,7 @@ fn main_parse_lines(raw: str) -> Result<u16, OpError> {
 /// Parses argv excluding argv[0] into a `Cli` using environment defaults. Supports
 /// `--flag value`, `--flag=value`, `--` terminator, and help/version flags; rejects unknown flags
 /// and invalid enumerated values with usage errors (exit code `2`).
-pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
+pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env, std.sys.Fs } {
     let cli = main_defaults()
     let i = 0u64
     let after_double_dash = false
@@ -583,12 +584,14 @@ pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env } {
     .Ok(cli)
 }
 
-fn main_help_text() -> str {
-    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status           Print the installed, staged and pending state\n  doctor           Read-only diagnostics for the installation\n  update           Verify/stage a release or print an offline check report\n  upgrade          Activate the staged update (exit 75 when --start is required)\n  switch           Select stable, beta, back, an exact version or pr <N>\n  preview          Enter a signed preview (--pr <N> [--full]) or leave it offline\n  rollback         Restore the retained rollback generation\n  repair           Check the installation and reinstall via zerodeck-install\n  backup           Export plugin settings and data to a new verified archive (mode 0600)\n                   --output must not already exist (existing files, symlinks and directories are refused)\n  restore          Restore plugin settings and data from a verified archive\n  uninstall        Remove the managed installation and keep user data\n  qam              Inspect or change the native QAM mode (status|off|auto|on)\n  dashboard        Open the interactive terminal dashboard [alias: tui]\n  reset-cef        Reset CEF safe mode using the local daemon\n  logs             Show bounded, redacted service logs\n  recover          Reconcile an interrupted activation or discard a stale apply request\n  admin            Manage typed QAM administrative plans\n  steam-preflight  Inspect or configure Steam CEF remote debugging marker\n  bootstrap        Install or convert an already extracted verified generation\n  unquarantine     Remove a reviewed digest from update state quarantine\n  adopt-plugin     Root-only: verify and publish a local plugin archive into the plugin store\n\nGlobal options:\n      --root <ROOT>              Root-owned update root (default /home/.zerodeck)\n      --json                     Print machine-readable JSON\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair, bootstrap)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --metadata-url <URL>       Signed channel metadata base URL\n      --targets-url <URL>        Release archive base URL\n      --pr <N>                   Pull request number for preview selection\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version\n\nRun `zerodeckctl <COMMAND> --help` for command-specific options."
+fn main_help_text() -> str needs { std.sys.Env, std.sys.Fs } {
+    let d = load_controller_defaults()
+    "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status           Print the installed, staged and pending state\n  doctor           Read-only diagnostics for the installation\n  update           Verify/stage a release or print an offline check report\n  upgrade          Activate the staged update (exit 75 when --start is required)\n  switch           Select stable, beta, back, an exact version or pr <N>\n  preview          Enter a signed preview (--pr <N> [--full]) or leave it offline\n  rollback         Restore the retained rollback generation\n  repair           Check the installation and reinstall via zerodeck-install\n  backup           Export plugin settings and data to a new verified archive (mode 0600)\n                   --output must not already exist (existing files, symlinks and directories are refused)\n  restore          Restore plugin settings and data from a verified archive\n  uninstall        Remove the managed installation and keep user data\n  qam              Inspect or change the native QAM mode (status|off|auto|on)\n  dashboard        Open the interactive terminal dashboard [alias: tui]\n  reset-cef        Reset CEF safe mode using the local daemon\n  logs             Show bounded, redacted service logs (or the dev daemon log)\n  url              Print the loopback daemon URL and helper endpoints\n  token            Fetch the live daemon's ephemeral X-Decky-Auth token\n  recover          Reconcile an interrupted activation or discard a stale apply request\n  admin            Manage typed QAM administrative plans\n  steam-preflight  Inspect or configure Steam CEF remote debugging marker\n  bootstrap        Install or convert an already extracted verified generation\n  unquarantine     Remove a reviewed digest from update state quarantine\n  adopt-plugin     Root-only: verify and publish a local plugin archive into the plugin store\n\nGlobal options:\n      --root <ROOT>              Update root (default ${d.root})\n      --json                     Print machine-readable JSON (place after the subcommand for switch/dashboard)\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair, bootstrap)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --metadata-url <URL>       Signed channel metadata base URL\n      --targets-url <URL>        Release archive base URL\n      --pr <N>                   Pull request number for preview selection\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version\n\nExit codes:\n  0   Success\n  1   Operational failure\n  2   Usage error (invalid/unsupported flag, missing argument or confirmation)\n  75  Start required (staged candidate while the managed service is stopped)\n\nRun `zerodeckctl <COMMAND> --help` for command-specific options."
 }
 
-fn main_subcommand_help_text(cmd: str) -> str {
-    match cmd {
+fn main_subcommand_help_text(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let d = load_controller_defaults()
+    let raw: str = match cmd {
         "status" => "Print the installed, staged and pending state\n\nUsage: zerodeckctl status [OPTIONS]\n\nOptions:\n      --root <ROOT>   Update root (default /home/.zerodeck)\n      --json          Print machine-readable JSON\n      --offline       Stay offline\n  -h, --help          Print help",
         "doctor" => "Read-only diagnostics for the installation\n\nUsage: zerodeckctl doctor [OPTIONS]\n\nOptions:\n      --root <ROOT>         Update root (default /home/.zerodeck)\n      --plugin-root <PATH>  Plugin store root [env: PRIVILEGED_PATH, UNPRIVILEGED_PATH]\n      --steam-home <PATH>   Steam user home [env: DECKY_USER_HOME, HOME]\n      --systemd-dir <PATH>  Systemd unit directory\n      --systemctl <PATH>    systemctl executable\n      --json                Print machine-readable JSON\n      --offline             Stay offline\n  -h, --help                Print help",
         "update" => "Verify/stage a release or print an offline check report\n\nUsage: zerodeckctl update [OPTIONS]\n\nOptions:\n      --root <ROOT>          Update root (default /home/.zerodeck)\n      --channel <CHANNEL>    Channel (stable, beta, testing)\n      --check-only           Check without staging (alias: --check)\n      --read-only            Do not write state (requires --check-only)\n      --offline              Stay offline (requires --check-only)\n      --apply                Stage and apply the verified release\n      --start                Start service after applying (requires --apply)\n      --metadata-url <URL>   Signed channel metadata base URL\n      --targets-url <URL>    Release archive base URL\n      --json                 Print machine-readable JSON\n      --quiet                Suppress human-oriented output\n  -h, --help                 Print help",
@@ -603,7 +606,9 @@ fn main_subcommand_help_text(cmd: str) -> str {
         "qam" => "Inspect or change the native QAM mode\n\nUsage: zerodeckctl qam <status|off|auto|on> [OPTIONS]\n\nOptions:\n      --root <ROOT>   Update root (default /home/.zerodeck)\n      --json          Print machine-readable JSON\n  -h, --help          Print help",
         "dashboard" | "tui" => "Open the interactive terminal dashboard [alias: tui]\n\nUsage: zerodeckctl dashboard [OPTIONS]\n\nOptions:\n      --root <ROOT>   Update root (default /home/.zerodeck)\n      --json          Alias for `status --json` (place after `dashboard`)\n  -h, --help          Print help",
         "reset-cef" => "Reset CEF safe mode using the local daemon\n\nUsage: zerodeckctl reset-cef [OPTIONS]\n\nOptions:\n      --quiet         Suppress human-oriented output\n      --json          Print machine-readable JSON\n  -h, --help          Print help",
-        "logs" => "Show bounded, redacted service logs\n\nUsage: zerodeckctl logs [OPTIONS]\n\nOptions:\n      --lines <LINES>  Number of lines (1..=1000) [default: 100]\n      --follow         Stream new log entries\n      --offline        Stay offline\n      --json           Print machine-readable JSON\n  -h, --help           Print help",
+        "logs" => "Show bounded, redacted service logs (or the dev daemon log in a dev home)\n\nUsage: zerodeckctl logs [OPTIONS]\n\nOptions:\n      --lines <LINES>  Number of lines (1..=1000) [default: 100]\n      --follow         Stream new log entries\n      --offline        Stay offline\n      --json           Print machine-readable JSON\n  -h, --help           Print help",
+        "url" => "Print the loopback daemon URL and helper endpoints\n\nUsage: zerodeckctl url [OPTIONS]\n\nOptions:\n      --json  Print machine-readable JSON\n  -h, --help  Print help",
+        "token" => "Fetch the live daemon's ephemeral X-Decky-Auth token from /auth/token\n\nUsage: zerodeckctl token [OPTIONS]\n\nOptions:\n      --json  Print machine-readable JSON\n  -h, --help  Print help",
         "recover" => "Reconcile an interrupted activation or discard a stale apply request\n\nUsage: zerodeckctl recover [OPTIONS]\n\nOptions:\n      --root <ROOT>      Update root (default /home/.zerodeck)\n      --discard-request  Discard a stale apply request\n  -h, --help             Print help",
         "admin" => "Manage typed QAM administrative plans\n\nUsage: zerodeckctl admin <ACTION> [OPTIONS]\n\nActions:\n  check          Check pending admin state\n  plan <KIND>    Create a plan (upgrade, switch, rollback, uninstall, check)\n  apply          Apply a plan (--plan <ID>)\n  apply-env      Apply the plan from ZERODECK_ADMIN_PLAN\n  verify         Verify a plan (--plan <ID>)\n  operation <ID> Show operation state\n  cancel         Cancel a plan (--plan <ID>)\n  capabilities   Report controller admin capabilities\n  authorize      Authorize a plan (--plan <ID>)\n  status         Show current admin plan status\n\nOptions:\n      --root <ROOT>                    Update root (default /home/.zerodeck)\n      --plan <ID>                      Admin plan identifier\n      --authorization <MODE>           polkit, cli-only or unavailable\n      --yes                            Confirm authorization\n      --json                           Print machine-readable JSON\n  -h, --help                           Print help",
         "steam-preflight" => "Inspect or configure Steam CEF remote debugging marker\n\nUsage: zerodeckctl steam-preflight [OPTIONS]\n\nOptions:\n      --root <ROOT>      Update root (default /home/.zerodeck)\n      --home <PATH>      Steam user home (alias: --steam-home)\n      --enable-marker    Create the CEF remote debugging marker\n      --disable-marker   Remove the CEF remote debugging marker\n      --json             Print machine-readable JSON\n  -h, --help             Print help",
@@ -612,6 +617,7 @@ fn main_subcommand_help_text(cmd: str) -> str {
         "adopt-plugin" => "Root-only: verify and publish a local plugin archive into the plugin store\n\nUsage: zerodeckctl adopt-plugin --plugin-root <PATH> --archive <PATH> --sha256 <HEX> --directory <DIR> --expected-name <NAME> [OPTIONS]\n\nOptions:\n      --plugin-root <PATH>     Plugin store root [required]\n      --archive <PATH>         Local plugin archive [required]\n      --sha256 <HEX>           Expected archive SHA-256 [required]\n      --directory <DIR>        Target plugin directory name [required]\n      --expected-name <NAME>   Expected plugin name from manifest [required]\n      --root <ROOT>            Update root (default /home/.zerodeck)\n      --systemctl <PATH>       systemctl executable\n      --json                   Print machine-readable JSON\n  -h, --help                   Print help",
         _ => main_help_text(),
     }
+    raw.replace("(default /home/.zerodeck)", "(default ${d.root})")
 }
 
 fn main_offline_supported(cli: Cli) -> bool {
@@ -636,13 +642,74 @@ fn main_json_supported(cli: Cli) -> bool {
     match cli.subcommand.clone() {
         "status" | "doctor" | "update" | "upgrade" | "qam" | "switch" | "rollback"
         | "preview" | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs"
-        | "admin" | "steam-preflight" | "bootstrap" | "unquarantine" | "adopt-plugin" => true,
+        | "admin" | "steam-preflight" | "bootstrap" | "unquarantine" | "adopt-plugin"
+        | "url" | "token" => true,
         _ => false,
     }
 }
 
 fn main_check_supported(cli: Cli) -> bool {
     cli.subcommand == "update" || cli.subcommand == "upgrade" || cli.subcommand == "repair" || cli.subcommand == "bootstrap"
+}
+
+fn main_known_commands() -> Vec<str> {
+    let names = Vec.new<str>()
+    for name in [
+        "status", "doctor", "update", "upgrade", "switch", "preview", "rollback",
+        "repair", "backup", "restore", "uninstall", "qam", "dashboard", "tui",
+        "reset-cef", "logs", "url", "token", "exec-current", "apply",
+        "recover-after-apply", "recover-boot", "recover", "admin",
+        "steam-preflight", "bootstrap", "unquarantine", "adopt-plugin",
+    ] {
+        names.push(name.clone())
+    }
+    names
+}
+
+fn main_is_known_command(name: str) -> bool {
+    for known in main_known_commands() {
+        if known == name {
+            return true
+        }
+    }
+    false
+}
+
+fn main_common_prefix(a: str, b: str) -> u64 {
+    let limit: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < limit && a.byte(i) == b.byte(i) {
+        i = i + 1u64
+    }
+    i
+}
+
+fn main_suggest_command(name: str) -> Option<str> {
+    if name.len < 3u64 {
+        return .None
+    }
+    let best: Option<str> = .None
+    let best_score: u64 = 0u64
+    for candidate in main_known_commands() {
+        let prefix: u64 = main_common_prefix(name.clone(), candidate.clone())
+        let diff: u64 = if name.len > candidate.len { name.len - candidate.len } else { candidate.len - name.len }
+        if prefix >= 3u64 && diff <= 4u64 {
+            if best is .None || prefix > best_score {
+                best = .Some(candidate.clone())
+                best_score = prefix
+            }
+        }
+    }
+    best
+}
+
+fn main_unknown_subcommand_error(name: str) -> OpError {
+    let base: str = "unrecognized subcommand '${name}'"
+    let message: str = match main_suggest_command(name.clone()) {
+        .Some(s) => "${base}\n  tip: did you mean '${s}'? (a similar subcommand exists)\n\nRun 'zerodeckctl --help' for usage.",
+        .None => "${base}\n\nRun 'zerodeckctl --help' for usage.",
+    }
+    main_usage(message)
 }
 
 fn main_validate(cli: Cli) -> Result<(), OpError> {
@@ -664,29 +731,34 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     if cli.subcommand == "completions" {
         return .Err(op_fail("completions are handled by the public zerodeck wrapper"))
     }
-    if cli.subcommand != "status" && cli.subcommand != "doctor" && cli.subcommand != "update"
-        && cli.subcommand != "upgrade" && cli.subcommand != "qam" && cli.subcommand != "switch"
-        && cli.subcommand != "preview"
-        && cli.subcommand != "rollback" && cli.subcommand != "repair" && cli.subcommand != "backup"
-        && cli.subcommand != "restore" && cli.subcommand != "uninstall"
-        && cli.subcommand != "reset-cef" && cli.subcommand != "logs"
-        && cli.subcommand != "exec-current" && cli.subcommand != "apply"
-        && cli.subcommand != "recover-after-apply" && cli.subcommand != "recover-boot"
-        && cli.subcommand != "recover" && cli.subcommand != "admin"
-        && cli.subcommand != "steam-preflight"
-        && cli.subcommand != "bootstrap" && cli.subcommand != "unquarantine"
-        && cli.subcommand != "adopt-plugin"
-    {
-        if cli.json_before {
-            return .Err(op_fail("--json is not supported by this command"))
-        }
-        return .Err(main_usage("unrecognized subcommand '${cli.subcommand}'"))
+    if !main_is_known_command(cli.subcommand.clone()) {
+        return .Err(main_unknown_subcommand_error(cli.subcommand.clone()))
     }
     if cli.json && cli.json_before && !main_json_supported(cli.clone()) {
         return .Err(op_fail("--json is not supported by this command"))
     }
     if cli.json && cli.json_before && cli.subcommand == "switch" {
-        return .Err(op_fail("--json is not supported by this command"))
+        return .Err(op_fail("--json is not supported before `switch`; place --json after the subcommand"))
+    }
+    let max_positionals: u64 = match cli.subcommand.clone() {
+        "qam" => 1u64,
+        "switch" => 2u64,
+        "preview" => 2u64,
+        "unquarantine" => 1u64,
+        "admin" => {
+            if cli.positionals.len() > 0u64 && cli.positionals[0u64] == "plan" {
+                4u64
+            } else if cli.positionals.len() > 0u64 && cli.positionals[0u64] == "operation" {
+                2u64
+            } else {
+                1u64
+            }
+        }
+        _ => 0u64,
+    }
+    if cli.subcommand != "qam" && cli.positionals.len() > max_positionals {
+        let extra: str = cli.positionals[max_positionals].clone()
+        return .Err(main_usage("unexpected argument '${extra}' found for '${cli.subcommand}'"))
     }
     if cli.check && !main_check_supported(cli.clone()) {
         if cli.subcommand == "backup" {
@@ -727,8 +799,12 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
         }
     }
     if cli.subcommand == "qam" {
-        if cli.positionals.len() != 1u64 {
+        if cli.positionals.len() == 0u64 {
             return .Err(main_usage("a qam action is required: status, off, auto or on"))
+        }
+        if cli.positionals.len() > 1u64 {
+            let extra = cli.positionals[1u64].clone()
+            return .Err(main_usage("unexpected argument '${extra}' found for 'qam'; expected at most one action"))
         }
         let action = cli.positionals[0u64].clone()
         if action != "status" && action != "off" && action != "auto" && action != "on" {
@@ -826,7 +902,7 @@ fn main_root_is_dir(root: str) -> bool needs { std.sys.Fs } {
 
 fn main_status(root: str, json: bool) -> OpOutcome needs { std.sys.Fs, std.sys.Clock } {
     if !main_root_is_dir(root.clone()) {
-        return op_from_result(.Err(op_fail("update root not found: ${root}")))
+        return op_from_result(.Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout, or pass --root <PATH>")))
     }
     match read_state(root.clone()) {
         .Ok(.Some(state)) => {
@@ -850,7 +926,7 @@ fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.s
             .Some(v) => v,
             .None => match main_env("UNPRIVILEGED_PATH") {
                 .Some(v) => v,
-                .None => DEFAULT_HOMEBREW.clone(),
+                .None => load_controller_defaults().homebrew.clone(),
             },
         },
     }
@@ -1020,11 +1096,13 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             }
         }
         "reset-cef" => op_reset_cef(cli.quiet, cli.json),
+        "url" => op_url(cli.json),
+        "token" => op_token(cli.json),
         "logs" => {
             if cli.install {
                 op_from_result(.Err(op_fail("logs --install is handled by the public wrapper's report reader")))
             } else {
-                op_logs(cli.follow, cli.lines, cli.json)
+                op_logs_at(cli.root.clone(), cli.follow, cli.lines, cli.json)
             }
         }
         "exec-current" => op_exec_current(cli.root.clone()),
@@ -1073,6 +1151,14 @@ pub fn run_cli(args: [str]) -> OpOutcome needs {
         .Ok(cli) => {
             if cli.help {
                 if cli.subcommand.len() > 0u64 {
+                    if !main_is_known_command(cli.subcommand.clone()) {
+                        let err = main_unknown_subcommand_error(cli.subcommand.clone())
+                        return OpOutcome {
+                            exit_code: err.exit_code,
+                            stdout: err.stdout.clone(),
+                            stderr: "zerodeckctl: ${err.message}\n".clone(),
+                        }
+                    }
                     return op_ok("${main_subcommand_help_text(cli.subcommand.clone())}\n".clone())
                 }
                 return op_ok("${main_help_text()}\n".clone())

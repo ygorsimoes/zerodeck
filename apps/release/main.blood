@@ -29,7 +29,7 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
-    std.sys.Stdio.eprintln("zerodeck-release: ${msg}")
+    std.sys.Stdio.eprintln("zerodeck-release: ${msg}\n\nRun 'zerodeck-release --help' for usage.")
     std.sys.Process.exit(2u8)
 }
 
@@ -225,7 +225,7 @@ priv fn make_api_config(globals: GlobalOpts, token: str) -> ApiConfig needs { st
 
 priv fn require_api_token(cfg: ApiConfig, action: str) needs { std.sys.Stdio, std.sys.Process } {
     if cfg.token.len == 0u64 && !cfg.allow_loopback {
-        fail_and_exit("zerodeck-release: GH_TOKEN is required for ${action}")
+        fail_and_exit("zerodeck-release: GH_TOKEN is required for ${action}\n  next: run 'gh auth login' or export GH_TOKEN (or GITHUB_TOKEN) with a token that can access the repository")
     }
 }
 
@@ -242,6 +242,110 @@ priv fn read_body_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.
             fail_and_exit(msg)
             "".clone()
         }
+    }
+}
+
+fn is_known_release_command(name: str) -> bool {
+    match name {
+        "versions" | "archive" | "assets" | "body" | "package" | "manifest" | "plan"
+        | "cut" | "candidate" | "tag" | "publish" | "attest" | "verify"
+        | "verify-descriptor" | "verify-channel" | "sign-channel" | "update-channels"
+        | "provenance" | "qualify" | "verify-predicate" | "preview-prepare"
+        | "preview-publish" | "preview-revoke" | "sign-preview-index"
+        | "verify-preview-index" | "promote-image-aliases" | "docs-links" | "doctor" => true,
+        _ => false,
+    }
+}
+
+fn is_known_release_flag(name: str) -> bool {
+    match name {
+        "--allowlist" | "--api-base" | "--archive" | "--artifact-id"
+        | "--asset" | "--assets" | "--base-sha" | "--body"
+        | "--body-text" | "--build-id" | "--channel" | "--completed-at"
+        | "--current" | "--descriptor" | "--digest" | "--directory"
+        | "--dist" | "--expected-managed-sha256" | "--expected-manual-sha256" | "--expected-tag"
+        | "--expires" | "--expires-days" | "--file" | "--from-draft"
+        | "--gh" | "--harness-sha" | "--head-sha" | "--image"
+        | "--image-digest" | "--image-version" | "--index" | "--input"
+        | "--installer" | "--json" | "--key" | "--keys"
+        | "--managed" | "--manual" | "--min-updater" | "--mode"
+        | "--name" | "--no-draft" | "--now" | "--offline"
+        | "--operation" | "--out" | "--outdir" | "--output"
+        | "--output-index" | "--pr" | "--prerelease" | "--profile"
+        | "--publish" | "--qualification" | "--recover" | "--release-id"
+        | "--release-sha" | "--remote" | "--repo" | "--repository"
+        | "--require" | "--root" | "--run-attempt" | "--run-id"
+        | "--scenario" | "--scenarios-file" | "--scope" | "--sequence"
+        | "--sequence-floor" | "--sha" | "--signature" | "--source-ref"
+        | "--source-sha" | "--tag" | "--target-commitish" | "--tested-sha"
+        | "--trusted-root" | "--upload-base" | "--verify" | "--version"
+        | "--work-dir"
+        | "--help" | "--version" => true,
+        _ => false,
+    }
+}
+
+/// Returns the first unknown flag in `args` for a known release subcommand.
+pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
+    if !is_known_release_command(cmd.clone()) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--" {
+            i = i + 1u64
+            continue
+        }
+        if std.text.starts_with(a.clone(), "--".clone()) {
+            let find_res: Result<u64, std.NotFound> = try {
+                .Ok(std.text.find(a.clone(), "=".clone())?)
+            } catch {
+                err => .Err(err)
+            }
+            let name: str = match find_res {
+                .Ok(eq) => a[0u64..eq].clone(),
+                .Err(_) => a.clone(),
+            }
+            if !is_known_release_flag(name.clone()) {
+                return .Some(name)
+            }
+        } else if std.text.starts_with(a.clone(), "-".clone()) && a.len > 1u64 {
+            return .Some(a.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Lists missing required `assets` flags in a stable order.
+pub fn assets_missing_args(args: [str]) -> Vec<str> {
+    let missing = Vec.new<str>()
+    for name in ["--dist", "--tag", "--output"] {
+        match arg_value(args, name.clone()) {
+            .Ok(.Some(_)) => {}
+            .Ok(.None) => missing.push(name.clone()),
+            .Err(_) => missing.push(name.clone()),
+        }
+    }
+    missing
+}
+
+priv fn validate_release_flags(cmd: str, args: [str]) needs { std.sys.Stdio, std.sys.Process } {
+    match first_unknown_release_arg(cmd.clone(), args) {
+        .Some(arg) => usage_and_exit("unexpected argument '${arg}' found"),
+        .None => {}
+    }
+}
+
+priv fn require_assets_args(args: [str]) needs { std.sys.Stdio, std.sys.Process } {
+    let missing = assets_missing_args(args)
+    if missing.len() == 1u64 {
+        usage_and_exit("missing required argument ${missing[0u64]}")
+    }
+    if missing.len() > 1u64 {
+        let joined: str = std.text.join(missing, " ")
+        usage_and_exit("missing required arguments: ${joined}")
     }
 }
 
@@ -345,7 +449,7 @@ priv fn main_run() needs {
         return
     }
     if rest.len() == 0u64 {
-        write_stdout("usage: zerodeck-release <versions|archive|assets|body|package|manifest|plan|cut|candidate|tag|publish|attest|verify|verify-descriptor|verify-channel|sign-channel|update-channels|provenance|qualify|verify-predicate|preview-prepare|preview-publish|preview-revoke|sign-preview-index|verify-preview-index|promote-image-aliases|docs-links|doctor> ...")
+        write_stdout(help_text())
         std.sys.Process.exit(2u8)
     }
     let cmd: str = rest[0]
@@ -355,6 +459,7 @@ priv fn main_run() needs {
         args.push(rest[ai].clone())
         ai = ai + 1u64
     }
+    validate_release_flags(cmd, args.view_of())
     let token: str = env_token()
 
     if cmd == "versions" {
@@ -367,10 +472,18 @@ priv fn main_run() needs {
             match check_versions_all(root) {
                 .Ok(v) => write_stdout("check-version: ok (${v})"),
                 .Err(problems) => {
+                    let io_only: bool = problems.len() > 0u64
                     for p in problems {
                         std.sys.Stdio.eprintln("check-version: ${p}")
+                        if !std.text.starts_with(p.clone(), "cannot ".clone()) {
+                            io_only = false
+                        }
                     }
-                    std.sys.Stdio.eprintln("check-version: version mismatch(es)")
+                    if io_only {
+                        std.sys.Stdio.eprintln("  next: run from the repository root or pass a readable root path")
+                    } else {
+                        std.sys.Stdio.eprintln("check-version: version mismatch(es)")
+                    }
                     std.sys.Process.exit(1u8)
                 }
             }
@@ -464,6 +577,7 @@ priv fn main_run() needs {
             usage_and_exit("unknown archive subcommand: ${sub}")
         }
     } else if cmd == "assets" {
+        require_assets_args(args.view_of())
         let dist: str = require_arg(args.view_of(), "--dist".clone())
         let tag: str = require_arg(args.view_of(), "--tag".clone())
         let output: str = require_arg(args.view_of(), "--output".clone())

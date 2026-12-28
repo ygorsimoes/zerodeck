@@ -20,10 +20,13 @@ pub fn supports_json(cmd: Command) -> bool {
         | .Uninstall { .. }
         | .Logs { .. }
         | .ResetCef { .. }
-        | .Dashboard { .. } => true,
+        | .Dashboard { .. }
+        | .Url { .. }
+        | .Token { .. } => true,
         .Restart { .. }
         | .Repair { .. }
         | .Completions { .. }
+        | .Bootstrap { .. }
         | .Help { .. }
         | .Version { .. } => false,
     }
@@ -48,6 +51,9 @@ pub fn supports_quiet(cmd: Command) -> bool {
         .Restart { .. }
         | .Dashboard { .. }
         | .Completions { .. }
+        | .Bootstrap { .. }
+        | .Url { .. }
+        | .Token { .. }
         | .Help { .. }
         | .Version { .. } => false,
     }
@@ -113,6 +119,9 @@ pub fn needs_privilege(cmd: Command) -> bool {
         | .Logs { .. }
         | .Backup { .. }
         | .Completions { .. }
+        | .Bootstrap { .. }
+        | .Url { .. }
+        | .Token { .. }
         | .Help { .. }
         | .Version { .. } => false,
     }
@@ -125,7 +134,9 @@ pub fn keeps_stdout(cmd: Command) -> bool {
         | .Doctor { .. }
         | .Logs { .. }
         | .Backup { .. }
-        | .Completions { .. } => true,
+        | .Completions { .. }
+        | .Url { .. }
+        | .Token { .. } => true,
         _ => false,
     }
 }
@@ -161,6 +172,7 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
         | .Completions { .. }
         | .Restart { .. }
         | .Repair { .. }
+        | .Bootstrap { .. }
         | .Help { .. }
         | .Version { .. } => return .None,
         .Qam { action, .. } => {
@@ -316,6 +328,18 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
                 args.push("--json")
             }
         }
+        .Url { .. } => {
+            args.push("url")
+            if flags.json {
+                args.push("--json")
+            }
+        }
+        .Token { .. } => {
+            args.push("token")
+            if flags.json {
+                args.push("--json")
+            }
+        }
     }
     args.push("--root")
     args.push(flags.root.clone())
@@ -328,7 +352,7 @@ pub fn invocation_for(cmd: Command, euid: u32) -> Option<Invocation> {
         return .None
     }
     let flags = cmd.flags()
-    let use_sudo = needs_privilege(cmd) && euid != 0u32
+    let use_sudo = needs_privilege(cmd) && euid != 0u32 && !flags.no_sudo
     let program = if use_sudo {
         "sudo"
     } else {

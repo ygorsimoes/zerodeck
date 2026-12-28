@@ -1,0 +1,135 @@
+/// Resolved controller defaults and loopback endpoint helpers for `zerodeckctl`.
+///
+/// Non-managed installs default to `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`; the
+/// root-owned `/home/.zerodeck` and `/home/deck/homebrew` paths stay as the managed fallback.
+namespace controller
+
+/// Inputs used to resolve controller path defaults.
+@derive(Eq)
+pub struct ControllerDefaultsInput {
+    pub euid: u32,
+    pub home: str,
+    pub xdg_data_home: Option<str>,
+    pub update_root: Option<str>,
+    pub controller: Option<str>,
+    pub unprivileged_path: Option<str>,
+    pub dev_home: Option<str>,
+    pub managed_root_exists: bool,
+}
+
+/// Resolved controller path defaults.
+@derive(Eq)
+pub struct ControllerDefaults {
+    pub root: str,
+    pub controller: str,
+    pub homebrew: str,
+}
+
+fn ctl_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn ctl_join(base: str, child: str) -> str {
+    if base.len == 0u64 {
+        return child.clone()
+    }
+    if base.byte(base.len - 1u64) == 47u8 {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+/// Resolves the controller root, controller executable and homebrew directory.
+pub fn resolve_controller_defaults(input: ControllerDefaultsInput) -> ControllerDefaults {
+    let data_base: str = match ctl_nonempty(input.xdg_data_home.clone()) {
+        .Some(v) => v,
+        .None => if input.home.len > 0u64 {
+            ctl_join(input.home.clone(), ".local/share".clone())
+        } else {
+            "".clone()
+        },
+    }
+    let data_dir: str = if data_base.len > 0u64 {
+        ctl_join(data_base, "zerodeck".clone())
+    } else {
+        "/home/.zerodeck".clone()
+    }
+    let managed: bool = input.managed_root_exists || input.euid == 0u32
+    let dev_home: Option<str> = ctl_nonempty(input.dev_home.clone())
+    let root: str = match ctl_nonempty(input.update_root.clone()) {
+        .Some(r) => r,
+        .None => match dev_home.clone() {
+            .Some(dev) => ctl_join(dev, "update-root".clone()),
+            .None => if managed { DEFAULT_ROOT.clone() } else { data_dir.clone() },
+        },
+    }
+    let controller: str = match ctl_nonempty(input.controller.clone()) {
+        .Some(c) => c,
+        .None => match dev_home.clone() {
+            .Some(dev) => ctl_join(ctl_join(dev, "bin".clone()), "zerodeckctl".clone()),
+            .None => ctl_join(ctl_join(root.clone(), "bin".clone()), "zerodeckctl".clone()),
+        },
+    }
+    let homebrew: str = match ctl_nonempty(input.unprivileged_path.clone()) {
+        .Some(p) => p,
+        .None => match dev_home {
+            .Some(dev) => dev,
+            .None => if managed { DEFAULT_HOMEBREW.clone() } else { data_dir },
+        },
+    }
+    ControllerDefaults { root, controller, homebrew }
+}
+
+/// Resolves controller path defaults from the process environment and managed-root marker.
+pub fn load_controller_defaults() -> ControllerDefaults needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let euid: u32 = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 1000u32,
+    }
+    let managed_root_exists: bool = match (try std.sys.Fs.exists(DEFAULT_ROOT.clone())) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+    resolve_controller_defaults(ControllerDefaultsInput {
+        euid,
+        home,
+        xdg_data_home: std.sys.Env.var("XDG_DATA_HOME"),
+        update_root: std.sys.Env.var("ZERODECK_UPDATE_ROOT"),
+        controller: std.sys.Env.var("ZERODECK_CONTROLLER"),
+        unprivileged_path: std.sys.Env.var("UNPRIVILEGED_PATH"),
+        dev_home: std.sys.Env.var("ZERODECK_DEV_HOME"),
+        managed_root_exists,
+    })
+}
+
+/// Resolves the loopback daemon endpoint from ZERODECK_READY_URL, then ZERODECK_DEV_PORT.
+pub fn resolve_ready_url() -> str needs { std.sys.Env } {
+    match ops_env_nonempty("ZERODECK_READY_URL") {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match ops_env_nonempty("ZERODECK_DEV_PORT") {
+        .Some(raw) => {
+            let parsed: Result<u64, str> = try {
+                .Ok(std.num.parse_u64(raw.clone())?)
+            } catch {
+                _ => .Err("invalid".clone())
+            }
+            match parsed {
+                .Ok(n) => if n >= 1u64 && n <= 65535u64 {
+                    return "http://127.0.0.1:${n}"
+                },
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    "http://127.0.0.1:1337".clone()
+}

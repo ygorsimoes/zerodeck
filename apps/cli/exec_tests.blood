@@ -449,12 +449,13 @@ test "execute_command logs install reads the newest report and formats JSON" {
         let empty_paths = TargetPaths {
             config_dir: "/etc/zerodeck",
             systemctl: "/usr/bin/systemctl",
-            logs_dir: empty_dir,
+            logs_dir: empty_dir.clone(),
         }
         let empty_out: ExecOutcome = execute_command(cmd, empty_paths, test_env(0u32))
         assert empty_out.exit_code == 1u8
         let msg: str = empty_out.error_message ?? ""
-        assert msg == "no installation report"
+        assert msg.contains("no installation report under ${empty_dir}")
+        assert msg.contains("next:")
     }
 }
 
@@ -586,7 +587,9 @@ test "execute_command skips sudo for qam status on readable dev root and dedupli
         let miss_out: ExecOutcome = execute_command(miss, test_paths(), test_env(1000u32))
         assert miss_out.exit_code == 1u8
         let msg: str = miss_out.error_message ?? ""
-        assert msg == "cannot run ${missing_ctl}: No such file or directory"
+        assert msg.contains("cannot run ${missing_ctl}: No such file or directory")
+        assert msg.contains("next: run ./scripts/dev.sh bootstrap")
+        assert msg.contains("hint: pass `--controller <PATH>`")
     }
 }
 

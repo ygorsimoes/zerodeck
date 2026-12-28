@@ -30,6 +30,7 @@ pub struct TargetEnv {
     pub targets_url: Option<str>,
     pub stdin_tty: bool,
     pub stdout_tty: bool,
+    pub dev_home: Option<str> = Option<str>.None,
 }
 
 /// Which external program a delegated command invokes.
@@ -65,6 +66,10 @@ pub enum ResolvedTarget {
     LogsInstall { logs_dir: str },
     /// Interactive terminal dashboard (guarded by the terminal check).
     Dashboard { stdin_tty: bool, stdout_tty: bool },
+    /// First-run bootstrap guidance handled directly by `zerodeck`.
+    Bootstrap,
+    /// Loopback daemon endpoint report rendered directly by `zerodeck`.
+    Url { json: bool, base: str },
     /// Help and version output handled directly by `main`.
     InProcess,
 }
@@ -136,7 +141,8 @@ priv fn repair_invocation(cmd: Command, paths: TargetPaths, env: TargetEnv) -> I
         .None => {}
     }
 
-    let use_sudo: bool = env.euid != 0u32
+    let dev_home_active: bool = env.dev_home is .Some(_)
+    let use_sudo: bool = env.euid != 0u32 && !flags.no_sudo && !dev_home_active
     let program: str = if use_sudo { "sudo" } else { installer.clone() }
     let full: Vec<str> = Vec.new()
     if use_sudo {
@@ -153,8 +159,8 @@ priv fn repair_invocation(cmd: Command, paths: TargetPaths, env: TargetEnv) -> I
     Invocation { program, args: full }
 }
 
-priv fn restart_invocation(systemctl: str, euid: u32) -> Invocation {
-    if euid == 0u32 {
+priv fn restart_invocation(systemctl: str, euid: u32, no_sudo: bool, dev_home: bool) -> Invocation {
+    if euid == 0u32 || no_sudo || dev_home {
         let args: Vec<str> = Vec.new()
         args.push("restart")
         args.push("zerodeck.service")
@@ -166,6 +172,14 @@ priv fn restart_invocation(systemctl: str, euid: u32) -> Invocation {
     args.push("restart")
     args.push("zerodeck.service")
     Invocation { program: "sudo", args }
+}
+
+priv fn trim_url_slashes(raw: str) -> str {
+    let end: u64 = raw.len
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    raw[0u64..end].clone()
 }
 
 /// Pure target selection for every public subcommand.
@@ -182,6 +196,8 @@ pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Resol
         },
         .Completions { shell, .. } => .Completions { shell },
         .Logs { install: true, .. } => .LogsInstall { logs_dir: paths.logs_dir.clone() },
+        .Bootstrap { .. } => .Bootstrap,
+        .Url { .. } => .Url { json: flags.json, base: trim_url_slashes(env.ready_url.clone()) },
         .Repair { .. } => .External {
             invocation: repair_invocation(cmd, paths, env),
             role: .Installer,
@@ -189,7 +205,7 @@ pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Resol
             no_color_env: flags.no_color,
         },
         .Restart { .. } => .External {
-            invocation: restart_invocation(paths.systemctl, env.euid),
+            invocation: restart_invocation(paths.systemctl, env.euid, flags.no_sudo, env.dev_home is .Some(_)),
             role: .Systemd,
             suppress_stdout: false,
             no_color_env: false,
@@ -197,12 +213,22 @@ pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Resol
         _ => {
             let maybe_invocation: Option<Invocation> = invocation_for(cmd, env.euid)
             match maybe_invocation {
-                .Some(invocation) => .External {
-                    invocation,
-                    role: .Controller,
-                    suppress_stdout: quiet_suppresses(cmd),
-                    no_color_env: flags.no_color,
-                },
+                .Some(invocation) => {
+                    let effective: Invocation = if env.dev_home is .Some(_) && invocation.program == "sudo" {
+                        match controller_args(cmd) {
+                            .Some(cargs) => Invocation { program: flags.controller.clone(), args: move cargs },
+                            .None => invocation,
+                        }
+                    } else {
+                        invocation
+                    }
+                    .External {
+                        invocation: effective,
+                        role: .Controller,
+                        suppress_stdout: quiet_suppresses(cmd),
+                        no_color_env: flags.no_color,
+                    }
+                }
                 .None => .InProcess,
             }
         }
@@ -252,10 +278,10 @@ priv fn format_spawn_error(program: str, err: std.sys.IoError, controller: str, 
     let detail: str = io_kind_detail(err.kind)
     let base: str = "cannot run ${program}: ${detail}"
     if program == "sudo" {
-        return "${base}\n  hint: for a user-writable dev root, run `${controller} ... --root ${root}` directly (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
+        return "${base}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout for a user-owned dev home\n  hint: for a user-writable dev root, run `${controller} ... --root ${root}` directly (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
     }
-    if err.kind == .NotFound && program == DEFAULT_CONTROLLER {
-        return "${base}\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
+    if err.kind == .NotFound && (program == controller || program == DEFAULT_CONTROLLER || program == "zerodeckctl") {
+        return "${base}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
     }
     base
 }
@@ -309,23 +335,111 @@ priv fn is_readable_dev_root(root: str, check_qam_state: bool) -> bool needs { s
     true
 }
 
-priv fn strip_sudo_for_dev_root(cmd: Command, invocation: Invocation, euid: u32) -> Invocation needs { std.sys.Fs } {
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path.clone())) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+priv fn dev_env_marker_present(flags: GlobalFlags) -> bool needs { std.sys.Fs } {
+    if file_exists(std.path.join(flags.root.clone(), "dev.env".clone())) {
+        return true
+    }
+    match (try std.path.parent(flags.root.clone())) {
+        .Ok(parent) => {
+            if file_exists(std.path.join(parent.clone(), "dev.env".clone())) {
+                return true
+            }
+            match (try std.path.parent(parent)) {
+                .Ok(grandparent) => if file_exists(std.path.join(grandparent, "dev.env".clone())) {
+                    return true
+                },
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    match (try std.path.parent(flags.controller.clone())) {
+        .Ok(parent) => {
+            if file_exists(std.path.join(parent.clone(), "dev.env".clone())) {
+                return true
+            }
+            match (try std.path.parent(parent)) {
+                .Ok(grandparent) => file_exists(std.path.join(grandparent, "dev.env".clone())),
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn dev_home_marked(cmd: Command, env: TargetEnv) -> bool needs { std.sys.Fs } {
+    if env.dev_home is .Some(_) {
+        return true
+    }
+    dev_env_marker_present(cmd.flags())
+}
+
+priv fn dev_home_active(cmd: Command, env: TargetEnv) -> bool needs { std.sys.Fs } {
+    if env.dev_home is .Some(_) {
+        return true
+    }
+    let flags: GlobalFlags = cmd.flags()
+    if dev_env_marker_present(flags.clone()) {
+        return true
+    }
+    is_readable_dev_root(flags.root, false)
+}
+
+/// Translates a dynamic-loader failure from a delegated child into an actionable `next:` hint.
+pub fn translate_loader_failure(stderr: str, exit_code: u8) -> str {
+    if exit_code != 127u8 || !std.text.contains(stderr.clone(), "error while loading shared libraries") {
+        return stderr.clone()
+    }
+    let marker: str = "error while loading shared libraries: "
+    let mut_lib: str = "the required shared library".clone()
+    let found: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(stderr.clone(), marker.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match found {
+        .Ok(pos) => {
+            let start: u64 = pos + marker.len
+            let rest: str = stderr[start..stderr.len].clone()
+            let colon: Result<u64, std.NotFound> = try {
+                .Ok(std.text.find(rest.clone(), ":".clone())?)
+            } catch {
+                err => .Err(err)
+            }
+            match colon {
+                .Ok(end) => {
+                    if end > 0u64 {
+                        mut_lib = rest[0u64..end].clone()
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let base: str = if std.text.ends_with(stderr.clone(), "\n".clone()) { stderr } else { "${stderr}\n" }
+    "${base}  next: ${mut_lib} is missing; run ./scripts/dev.sh doctor or use Docker (see docs/guides/quickstart.md#prerequisites)\n"
+}
+
+priv fn strip_sudo_for_dev_root(cmd: Command, invocation: Invocation, euid: u32, env: TargetEnv) -> Invocation needs { std.sys.Fs } {
     if euid == 0u32 || invocation.program != "sudo" {
         return invocation.clone()
     }
-    let is_qam_status: bool = match cmd {
-        .Qam { action: .Status, .. } => true,
-        _ => false,
-    }
-    if !is_qam_status {
-        return invocation.clone()
-    }
-    let flags: GlobalFlags = cmd.flags()
-    if !is_readable_dev_root(flags.root.clone(), true) {
+    if !dev_home_active(cmd, env) {
         return invocation.clone()
     }
     match controller_args(cmd) {
-        .Some(cargs) => Invocation { program: flags.controller.clone(), args: move cargs },
+        .Some(cargs) => {
+            let flags: GlobalFlags = cmd.flags()
+            Invocation { program: flags.controller.clone(), args: move cargs }
+        }
         .None => invocation.clone(),
     }
 }
@@ -367,10 +481,11 @@ priv fn run_invocation(
         }
     }
     let stdout: str = if suppress_stdout { "" } else { output.stdout.clone() }
+    let stderr: str = translate_loader_failure(output.stderr.clone(), code)
     ExecOutcome {
         exit_code: code,
         stdout,
-        stderr: output.stderr.clone(),
+        stderr,
         error_message: .None,
     }
 }
@@ -407,7 +522,7 @@ priv fn is_install_report_name(name: str) -> bool {
 
 priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys.Fs } {
     if logs_dir.len == 0u64 {
-        return failure("no desktop home")
+        return failure("no desktop home for installation reports\n  next: set HOME or XDG_STATE_HOME, or run `zerodeck logs` for service logs")
     }
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(logs_dir)
     let entries: Vec<std.sys.DirEntry> = match listed {
@@ -435,7 +550,7 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
         i = i + 1u64
     }
     let .Some(name) = latest else {
-        return failure("no installation report")
+        return failure("no installation report under ${logs_dir}\n  next: the desktop installer writes install-*.log reports there; run `zerodeck logs` for service logs")
     }
     let path: str = std.path.join(logs_dir, name)
     let raw: str = try {
@@ -443,7 +558,7 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind == std.sys.IoKind.NotFound {
-                return failure("no installation report")
+                return failure("no installation report under ${logs_dir}\n  next: the desktop installer writes install-*.log reports there; run `zerodeck logs` for service logs")
             }
             return failure("cannot read installation report at ${path}: ${kind}")
         },
@@ -464,6 +579,34 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
     }
 }
 
+/// Emits the honest first-run bootstrap guidance without claiming the shell bootstrap ran.
+pub fn execute_bootstrap(cmd: Command) -> ExecOutcome {
+    let flags: GlobalFlags = cmd.flags()
+    let extra: str = match cmd {
+        .Bootstrap { docker, native, port, .. } => {
+            let b = std.bytes.Bytes.new()
+            if docker { b.push_str(" --docker") }
+            if native { b.push_str(" --native") }
+            match port {
+                .Some(p) => b.push_str(" --port ${p}"),
+                .None => {}
+            }
+            match (try b.to_str()) {
+                .Ok(s) => s,
+                .Err(_) => "".clone(),
+            }
+        }
+        _ => "".clone(),
+    }
+    let _ = flags
+    ExecOutcome {
+        exit_code: 1u8,
+        stdout: "".clone(),
+        stderr: "".clone(),
+        error_message: .Some("bootstrap prepares a developer checkout before the CLI binary is built\n  next: run ./scripts/dev.sh bootstrap${extra} (or ./scripts/dev.sh) from the checkout"),
+    }
+}
+
 /// Executes one parsed command through the selected target.
 ///
 /// This function only produces the streams/status; `main` writes them and calls `exit` with
@@ -476,6 +619,9 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
         .External { invocation, role, suppress_stdout, no_color_env } => {
             let flags: GlobalFlags = cmd.flags()
             if role == .Installer {
+                if dev_home_marked(cmd.clone(), env.clone()) {
+                    return failure("repair is for managed installs; in a dev home use ./scripts/dev.sh setup or ./scripts/dev.sh doctor\n  next: run ./scripts/dev.sh setup to refresh the dev home, or ./scripts/dev.sh doctor for diagnostics")
+                }
                 // Consent is a usage error and is checked before probing the pinned installer, so
                 // `zerodeck repair` without `--yes` never reports a missing helper as a runtime
                 // failure. `--check` remains allowed and still requires the helper to exist.
@@ -491,12 +637,12 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
                 let installer: str = repair_installer_path(flags)
                 if !is_regular_file(installer) {
                     return failure(
-                        "repair requires the pinned installer at ${installer} (run install.sh --force-reinstall)",
+                        "repair requires the pinned installer at ${installer}; use the signed ZeroDeck installer (install.sh) or ./scripts/dev.sh setup for a dev home",
                     )
                 }
             }
             let effective_invocation: Invocation = if role == .Controller {
-                strip_sudo_for_dev_root(cmd, invocation, env.euid)
+                strip_sudo_for_dev_root(cmd, invocation, env.euid, env.clone())
             } else {
                 invocation
             }
@@ -515,6 +661,24 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
             stderr: "",
             error_message: .None,
         },
+        .Bootstrap => execute_bootstrap(cmd),
+        .Url { json, base } => {
+            if json {
+                ExecOutcome {
+                    exit_code: 0u8,
+                    stdout: "{\"schema\":1,\"url\":\"${base}\",\"health\":\"${base}/healthz\",\"ready\":\"${base}/readyz\",\"auth_token\":\"${base}/auth/token\",\"auth_header\":\"X-Decky-Auth\"}\n".clone(),
+                    stderr: "".clone(),
+                    error_message: .None,
+                }
+            } else {
+                ExecOutcome {
+                    exit_code: 0u8,
+                    stdout: "url:        ${base}\nhealth:     ${base}/healthz\nready:      ${base}/readyz\nauth_token: ${base}/auth/token\nauth_header: X-Decky-Auth\n".clone(),
+                    stderr: "".clone(),
+                    error_message: .None,
+                }
+            }
+        }
         .LogsInstall { logs_dir } => read_latest_install_report(logs_dir),
         .Dashboard { stdin_tty, stdout_tty } => {
             let flags: GlobalFlags = cmd.flags()
@@ -589,11 +753,15 @@ pub fn load_target_env(paths: TargetPaths) -> TargetEnv
         .Some(uid) => uid,
         .None => 1000u32,
     }
-    let ready_url: str = std.sys.Env.var("ZERODECK_READY_URL") ?? DEFAULT_READY_URL
+    let ready_url: str = resolve_ready_url()
     let metadata_url: Option<str> =
         read_update_env_value(paths.config_dir, "ZERODECK_UPDATE_METADATA_URL")
     let targets_url: Option<str> =
         read_update_env_value(paths.config_dir, "ZERODECK_UPDATE_TARGETS_URL")
+    let dev_home: Option<str> = match std.sys.Env.var("ZERODECK_DEV_HOME") {
+        .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
     TargetEnv {
         euid,
         ready_url,
@@ -601,5 +769,30 @@ pub fn load_target_env(paths: TargetPaths) -> TargetEnv
         targets_url,
         stdin_tty: std.sys.Stdio.is_tty(0),
         stdout_tty: std.sys.Stdio.is_tty(1),
+        dev_home,
     }
+}
+
+priv fn resolve_ready_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("ZERODECK_READY_URL") {
+        .Some(v) => if v.len > 0u64 { return v },
+        .None => {}
+    }
+    match std.sys.Env.var("ZERODECK_DEV_PORT") {
+        .Some(raw) => {
+            let parsed: Result<u64, str> = try {
+                .Ok(std.num.parse_u64(raw.clone())?)
+            } catch {
+                _ => .Err("invalid".clone())
+            }
+            match parsed {
+                .Ok(n) => if n >= 1u64 && n <= 65535u64 {
+                    return "http://127.0.0.1:${n}"
+                },
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    DEFAULT_READY_URL.clone()
 }

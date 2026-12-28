@@ -1,7 +1,7 @@
 /// Pure CLI parser for `zerodeck-recover` and `recover-boot`.
 ///
-/// Ported from `crates/zerodeck-recover/src/main.rs` (`Cli`) plus the `recover-boot` subcommand
-/// called by `deploy/systemd/zerodeck-recovery.service`:
+/// Supports both standalone invocation and the `recover-boot` subcommand called by
+/// `deploy/systemd/zerodeck-recovery.service`:
 /// - `zerodeck-recover [--root <PATH>] [--check]`
 /// - `zerodeck-recover recover-boot [--root <PATH>] [--check]`
 /// - Flags may appear in any order; `--root=<PATH>` is accepted alongside `--root <PATH>`.
@@ -10,18 +10,24 @@
 /// - CLI usage errors exit `2`.
 namespace recover
 
+/// Default root-owned update root used when `--root` is absent.
 pub const DEFAULT_ROOT: str = "/home/.zerodeck"
 
+/// Exit status for successful recovery or help/version output.
 pub const EXIT_OK: i32 = 0i32
+/// Exit status for runtime or recovery failures.
 pub const EXIT_ERROR: i32 = 1i32
+/// Exit status for CLI usage errors.
 pub const EXIT_USAGE: i32 = 2i32
 
+/// Invocation form: standalone operator recovery or the boot-triggered service path.
 @derive(Copy, Eq)
 pub enum CliMode {
     Standalone,
     RecoverBoot,
 }
 
+/// Parsed recovery options passed to the independent recovery kernel.
 @derive(Eq)
 pub struct RunOptions {
     pub mode: CliMode,
@@ -29,6 +35,7 @@ pub struct RunOptions {
     pub check: bool,
 }
 
+/// Top-level parse result: a recovery run or an informational exit.
 @derive(Eq)
 pub enum CliCommand {
     Run { opts: RunOptions },
@@ -36,16 +43,19 @@ pub enum CliCommand {
     Version,
 }
 
+/// Usage error carrying its message and the exit status to report.
 @derive(Eq)
 pub struct CliError {
     pub message: str,
     pub exit_code: i32,
 }
 
+/// Returns the CLI help text documenting both standalone and `recover-boot` forms.
 pub fn help_text() -> str {
     "Restore an interrupted ZeroDeck transaction\n\nUsage: zerodeck-recover [recover-boot] [OPTIONS]\n\nOptions:\n      --root <ROOT>  Root-owned update root [default: /home/.zerodeck]\n      --check        Print the plan without restoring files\n  -h, --help         Print help\n  -V, --version      Print version"
 }
 
+/// Returns the `zerodeck-recover <version>` string from the generated version constant.
 pub fn version_text() -> str {
     "zerodeck-recover ${DECLARED_VERSION}"
 }

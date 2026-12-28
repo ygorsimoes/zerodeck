@@ -4,11 +4,16 @@
 /// performs bounded file I/O and the 0600 key-file policy.
 namespace signer
 
+/// Upper bound on a private key file (raw seed, hex seed, or PKCS#8 PEM).
 pub const MAX_KEY_FILE_BYTES: u64 = 4096u64
+/// Upper bound on a document to sign or verify (16 MiB).
 pub const MAX_DOCUMENT_BYTES: u64 = 16_777_216u64
+/// Upper bound on a detached signature file.
 pub const MAX_SIGNATURE_FILE_BYTES: u64 = 1024u64
+/// Upper bound on a trusted-root key list document.
 pub const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
 
+/// Failure modes for key loading, signing, and trusted-root verification.
 @derive(Eq)
 pub enum SignerError {
     Io { path: str, kind: std.sys.IoKind },
@@ -22,6 +27,7 @@ pub enum SignerError {
     RandomFailed,
 }
 
+/// Formats a `SignerError` as a diagnostic without echoing private key material.
 pub fn SignerError.format(err: SignerError) -> str {
     match err {
         .Io { path, kind } => "filesystem error at '${path}': ${kind}",
@@ -54,6 +60,7 @@ priv fn parent_dir(path: str) -> str {
     }
 }
 
+/// Returns the sibling detached-signature path `<document>.sig`.
 pub fn default_signature_path(document: str) -> str {
     "${document}.sig"
 }

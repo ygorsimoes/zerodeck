@@ -116,6 +116,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random
     }
 }
 
+/// Entry point for `zerodeck-signer`: parses argv, provides the isolated `trust_crypto`
+/// sodium host, runs the requested command, and exits with `0`, `1`, or `2`.
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
     let args = std.os.args()
     let argv: Vec<str> = []

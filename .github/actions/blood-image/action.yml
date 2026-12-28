@@ -1,9 +1,9 @@
 name: Blood image
 description: >-
   Restores the Blood package cache, builds the pinned Blood toolchain image
-  (`tools/blood/Dockerfile`, tag `zerodeck-blood-dev:0.0.24`) into the local Docker daemon with the
+  (`tools/blood/Dockerfile`, tag `zerodeck-blood-dev:0.0.25`) into the local Docker daemon with the
   shared GitHub Actions layer cache, and creates the `dev` user with the host UID/GID so the mounted
-  runner-owned package cache is accepted by Blood 0.0.24.
+  runner-owned package cache is accepted by Blood 0.0.25.
 
 inputs:
   restore-only:
@@ -52,7 +52,7 @@ runs:
         file: tools/blood/Dockerfile
         load: true
         push: false
-        tags: zerodeck-blood-dev:0.0.24
+        tags: zerodeck-blood-dev:0.0.25
         build-args: |
           DEV_UID=${{ steps.prep.outputs.uid }}
           DEV_GID=${{ steps.prep.outputs.gid }}

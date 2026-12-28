@@ -34,11 +34,11 @@
 
 ## ✨ Why ZeroDeck
 
-ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.24` daemon. It serves
+ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.25` daemon. It serves
 the authenticated gateway on `127.0.0.1:1337`, renders a React panel in Steam CEF and supervises
 plugin workers without embedding an interpreter in the core.
 
-- 🩸 **One native daemon.** One Blood `0.0.24` binary on `std` and `pkg/http`; no interpreter embedded in the core.
+- 🩸 **One native daemon.** One Blood `0.0.25` binary on `std` and `pkg/http`; no interpreter embedded in the core.
 - 🧱 **Explicit capabilities.** Pure domain packages declare `caps: []`; file, clock and network access live in adapters at the edge.
 - 🛡️ **Least privilege by default.** `SafePath` jails around plugin static, asset and data routes; workers drop root when the plugin does not need it.
 - 🔐 **Verified or refused.** Archives must match SHA-256 (unless developer opt-in); updates are signed and monotonic; rollback works offline.
@@ -55,8 +55,8 @@ cd zerodeck
 
 `./scripts/dev.sh` builds `zerodeckd`, `zerodeck`, `zerodeckctl` and `frontend/dist`, installs the
 `ci-echo` demo plugin, runs a Steam/CEF preflight line, writes `./.dev-home/dev.env` and
-`./.dev-home/bin/zd`, and launches `zerodeckd` on `127.0.0.1:1337`. It uses host Blood `0.0.24` or
-the pinned `zerodeck-blood-dev:0.0.24` Docker image, requires no root, keeps dev state in
+`./.dev-home/bin/zd`, and launches `zerodeckd` on `127.0.0.1:1337`. It uses host Blood `0.0.25` or
+the pinned `zerodeck-blood-dev:0.0.25` Docker image, requires no root, keeps dev state in
 gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common subcommands: `setup`, `doctor`,
 `logs -f`, `check`, `clean` (`./scripts/dev.sh --help` lists every flag; `scripts/dev-run.sh`
 forwards to `scripts/dev.sh run`).
@@ -65,7 +65,7 @@ forwards to `scripts/dev.sh run`).
 (both listen on `127.0.0.1:1337`). Back up `~/homebrew` before changing an existing setup (see the
 [Steam Deck guide](docs/guides/steamdeck.md#back-up-and-restore-settings)); ZeroDeck never deletes
 Decky files without consent, and live migration validation on a device is still pending. Stock
-SteamOS has neither Docker nor Blood `0.0.24` on an immutable root; follow the
+SteamOS has neither Docker nor Blood `0.0.25` on an immutable root; follow the
 [Quickstart guide](docs/guides/quickstart.md) instead of disabling `steamos-readonly` just to
 install packages.
 
@@ -78,7 +78,7 @@ More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/devel
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Current release binary (Blood `0.0.24`, Linux x86_64): **2.9 MiB** `zerodeckd`; startup latency and idle RSS re-measurements are pending ([performance budgets](docs/architecture/performance-budget.md)).
+- Current release binary (Blood `0.0.25`, Linux x86_64): **3.0 MiB** `zerodeckd`; startup latency and idle RSS re-measurements are pending ([performance budgets](docs/architecture/performance-budget.md)).
 
 ## 🎮 Commands
 

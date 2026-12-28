@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="98" height="20" viewBox="0 0 98 20" role="img" aria-label="blood 0.0.24">
-  <title>blood 0.0.24</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="98" height="20" viewBox="0 0 98 20" role="img" aria-label="blood 0.0.25">
+  <title>blood 0.0.25</title>
   <g shape-rendering="crispEdges">
     <rect width="42" height="20" fill="#0a0507"/>
     <rect x="42" width="56" height="20" fill="#c1121f"/>
   </g>
   <g fill="#f4e9ea" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" font-weight="600">
     <text x="21" y="14">blood</text>
-    <text x="70" y="14">0.0.24</text>
+    <text x="70" y="14">0.0.25</text>
   </g>
 </svg>

@@ -1,20 +1,20 @@
 # Development guide
 
 This page is the full contributor reference for running ZeroDeck locally, choosing Docker vs native
-Blood `0.0.24`, running focused checks, using the Blood policy tools, regenerating DTO bindings,
+Blood `0.0.25`, running focused checks, using the Blood policy tools, regenerating DTO bindings,
 probing Steam CEF, and testing plugins. If you only want a first local run, start with the
 [Contributor quickstart](quickstart.md).
 
 ## Container vs native runtime matrix
 
 By default, `just` runs recipes inside pinned containers; `scripts/dev.sh` auto-detects host Blood
-`0.0.24` first and falls back to Docker.
+`0.0.25` first and falls back to Docker.
 
 | Mode | How to select | Toolchain / image | Typical use |
 |---|---|---|---|
-| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~3.86 GB) | Full checks (`just check`, Python, frontend, website, `docs-links`) |
-| Docker Blood-only | Default for `just check-blood` / `scripts/dev.sh --docker` | `zerodeck-blood-dev:0.0.24` (`tools/blood/Dockerfile`, ~1.54 GB) | Fast Blood checks, tests, builds, policy tools, release helpers |
-| Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev.sh --native` | Host Blood `0.0.24`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
+| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB) | Full checks (`just check`, Python, frontend, website, `docs-links`) |
+| Docker Blood-only | Default for `just check-blood` / `scripts/dev.sh --docker` | `zerodeck-blood-dev:0.0.25` (`tools/blood/Dockerfile`, ~1.54 GB) | Fast Blood checks, tests, builds, policy tools, release helpers |
+| Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev.sh --native` | Host Blood `0.0.25`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
 | Inside container | `just shell` (sets `ZERODECK_IN_CONTAINER=1`) | `zerodeck-dev:local` | Interactive shell where `just` runs natively automatically |
 | Privileged tests | `just test-privileged` (always Docker outside a container) | Compose `privileged-test` service (isolated cache volume) | Root-only privilege-drop and cwd-probe tests |
 
@@ -25,7 +25,7 @@ Key environment variables:
 | `ZERODECK_NATIVE` | Set to `1`/`true`/`yes` to run `just` recipes natively | unset (Docker) |
 | `ZERODECK_DEV_RUNTIME` | `scripts/dev.sh` runtime mode: `auto`, `native`, or `docker` | `auto` |
 | `ZERODECK_BLOOD_CACHE` | Host Blood package/workspace cache directory used by `just` and `scripts/dev.sh` | `$HOME/.cache/blood` |
-| `ZERODECK_BLOOD_IMAGE` | Override the Blood Docker image tag | `zerodeck-blood-dev:0.0.24` |
+| `ZERODECK_BLOOD_IMAGE` | Override the Blood Docker image tag | `zerodeck-blood-dev:0.0.25` |
 | `ZERODECK_DEV_IMAGE` | Override the full dev Docker image tag | `zerodeck-dev:local` |
 | `SERVER_PORT` | Default loopback port for `scripts/dev.sh` and `zerodeckd` | `1337` |
 | `ZERODECK_PORT` | Port override for `just smoke` and `just check-runtime` | `1337` |
@@ -33,13 +33,13 @@ Key environment variables:
 
 Important notes:
 
-- Both Blood Docker images (`zerodeck-dev:local` and `zerodeck-blood-dev:0.0.24`) are `linux/amd64`
+- Both Blood Docker images (`zerodeck-dev:local` and `zerodeck-blood-dev:0.0.25`) are `linux/amd64`
   only and link against a pinned Debian bookworm glibc 2.36 sysroot.
-- Blood `0.0.24` rejects a cache inside the checkout and refuses a cache owned by another UID.
+- Blood `0.0.25` rejects a cache inside the checkout and refuses a cache owned by another UID.
   `scripts/dev.sh` honors `ZERODECK_BLOOD_CACHE`, then `${XDG_CACHE_HOME:-$HOME/.cache}/blood`,
   and takes a `flock` lock beside the cache (`${base}/zerodeck-dev.lock`) so concurrent dev builds
   do not race on the cache.
-- Native prerequisites (when running with `ZERODECK_NATIVE=1` or `--native`): Blood `0.0.24` (with
+- Native prerequisites (when running with `ZERODECK_NATIVE=1` or `--native`): Blood `0.0.25` (with
   `BLOOD_STD_STORE`), Clang >= 16, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `python3` >= 3.10,
   Node >= 26 with `pnpm@12.29.0`, and `just` >= 1.59.0. Docker-only recipes (`lint-infra`,
   `py-test-on`, `py-matrix`, `smoke`, `up`, `dist`) still require Docker. See
@@ -75,8 +75,8 @@ the subcommand; flags that do not apply to the selected subcommand are rejected 
 | `--no-cef-check` | `run`, `setup` | Skip the Steam/CEF preflight line before launch |
 | `--build-only` | `run` | Prepare everything and exit without launching `zerodeckd` |
 | `--force-rebuild`, `--rebuild` | `run`, `setup` | Rebuild binaries and frontend even when timestamps look up to date |
-| `--docker` | `run`, `setup`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.24` even if host Blood exists |
-| `--native` | `run`, `setup`, `check`, `doctor` | Use host Blood `0.0.24` and never start Docker |
+| `--docker` | `run`, `setup`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.25` even if host Blood exists |
+| `--native` | `run`, `setup`, `check`, `doctor` | Use host Blood `0.0.25` and never start Docker |
 | `--check` | `run` | Legacy `dev-run.sh` alias: runs `check` instead of launching |
 | `-f`, `--follow` | `logs` | Follow `<home>/logs/daemon.log` |
 | `-y`, `--yes` | `clean` | Remove `<home>` without prompting |
@@ -144,7 +144,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 
 | Recipe | What it runs |
 |---|---|
-| `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.24`, installs workspace deps |
+| `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.25`, installs workspace deps |
 | `just check` | Full PR gate: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend, website, release script checks |
 | `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` |
 | `just dev [args]` | Calls `./scripts/dev.sh run [args]` (e.g. `just dev --port 1400`) |
@@ -181,10 +181,10 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 you must export `ZERODECK_EXPECTED_BUILD_ID` matching the `ZERODECK_BUILD_ID` baked into that image.
 See [Troubleshooting](troubleshooting.md#just-check-runtime-asks-for-zerodeck_expected_build_id).
 
-Note that `blood lint` is advisory only on Blood `0.0.24` (exits non-zero on style advisories) and
+Note that `blood lint` is advisory only on Blood `0.0.25` (exits non-zero on style advisories) and
 is not part of any gate.
 
-In Blood `0.0.24`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined in a single
+In Blood `0.0.25`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined in a single
 `blood test` invocation: `(seed: u64)` tests are seed-only (`--seeds`), while `(seed: u64, word: u64)`
 / `(seed: u64, mut t: std.Tape)` tests run under VM `--fuzz` (and `--seeds` for fixed seeds).
 `just fuzz-all` therefore runs both lanes for `packages/platform/archives` (which includes both
@@ -231,7 +231,7 @@ just check-protocol    # regenerate into .blood/dto-gen-out and diff byte-for-by
 just update-protocol   # regenerate and copy .blood/dto-gen-out/*.ts into frontend/src/protocol/generated/
 ```
 
-Prefix with `ZERODECK_NATIVE=1` when using host Blood `0.0.24`. See
+Prefix with `ZERODECK_NATIVE=1` when using host Blood `0.0.25`. See
 [`frontend/src/protocol/README.md`](../../frontend/src/protocol/README.md) for runtime validation
 details.
 

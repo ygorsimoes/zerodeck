@@ -10,7 +10,7 @@ priv fn choose_channel(
     now_ns: u64,
 ) -> ChooseResult {
     // Look for a matching channel release; if the catalog only carries a document signed for
-    // another channel, surface `ChannelMismatch` (`catalog.rs:450`, `tests/catalog.rs:285`).
+    // another channel, surface `ChannelMismatch`.
     let found_idx = 0u64
     let found = false
     let other_channel: Option<trust.Channel> = .None
@@ -51,7 +51,7 @@ priv fn choose_channel(
         return .Reason(.InvalidVersion { field: "version", value: rel.version.clone() })
     }
 
-    // Prerelease policy (`catalog.rs:647`, `tests/catalog.rs:394-455`, `ADR 0018`):
+    // Prerelease policy (ADR 0018):
     // - `stable` never selects prereleases (reserved for beta/testing).
     // - `beta`/`testing` require explicit `allow_prerelease`.
     if !cand_ver.pre.is_empty() && (channel == .Stable || !backend.allow_prerelease) {
@@ -62,7 +62,7 @@ priv fn choose_channel(
         return .Reason(.Quarantined { digest: rel.digest.clone() })
     }
 
-    // Installed version checks (`catalog.rs:651-664`): downgrade, already-installed, conflict.
+    // Installed version checks: downgrade, already-installed, conflict.
     let installed_opt: Option<str> = if current_version.is_empty() {
         .None
     } else {
@@ -94,7 +94,7 @@ priv fn choose_channel(
         .Some(current_version.clone())
     }
 
-    // Clear diagnosis for `min_updater > updater_version` (`catalog.rs:633-641,668-672`).
+    // Clear diagnosis for `min_updater > updater_version`.
     let .Some(req_up) = parse_semver(rel.min_updater) else {
         return .Reason(.InvalidVersion { field: "min_updater", value: rel.min_updater.clone() })
     }

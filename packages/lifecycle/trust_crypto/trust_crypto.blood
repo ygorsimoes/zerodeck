@@ -5,11 +5,9 @@
 /// `crypto_sign_verify_detached`, and `crypto_core_ed25519_is_valid_point`).
 /// Zero `dlsym`, fail-closed on `sodium_init() < 0`, and zero references to `std.crypto`.
 ///
-/// Contract mapped from:
-/// - `crates/zerodeck-updater/src/catalog.rs:703-726` (`parse_trusted_keys`, `signature_matches`,
-///   `verify_signature` using `VerifyingKey::verify_strict`)
-/// - `crates/zerodeck-updater/src/preview.rs:212-235,289-307` (verify exact raw bytes before
-///   parsing any descriptor or index field)
+/// Contract:
+/// - callers parse trusted keys and match signatures with `verify_strict` semantics;
+/// - callers verify the exact raw wire bytes before parsing any descriptor or index field.
 ///
 /// Strict verification rules enforced by `sodium_ed25519.c` + libsodium:
 /// - `signature.len == 64` and `pubkey.len == 32` (fail closed otherwise)
@@ -141,8 +139,7 @@ pub fn generate_keypair() -> Option<KeyPair> needs { SodiumSys } {
 
 /// Decodes a private key document into its 32-byte Ed25519 seed.
 ///
-/// Accepted encodings (matching `crates/zerodeck-release/src/signature.rs` plus raw 32-byte
-/// seed files):
+/// Accepted encodings:
 /// - raw 32-byte seed file;
 /// - 64-character hexadecimal seed with optional surrounding ASCII whitespace;
 /// - PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----` ... `-----END PRIVATE KEY-----`) carrying an

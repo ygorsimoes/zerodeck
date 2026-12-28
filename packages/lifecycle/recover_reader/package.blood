@@ -1,3 +1,4 @@
+/// Independent recovery-journal reader and crash-recovery planner for `zerodeck-recover`.
 Package {
     name: "recover_reader"
     version: "0.1.0"

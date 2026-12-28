@@ -1,29 +1,26 @@
 /// Pure administrative window projection (300 s plan TTL, 900 s operation lease).
 ///
-/// Contract sources:
-/// - Plan lifetime `300` seconds: `crates/zerodeck-updater/src/admin/check.rs:18`, applied per
-///   plan validation in `zerodeck-protocol/src/admin.rs:360-380`.
-/// - Operation lease `900` seconds: `crates/zerodeck-updater/src/admin/operation.rs:12-14` and
-///   the daemon's matching constant `crates/zerodeckd/src/admin.rs:15`.
-/// - Durable commit wins over expiry: controller `operation.rs:102-124`; daemon
-///   `crates/zerodeckd/src/admin.rs:118-132,261-296`.
-/// - Pending transaction keeps an operation live past its lease and may project a public phase:
-///   `operation.rs:118-124`, `admin.rs:273-286`.
+/// Contract:
+/// - Plan lifetime is 300 seconds, enforced per plan validation.
+/// - Operation lease is 900 seconds without a durable commit or pending transaction.
+/// - A durable commit wins over expiry; the controller and daemon check the same markers.
+/// - A pending transaction keeps an operation live past its lease and may project a public
+///   phase.
 ///
-/// The daemon only projects this view; the root controller owns persisting a transition
-/// (`operation.rs:104-111`). No real clock is read: `now_ns` is an explicit parameter.
+/// The daemon only projects this view; the root controller owns persisting a transition.
+/// No real clock is read: `now_ns` is an explicit parameter.
 namespace admin
 
 /// Seconds converted to the single unit used by this package.
 pub const NS_PER_SECOND: u64 = 1_000_000_000u64
 
-/// Plan TTL: 300 s (`check.rs:18`).
+/// Plan TTL: 300 s.
 pub const PLAN_WINDOW_NS: u64 = 300u64 * NS_PER_SECOND
 
-/// Operation lease without a commit or pending marker: 900 s (`operation.rs:14`).
+/// Operation lease without a commit or pending marker: 900 s.
 pub const OPERATION_LEASE_NS: u64 = 900u64 * NS_PER_SECOND
 
-/// Sanitized error stored by `operation.rs:105-110` when the lease expires.
+/// Sanitized error recorded when the operation lease expires.
 pub const LEASE_EXPIRED_ERROR: str =
     "the administrative operation lease expired before a terminal result"
 
@@ -36,7 +33,7 @@ pub const CLOCK_ROLLBACK_ERROR: str =
 /// `committed_transaction` is `state.update.json.last_committed_transaction`; `journal_marker` is
 /// the root recovery journal's `last-committed` file; `pending_transaction` is
 /// `state.update.json.pending.id`; `public_pending_phase` is the daemon's pure mapping from
-/// `public-status.json.pending.phase` (`crates/zerodeckd/src/admin.rs:247-296`).
+/// `public-status.json.pending.phase`.
 @derive(Eq)
 pub struct Markers {
     pub committed_transaction: Option<str>,
@@ -82,8 +79,8 @@ priv fn marker_is(marker: Option<str>, id: str) -> bool {
 
 /// True when either durable commit marker names this operation.
 ///
-/// Controller `operation.rs:102-117` checks `last_committed_transaction` and the recovery-journal
-/// marker; the daemon checks the same two proofs in `admin.rs:118-132,273-279`.
+/// Both the controller and the daemon check `last_committed_transaction` and the
+/// recovery-journal marker.
 pub fn has_durable_commit(markers: Markers, id: str) -> bool {
     marker_is(markers.committed_transaction, id)
         || marker_is(markers.journal_marker, id)
@@ -95,7 +92,7 @@ pub fn has_durable_commit(markers: Markers, id: str) -> bool {
 /// 1. matching durable commit -> `Succeeded` even after the lease and even on clock rollback;
 /// 2. matching pending transaction -> stay live past the lease (and project a public phase when
 ///    the current phase is `Applying`);
-/// 3. backwards clock -> fail closed (`Failed`), stronger than the Rust saturating subtraction;
+/// 3. backwards clock -> fail closed (`Failed`), stronger than a saturating subtraction;
 /// 4. lease exhausted (`now - started >= 900 s`) -> `Failed`;
 /// 5. otherwise -> unchanged and live.
 ///

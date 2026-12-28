@@ -1,8 +1,6 @@
 /// Monotonic sequence floors, trust-floor admission, and selection resolution.
 namespace trust
 
-// --- Monotonic state helpers ---
-
 /// Reads the current sequence floor for `channel` (0 if never recorded).
 pub fn channel_floor(state: TrustState, channel: Channel) -> u64 {
     let name = channel.as_str()
@@ -88,8 +86,7 @@ priv fn check_clock_and_expiry(
 ) -> Result<u64, RejectReason> {
     let now_s = now_ns / NS_PER_SEC
     let expires_s = expires_ns / NS_PER_SEC
-    // Trusted time only advances: clock rollback is a hard rejection, never a retreat
-    // (`crates/zerodeck-updater/src/catalog.rs:417-420`).
+    // Trusted time only advances: clock rollback is a hard rejection, never a retreat.
     match existing.trusted_time {
         .Some(floor_s) => {
             if now_s < floor_s {
@@ -98,7 +95,7 @@ priv fn check_clock_and_expiry(
         }
         .None => {}
     }
-    // Metadata expiration fails closed (`catalog.rs:455-459`, `preview.rs:197`).
+    // Metadata expiration fails closed.
     if expires_ns <= now_ns {
         return .Err(.MetadataExpired { expires_s, now_s })
     }
@@ -180,7 +177,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
             }
             let ch_name = channel.as_str()
             let floor = channel_floor(existing, channel)
-            // Match Rust `catalog.rs:465`: only a sequence below the floor is rejected.
+            // Only a sequence strictly below the floor is rejected.
             if sequence < floor {
                 return .Reject(.SequenceNotAdvancing {
                     scope: ch_name,
@@ -299,14 +296,14 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 }
                 let _ = incoming.insert_str_view(rev)
             }
-            // Local revocations are permanent (`main.rs:1627-1633`, `zerodeck-install.rs:1402`).
+            // Local revocations are permanent and may never be dropped by a renewing document.
             for known in existing.preview_revocations {
                 if !incoming.contains_str(known) {
                     return .Reject(.RevocationDropped { revocation: known.clone() })
                 }
             }
-            // Rust `main.rs:1627-1639`: existing order is preserved and only revocations not
-            // already present are appended; duplicates are never introduced or sorted away.
+            // Existing order is preserved and only revocations not already present are appended;
+            // duplicates are never introduced or sorted away.
             let merged = Vec.new<str>()
             for known in existing.preview_revocations {
                 merged.push(known.clone())

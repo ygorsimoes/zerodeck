@@ -1,4 +1,4 @@
-/// `boot_fs`: per-boot recovery marker adapter (`crates/zerodeck-updater/src/boot.rs`).
+/// `boot_fs`: per-boot recovery marker adapter.
 ///
 /// I/O adapter with `caps: [.Fs]`; boot-marker parsing is delegated to the single pure parser in
 /// `host.boot.parse_boot_marker` so launchers and recovery cannot drift.

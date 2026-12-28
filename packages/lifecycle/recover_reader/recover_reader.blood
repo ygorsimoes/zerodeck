@@ -1,15 +1,17 @@
 /// Independent recovery-journal reader (schema v1) for `zerodeck-recover`.
 ///
-/// This is intentionally a second implementation of the contract in
-/// `crates/zerodeck-recover/src/main.rs`, independent from `packages/lifecycle/journal` so a
-/// controller parser regression cannot make an interrupted transaction unreadable. It never
-/// touches `state/trust.json` and always requires canonical UUIDs
-/// (`crates/zerodeck-recover/src/main.rs:101-144`, ADR 0017).
+/// This is intentionally a second implementation of the recovery-journal contract,
+/// independent from `packages/lifecycle/journal` so a controller parser regression cannot make
+/// an interrupted transaction unreadable. It never touches `state/trust.json` and always
+/// requires canonical UUIDs (ADR 0017).
 namespace recover_reader
 
+/// Schema version of the v1 recovery journal.
 pub const JOURNAL_SCHEMA: u32 = 1u32
+/// Maximum recovery journal size accepted by the reader (1 MiB).
 pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
 
+/// One file mutation target described by a journal entry.
 @derive(Eq)
 pub struct Entry {
     pub path: str,
@@ -18,6 +20,7 @@ pub struct Entry {
     pub directory: bool,
 }
 
+/// One retained backup reference for a target path.
 @derive(Eq)
 pub struct BackupRef {
     pub path: str,
@@ -27,12 +30,14 @@ pub struct BackupRef {
     pub directory: bool,
 }
 
+/// Lifecycle phase of a v1 recovery journal (`mutating` or `committing`).
 @derive(Copy, Eq)
 pub enum Phase {
     Mutating,
     Committing,
 }
 
+/// Parsed recovery journal document.
 @derive(Eq)
 pub struct Journal {
     pub id: std.Uuid,
@@ -43,6 +48,7 @@ pub struct Journal {
     pub created_at: u64,
 }
 
+/// Typed failures from parsing a recovery journal.
 @derive(Eq)
 pub enum JournalError {
     MalformedJson,
@@ -58,6 +64,7 @@ pub enum JournalError {
     ForbiddenPath { path: str },
 }
 
+/// Stable machine-readable error code for a journal parse failure.
 pub fn JournalError.code(err: JournalError) -> str {
     match err {
         .MalformedJson => "malformed_json",
@@ -232,7 +239,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
         return .Err(.NonCanonicalUuid { value: id_raw })
     }
 
-    // Rust `zerodeck-recover` ignores `phase` and `created_at` entirely (unknown serde fields).
+    // The legacy recoverer ignores `phase` and `created_at` entirely (unknown JSON fields).
     // Keep the known wire value when present for deterministic round-trip tests, but never
     // reject a journal solely because those ignored fields are absent or use another spelling.
     let phase: Phase = match root.get_view("phase") {
@@ -254,7 +261,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
         .None => 0u64,
     }
 
-    // Rust `Journal` has `#[serde(default)] backups: Vec<Backup>`.
+    // Missing `backups` defaults to an empty array.
     let total: u64 = match root.get_view("backups") {
         .Some(v) => {
             if !v.is_array() {
@@ -324,7 +331,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
                 .Some(n) => n,
                 .None => return .Err(.InvalidField { field: "mode" }),
             },
-            // Rust `default_mode()` is 0o600 (`zerodeck-recover/src/main.rs:59-61`).
+            // Default mode is 0o600 for restored files.
             .None => 384u64,
         }
         if mode_number > 4294967295u64 {
@@ -372,7 +379,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
     })
 }
 
-/// Deterministic pretty encoding matching the Rust controller writer bytes (`mutating` /
+/// Deterministic pretty encoding matching the controller writer bytes (`mutating` /
 /// `committing` only) for differential round-trip tests.
 pub fn to_bytes(j: Journal) -> Vec<u8> {
     let writer = std.json.Writer.new()
@@ -430,8 +437,8 @@ enum MarkerOutcome {
     Ambiguous,
 }
 
-// `crates/zerodeck-recover/src/main.rs:109-120`: markers must be canonical UUID text; any other
-// spelling is ambiguous and cannot confirm a commit.
+// Markers must be canonical UUID text; any other spelling is ambiguous and cannot confirm a
+// commit.
 priv fn inspect_marker(marker: Option<str>, id: std.Uuid) -> MarkerOutcome {
     let .Some(raw) = marker else {
         return .Missing
@@ -469,11 +476,11 @@ pub fn decide_recovery_in_root(j: RecoveryState, canonical_root: str) -> Recover
 }
 
 /// Recovery decision with the recoverer's precedence:
-/// - abort marker wins over confirmation (`crates/zerodeck-updater/src/backup.rs:799-810`);
-/// - missing or different `last-committed` never confirms (`crates/zerodeck-recover/src/main.rs:116-129`);
+/// - abort marker wins over confirmation;
+/// - missing or different `last-committed` never confirms;
 /// - `last-committed` confirms only with an equal canonical UUID;
 /// - ambiguous markers do nothing;
-/// - trust (`state/trust.json`) is never restored (`zerodeck-recover/src/main.rs:4-6`).
+/// - trust (`state/trust.json`) is never restored (ADR 0017).
 pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
     decide_recovery_with_root(j, .None)
 }

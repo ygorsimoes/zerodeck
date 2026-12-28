@@ -7,12 +7,14 @@
 /// written before the first directory/file/link mutation.
 namespace host_fs
 
+/// Planned directory creation with an explicit POSIX mode.
 @derive(Eq)
 pub struct PlannedDir {
     pub path: str,
     pub mode: u32,
 }
 
+/// Planned durable copy of an existing source file to a destination.
 @derive(Eq)
 pub struct PlannedFile {
     pub source: str,
@@ -21,6 +23,7 @@ pub struct PlannedFile {
     pub secret: bool,
 }
 
+/// Planned durable write of inline bytes (unit, state or config content).
 @derive(Eq)
 pub struct PlannedContent {
     pub destination: str,
@@ -29,12 +32,14 @@ pub struct PlannedContent {
     pub secret: bool,
 }
 
+/// Planned symbolic link creation.
 @derive(Eq)
 pub struct PlannedLink {
     pub link: str,
     pub target: str,
 }
 
+/// Complete adapter-side description of one host installation transaction.
 @derive(Eq)
 pub struct InstallPlan {
     pub requires_root: bool,
@@ -47,6 +52,7 @@ pub struct InstallPlan {
     pub journal_paths: Vec<str>,
 }
 
+/// Counts and journal/marker paths returned after a plan is applied and committed.
 @derive(Eq)
 pub struct ApplyOutcome {
     pub changed: bool,
@@ -57,6 +63,7 @@ pub struct ApplyOutcome {
     pub marker_path: str,
 }
 
+/// Creates an empty install plan rooted at `root` for `transaction_id`.
 pub fn InstallPlan.new(root: str, transaction_id: std.Uuid, requires_root: bool) -> InstallPlan {
     InstallPlan {
         requires_root,
@@ -70,22 +77,27 @@ pub fn InstallPlan.new(root: str, transaction_id: std.Uuid, requires_root: bool)
     }
 }
 
+/// Adds a directory to create at `path` with `mode`.
 pub fn InstallPlan.add_dir(mut plan: InstallPlan, path: str, mode: u32) {
     plan.dirs.push(PlannedDir { path: path.clone(), mode })
 }
 
+/// Adds a durable file copy from `source` to `destination` with `mode`.
 pub fn InstallPlan.add_file(mut plan: InstallPlan, source: str, destination: str, mode: u32, secret: bool) {
     plan.files.push(PlannedFile { source: source.clone(), destination: destination.clone(), mode, secret })
 }
 
+/// Adds a durable inline-content write to `destination` with `mode`.
 pub fn InstallPlan.add_content(mut plan: InstallPlan, destination: str, bytes: Vec<u8>, mode: u32, secret: bool) {
     plan.contents.push(PlannedContent { destination: destination.clone(), bytes: bytes.clone(), mode, secret })
 }
 
+/// Adds a symbolic link at `link` targeting `target`.
 pub fn InstallPlan.add_link(mut plan: InstallPlan, link: str, target: str) {
     plan.links.push(PlannedLink { link: link.clone(), target: target.clone() })
 }
 
+/// Records an additional path to snapshot in the recovery journal.
 pub fn InstallPlan.journal_path(mut plan: InstallPlan, path: str) {
     plan.journal_paths.push(path.clone())
 }

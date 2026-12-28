@@ -1,11 +1,9 @@
 /// Preview index selection outside channel and descriptor sequences.
 namespace selection
 
-// --- Preview selection (strictly outside channel sequences, `ADR 0019`) ---
-
 /// Validates a preview index against `floor` (independent `preview_sequence`, permanent local
 /// revocations) and selects the highest `release_id` unexpired, unrevoked entry for `pr`
-/// (`crates/zerodeck-updater/src/preview.rs:314-325`).
+/// (strictly outside channel sequences, ADR 0019).
 pub fn select_preview(
     previews: Vec<PreviewEntry>,
     index_revocations: Vec<str>,

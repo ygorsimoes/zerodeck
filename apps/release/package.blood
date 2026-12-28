@@ -7,7 +7,7 @@
 /// through `trust_crypto`/`std.sys.Random`; no production signing path generates long-lived keys.
 Package {
     name: "release"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "release.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

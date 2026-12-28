@@ -58,7 +58,7 @@ the managed archive, manual archive, installer, recovery binary and deterministi
   "run_attempt": 1,
   "artifact_id": 15747054729,
   "scope": "full",
-  "version": "0.1.7",
+  "version": "0.1.0",
   "build_id": "ci-191-<40 hex>",
   "digest": "<managed 64 hex>",
   "size": 4770313,

@@ -52,7 +52,7 @@ test "help and version print the public contract" {
 
         let version = run_cli(["-V".clone()])
         assert version.exit_code == 0u8
-        assert version.stdout == "zerodeckctl 0.1.7\n"
+        assert version.stdout == "zerodeckctl 0.1.0\n"
         let version_long = run_cli(["--version".clone()])
         assert version_long.stdout == version.stdout
     }

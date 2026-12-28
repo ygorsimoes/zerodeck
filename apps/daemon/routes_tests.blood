@@ -279,7 +279,7 @@ test "admin status is typed without controller probe and admin plan/apply valida
             assert result_json.contains("\"schema\":1")
             assert result_json.contains("\"admin_authorization\":\"unavailable\"")
             assert result_json.contains("\"capabilities\":[\"qam-status-v2\"]")
-            assert result_json.contains("\"version\":\"0.1.7\"")
+            assert result_json.contains("\"version\":\"0.1.0\"")
         }
         _ => assert false,
     }

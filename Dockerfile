@@ -254,7 +254,7 @@ RUN --mount=type=cache,target=/root/.cache/blood \
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # x-zerodeck-start-version
-ARG VERSION=0.1.7
+ARG VERSION=0.1.0
 # x-zerodeck-end
 # The build identity is compiled into `zerodeckd` and recorded in the managed generation's
 # `release.json`; the daemon refuses a generation whose manifest does not match. Local builds may

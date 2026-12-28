@@ -13,7 +13,7 @@ pub const CHANNEL_DAY: u64 = 86_400u64
 pub const CHANNEL_DESCRIPTOR_LIFETIME: u64 = 180u64 * CHANNEL_DAY
 pub const CHANNEL_DESCRIPTOR_RENEW: u64 = 30u64 * CHANNEL_DAY
 pub const CHANNEL_RENEW: u64 = 30u64 * CHANNEL_DAY
-pub const CHANNEL_MIN_UPDATER: str = "0.1.0"
+pub const CHANNEL_MIN_UPDATER: str = contracts.version.MIN_UPDATER_VERSION
 pub const CHANNEL_SCHEMA: u32 = 1u32
 
 pub struct InstallManifestDocument {

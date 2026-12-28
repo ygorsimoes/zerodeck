@@ -8,7 +8,7 @@
 Package {
     name: "notify"
     src: "."
-    version: "0.1.7"
+    version: "0.1.0"
     caps: []
     test_caps: [.Fs]
     ffi: Ffi {

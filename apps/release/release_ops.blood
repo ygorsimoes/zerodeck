@@ -1317,7 +1317,15 @@ pub fn compute_plan_remote(
     if tags.contains(tag.clone()) && !draft_resumable_for_tag {
         blocked_reason = .Some("tag ${tag} is already reserved; omit --version or choose the next number")
     }
-    if no_new_stable_commits && blocked_reason is .None && !draft_resumable_for_tag {
+    // First-release exception: when the channel has no published release yet
+    // (stable: published_stable is .None; beta: latest_any is .None), deriving
+    // the floor version itself is expected, not an empty repeat release.
+    let channel_has_published: bool = if channel == "stable" {
+        published_stable is .Some(_)
+    } else {
+        latest_any is .Some(_)
+    }
+    if no_new_stable_commits && channel_has_published && blocked_reason is .None && !draft_resumable_for_tag {
         return .Err("no releasable commits since ${stable_floor}; refusing to cut an empty release")
     }
     .Ok(ReleasePlan {

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "controller_version": "0.1.7",
+  "controller_version": "0.1.0",
   "current": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "last_confirmed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "rollback": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",

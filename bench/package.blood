@@ -6,7 +6,7 @@
 /// `Env`/`Fs`/`Process`/`Clock` as declared by `test_caps`.
 Package {
     name: "bench"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "bench.main"
     caps: [.Stdio, .Process, .Env, .Fs, .Clock]
     test_caps: [.Env, .Fs, .Process, .Clock]

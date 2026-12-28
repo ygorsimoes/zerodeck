@@ -1,11 +1,18 @@
+/**
+ * Local plugin install/uninstall RPC helpers. The daemon owns path jailing, archive validation
+ * and confirmation state; these helpers only shape the calls the QAM sends.
+ */
+
 import type { WSRouter } from '../../wsrouter.ts';
 
+/** Arguments for installing a plugin archive from a local path, optionally pinning its digest. */
 export interface LocalPluginInstall {
   path: string;
   router: Pick<WSRouter, 'call'>;
   sha256?: string;
 }
 
+/** Arguments for uninstalling one plugin; `confirmed` must be true before the mutating call. */
 export interface PluginUninstall {
   router: Pick<WSRouter, 'call'>;
   confirmed: boolean;

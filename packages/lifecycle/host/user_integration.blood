@@ -1,8 +1,6 @@
 /// Pure user-level integration ownership and cleanup rules (ADR 0012).
 ///
-/// Rewritten in Blood from:
-/// - `crates/zerodeck-updater/src/user_integration.rs`
-/// - `docs/architecture/adr/0012-user-integration-provenance.md`
+/// Implements `docs/architecture/adr/0012-user-integration-provenance.md`.
 ///
 /// Zero I/O (`caps: []`). Only artifacts with proven installer provenance (`created == true`,
 /// inside the canonical target home, non-symlink, matching recorded symlink target or SHA-256)
@@ -10,14 +8,20 @@
 /// legacy cleanup and preserve every file and the record itself untouched.
 namespace host
 
-// `crates/zerodeck-updater/src/user_integration.rs:19-33`.
+/// Current schema version of the user integration record.
 pub const INTEGRATION_SCHEMA: u32 = 2u32
+/// Relative path of the integration record under the user's home.
 pub const INTEGRATION_RELATIVE: str = ".local/state/zerodeck/install-integration.json"
+/// Opening marker of the managed shell PATH block.
 pub const PATH_BLOCK_BEGIN: str = "# >>> zerodeck PATH >>>"
+/// Closing marker of the managed shell PATH block.
 pub const PATH_BLOCK_END: str = "# <<< zerodeck PATH <<<"
+/// Maximum integration record size (1 MiB).
 pub const MAX_RECORD_BYTES: u64 = 1024u64 * 1024u64
+/// Maximum shell file or desktop entry size accepted for integration cleanup (4 MiB).
 pub const MAX_SHELL_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
+/// Returns the closed set of shell startup files that may carry the managed PATH block.
 pub fn allowed_shell_file_names() -> Vec<str> {
     let names = Vec.with_capacity<str>(6u64)
     names.push(".profile")
@@ -29,15 +33,17 @@ pub fn allowed_shell_file_names() -> Vec<str> {
     names
 }
 
+/// True when `name` is one of the allowed shell startup filenames.
 pub fn is_allowed_shell_file(name: str) -> bool {
     str_vec_contains(allowed_shell_file_names(), name)
 }
 
+/// True when `name` is a ZeroDeck-managed desktop entry (`zerodeck-*.desktop`).
 pub fn is_allowed_desktop_entry_name(name: str) -> bool {
     name.starts_with("zerodeck-") && name.ends_with(".desktop")
 }
 
-/// Recorded symlink entry (`user_integration.rs:62-67`).
+/// Recorded symlink entry.
 @derive(Eq)
 pub struct RecordedLink {
     pub path: str,
@@ -45,7 +51,7 @@ pub struct RecordedLink {
     pub created: bool,
 }
 
-/// Recorded shell block or desktop entry (`user_integration.rs:70-74`).
+/// Recorded shell block or desktop entry.
 @derive(Eq)
 pub struct RecordedFile {
     pub path: str,
@@ -53,7 +59,7 @@ pub struct RecordedFile {
     pub created: bool,
 }
 
-/// Validated integration record (`user_integration.rs:53-59`).
+/// Validated integration record.
 @derive(Eq)
 pub struct IntegrationRecord {
     pub schema: u32,
@@ -64,7 +70,7 @@ pub struct IntegrationRecord {
     pub desktop_entries: Vec<RecordedFile>,
 }
 
-/// State of reading the integration record (`user_integration.rs:37-49`).
+/// State of reading the integration record.
 @derive(Eq)
 pub enum IntegrationRecordState {
     Missing,
@@ -74,7 +80,7 @@ pub enum IntegrationRecordState {
     Unreadable { reason: str },
 }
 
-/// Observed symlink facts passed in by the adapter (`user_integration.rs:394-409`).
+/// Observed symlink facts passed in by the adapter.
 @derive(Eq)
 pub struct LinkFact {
     pub path: str,
@@ -84,8 +90,7 @@ pub struct LinkFact {
     pub actual_target: str,
 }
 
-/// Observed regular-file facts for shell files and desktop entries
-/// (`user_integration.rs:411-458`).
+/// Observed regular-file facts for shell files and desktop entries.
 @derive(Eq)
 pub struct IntegrationFileFact {
     pub path: str,
@@ -102,7 +107,7 @@ pub struct IntegrationFileFact {
     pub has_end_marker: bool,
 }
 
-/// Side-effect-free cleanup plan (`user_integration.rs:78-88`).
+/// Side-effect-free cleanup plan.
 @derive(Eq)
 pub struct UserIntegrationPlan {
     pub user_home: str,
@@ -113,7 +118,7 @@ pub struct UserIntegrationPlan {
     pub rewrite_record: bool,
 }
 
-/// Post-cleanup disposition of `install-integration.json` (`user_integration.rs:581-634`).
+/// Post-cleanup disposition of `install-integration.json`.
 @derive(Copy, Eq)
 pub enum RecordUpdate {
     PreserveUntouched,
@@ -121,7 +126,7 @@ pub enum RecordUpdate {
     Delete,
 }
 
-/// Parses and validates an integration record document (`user_integration.rs:102-222`).
+/// Parses and validates an integration record document.
 ///
 /// Schema 1 legacy `link` field is read with `created = false` (conservative).
 pub fn parse_integration_record(
@@ -179,7 +184,7 @@ pub fn parse_integration_record(
     }
 
     let links = Vec.new<RecordedLink>()
-    // Schema 1 did not distinguish created vs pre-existing link (`user_integration.rs:154-161`).
+    // Schema 1 did not distinguish created vs pre-existing link.
     if value.get_view("link") is .Some(link_v) {
         if link_v.as_str() is .Some(link_path) {
             links.push(RecordedLink { path: link_path.clone(), target: "", created: false })
@@ -300,14 +305,12 @@ priv fn find_file_fact(facts: Vec<IntegrationFileFact>, path: str) -> Option<Int
     .None
 }
 
-/// True when `path` is inside canonical `user_home` without `..` traversal
-/// (`user_integration.rs:460-466`).
+/// True when `path` is inside canonical `user_home` without `..` traversal.
 pub fn is_inside_home(path: str, user_home: str) -> bool {
     is_absolute_normalized(path) && path_is_within(path, user_home)
 }
 
-/// Validates a recorded `zerodeck` symlink against observed disk facts
-/// (`user_integration.rs:394-409`).
+/// Validates a recorded `zerodeck` symlink against observed disk facts.
 pub fn is_safe_recorded_link(link: RecordedLink, user_home: str, fact: LinkFact) -> bool {
     if !link.created {
         return false
@@ -327,8 +330,7 @@ pub fn is_safe_recorded_link(link: RecordedLink, user_home: str, fact: LinkFact)
     fact.actual_target == link.target
 }
 
-/// Validates a recorded shell file block against observed disk facts
-/// (`user_integration.rs:411-425`).
+/// Validates a recorded shell file block against observed disk facts.
 pub fn validate_recorded_shell_file(
     path: str,
     expected_sha256: str,
@@ -356,8 +358,7 @@ pub fn validate_recorded_shell_file(
     .Ok(())
 }
 
-/// Validates a recorded Desktop entry against observed disk facts
-/// (`user_integration.rs:427-443`).
+/// Validates a recorded Desktop entry against observed disk facts.
 pub fn validate_recorded_desktop_entry(
     path: str,
     expected_sha256: str,
@@ -382,8 +383,7 @@ pub fn validate_recorded_desktop_entry(
     .Ok(())
 }
 
-/// Plans user-level cleanup from parsed record state and disk facts
-/// (`user_integration.rs:226-318`).
+/// Plans user-level cleanup from parsed record state and disk facts.
 pub fn plan_user_integration(
     user_home: str,
     record_state: IntegrationRecordState,
@@ -512,8 +512,8 @@ pub fn plan_user_integration(
     }
 }
 
-/// Checks whether a shell PATH block may be appended idempotently (`user_integration.rs:322-350`,
-/// ADR 0012). Fish and unknown shells are refused.
+/// Checks whether a shell PATH block may be appended idempotently (ADR 0012). Fish and unknown
+/// shells are refused.
 pub fn can_integrate_shell(
     shell: str,
     user_home: str,
@@ -545,8 +545,7 @@ pub fn can_integrate_shell(
     true
 }
 
-/// Decides whether `install-integration.json` is kept untouched, rewritten, or deleted
-/// (`user_integration.rs:560-634`).
+/// Decides whether `install-integration.json` is kept untouched, rewritten, or deleted.
 pub fn decide_record_after_cleanup(
     rewrite_record: bool,
     remaining_links: u64,

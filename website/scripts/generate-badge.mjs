@@ -16,20 +16,44 @@ function escapeXml(value) {
 
 export function renderBloodBadge(version) {
   const label = escapeXml(version);
-  const leftWidth = 42;
+  const leftWidth = 45;
   const rightWidth = Math.max(56, version.length * 7 + 14);
   const width = leftWidth + rightWidth;
-  const rightTextX = leftWidth + rightWidth / 2;
+  const leftTextX = leftWidth * 5;
+  const rightTextX = (leftWidth + rightWidth / 2) * 10;
+  const leftTextLength = (leftWidth - 10) * 10;
+  const rightTextLength = (rightWidth - 10) * 10;
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="20" viewBox="0 0 ${width} 20" role="img" aria-label="blood ${label}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="18" viewBox="0 0 ${width} 18" role="img" aria-label="blood ${label}">`,
     `  <title>blood ${label}</title>`,
-    '  <g shape-rendering="crispEdges">',
-    `    <rect width="${leftWidth}" height="20" fill="#0a0507"/>`,
-    `    <rect x="${leftWidth}" width="${rightWidth}" height="20" fill="#c1121f"/>`,
+    '  <filter id="blur"><feGaussianBlur stdDeviation="16"/></filter>',
+    '  <linearGradient id="s" x2="0" y2="100%">',
+    '    <stop offset="0" stop-color="#fff" stop-opacity=".7"/>',
+    '    <stop offset=".1" stop-color="#aaa" stop-opacity=".1"/>',
+    '    <stop offset=".9" stop-color="#000" stop-opacity=".3"/>',
+    '    <stop offset="1" stop-color="#000" stop-opacity=".5"/>',
+    '  </linearGradient>',
+    `  <clipPath id="r"><rect width="${width}" height="18" rx="4"/></clipPath>`,
+    '  <g clip-path="url(#r)">',
+    `    <rect width="${leftWidth}" height="18" fill="#0a0507"/>`,
+    `    <rect x="${leftWidth}" width="${rightWidth}" height="18" fill="#c1121f"/>`,
+    `    <rect width="${width}" height="18" fill="url(#s)"/>`,
     '  </g>',
-    '  <g fill="#f4e9ea" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" font-weight="600">',
-    `    <text x="${leftWidth / 2}" y="14">blood</text>`,
-    `    <text x="${rightTextX}" y="14">${label}</text>`,
+    '  <g fill="#f4e9ea" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">',
+    '    <g transform="scale(.1)">',
+    '      <g aria-hidden="true" fill="#010101">',
+    `        <text x="${leftTextX}" y="140" fill-opacity=".8" filter="url(#blur)" textLength="${leftTextLength}">blood</text>`,
+    `        <text x="${leftTextX}" y="140" fill-opacity=".3" textLength="${leftTextLength}">blood</text>`,
+    '      </g>',
+    `      <text x="${leftTextX}" y="130" textLength="${leftTextLength}">blood</text>`,
+    '    </g>',
+    '    <g transform="scale(.1)">',
+    '      <g aria-hidden="true" fill="#010101">',
+    `        <text x="${rightTextX}" y="140" fill-opacity=".8" filter="url(#blur)" textLength="${rightTextLength}">${label}</text>`,
+    `        <text x="${rightTextX}" y="140" fill-opacity=".3" textLength="${rightTextLength}">${label}</text>`,
+    '      </g>',
+    `      <text x="${rightTextX}" y="130" textLength="${rightTextLength}">${label}</text>`,
+    '    </g>',
     '  </g>',
     '</svg>',
     '',

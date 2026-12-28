@@ -1,8 +1,7 @@
 /// Time-based next decisions and event application for `CefMachine`.
 namespace steam
 
-/// Advances time-based transitions and returns the next single loop decision
-/// (`crates/zerodeck-cef/src/state.rs:667-760`).
+/// Advances time-based transitions and returns the next single loop decision.
 pub fn CefMachine.next_decision(mut m: CefMachine, now_ns: u64) -> Decision {
     if m.phase == .Active {
         let stale = !m.has_last_heartbeat

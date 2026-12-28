@@ -5,6 +5,7 @@
 /// output is a usage error (exit 2). Parsing performs no I/O and takes no capabilities.
 namespace bench
 
+/// Parsed top-level CLI action, including the validated `Config` for `run`.
 @derive(Eq)
 pub enum BenchCommand {
     Help,
@@ -17,6 +18,8 @@ priv fn usage(message: str) -> BenchError {
     BenchError.new(.Usage, message)
 }
 
+/// Returns the default `run` configuration: `quick` profile, ZeroDeck target, all scenarios,
+/// output under `bench/results`.
 pub fn default_config() -> Config {
     let targets: Vec<TargetId> = []
     targets.push(.Zerodeck)
@@ -28,10 +31,13 @@ pub fn default_config() -> Config {
     }
 }
 
+/// Returns the `--help` text documenting commands, options, defaults, deferred v1 features and
+/// exit codes.
 pub fn help_text() -> str {
     "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal."
 }
 
+/// Returns the `--version` line embedding the workspace `contracts.version.DECLARED_VERSION`.
 pub fn version_text() -> str {
     "zerodeck-bench ${contracts.version.DECLARED_VERSION}"
 }

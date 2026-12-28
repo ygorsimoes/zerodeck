@@ -1,3 +1,4 @@
+/// Pure host install/upgrade/uninstall transaction machine, manifests, and user-integration rules.
 Package {
     name: "host"
     version: "0.1.0"

@@ -1,6 +1,7 @@
 /// Canonical release asset names shared by packaging, publication and qualification.
 ///
-/// Pure port of `crates/zerodeck-release/src/assets.rs` (no capabilities).
+/// Pure name rules (no capabilities) shared by every release module so archives, checksums,
+/// `candidate.json` and publication always agree on the exact asset set.
 namespace release
 
 /// Canonical desktop launcher name.

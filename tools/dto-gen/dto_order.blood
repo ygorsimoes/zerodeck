@@ -1,12 +1,11 @@
 /// Deterministic DTO ordering and deep-copy helpers for the generator.
 namespace dto_gen
 
-// --- Deterministic byte-order helpers ------------------------------------------
-
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
+/// Locale-independent byte-wise string ordering (the generator must not depend on host locale).
 pub fn str_lt(a: str, b: str) -> bool {
     let n = min_u64(a.len(), b.len())
     for i in 0u64..n {
@@ -19,6 +18,7 @@ pub fn str_lt(a: str, b: str) -> bool {
     a.len() < b.len()
 }
 
+/// Sorts strings in place using `str_lt` (insertion sort; input lists are small).
 pub fn sort_strings(mut items: Vec<str>) {
     let n = items.len()
     if n < 2 {
@@ -69,8 +69,7 @@ priv fn sort_dtos(mut dtos: Vec<DtoSpec>) {
     if n < 2 {
         return
     }
-    // Sort by name using an index array so we only swap structs via helper copy.
-    // Simpler: rebuild sorted Vec using repeated selection of minimum.
+    // Selection-sort by name into a fresh Vec; copies via `clone_dto` avoid aliasing owned fields.
     let used = Vec.with_capacity<bool>(n)
     for _i in 0u64..n {
         used.push(false)

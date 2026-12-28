@@ -1,3 +1,10 @@
+/**
+ * Focus and activation handling for the QAM panel in the visible Steam document.
+ *
+ * Spatial navigation stays with Steam; this module only moves focus on open/close and handles
+ * Enter/Space activation and Back when focus is inside the panel.
+ */
+
 import type { QamContext } from './context.ts';
 
 const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';

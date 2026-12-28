@@ -192,6 +192,8 @@ fn ops_qam_status_json(
     ops_json_writer_text(move w)
 }
 
+/// Reads or writes the persisted native QAM mode (`status`, `off`, `auto`, `on`), reporting the
+/// effective mode and runtime confirmation state; invalid actions return a usage error.
 pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Env
 } {
@@ -313,6 +315,9 @@ fn ops_loopback_post_reset(
     )
 }
 
+/// Fetches an ephemeral auth token from the local daemon's `/auth/token` endpoint and posts to
+/// `/cef/reset` to clear the CEF safe-mode latch; refuses non-loopback endpoints and non-`true`
+/// responses.
 pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
     std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient

@@ -5,8 +5,11 @@ namespace controller
 /// Result of a verified streamed download to an exclusive temporary file.
 @derive(Eq)
 pub struct NetDownloaded {
+    /// Path of the verified temporary file under the update root; the caller owns cleanup.
     pub path: str,
+    /// Hex SHA-256 of the streamed bytes, matching the expected digest.
     pub digest: str,
+    /// Number of bytes written to `path`, matching the expected size.
     pub size: u64,
 }
 

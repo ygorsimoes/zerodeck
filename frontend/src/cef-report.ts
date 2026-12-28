@@ -7,20 +7,24 @@
  * never throws from here.
  */
 
+/** Tuple identifying the CEF instance, context and attempt that produced this page. */
 export interface CefInjectionInfo {
   instance?: string;
   context?: string;
   attempt?: string;
 }
 
+/** Reported bootstrap result: active runtime, recognized unsupported runtime, or failure. */
 export type BootstrapOutcome = 'ready' | 'incompatible' | 'failed';
 
+/** Body of one `/cef/bootstrap` report; a missing reason means the strategy succeeded. */
 export interface BootstrapReport {
   outcome: BootstrapOutcome;
   strategy: string;
   reason?: string;
 }
 
+/** Injectable transport and non-fatal error sink for {@link reportBootstrap}. */
 export interface ReportDeps {
   fetch?: typeof fetch;
   /** Receives a non-fatal transport failure so the page can log it once. */

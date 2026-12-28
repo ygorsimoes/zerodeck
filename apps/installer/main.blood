@@ -125,7 +125,7 @@ fn valid_url(url: str, allow_http: bool) -> bool {
     if is_http && !allow_http {
         return false
     }
-    // Reject credentials, query and fragment like the Rust URL policy.
+    // Reject credentials, query and fragment so outbound URLs cannot smuggle authority.
     let after_scheme = if is_https { host.str_slice(url.clone(), 8u64, url.len()) } else { host.str_slice(url.clone(), 7u64, url.len()) }
     if after_scheme.len() == 0u64 {
         return false
@@ -146,6 +146,9 @@ fn canonical_channel(raw: str) -> Option<str> {
     }
 }
 
+/// True if the invocation should re-exec under `sudo`: a non-root caller without `--no-sudo`
+/// needs elevation for mutating commands, and also for `--check` when the update root exists
+/// because read-only checks still read root-owned state.
 pub fn should_elevate(euid: u32, no_sudo: bool, check: bool, root_exists: bool) -> bool {
     if no_sudo || euid == 0u32 {
         return false
@@ -930,6 +933,8 @@ fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, 
     }
 }
 
+/// Dispatches a parsed CLI command to its implementation (`host`, `install`, `verify` or
+/// `plan`), returning `Done` on success or a `Failed` report on rejection.
 pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
@@ -943,6 +948,8 @@ pub fn execute(parsed: ParsedCli) -> Result<Done, Failed> needs {
     }
 }
 
+/// Entry point for `zerodeck-install`: parses argv, provides the native DNS/TLS and safe-FS
+/// adapters, dispatches the command, emits reports and exits with the resulting status code.
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
     provide { dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {

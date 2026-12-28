@@ -11,14 +11,17 @@
 ///   invalid cgroups yield `None` with an explicit reason; container-wide `cpu.stat` is never used.
 namespace bench
 
+/// Reason recorded whenever no validated dedicated cgroup v2 is available for CPU measurement.
 pub const NO_CGROUP_REASON: str = "no validated dedicated cgroup (set ZERODECK_BENCH_CGROUP to a delegated cgroup v2)"
 
+/// Error returned by metric collection/parsing: a stable `class` plus a human-readable message.
 @derive(Eq)
 pub struct MetricError {
     pub class: str
     pub message: str
 }
 
+/// Constructs a `MetricError`, cloning `class` and `message`.
 pub fn MetricError.new(class: str, message: str) -> MetricError {
     MetricError {
         class: class.clone(),
@@ -26,12 +29,14 @@ pub fn MetricError.new(class: str, message: str) -> MetricError {
     }
 }
 
+/// Process identity combining PID and `/proc` starttime; starttime detects PID reuse.
 @derive(Copy, Eq)
 pub struct ProcId {
     pub pid: u64
     pub starttime: u64
 }
 
+/// Selected fields parsed from `/proc/<pid>/stat` for process-tree discovery.
 @derive(Copy, Eq)
 pub struct ProcStatFull {
     pub pid: u64
@@ -41,6 +46,7 @@ pub struct ProcStatFull {
     pub starttime: u64
 }
 
+/// Raw `/proc` snapshots for one process captured before offline PSS evaluation.
 @derive(Eq)
 pub struct ProcPssSnapshot {
     pub pid: u64
@@ -49,6 +55,8 @@ pub struct ProcPssSnapshot {
     pub smaps_text: Option<str>
 }
 
+/// Aggregated PSS sample for a process tree. `complete` is false whenever any PID was missing,
+/// reused, or malformed, in which case `missing` and `reason` explain why.
 @derive(Eq)
 pub struct PssSample {
     pub total_kib: u64
@@ -58,18 +66,21 @@ pub struct PssSample {
     pub reason: Option<str>
 }
 
+/// Validated dedicated cgroup v2 information: canonical path and current `usage_usec`.
 @derive(Eq)
 pub struct CgroupInfo {
     pub path: str
     pub usage_usec: u64
 }
 
+/// Pair of cgroup `usage_usec` reading and elapsed microseconds for delta computation.
 @derive(Copy, Eq)
 pub struct CgroupSample {
     pub usage_usec: u64
     pub elapsed_us: i64
 }
 
+/// Nearest-rank summary over a non-empty sorted sample set.
 @derive(Copy, Eq)
 pub struct QuantileSummary {
     pub p50: u64
@@ -89,6 +100,7 @@ pub fn monotonic_now_ns() -> u64 {
     std.perf.now_ns()
 }
 
+/// Converts nanoseconds to milliseconds as a float for report display (not for quantiles).
 pub fn ns_to_ms_f64(ns: u64) -> f64 {
     ns.to_f64() / 1_000_000.0
 }

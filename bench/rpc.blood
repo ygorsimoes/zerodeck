@@ -8,6 +8,7 @@
 /// `pipeline` borrow `mut session: RpcSession` and `close_session` consumes `move session`.
 namespace bench
 
+/// Result of an adapter `http_get`: HTTP status, response body and adapter-measured elapsed ns.
 @derive(Eq)
 pub struct HttpResponse {
     pub status: u16
@@ -15,12 +16,15 @@ pub struct HttpResponse {
     pub elapsed_ns: u64
 }
 
+/// Classified RPC/transport error; messages are redacted before crossing the public API.
 @derive(Eq)
 pub struct RpcError {
     pub class: str
     pub message: str
 }
 
+/// One RPC call outcome: `ok`, adapter-measured `elapsed_ns`, error class/JSON on failure or
+/// `value_json` on success.
 @derive(Eq)
 pub struct RpcSample {
     pub ok: bool
@@ -30,12 +34,15 @@ pub struct RpcSample {
     pub value_json: Option<str>
 }
 
+/// One RPC call to include in a pipeline: route and pre-encoded JSON args array.
 @derive(Eq)
 pub struct CallRequest {
     pub route: str
     pub args_json: str
 }
 
+/// Verified readiness information for a target daemon: version, build id, readiness flags and
+/// the observed plugin names.
 @derive(Eq)
 pub struct ReadyInfo {
     pub version: str
@@ -45,6 +52,8 @@ pub struct ReadyInfo {
     pub plugins: Vec<str>
 }
 
+/// State of a long-lived transport adapter subprocess: linear `IoChild`, buffered stdout, next
+/// request id and closed flag. `call`/`pipeline` borrow it mutably; `close_session` consumes it.
 pub struct RpcSession {
     priv child: std.sys.IoChild
     priv rx_buf: std.bytes.Bytes
@@ -52,6 +61,7 @@ pub struct RpcSession {
     priv closed: bool
 }
 
+/// Constructs an `RpcError`, cloning `class` and `message`.
 pub fn RpcError.new(class: str, message: str) -> RpcError {
     RpcError {
         class: class.clone(),
@@ -101,6 +111,7 @@ priv fn python_bin() -> str needs { std.sys.Env } {
 
 // ─── Pure JSON request encoders and response parsers (unit-tested with no caps) ───────────────
 
+/// Encodes a JSONL adapter request for a loopback HTTP GET with no extra headers.
 pub fn encode_http_get_req(port: u16, path: str, timeout_ms: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -112,6 +123,7 @@ pub fn encode_http_get_req(port: u16, path: str, timeout_ms: u64) -> str {
     w.finish()
 }
 
+/// Encodes a loopback HTTP GET carrying `X-Decky-Auth` in the request headers.
 pub fn encode_http_get_auth_req(port: u16, path: str, token: str, timeout_ms: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -127,6 +139,7 @@ pub fn encode_http_get_auth_req(port: u16, path: str, token: str, timeout_ms: u6
     w.finish()
 }
 
+/// Encodes a WebSocket open request with auth token, logical session id and timeout.
 pub fn encode_open_req(port: u16, token: str, session_id: str, timeout_ms: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -151,6 +164,8 @@ priv fn validate_args_array(args_json: str) -> Result<(), RpcError> {
     .Ok(())
 }
 
+/// Encodes a single RPC call request; rejects empty routes or `args_json` that is not a valid JSON
+/// array, and accepts only raw-embedding-safe payloads.
 pub fn encode_call_req(id: u64, route: str, args_json: str, timeout_ms: u64) -> Result<str, RpcError> {
     if route.len() == 0u64 {
         return .Err(RpcError.new("protocol", "route must be non-empty"))
@@ -175,6 +190,8 @@ pub fn encode_call_req(id: u64, route: str, args_json: str, timeout_ms: u64) -> 
     .Ok(w.finish())
 }
 
+/// Encodes a pipeline request assigning ids `start_id..start_id+len-1`; rejects zero
+/// `max_in_flight`, empty routes or invalid args arrays.
 pub fn encode_pipeline_req(
     start_id: u64,
     requests: Vec<CallRequest>,
@@ -236,6 +253,8 @@ priv fn parse_adapter_error_obj(obj: std.json.Value, default_msg: str) -> RpcErr
     RpcError.new(class, msg)
 }
 
+/// Parses and validates an adapter `http_get` response line; malformed JSON, missing fields,
+/// out-of-range status (outside 100..=599) or adapter errors become `RpcError`.
 pub fn parse_http_get_resp(line: str) -> Result<HttpResponse, RpcError> {
     let obj = try {
         std.json.Value.parse(line)?
@@ -282,6 +301,7 @@ pub fn parse_http_get_resp(line: str) -> Result<HttpResponse, RpcError> {
     })
 }
 
+/// Parses and validates an adapter `open` response, returning the handshake elapsed ns or `RpcError`.
 pub fn parse_open_resp(line: str) -> Result<u64, RpcError> {
     let obj = try {
         std.json.Value.parse(line)?
@@ -370,6 +390,8 @@ priv fn parse_call_sample_value(obj: std.json.Value, expected_id: u64) -> RpcSam
     }
 }
 
+/// Parses one adapter call response line against `expected_id`; protocol/shape/id errors are
+/// returned as failed `RpcSample` values rather than exceptions.
 pub fn parse_call_sample(line: str, expected_id: u64) -> RpcSample {
     let obj = try {
         std.json.Value.parse(line)?
@@ -389,11 +411,15 @@ priv fn all_failed_samples(count: u64, class: str, message: str) -> Vec<RpcSampl
     out
 }
 
+/// Result of a pipeline request: per-request samples in request order plus the adapter-measured
+/// execution window in nanoseconds.
 pub struct PipelineResult {
     pub samples: Vec<RpcSample>
     pub window_ns: u64
 }
 
+/// Parses and validates a pipeline response, returning exactly `expected_count` samples; any
+/// protocol or count mismatch marks all samples failed while still reporting a window if present.
 pub fn parse_pipeline_resp(line: str, start_id: u64, expected_count: u64) -> PipelineResult {
     let obj = try {
         std.json.Value.parse(line)?
@@ -812,6 +838,8 @@ priv fn session_http_get(
 
 // ─── Public RPC API ───────────────────────────────────────────────────────────────────────────
 
+/// Performs a one-shot loopback HTTP GET through a freshly spawned adapter and closes it before
+/// returning; errors include the classified `RpcError` with tokens redacted.
 pub fn http_get(
     port: u16,
     path: str,
@@ -823,6 +851,8 @@ pub fn http_get(
     res
 }
 
+/// Fetches `/auth/token` over loopback, then opens a WebSocket session on `port`; returns a live
+/// `RpcSession` or a redacted `RpcError` after closing the adapter on failure.
 pub fn open_session(
     port: u16,
     session_id: str,
@@ -867,6 +897,8 @@ pub fn open_session(
     }
 }
 
+/// Sends one RPC call on `session` using a fresh request id; returns a failed `RpcSample` on
+/// encoding/transport/protocol errors instead of raising.
 pub fn call(
     mut session: RpcSession,
     route: str,
@@ -885,6 +917,9 @@ pub fn call(
     }
 }
 
+/// Sends `requests` over `session` with bounded `max_in_flight`; an empty request list returns an
+/// empty success, while encode/transport failures produce all-failed samples. Wait budget scales
+/// with `timeout_ms * request count`.
 pub fn pipeline(
     mut session: RpcSession,
     requests: Vec<CallRequest>,
@@ -908,6 +943,8 @@ pub fn pipeline(
     }
 }
 
+/// Consumes the session, sends a `quit` JSONL op when still open, closes stdin, waits up to 1 s
+/// for clean exit and aborts the adapter child otherwise.
 pub fn close_session(move session: RpcSession) needs { std.sys.Process } {
     let child = session.child
     let closed = session.closed
@@ -943,6 +980,10 @@ pub fn probe_step_timeout(deadline_ns: u64, max_ms: u64) -> u64 {
     if capped == 0u64 { 1u64 } else { capped }
 }
 
+/// Runs the full readiness handshake within `timeout_ms`: poll `/healthz`, fetch `/auth/token`,
+/// verify authenticated `/readyz`, open a WebSocket, verify `utilities/ping` returns `"pong"`,
+/// check the plugin set and echo-verify each expected plugin; returns `ReadyInfo` or a redacted
+/// `RpcError` and always closes the adapter.
 pub fn ready_probe(
     port: u16,
     expected_plugins: Vec<str>,

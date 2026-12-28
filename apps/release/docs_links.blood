@@ -1,11 +1,11 @@
 /// Relative Markdown link and local anchor checker.
 ///
-/// Clean-room Blood port of `crates/zerodeck-release/src/docs_links.rs`. The checker ignores
-/// fenced code, inline code, HTML comments, absolute URLs and bare anchors, validates that every
-/// relative destination exists under the tree, and validates fragments against headings in local
-/// Markdown targets.
+/// The checker ignores fenced code, inline code, HTML comments, absolute URLs and bare anchors,
+/// validates that every relative destination exists under the tree, and validates fragments
+/// against headings in local Markdown targets.
 namespace release
 
+/// Outcome of a docs-links check: one failure string per broken link or missing required path.
 pub struct DocsLinksReport {
     pub failures: Vec<str>,
 }
@@ -148,6 +148,7 @@ priv fn dl_strip_non_content(text: str) -> str {
     dl_strip_inline_code(no_comments)
 }
 
+/// One link-like destination extracted from Markdown with its 1-based source line.
 pub struct DocsReference {
     pub line: u64,
     pub raw: str,
@@ -342,8 +343,8 @@ priv fn dl_slugify(heading: str) -> str {
         }
         i += 1u64
     }
-    // Collapse repeated '-'? GitHub keeps runs from multiple spaces as multiple dashes in the
-    // regex-based Rust implementation (each whitespace char becomes '-'), so do not collapse.
+    // Do not collapse repeated dashes: GitHub's slugger turns each whitespace character into
+    // its own '-', so anchor fragments must match that behavior.
     dl_bytes_to_str(out)
 }
 

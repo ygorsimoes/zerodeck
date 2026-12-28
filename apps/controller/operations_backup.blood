@@ -567,13 +567,20 @@ fn ops_backup_manifest_bytes(manifest: backup.Manifest) -> Result<Vec<u8>, OpErr
     }
 }
 
+/// Published backup archive metadata reported in JSON and plain output.
 @derive(Eq)
 pub struct BackupInfo {
+    /// Final archive path chosen by the caller.
     pub path: str,
+    /// SHA-256 of the published archive bytes.
     pub sha256: str,
+    /// Archive size in bytes.
     pub bytes: u64,
 }
 
+/// Writes a verified TAR backup of the plugin `settings` and `data` trees plus a manifest to a
+/// new path outside the archived trees. Refuses to overwrite an existing output, builds in a
+/// temporary file, syncs it, and publishes with a no-clobber hard link.
 pub fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock
 } {

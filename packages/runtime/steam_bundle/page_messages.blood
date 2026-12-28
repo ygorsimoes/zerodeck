@@ -1,10 +1,7 @@
 /// Legacy vs structured page confirmation and bootstrap report parsing.
 namespace steam_bundle
 
-// --- Legacy vs structured confirmation & bootstrap report parsing ---
-
-/// Distinguishes legacy (`qam_ready` only) from structured (`qam` object present) page messages
-/// (`crates/zerodeck-cef/src/state.rs:86-92`).
+/// Distinguishes legacy (`qam_ready` only) from structured (`qam` object present) page messages.
 @derive(Copy, Eq)
 pub enum ConfirmationFormat {
     Legacy,
@@ -121,8 +118,7 @@ pub fn parse_confirmation_json(raw: [u8]) -> Result<ParsedConfirmation, steam.Ce
     })
 }
 
-/// Parses a `POST /cef/bootstrap` report JSON payload
-/// (`crates/zerodeck-cef/src/state.rs:28-43`, `crates/zerodeck-server/src/routes/mod.rs:190-211`).
+/// Parses a `POST /cef/bootstrap` report JSON payload.
 pub fn parse_bootstrap_report_json(raw: [u8]) -> Result<steam.BootstrapReport, steam.CefError> {
     let root = parse_json_value(raw)?
     if !root.is_object() {
@@ -167,8 +163,7 @@ pub fn classify_page_message(kind: str, raw: [u8]) -> Result<PageMessage, steam.
 
 /// Applies a parsed confirmation strictly requiring exact `instance`, `context`, and `attempt`
 /// match. Legacy confirmations (`qam` absent) synthesize `Overlay`/`Ready` only when
-/// `qam_ready == true`; structured confirmations follow `QamStatus` directly
-/// (`crates/zerodeck-cef/src/state.rs:288-341`).
+/// `qam_ready == true`; structured confirmations follow `QamStatus` directly.
 pub fn apply_page_confirmation(
     mut m: steam.CefMachine,
     parsed: ParsedConfirmation,
@@ -180,7 +175,7 @@ pub fn apply_page_confirmation(
 
 /// Returns `true` only when a bootstrap report should consume the rolling failure budget.
 /// `Incompatible` (e.g. unsupported `esm` runtime) never consumes budget or triggers safe mode
-/// (ADR 0008, `frontend/src/bootstrap.ts:201-214`).
+/// (ADR 0008, `frontend/src/bootstrap.ts`).
 pub fn should_consume_failure_budget(report: steam.BootstrapReport) -> bool {
     match report.outcome {
         .Failed => true,

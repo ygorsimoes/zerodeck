@@ -1,3 +1,4 @@
+/// `dto_gen`: offline generator from `contracts/dto/*.json` to TypeScript bindings (Fs only).
 Package {
     name: "dto_gen"
     version: "0.1.0"

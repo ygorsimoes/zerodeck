@@ -1,12 +1,16 @@
 /// Pure HTTP auth, Host guard, path-safety, and query helpers shared by the HTTP gateways.
 ///
-/// Mirrors `crates/zerodeck-server/src/auth.rs` and the `/fetch` header/query rules.
+/// Enforces the daemon's `/fetch` header/query auth, Host, and path-safety rules.
 /// Zero capabilities (`caps: []`): callers pass raw path/query bytes and header strings.
 namespace http_policy
 
+/// The only CORS origin allowed to call daemon endpoints.
 pub const STEAM_ORIGIN: str = "https://steamloopback.host"
+/// Header carrying the ephemeral per-process authentication token.
 pub const AUTH_HEADER: str = "X-Decky-Auth"
+/// Response header advertising gateway capabilities.
 pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
+/// Advertised capability list (`full-sync-at-most-once,qam-status-v2`).
 pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
 
 /// Returns `true` when `a` and `b` match ASCII case-insensitively.

@@ -6,6 +6,7 @@
  * field and enforces global limits before anything is written to disk.
  */
 
+/** Schema version of the sanitized probe report accepted by the daemon. */
 export const PROBE_SCHEMA_VERSION = 1;
 
 const STRING_LIMIT = 200;
@@ -33,10 +34,13 @@ const SHARED_CONTEXT_TITLES = new Set([
   'SP',
 ]);
 
+/** Classification of one observed CEF target by title and loopback URL. */
 export type ProbeTargetKind = 'gamepadui' | 'quick_access' | 'main_menu' | 'big_picture' | 'other';
 
+/** Whether probing only observed the page (`passive`) or exercised it (`active`). */
 export type ProbeMode = 'passive' | 'active';
 
+/** Sanitized CEF target; query/hash are stripped and only loopback WebSocket URLs are kept. */
 export interface ProbeTarget {
   title: string;
   url: string;
@@ -44,12 +48,14 @@ export interface ProbeTarget {
   websocket?: string;
 }
 
+/** Metadata for one script observed on the page; no source text is ever exported. */
 export interface ProbeScript {
   src?: string;
   type?: string;
   evaluated: 'requested' | 'unknown';
 }
 
+/** Bounded structural facts about the QAM DOM; text content is never included. */
 export interface ProbeQam {
   document?: string;
   title?: string;
@@ -60,11 +66,13 @@ export interface ProbeQam {
   height?: number;
 }
 
+/** Bounded React root and fiber facts without component sources or rendered text. */
 export interface ProbeReact {
   roots: Array<{ container?: string }>;
   fibers: Array<{ type?: string; displayName?: string; propKeys: string[] }>;
 }
 
+/** One candidate Steam module export with its descriptor shape and discovery evidence. */
 export interface ProbeModuleCandidate {
   exportName?: string;
   moduleId?: string;
@@ -80,12 +88,14 @@ export interface ProbeModuleCandidate {
   confidence: 'high' | 'low';
 }
 
+/** Bounded summary of the module registry and its candidate exports. */
 export interface ProbeModules {
   registry?: string;
   count?: number;
   candidates: ProbeModuleCandidate[];
 }
 
+/** Sanitized allowlisted probe report; oversized fields are truncated before export. */
 export interface ProbeReport {
   schema: typeof PROBE_SCHEMA_VERSION;
   mode: ProbeMode;

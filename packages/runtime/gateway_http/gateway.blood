@@ -9,35 +9,59 @@
 ///   `/plugins/{name}/*`, `/plugins/{name}/data/*` behind `PluginAssetLoader`
 /// - `/fetch` is dispatched by the daemon server (`server.blood`) through `gateway_fetch`.
 ///
-/// Loopback HTTP only: outbound/inbound TLS will be provided by the native `tls_native` provider
-/// in a later block, never by `pkg/http`'s unaudited TLS layer.
+/// Loopback HTTP only and never TLS: `pkg/http`'s unaudited TLS layer must not be used, and any
+/// future TLS transport belongs behind the native `tls_native` provider.
 namespace gateway_http
 
+/// Router id for `GET /healthz` (public liveness probe).
 pub const ROUTE_HEALTHZ: u32 = 0u32
+/// Router id for `GET /readyz` (token-gated readiness probe).
 pub const ROUTE_READYZ: u32 = 1u32
+/// Router id for `GET /cef/status`.
 pub const ROUTE_CEF_STATUS: u32 = 2u32
+/// Router id for `POST /cef/bootstrap`.
 pub const ROUTE_CEF_BOOTSTRAP: u32 = 3u32
+/// Router id for `POST /cef/reset`.
 pub const ROUTE_CEF_RESET: u32 = 4u32
+/// Router id for `GET /auth/token` (public ephemeral token issue).
 pub const ROUTE_AUTH_TOKEN: u32 = 5u32
+/// Router id for the WebSocket upgrade at `/ws`.
 pub const ROUTE_WS: u32 = 6u32
+/// Router id for the `ANY /fetch` proxy route base.
 pub const ROUTE_FETCH: u32 = 7u32
+/// Router id for the legacy `/methods/{method_name}` RPC route.
 pub const ROUTE_LEGACY_METHOD: u32 = 8u32
+/// Router id for the bundled frontend assets under `/frontend/*`.
 pub const ROUTE_FRONTEND: u32 = 9u32
+/// Router id for `/static/*` assets.
 pub const ROUTE_STATIC: u32 = 10u32
+/// Router id for `/locales/*` translation assets.
 pub const ROUTE_LOCALES: u32 = 11u32
+/// Router id for plugin entry modules under `/plugins/load_main/{name}`.
 pub const ROUTE_PLUGIN_LOAD_MAIN: u32 = 12u32
+/// Router id for per-plugin `/plugins/{name}/frontend_bundle` bundles.
 pub const ROUTE_PLUGIN_FRONTEND_BUNDLE: u32 = 13u32
+/// Router id for `/plugins/{name}/dist/*` static assets.
 pub const ROUTE_PLUGIN_DIST: u32 = 14u32
+/// Router id for `/plugins/{name}/assets/*` static assets.
 pub const ROUTE_PLUGIN_ASSETS: u32 = 15u32
+/// Router id for `/plugins/{name}/{*path}` asset fallback.
 pub const ROUTE_PLUGIN_ASSET: u32 = 16u32
+/// Router id for `/plugins/{name}/data/*` plugin data files.
 pub const ROUTE_PLUGIN_DATA: u32 = 17u32
 
 /// Additional registered method ids for the contract `ANY /fetch` route.
+/// Router id for `POST /fetch`.
 pub const ROUTE_FETCH_POST: u32 = 107u32
+/// Router id for `PUT /fetch`.
 pub const ROUTE_FETCH_PUT: u32 = 108u32
+/// Router id for `DELETE /fetch`.
 pub const ROUTE_FETCH_DELETE: u32 = 109u32
+/// Router id for `PATCH /fetch`.
 pub const ROUTE_FETCH_PATCH: u32 = 110u32
+/// Router id for `OPTIONS /fetch`.
 pub const ROUTE_FETCH_OPTIONS: u32 = 111u32
+/// Maximum accepted `/fetch` request body size (16 MiB), overriding the reactor default.
 pub const MAX_FETCH_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 /// True when `route_id` belongs to the contract `ANY /fetch` handler.
@@ -227,7 +251,7 @@ pub struct HealthPayload {
     pub status: str,
 }
 
-/// JSON payload returned by `GET /readyz` (matches `handle_readyz` and `tests/readiness.rs`).
+/// JSON payload returned by `GET /readyz`.
 @derive(std.Json, Eq)
 pub struct ReadinessPayload {
     pub version: str,

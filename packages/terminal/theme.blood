@@ -1,4 +1,7 @@
-/// Semantic styles for the dashboard matching `crates/zerodeck-tui/src/theme.rs`.
+/// Semantic styles for the dashboard, with a true-color brand palette and a `NO_COLOR` fallback.
+///
+/// Renderers never embed raw colors in widgets: cells carry a `Style` role and `Theme.sgr` maps it
+/// to an ANSI SGR prefix, so a monochrome theme can swap colors for text attributes in one place.
 namespace terminal
 
 /// One semantic text role; every cell stores a role and the renderer maps it to ANSI.
@@ -24,8 +27,11 @@ pub struct Theme {
     pub colored: bool,
 }
 
+/// Red channel of the ZeroDeck brand accent (true-color SGR).
 pub const BRAND_ACCENT_R: u8 = 255u8
+/// Green channel of the ZeroDeck brand accent (true-color SGR).
 pub const BRAND_ACCENT_G: u8 = 90u8
+/// Blue channel of the ZeroDeck brand accent (true-color SGR).
 pub const BRAND_ACCENT_B: u8 = 31u8
 
 /// Builds a theme for an explicit color decision.
@@ -43,6 +49,7 @@ pub fn Theme.monochrome() -> Theme {
     Theme { colored: false }
 }
 
+/// Whether the theme emits RGB colors rather than monochrome attributes.
 pub fn Theme.is_colored(t: Theme) -> bool {
     t.colored
 }

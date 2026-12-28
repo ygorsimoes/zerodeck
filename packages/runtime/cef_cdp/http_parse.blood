@@ -49,6 +49,7 @@ priv fn header_has_token(value: str, token: str) -> bool {
     false
 }
 
+/// Returns the byte offset just past the first `\r\n\r\n` header terminator, if present.
 pub fn find_header_end(buf: [u8]) -> Option<u64> {
     if buf.len() < 4u64 {
         return .None

@@ -1,7 +1,7 @@
 /// Pure restore decision and stale-artifact recovery rules.
 ///
-/// Rewritten in Blood from `crates/zerodeck-updater/src/backup.rs:297,365-435,647-755` and
-/// `docs/architecture/adr/0004-backup-and-restore.md`. No I/O (`caps: []`).
+/// Implements the restore decisions from `docs/architecture/adr/0004-backup-and-restore.md`.
+/// No I/O (`caps: []`).
 ///
 /// Core invariants:
 /// - Stale artifacts from any interrupted restore MUST be resolved before starting a new restore.
@@ -11,15 +11,14 @@
 /// - Applying a restore decision twice produces the exact same tree state (idempotent).
 namespace backup
 
-/// Explicit list of paths that restore must never overwrite or delete
-/// (`crates/zerodeck-updater/src/journal.rs:6`, `crates/zerodeck-recover/src/main.rs:4-6`, ADR 0017).
+/// Explicit list of paths that restore must never overwrite or delete (ADR 0017).
 pub fn forbidden_paths() -> Vec<str> {
     let list = Vec.with_capacity<str>(1u64)
     list.push("state/trust.json")
     list
 }
 
-/// Observed on-disk markers for one prior restore transaction (`backup.rs:652-694`).
+/// Observed on-disk markers for one prior restore transaction.
 @derive(Eq)
 pub struct TxMarkers {
     pub tx_id: str,
@@ -30,7 +29,7 @@ pub struct TxMarkers {
     pub has_temp_artifacts: bool,
 }
 
-/// Resolution required for one stale transaction (`backup.rs:696-733`).
+/// Resolution required for one stale transaction.
 @derive(Copy, Eq)
 pub enum ArtifactResolution {
     /// Confirmed and not aborted: discard parked previous trees and markers.
@@ -51,7 +50,7 @@ pub struct TxResolution {
     pub resolution: ArtifactResolution,
 }
 
-/// Resolves markers for one interrupted transaction (`backup.rs:696-713`).
+/// Resolves markers for one interrupted transaction.
 ///
 /// Abort marker ALWAYS wins over confirmation marker, whether written before or after confirm.
 pub fn resolve_tx_markers(markers: TxMarkers) -> ArtifactResolution {
@@ -111,7 +110,7 @@ pub struct RootDecision {
 /// Pure top-level restore decision.
 @derive(Eq)
 pub enum RestoreAction {
-    /// Abandoned artifacts exist: recover them BEFORE accepting a new restore (`backup.rs:297`).
+    /// Abandoned artifacts exist: recover them BEFORE accepting a new restore.
     ResolveStaleFirst { resolutions: Vec<TxResolution> },
     /// Ready to apply the validated decisions atomically.
     Apply {
@@ -214,7 +213,7 @@ pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
                         decisions.push(RootDecision { root: root.clone(), kind: .Remove })
                         any_mutation = true
                     } else {
-                        // Already absent: idempotent no-op (`backup.rs:480-493`).
+                        // Already absent: idempotent no-op.
                         decisions.push(RootDecision { root: root.clone(), kind: .NoChange })
                     }
                 }

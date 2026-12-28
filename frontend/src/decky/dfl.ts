@@ -1,3 +1,11 @@
+/**
+ * Clean-room `window.DFL` surface for Decky plugin UI compatibility.
+ *
+ * Implements the common `@decky/ui` components with React elements and maps known but unsupported
+ * Steam module lookups to explicit diagnostic failures. Unknown PascalCase exports render a
+ * diagnostic placeholder instead of crashing the whole menu.
+ */
+
 import { Component, type ComponentType, createElement, type ReactNode } from 'react';
 import { surfaceDocument } from '../qam/surface-context.ts';
 import { useQuickAccessVisible } from './visibility.ts';
@@ -419,6 +427,7 @@ export const DFL: Record<string, unknown> = new Proxy(dflBase, {
   },
 });
 
+/** Handle returned by {@link showModal}; calling `Close` unmounts and removes its host. */
 export type ModalRef = { Close: () => void };
 
 interface SteamReactDom {

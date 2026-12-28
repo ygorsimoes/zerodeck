@@ -5,11 +5,13 @@
  * when a visible Big Picture or QAM window is available.
  */
 
+/** The visible window/document pair that owns the QAM panel, focus and plugin UI. */
 export interface QamContext {
   window: Window;
   document: Document;
 }
 
+/** Injectable window candidates for resolving a visible browser context. */
 export interface SurfaceScope {
   document?: Document;
   windows?: Array<Window | null>;
@@ -65,6 +67,7 @@ export function resolveVisibleContext(
   return best ? { window: best.window, document: best.document } : null;
 }
 
+/** Browser globals searched when discovering the visible context. */
 export interface SurfaceGlobalScope extends SurfaceScope {
   parent?: Window | null;
   frames?: ArrayLike<Window>;

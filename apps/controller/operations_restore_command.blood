@@ -92,6 +92,9 @@ fn ops_remove_path_if_exists(path: str) -> Result<(), OpError> needs { std.sys.F
     }
 }
 
+/// Restores plugin data roots from a SHA-256-verified archive after ensuring the managed service
+/// is stopped. Returns a JSON `restored` list or a plain-text root list; leaves the archive and
+/// plugin tree untouched on verification or extraction failure.
 pub fn op_restore(
     root: str,
     homebrew: str,

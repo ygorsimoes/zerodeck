@@ -16,6 +16,7 @@ import {
 } from './steam/contract.ts';
 import { PropertyTransaction, snapshotPropertyDescriptor } from './steam/ownership.ts';
 
+/** Resolved Steam React module exports ready to be published as `SP_*` globals. */
 export interface SteamGlobals {
   react: Record<string, unknown>;
   reactDom: Record<string, unknown>;

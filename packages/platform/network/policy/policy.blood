@@ -1,18 +1,15 @@
 /// Pure outbound HTTP/SSRF policy, address classification, DNS pinning, redirect hop rules, and
 /// `/fetch` proxy header sanitization.
 ///
-/// Clean-room Blood port of:
-/// - `crates/zerodeck-core/src/http_policy.rs`
-/// - `crates/zerodeck-server/src/fetch.rs` (header translation and stripping rules)
-///
 /// Zero I/O (`caps: []`), zero external dependencies. Every decision operates on plain data:
-/// `Url`, `IpAddr`, `HostResolved`, `PinnedTarget`, `Hop`, and `HeaderPair`.
+/// `Url`, `IpAddr`, `HostResolved`, `PinnedTarget`, `Hop`, and `HeaderPair`. The policy is
+/// fail-closed: unknown address classes, schemes, ports or hosts are refused.
 namespace network_policy
 
-/// Default maximum HTTP redirect hops followed on outbound requests (`http_policy.rs`).
+/// Default maximum HTTP redirect hops followed on outbound requests.
 pub const DEFAULT_MAX_REDIRECTS: u64 = 5u64
 
-/// Maximum request body size accepted by the `/fetch` proxy: 16 MiB (`fetch.rs`).
+/// Maximum request body size accepted by the `/fetch` proxy: 16 MiB.
 pub const MAX_FETCH_REQUEST_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 /// Prefix for translated headers passed through `/fetch`.
@@ -214,7 +211,6 @@ pub enum PolicyError {
 
 /// Maps a `PolicyError` to the HTTP status code returned by `/fetch`.
 ///
-/// Mirrors `crates/zerodeck-server/src/fetch.rs`:
 /// - malformed / empty URL -> `400 Bad Request`
 /// - SSRF / scheme / credentials / host / port / downgrade / redirect / DNS policy -> `403 Forbidden`
 /// - non-replayable streaming request body across redirect -> `502 Bad Gateway`
@@ -380,6 +376,8 @@ pub fn OutboundPolicy.for_loopback_ports_for_testing(ports: Vec<u16>) -> Outboun
     p
 }
 
+/// Returns a copy of `p` with the test-only loopback permission set to `allow`; production
+/// callers must leave it disabled.
 pub fn OutboundPolicy.with_allow_loopback_for_tests(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,
@@ -393,6 +391,7 @@ pub fn OutboundPolicy.with_allow_loopback_for_tests(p: OutboundPolicy, allow: bo
     }
 }
 
+/// Returns a copy of `p` with cleartext `http://` permission set to `allow`.
 pub fn OutboundPolicy.with_allow_http(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,
@@ -406,6 +405,7 @@ pub fn OutboundPolicy.with_allow_http(p: OutboundPolicy, allow: bool) -> Outboun
     }
 }
 
+/// Returns a copy of `p` with RFC 1918 / ULA private-address permission set to `allow`.
 pub fn OutboundPolicy.with_allow_private(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,
@@ -419,6 +419,7 @@ pub fn OutboundPolicy.with_allow_private(p: OutboundPolicy, allow: bool) -> Outb
     }
 }
 
+/// Returns a copy of `p` whose host allowlist is normalized and stripped of empty entries.
 pub fn OutboundPolicy.with_allowed_hosts(p: OutboundPolicy, hosts: Vec<str>) -> OutboundPolicy {
     let norm = Vec.new<str>()
     for h in hosts {
@@ -439,6 +440,7 @@ pub fn OutboundPolicy.with_allowed_hosts(p: OutboundPolicy, hosts: Vec<str>) -> 
     }
 }
 
+/// Returns a copy of `p` with an explicit allowed-port list (empty means no extra restriction).
 pub fn OutboundPolicy.with_allowed_ports(p: OutboundPolicy, ports: Vec<u16>) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,
@@ -452,6 +454,7 @@ pub fn OutboundPolicy.with_allowed_ports(p: OutboundPolicy, ports: Vec<u16>) -> 
     }
 }
 
+/// Returns a copy of `p` with the redirect hop limit set to `max`.
 pub fn OutboundPolicy.with_max_redirects(p: OutboundPolicy, max: u64) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,

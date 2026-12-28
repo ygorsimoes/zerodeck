@@ -1,3 +1,4 @@
+/// Pure plugin inventory settings, file picker, directory watch, and scope policy (`caps: []`).
 Package {
     name: "inventory"
     version: "0.1.0"

@@ -1,9 +1,13 @@
 /// CLI flags, environment paths, and ephemeral auth token generation for `zerodeckd`.
 namespace daemon
 
+/// Default loopback bind host when `SERVER_HOST` and `--host` are absent.
 pub const DEFAULT_HOST: str = "127.0.0.1"
+/// Default TCP port when `SERVER_PORT` and `--port` are absent.
 pub const DEFAULT_PORT: u16 = 1337u16
+/// Build identifier reported when `ZERODECK_BUILD_ID` is unset.
 pub const DEFAULT_BUILD_ID: str = "blood-vertical-slice"
+/// Shutdown drain budget in milliseconds for pending HTTP/WS work before exit.
 pub const SHUTDOWN_BUDGET_MS: u64 = 12000u64
 
 /// Resolved daemon configuration parsed from CLI args and environment variables.
@@ -92,7 +96,8 @@ pub fn parse_port(raw: str) -> Option<u16> {
     .Some(acc.to_u16())
 }
 
-/// Parses Rust clap `BoolishValueParser` booleans.
+/// Parses permissive boolean environment values (`1`, `true`, `yes`, `on` in common casings);
+/// anything else is false.
 pub fn parse_boolish(raw: str) -> bool {
     raw == "1"
         || raw == "true"

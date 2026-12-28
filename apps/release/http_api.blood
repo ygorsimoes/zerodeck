@@ -12,8 +12,11 @@
 /// `Authorization: Bearer` header; errors never echo it.
 namespace release
 
+/// Default GitHub REST API origin.
 pub const DEFAULT_API_BASE: str = "https://api.github.com"
+/// Default GitHub release asset upload origin.
 pub const DEFAULT_UPLOAD_BASE: str = "https://uploads.github.com"
+/// Maximum response body size buffered from an upstream request (64 MiB).
 pub const MAX_API_BODY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Minimal configuration bound to one `owner/repo` and one API origin.
@@ -62,6 +65,7 @@ pub struct GithubRelease {
     pub assets: Vec<GithubAsset>,
 }
 
+/// Looks up an attached asset by exact name, returning `.None` when absent.
 pub fn GithubRelease.asset(r: GithubRelease, name: str) -> Option<GithubAsset> {
     for a in r.assets {
         if a.name == name {
@@ -422,6 +426,7 @@ pub fn get_release_by_tag(cfg: ApiConfig, tag: str) -> Result<Option<GithubRelea
 }
 
 // Release creation and mutation payloads are compact JSON with snake_case keys.
+/// Encodes the create-release request body (compact JSON, no trailing newline).
 pub fn create_release_payload(
     tag: str,
     target_commitish: str,
@@ -448,6 +453,7 @@ pub fn create_release_payload(
     w.finish()
 }
 
+/// Encodes a draft PATCH body; `tag_name` is resent so GitHub keeps the draft on its tag.
 pub fn patch_body_payload(tag: str, body: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -459,6 +465,7 @@ pub fn patch_body_payload(tag: str, body: str) -> str {
     w.finish()
 }
 
+/// Encodes the publish PATCH body clearing `draft` and resending `tag_name`.
 pub fn publish_payload(tag: str, prerelease: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()

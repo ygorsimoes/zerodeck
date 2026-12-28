@@ -1,14 +1,20 @@
 /// Release qualification predicate (`release-qualification/v2`) build and verification.
 ///
-/// Clean-room Blood port of `crates/zerodeck-release/src/lib.rs` (`Predicate`,
-/// `LifecycleResult`, scenario/profile validation) used by `qualify`, `verify-predicate`,
-/// `provenance verify-qualification`, candidate verification and channel signing.
+/// Defines `Predicate`, `LifecycleResult`, scenario/profile validation and exact-digest binding
+/// used by `qualify`, `verify-predicate`, `provenance verify-qualification`, candidate
+/// verification and channel signing. Predicates fail closed on unsupported schema/suite/platform
+/// or on any digest/identity mismatch.
 namespace release
 
+/// Schema version of the release-qualification predicate emitted and accepted.
 pub const PREDICATE_SCHEMA: u32 = 2u32
+/// Lifecycle scenario suite identifier stored in every predicate.
 pub const QUALIFICATION_SUITE: str = "lifecycle-v2"
+/// Only platform qualified by the release workflow; other platforms fail closed.
 pub const QUALIFICATION_PLATFORM: str = "linux-x86_64"
+/// Every scenario required for the `pr` qualification profile.
 pub const PR_SCENARIOS: [str; 4] = ["install", "confirm", "recovery", "negative-identity"]
+/// Every scenario required for the `full` qualification profile.
 pub const FULL_SCENARIOS: [str; 7] = [
     "install",
     "confirm",
@@ -19,6 +25,8 @@ pub const FULL_SCENARIOS: [str; 7] = [
     "negative-identity",
 ]
 
+/// Qualification predicate (`release-qualification/v2`) attesting one workflow run and exact
+/// archive, helper, script and units digests.
 pub struct Predicate {
     pub schema: u32,
     pub tag: str,
@@ -43,6 +51,8 @@ pub struct Predicate {
     pub recover_sha256: Option<str>,
 }
 
+/// Inputs for building a predicate: release identity, workflow run, scenario evidence and
+/// expected manual/managed archive digests.
 pub struct PredicateInput {
     pub dist: str,
     pub tag: str,
@@ -59,13 +69,14 @@ pub struct PredicateInput {
     pub expected_managed_sha256: str,
 }
 
+/// Parsed lifecycle harness result naming its suite, profile and scenarios that ran.
 pub struct LifecycleResult {
     pub suite: str,
     pub profile: str,
     pub scenarios: Vec<str>,
 }
 
-/// Validates a qualification profile name. Matches Rust `Profile::parse`.
+/// Validates a qualification profile name (`pr` or `full`).
 pub fn qualification_profile_valid(profile: str) -> bool {
     profile == "pr" || profile == "full"
 }

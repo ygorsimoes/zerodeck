@@ -76,6 +76,7 @@ pub struct CdpAdapter {
     pub last_confirmation_format: Option<steam_bundle.ConfirmationFormat>,
 }
 
+/// Creates an adapter for a validated configuration with command ids starting at `1`.
 pub fn CdpAdapter.new(cfg: CdpConfig) -> Result<CdpAdapter, steam.CefError> {
     cfg.validate()?
     .Ok(CdpAdapter {
@@ -86,6 +87,7 @@ pub fn CdpAdapter.new(cfg: CdpConfig) -> Result<CdpAdapter, steam.CefError> {
     })
 }
 
+/// Allocates the next monotonic CDP command id for this adapter instance.
 pub fn CdpAdapter.alloc_cmd_id(mut a: CdpAdapter) -> u64 {
     let id = a.next_cmd_id
     a.next_cmd_id = a.next_cmd_id + 1u64

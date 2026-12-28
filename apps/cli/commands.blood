@@ -1,24 +1,30 @@
 /// Pure command model, defaults, exit codes and error types for the public `zerodeck` CLI.
 ///
-/// Mirrors `crates/zerodeck-updater/src/bin/zerodeck.rs` and the controller exit-code contract in
-/// `crates/zerodeck-updater/src/main.rs`. No I/O, no `needs`, no hardcoded product version.
+/// Defines the argument/flag surface and the process exit-code contract shared with
+/// `apps/controller` (`zerodeckctl`). This module performs no I/O, has no `needs`, and carries
+/// no hardcoded product version; parsing and execution live in sibling modules.
 namespace zerodeck_cli
 
+/// Default on-host ZeroDeck root used when `--root`/`ZERODECK_ROOT` are absent.
 pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+/// Default controller binary path under the managed root.
 pub const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
+/// Default homebrew data directory used by backup/restore targets.
 pub const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
+/// Local daemon readiness URL probed by `restart`.
 pub const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
+/// Default number of journal lines shown by `logs` when `--lines` is omitted.
 pub const DEFAULT_LOG_LINES: u16 = 100u16
+/// System configuration directory holding the pinned preview root and channel config.
 pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+/// User-facing error emitted when `dashboard` is requested without an interactive TTY.
 pub const NOT_A_TERMINAL_MESSAGE: str = "dashboard requires an interactive terminal; use `zerodeck status --json`"
 
 /// Process exit codes shared by `zerodeck` and `zerodeckctl`.
 ///
-/// Matches `crates/zerodeck-updater/src/main.rs`:
-/// - `0` success
-/// - `1` runtime error
-/// - `2` usage error, `UninstallRequiresConfirmation`, or not-yet-wired CLI stub
-/// - `75` `UpdateError::StartRequired` (candidate staged while the managed service is stopped)
+/// The numeric mapping is a stable contract shared with `zerodeckctl`: `0` success, `1` runtime
+/// error, `2` usage error, missing uninstall confirmation, or not-yet-wired stub, and `75` when a
+/// staged candidate requires the managed service to be started before activation can continue.
 @derive(Copy, Eq)
 pub enum ExitCode {
     Success,
@@ -37,7 +43,10 @@ pub fn ExitCode.code(c: ExitCode) -> u8 {
     }
 }
 
-/// High-level exit reason mapped onto `ExitCode` (including the 75/2 elevation contract).
+/// High-level exit reason mapped onto `ExitCode`.
+///
+/// Separates semantic outcomes (usage, missing confirmation, not wired, start required) so the
+/// numeric exit mapping stays centralized in `exit_code_for`.
 @derive(Copy, Eq)
 pub enum ExitReason {
     Ok,
@@ -66,6 +75,7 @@ pub enum Channel {
     Testing,
 }
 
+/// Canonical lower-case channel name used on the wire and in CLI arguments.
 pub fn Channel.as_str(c: Channel) -> str {
     match c {
         .Stable => "stable",
@@ -74,6 +84,7 @@ pub fn Channel.as_str(c: Channel) -> str {
     }
 }
 
+/// Parses a canonical channel name; returns `None` for any unknown channel string.
 pub fn Channel.parse(raw: str) -> Option<Channel> {
     match raw {
         "stable" => .Some(.Stable),
@@ -92,6 +103,7 @@ pub enum QamAction {
     On,
 }
 
+/// Canonical subcommand name for a QAM action.
 pub fn QamAction.as_str(a: QamAction) -> str {
     match a {
         .Status => "status",
@@ -101,6 +113,7 @@ pub fn QamAction.as_str(a: QamAction) -> str {
     }
 }
 
+/// Parses a QAM action name; returns `None` when it is not one of the four supported actions.
 pub fn QamAction.parse(raw: str) -> Option<QamAction> {
     match raw {
         "status" => .Some(.Status),
@@ -111,7 +124,7 @@ pub fn QamAction.parse(raw: str) -> Option<QamAction> {
     }
 }
 
-/// Completion shells supported by `clap_complete::Shell`.
+/// Shells for which `completions` emits a completion script.
 @derive(Copy, Eq)
 pub enum Shell {
     Bash,
@@ -121,6 +134,7 @@ pub enum Shell {
     Zsh,
 }
 
+/// Canonical lower-case name of the completion shell.
 pub fn Shell.as_str(s: Shell) -> str {
     match s {
         .Bash => "bash",
@@ -131,6 +145,7 @@ pub fn Shell.as_str(s: Shell) -> str {
     }
 }
 
+/// Parses a shell name; returns `None` for unsupported shells.
 pub fn Shell.parse(raw: str) -> Option<Shell> {
     match raw {
         "bash" => .Some(.Bash),
@@ -164,6 +179,7 @@ pub enum HelpTarget {
     Completions,
 }
 
+/// Maps a help topic name (including the `tui` alias for `dashboard`) to its `HelpTarget`.
 pub fn HelpTarget.parse(raw: str) -> Option<HelpTarget> {
     match raw {
         "qam" => .Some(.Qam),
@@ -194,6 +210,7 @@ pub struct EnvDefaults {
     pub homebrew: str,
 }
 
+/// Returns the shipped root and controller defaults used before environment overrides are applied.
 pub fn EnvDefaults.default() -> EnvDefaults {
     EnvDefaults {
         root: DEFAULT_ROOT,
@@ -202,7 +219,8 @@ pub fn EnvDefaults.default() -> EnvDefaults {
     }
 }
 
-/// Global flags accepted before or after any subcommand (`global = true` in `zerodeck.rs`).
+/// Global flags accepted before or after any subcommand, with `json_before` tracking whether
+/// `--json` preceded the subcommand so early JSON output is possible.
 @derive(Eq)
 pub struct GlobalFlags {
     pub json: bool,
@@ -216,6 +234,7 @@ pub struct GlobalFlags {
     pub controller: str,
 }
 
+/// Constructs global flags with all booleans off and path defaults taken from `defaults`.
 pub fn GlobalFlags.from_defaults(defaults: EnvDefaults) -> GlobalFlags {
     GlobalFlags {
         json: false,
@@ -354,6 +373,7 @@ pub struct CliError {
     pub exit_code: ExitCode,
 }
 
+/// Constructs a structured CLI error with its classification, message, and process exit code.
 pub fn CliError.new(kind: CliErrorKind, message: str, exit_code: ExitCode) -> CliError {
     CliError {
         kind,
@@ -369,6 +389,7 @@ pub struct Invocation {
     pub args: Vec<str>,
 }
 
+/// Renders the delegated program and its arguments for diagnostics and `--check` output.
 pub fn Invocation.display(inv: Invocation) -> str {
     if inv.args.is_empty() {
         inv.program.clone()

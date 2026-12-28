@@ -1,7 +1,7 @@
 /// Transactional plugin install/upgrade runtime state machine (ADR 0001).
 ///
-/// Mirrors Rust `crates/zerodeck-core/src/manager.rs:611-658,725-792` and
-/// `crates/zerodeck-core/src/installer.rs:739-769`:
+/// The swap protocol is ordered so a crash at any step leaves either the old or the new tree
+/// recoverable from the install journal:
 /// 1. stop the previous worker before swapping trees;
 /// 2. swap candidate into place while keeping the parked backup tree;
 /// 3. durably write the `published` journal (rollback on failure);

@@ -40,6 +40,7 @@ COUNTER_KEYS = ("listed", "picked", "executed", "passed", "failed", "skipped", "
 
 
 def strip_ansi(text: str) -> str:
+    """Removes ANSI SGR/CSI escape sequences so summary tokens can be matched."""
     return ANSI_RE.sub("", text)
 
 
@@ -66,6 +67,7 @@ def find_seed_only_skips(text: str) -> list[str]:
 
 
 def format_counters(summary: dict[str, int]) -> str:
+    """Formats summary counters as a stable `key=value` line."""
     return " ".join(f"{key}={summary[key]}" for key in COUNTER_KEYS)
 
 
@@ -98,6 +100,7 @@ def evaluate_output(text: str, rc: int, *, label: str = "") -> tuple[bool, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: runs or parses a Blood fuzz/seed run and returns 0 only when valid."""
     parser = argparse.ArgumentParser(
         description="Run a Blood fuzz/seed test command and verify executed>0, failed=0, refused=0."
     )

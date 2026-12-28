@@ -23,7 +23,7 @@ priv fn entries_for_root(entries: Vec<FileEntry>, root: str) -> Vec<FileEntry> {
 
 /// Builds a fully validated `RestorePlan` before touching any destination.
 ///
-/// Mirrors `restore_backup` + `plan_restore` (`crates/zerodeck-updater/src/backup.rs:274-452`):
+/// Step ordering:
 /// 1. Validates expected/actual SHA-256 and archive size <= 256 MiB.
 /// 2. Validates manifest schema, roots, and schema 2 `root_states`.
 /// 3. Validates every archive entry path (no traversal, no `state/trust.json`, no duplicates,
@@ -62,7 +62,7 @@ pub fn plan_restore(
 
     validate_manifest(manifest.clone())?
 
-    // Validate every entry in the archive before planning any swap (`backup.rs:1375-1448`).
+    // Validate every entry in the archive before planning any swap.
     let seen_paths = std.Set.new<str>()
     let total_entry_bytes = 0u64
     for entry in archive_entries {
@@ -102,8 +102,8 @@ pub fn plan_restore(
             }
             let root_entry = manifest.root_states[root_idx]
             let files = entries_for_root(archive_entries.clone(), root)
-            // Rust `plan_schema_two_root` checks `path_exists(&staged)`; a directory-only staged
-            // root counts as contents for absent/empty and as present for a present root.
+            // A directory-only staged root counts as contents for absent/empty and as present
+            // for a present root.
             let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
             match root_entry.state {
                 .Absent => {
@@ -127,9 +127,8 @@ pub fn plan_restore(
             }
         }
     } else {
-        // Schema 1 compatibility (`crates/zerodeck-updater/src/backup.rs:365-392`):
-        // Missing entries are ambiguous (absent vs empty), so preserve the installed tree with a
-        // warning instead of inferring deletion or emptying.
+        // Schema 1 compatibility: missing entries are ambiguous (absent vs empty), so preserve
+        // the installed tree with a warning instead of inferring deletion or emptying.
         for root in covered {
             let files = entries_for_root(archive_entries.clone(), root)
             let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()

@@ -6,10 +6,15 @@
 /// - `2`: CLI usage error
 namespace policy
 
+/// Exit status when the policy is satisfied, or help/version was requested.
 pub const EXIT_OK: u8 = 0u8
+/// Exit status for a policy violation or runtime/I/O failure.
 pub const EXIT_POLICY: u8 = 1u8
+/// Exit status for a CLI usage error.
 pub const EXIT_USAGE: u8 = 2u8
 
+/// Options for the `license` subcommand; omitted paths default to `<root>/package.lock` and
+/// `<root>/package-licenses.json`.
 @derive(Eq)
 pub struct LicenseOpts {
     pub root: str,
@@ -18,12 +23,14 @@ pub struct LicenseOpts {
     pub json: bool,
 }
 
+/// Options for the `graph` subcommand.
 @derive(Eq)
 pub struct GraphOpts {
     pub root: str,
     pub json: bool,
 }
 
+/// Parsed `zerodeck-policy` command and its options.
 @derive(Eq)
 pub enum PolicyCommand {
     Help,
@@ -33,15 +40,18 @@ pub enum PolicyCommand {
     License { opts: LicenseOpts },
 }
 
+/// Usage error carrying the diagnostic shown to the user.
 @derive(Eq)
 pub struct CliError {
     pub message: str,
 }
 
+/// Returns the top-level help text listing subcommands, options and exit codes.
 pub fn help_text() -> str {
     "ZeroDeck workspace policy verifier\n\nUsage: zerodeck-policy <COMMAND> [OPTIONS]\n\nCommands:\n  graph    Verify the Blood package graph, caps, FFI, crypto and workspace policy\n  license  Verify package.lock and package-licenses.json against license/origin policy\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or I/O failure\n  2  Usage error\n\nRun 'zerodeck-policy <COMMAND> --help' for command-specific options."
 }
 
+/// Returns help text for `graph` or `license`, falling back to `help_text()`.
 pub fn subcommand_help_text(command: str) -> str {
     if command == "graph" {
         return "Verify the Blood package graph against the AGENTS.md §2/§4 policy\n\nUsage: zerodeck-policy graph [OPTIONS]\n\nOptions:\n      --root <DIR>  Workspace root directory [default: .]\n      --json        Emit machine-readable JSON result on stdout\n  -h, --help        Print help\n  -V, --version     Print version\n\nJSON schema:\n  {\"ok\": bool, \"packages\": number, \"errors\": [string]}\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or missing/invalid input\n  2  Usage error"
@@ -52,6 +62,7 @@ pub fn subcommand_help_text(command: str) -> str {
     help_text()
 }
 
+/// Returns the version string for `--version` using the declared contracts version.
 pub fn version_text() -> str {
     "zerodeck-policy ${contracts.version.DECLARED_VERSION}"
 }

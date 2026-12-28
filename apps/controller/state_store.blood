@@ -5,33 +5,47 @@
 /// trust floor with durable atomic writes.
 namespace controller
 
-// ---------------------------------------------------------------------------
-// Durable state store over `std.sys.Fs` and `host_fs` (Rust `StateStore` / `StateStore` schema).
-// ---------------------------------------------------------------------------
-
+/// Relative directory holding controller-private state under the update root.
 pub const STATE_DIR: str = "state"
+/// Relative path of the primary persisted update state document.
 pub const UPDATE_STATE_FILE: str = "state/update.json"
+/// Relative path of the world-readable public status sidecar.
 pub const PUBLIC_STATUS_FILE: str = "public-status.json"
+/// Relative path of the monotonic trust state (`state/trust.json`).
 pub const TRUST_STATE_FILE: str = "state/trust.json"
+/// Relative path of the cached update check result.
 pub const UPDATE_CHECK_FILE: str = "state/update-check.json"
+/// Relative path of the persisted native QAM mode selection.
 pub const QAM_MODE_FILE: str = "state/qam-mode.json"
+/// Relative path of the native QAM runtime mode record.
 pub const QAM_RUNTIME_FILE: str = "state/qam-mode-runtime.json"
+/// Relative path of the single-slot apply request consumed by the host transaction.
 pub const APPLY_REQUEST_FILE: str = "state/apply.json"
+/// Relative path of the active-generation pointer file.
 pub const CURRENT_FILE: str = "current"
+/// Relative directory holding immutable installed generations.
 pub const GENERATIONS_DIR: str = "generations"
+/// Byte ceiling accepted when reading or writing the update state document.
 pub const MAX_STATE_FILE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+/// Byte ceiling for small controller metadata files.
 pub const MAX_SMALL_FILE_BYTES: u64 = 1024u64 * 1024u64
+/// Mode for root-owned files that may contain private state or credentials.
 pub const PRIVATE_MODE: u32 = 0o600u32
+/// Mode for deliberately public, world-readable status snapshots.
 pub const PUBLIC_MODE: u32 = 0o644u32
 
 /// Failures from reading or writing the controller state files.
 @derive(Eq)
 pub enum StoreError {
+    /// Filesystem operation failed for `path` with the given OS error kind.
     Io { path: str, kind: std.sys.IoKind },
+    /// The file exceeded the caller's byte ceiling while staying a regular file.
     TooLarge { path: str, size: u64, max: u64 },
+    /// The file was a symlink, non-regular entry, malformed, or violated a store invariant.
     Invalid { path: str, code: str, detail: str },
 }
 
+/// Returns a stable machine-readable error code (`io`, `too_large`, or the invalid-file code).
 pub fn StoreError.code(err: StoreError) -> str {
     match err {
         .Io { .. } => "io",
@@ -40,6 +54,7 @@ pub fn StoreError.code(err: StoreError) -> str {
     }
 }
 
+/// Renders a human-readable, path-qualified failure description for logging and CLI output.
 pub fn StoreError.message(err: StoreError) -> str {
     match err {
         .Io { path, kind } => {
@@ -70,46 +85,57 @@ priv fn map_io(path: str, err: std.sys.IoError) -> StoreError {
     .Io { path: target, kind: err.kind }
 }
 
+/// Absolute path of `state/update.json` under `root`.
 pub fn state_path(root: str) -> str {
     std.path.join_in(.Posix, root, UPDATE_STATE_FILE)
 }
 
+/// Absolute path of the public status sidecar under `root`.
 pub fn public_status_path(root: str) -> str {
     std.path.join_in(.Posix, root, PUBLIC_STATUS_FILE)
 }
 
+/// Absolute path of `state/trust.json` under `root`.
 pub fn trust_path(root: str) -> str {
     std.path.join_in(.Posix, root, TRUST_STATE_FILE)
 }
 
+/// Absolute path of the cached update-check document under `root`.
 pub fn update_check_path(root: str) -> str {
     std.path.join_in(.Posix, root, UPDATE_CHECK_FILE)
 }
 
+/// Absolute path of the persisted QAM mode selection under `root`.
 pub fn qam_mode_path(root: str) -> str {
     std.path.join_in(.Posix, root, QAM_MODE_FILE)
 }
 
+/// Absolute path of the QAM runtime mode record under `root`.
 pub fn qam_runtime_path(root: str) -> str {
     std.path.join_in(.Posix, root, QAM_RUNTIME_FILE)
 }
 
+/// Absolute path of the single-slot apply request under `root`.
 pub fn apply_request_path(root: str) -> str {
     std.path.join_in(.Posix, root, APPLY_REQUEST_FILE)
 }
 
+/// Absolute path of the active-generation pointer file under `root`.
 pub fn current_path(root: str) -> str {
     std.path.join_in(.Posix, root, CURRENT_FILE)
 }
 
+/// Absolute path of `state/last-committed`, the transaction commit marker.
 pub fn marker_path(root: str) -> str {
     std.path.join_in(.Posix, root, "state/last-committed")
 }
 
+/// Absolute path of one immutable generation directory under `root/generations`.
 pub fn generation_dir(root: str, generation: state.GenerationId) -> str {
     std.path.join_in(.Posix, std.path.join_in(.Posix, root, GENERATIONS_DIR), generation.as_str())
 }
 
+/// Absolute path of the authenticated integrity inventory for a generation.
 pub fn integrity_path(root: str, generation: state.GenerationId) -> str {
     let path = std.path.join_in(.Posix, root, "state/integrity")
     std.path.join_in(.Posix, path, "${generation.as_str()}.json")
@@ -199,8 +225,8 @@ pub fn write_state(root: str, value: state.UpdateState) -> Result<(), StoreError
     let path = state_path(root.clone())
     let bytes = state.to_bytes(value.clone())
     write_secret_bytes(path, bytes.view_of())?
-    // Best-effort public snapshot refresh (`public_status.rs:205-219`); a sidecar failure must not
-    // make a durable state transition fail.
+    // Best-effort public snapshot refresh; a sidecar failure must not make a durable state
+    // transition fail.
     write_status_sidecar_best_effort(root, value)
     .Ok(())
 }
@@ -222,6 +248,7 @@ pub fn ops_parse_generation_id(raw: str) -> Option<state.GenerationId> {
     state.parse_generation_id(raw)
 }
 
+/// Reads the active-generation pointer, returning `None` when absent, unreadable, or malformed.
 pub fn read_current(root: str) -> Option<state.GenerationId> needs { std.sys.Fs } {
     let path = current_path(root)
     let raw = try {
@@ -232,6 +259,7 @@ pub fn read_current(root: str) -> Option<state.GenerationId> needs { std.sys.Fs 
     state.parse_generation_id(raw.trim().clone())
 }
 
+/// Writes the active-generation pointer atomically with private permissions.
 pub fn write_current(root: str, generation: state.GenerationId) -> Result<(), StoreError> needs { std.sys.Fs } {
     let text = "${generation.as_str()}\n"
     let bytes = std.bytes.of_str(text)
@@ -257,6 +285,7 @@ pub fn read_last_committed(root: str) -> Result<Option<str>, StoreError> needs {
     .Ok(.Some(trimmed.clone()))
 }
 
+/// Writes `state/last-committed` atomically with the canonical UUID and newline.
 pub fn write_last_committed(root: str, id: std.Uuid) -> Result<(), StoreError> needs { std.sys.Fs } {
     let text = "${id.text()}\n"
     let bytes = std.bytes.of_str(text)
@@ -280,6 +309,7 @@ pub fn read_trust(root: str) -> Result<trust.TrustState, StoreError> needs { std
     }
 }
 
+/// Writes `state/trust.json` atomically as root-only state.
 pub fn write_trust(root: str, state: trust.TrustState) -> Result<(), StoreError> needs { std.sys.Fs } {
     let bytes = trust.to_bytes(state)
     write_secret_bytes(trust_path(root), bytes.view_of())
@@ -308,12 +338,18 @@ pub fn write_public_text(path: str, text: str) -> Result<(), StoreError> needs {
 /// Result of `storage.GenerationLayout.open` projected to the fields controller reports.
 @derive(Eq)
 pub struct GenerationReleaseInfo {
+    /// Generation digest the manifest was read from.
     pub generation: state.GenerationId,
+    /// Release semver string from `release.json`.
     pub version: str,
+    /// Build identifier from `release.json`.
     pub build_id: str,
+    /// Data schema version, defaulting to the current schema when absent or invalid.
     pub data_schema: u32,
 }
 
+/// Parses `release.json`, returning `(version, build_id, data_schema)` or `None` when malformed;
+/// a missing or invalid `data_schema` falls back to the current schema.
 pub fn parse_generation_manifest(bytes: [u8]) -> Option<(str, str, u32)> {
     let value = try {
         std.json.Value.parse_bytes(bytes)?
@@ -376,6 +412,7 @@ pub fn to_trust_channel(channel: state.Channel) -> trust.Channel {
     }
 }
 
+/// Converts a pure `trust.Channel` domain type back to controller state's channel enum.
 pub fn from_trust_channel(channel: trust.Channel) -> state.Channel {
     match channel {
         .Stable => .Stable,
@@ -384,6 +421,8 @@ pub fn from_trust_channel(channel: trust.Channel) -> state.Channel {
     }
 }
 
+/// Projects controller state's selection into the pure trust selection model; pinned identity
+/// loses its tag because the trust package tracks only version and build id.
 pub fn to_trust_selection(selection: state.Selection) -> trust.Selection {
     let owned = selection.clone()
     match move owned {
@@ -397,6 +436,7 @@ pub fn to_trust_selection(selection: state.Selection) -> trust.Selection {
     }
 }
 
+/// Converts a pure trust selection back to controller state, dropping any trust-side tag.
 pub fn from_trust_selection(selection: trust.Selection) -> state.Selection {
     let owned = selection.clone()
     match move owned {

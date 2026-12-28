@@ -1,16 +1,17 @@
 /// Pure filepicker query normalization, filter/extension matching, entry acceptance predicate,
 /// sorting, and truncation.
 ///
-/// Rewritten in Blood from `crates/zerodeck-core/src/filepicker.rs`.
 /// Zero I/O (`caps: []`).
 namespace inventory
 
-// `crates/zerodeck-core/src/filepicker.rs:9-15`.
+/// Default maximum entries returned by one filepicker listing.
 pub const DEFAULT_FILEPICKER_MAX_ENTRIES: u64 = 5000u64
+/// Hard upper bound on a caller-requested `max_entries`.
 pub const MAX_FILEPICKER_MAX_ENTRIES: u64 = 20000u64
+/// Maximum accepted length (in UTF-8 scalar values) of a filter string.
 pub const MAX_FILTER_CHARS: u64 = 256u64
 
-/// Raw query parameters matching Decky/ZeroDeck's wire schema (`filepicker.rs:19-40`).
+/// Raw query parameters matching Decky/ZeroDeck's wire schema.
 @derive(Eq)
 pub struct FilePickerQuery {
     pub path: Option<str>,
@@ -22,7 +23,7 @@ pub struct FilePickerQuery {
     pub max_entries: u64,
 }
 
-/// Default `FilePickerQuery` (`filepicker.rs:29-40`).
+/// Default `FilePickerQuery` listing files and folders without a filter.
 pub fn FilePickerQuery.default() -> FilePickerQuery {
     FilePickerQuery {
         path: .None,
@@ -35,14 +36,14 @@ pub fn FilePickerQuery.default() -> FilePickerQuery {
     }
 }
 
-/// Compiled filter matcher (`filepicker.rs:228-231`).
+/// Compiled filter matcher.
 @derive(Eq)
 pub enum CompiledFilter {
     Substring { text: str },
     Glob { pattern: Vec<u8> },
 }
 
-/// Normalized, validated query ready for entry evaluation (`filepicker.rs:70-76`).
+/// Normalized, validated query ready for entry evaluation.
 @derive(Eq)
 pub struct NormalizedQuery {
     pub path: Option<str>,
@@ -54,7 +55,7 @@ pub struct NormalizedQuery {
     pub max_entries: u64,
 }
 
-/// Abstract directory entry observed by the platform adapter (`filepicker.rs:106-148`).
+/// Abstract directory entry observed by the platform adapter.
 @derive(Eq)
 pub struct EntryFact {
     pub name: str,
@@ -99,7 +100,7 @@ priv fn fp_utf8_scalar_len(s: str) -> u64 {
     count
 }
 
-/// Strips leading `.` bytes, ASCII-lowercases, and drops empties (`filepicker.rs:204-210`).
+/// Strips leading `.` bytes, ASCII-lowercases, and drops empties.
 pub fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
     let out = Vec.with_capacity<str>(extensions.len())
     for ext in extensions {
@@ -118,7 +119,7 @@ pub fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
     out
 }
 
-/// Validates and compiles a raw filter string (`filepicker.rs:245-267`).
+/// Validates and compiles a raw filter string.
 ///
 /// - `None` or `""` -> `Ok(None)`.
 /// - Longer than 256 UTF-8 scalar values -> `Err(FilterTooLong)`.
@@ -164,7 +165,7 @@ pub fn compile_filter(filter: Option<str>) -> Result<Option<CompiledFilter>, Fil
     .Ok(.Some(.Glob { pattern }))
 }
 
-/// Normalizes a raw `FilePickerQuery` (`filepicker.rs:70-81`).
+/// Normalizes a raw `FilePickerQuery`.
 pub fn normalize_query(query: FilePickerQuery) -> Result<NormalizedQuery, FilePickerError> {
     let filter = compile_filter(query.filter)?
     let extensions = normalize_extensions(query.extensions)
@@ -223,7 +224,7 @@ priv fn fp_contains_bytes(haystack: str, needle: str) -> bool {
     false
 }
 
-/// Byte-wise `*`/`?` glob matcher (`filepicker.rs:269-296`).
+/// Byte-wise `*`/`?` glob matcher.
 pub fn glob_matches(pattern: Vec<u8>, text: str) -> bool {
     let pi = 0u64
     let ti = 0u64
@@ -258,7 +259,7 @@ pub fn glob_matches(pattern: Vec<u8>, text: str) -> bool {
     pi == p_len
 }
 
-/// Matches a filename against normalized extensions (`filepicker.rs:212-226`).
+/// Matches a filename against normalized extensions.
 ///
 /// Requires a non-empty stem before `.ext`, so `.zip` and `myzip` do NOT match `zip`, while
 /// `alpha.tar.gz` matches `tar.gz`.
@@ -278,7 +279,7 @@ pub fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
     false
 }
 
-/// Evaluates a compiled filter against an entry name (`filepicker.rs:233-243`).
+/// Evaluates a compiled filter against an entry name.
 pub fn filter_matches(filter: CompiledFilter, name: str) -> bool {
     let lowered = fp_to_ascii_lower(name)
     match filter {
@@ -287,7 +288,7 @@ pub fn filter_matches(filter: CompiledFilter, name: str) -> bool {
     }
 }
 
-/// Pure entry acceptance predicate (`filepicker.rs:106-140`).
+/// Pure entry acceptance predicate.
 pub fn accepts_entry(query: NormalizedQuery, entry: EntryFact) -> bool {
     if !query.show_hidden && entry.name.starts_with(".") {
         return false
@@ -320,13 +321,13 @@ pub fn accepts_entry(query: NormalizedQuery, entry: EntryFact) -> bool {
 }
 
 /// Workspace for the O(n log n) sort: the lowercase name is computed once per entry instead of
-/// allocating twice inside every comparison (the old nested-loop sort was O(n^2) with clones).
+/// allocating inside every comparison.
 priv struct SortableEntry {
     priv entry: EntryFact,
     priv lower: str,
 }
 
-/// Filters, sorts (dirs first, lowercase name, raw name), and truncates entries (`filepicker.rs:152-167`).
+/// Filters, sorts (dirs first, lowercase name, raw name), and truncates entries.
 /// Returns `(entries, truncated)`.
 pub fn select_and_sort_entries(
     query: NormalizedQuery,

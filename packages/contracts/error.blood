@@ -1,11 +1,12 @@
 /// Neutral protocol error enum and wire error code strings.
-/// Authority: `crates/zerodeck-protocol/src/error.rs:5-25` (`ProtocolError`),
-/// `crates/zerodeck-server/src/ws/{errors,dispatch,admin,socket}.rs` (`ws_error` names).
+/// The variants and their display strings are part of the `/ws` and plugin IPC contract:
+/// daemons, the CLI and the frontend classify errors by these exact names and messages.
 /// Data only: no parsing, no `fails` plumbing, no `caps`.
 namespace contracts.error
 
-/// Wire, IPC and manifest parsing/validation errors (`ProtocolError`).
-/// Display strings match `thiserror` in `crates/zerodeck-protocol/src/error.rs:5-25`.
+/// Wire, IPC and manifest parsing/validation errors.
+/// Display strings are stable protocol text; change them together with the clients that
+/// surface or match them.
 @derive(Eq, Show)
 pub enum ProtocolError {
     InvalidJson(str)
@@ -15,6 +16,7 @@ pub enum ProtocolError {
     MissingField(str)
 }
 
+/// Formats a `ProtocolError` as the stable wire/display message; `InvalidJson` embeds its detail.
 pub fn ProtocolError.message(e: ProtocolError) -> str {
     match e {
         .InvalidJson(detail) => "invalid JSON payload: ${detail}"
@@ -25,13 +27,9 @@ pub fn ProtocolError.message(e: ProtocolError) -> str {
     }
 }
 
-/// Exact `name` strings emitted in `WsErrorDetail` by `ws_error` or produced by the replay
-/// admission machine (sorted lexicographically). Unknown route names are always
-/// `RouteNotFoundError` (fail-closed).
-///
-/// Authority: `crates/zerodeck-server/src/ws/{errors,dispatch,admin,socket}.rs`,
-/// `crates/zerodeck-server/src/ws_sync.rs:26,375-379`,
-/// `packages/runtime/replay/admit.blood:25-29`.
+/// Exact `name` strings emitted in `WsErrorDetail` or produced by the replay admission
+/// machine, sorted lexicographically. Unknown route names are always `RouteNotFoundError`
+/// (fail-closed), and the frontend/TUI match these names verbatim.
 pub const WIRE_ERROR_CODES: [str; 33] = [
     "AdminAuthorizationRequired"
     "AdminProtocolError"
@@ -68,6 +66,7 @@ pub const WIRE_ERROR_CODES: [str; 33] = [
     "WorkerStopped"
 ]
 
+/// Returns `true` when `code` is one of the fixed `WIRE_ERROR_CODES` names (case-sensitive).
 pub fn is_wire_error_code(code: str) -> bool {
     for known in WIRE_ERROR_CODES {
         if known == code {

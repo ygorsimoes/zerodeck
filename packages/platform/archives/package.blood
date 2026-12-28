@@ -5,7 +5,8 @@
 /// central directory with bounded `pread`, validates every header, and streams entries through a
 /// resumable DEFLATE decoder while checking CRC-32 as bytes are copied. `tar_reader` streams
 /// USTAR/PAX/GNU metadata and content, optionally through `std.compress.gzip`, and applies the
-/// release-staging type policy from `crates/zerodeck-release/src/archive.rs`.
+/// release-staging type policy (regular files and directories only, no links, devices or
+/// duplicates, no group/other-writable modes).
 ///
 /// `caps: [.Fs]` is the smallest authority for descriptor reads; the pure format and path helpers
 /// use no capabilities, and the package capability ceiling is `.Fs`.

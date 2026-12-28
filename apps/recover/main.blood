@@ -12,6 +12,9 @@ fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
+/// Entry point for `zerodeck-recover` / `recover-boot`: parses argv, prints help or version, or
+/// runs the recovery kernel with the shared journal size bound and boot-id path, exiting `1` on
+/// recovery failure and `2` on usage error.
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args: Vec<str> = std.os.args()
     match parse_cli(args.view_of()) {

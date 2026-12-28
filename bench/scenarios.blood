@@ -5,8 +5,11 @@
 /// deterministic order (`startup` -> `idle` -> `rpc`).
 namespace bench
 
+/// Plugin name of the v1 echo fixture installed by the lifecycle helpers.
 pub const ECHO_FIXTURE_PLUGIN: str = "bench-echo-01"
 
+/// One reported metric row: optional value (absent values stay `None` with `status`/`reason`),
+/// unit, optional sample count and status.
 pub struct MetricResult {
     pub name: str
     pub unit: str
@@ -16,12 +19,14 @@ pub struct MetricResult {
     pub n: Option<u64>
 }
 
+/// Count of scenario/infrastructure errors belonging to one error class.
 @derive(Eq)
 pub struct ErrorCount {
     pub class: str
     pub count: u64
 }
 
+/// One point in the idle-window PSS series at a monotonic timestamp in nanoseconds.
 @derive(Eq)
 pub struct PssPoint {
     pub timestamp_ns: u64
@@ -31,6 +36,8 @@ pub struct PssPoint {
     pub missing_pids: Vec<u64>
 }
 
+/// Idle-window cgroup CPU delta: before/after `usage_usec`, elapsed ns and derived percent
+/// (`None` when the cgroup delta is invalid or regressed).
 pub struct CpuWindow {
     pub usage_before_usec: u64
     pub usage_after_usec: u64
@@ -38,6 +45,8 @@ pub struct CpuWindow {
     pub percent: Option<f64>
 }
 
+/// Raw per-scenario measurements and metadata serialized under `raw` in `results.json` so reports
+/// can be recomputed without rerunning the benchmark. Samples are in nanoseconds unless named.
 pub struct RawData {
     pub startup_ns: Vec<u64>
     pub pss_samples: Vec<PssPoint>
@@ -56,6 +65,8 @@ pub struct RawData {
     pub ready_build_id: Option<str>
 }
 
+/// Result of executing one scenario for one target/profile, including status, first-error summary,
+/// derived metrics and raw samples.
 pub struct ScenarioResult {
     pub target: TargetId
     pub scenario: Scenario
@@ -72,6 +83,7 @@ pub struct ScenarioResult {
 // Pure helpers (unit-tested with no capabilities)
 // ---------------------------------------------------------------------------
 
+/// Returns a zero-initialized `RawData` with empty sample vectors and no metadata.
 pub fn empty_raw_data() -> RawData {
     RawData {
         startup_ns: [],
@@ -121,6 +133,7 @@ pub fn add_error_count(counts: Vec<ErrorCount>, class: str) -> Vec<ErrorCount> {
     out
 }
 
+/// Sums counts across all error classes.
 pub fn total_error_count(counts: Vec<ErrorCount>) -> u64 {
     let total: u64 = 0u64
     let i: u64 = 0u64
@@ -197,6 +210,8 @@ priv fn metric_na(name: str, unit: str, status: ResultStatus, reason: str, n: Op
     }
 }
 
+/// Builds `<prefix>_p50|p95|p99` metrics in milliseconds from nanosecond samples; with no
+/// samples, emits `.Error` metrics carrying `no successful samples`.
 pub fn build_latency_metrics_ms(prefix: str, samples_ns: Vec<u64>) -> Vec<MetricResult> {
     let out: Vec<MetricResult> = []
     match summarize_u64(samples_ns) {
@@ -214,6 +229,7 @@ pub fn build_latency_metrics_ms(prefix: str, samples_ns: Vec<u64>) -> Vec<Metric
     out
 }
 
+/// Builds `errors_total` plus one `errors_<class>` metric per recorded error class.
 pub fn build_error_metrics(errors: Vec<ErrorCount>) -> Vec<MetricResult> {
     let out: Vec<MetricResult> = []
     let total: u64 = total_error_count(errors.clone())
@@ -227,6 +243,7 @@ pub fn build_error_metrics(errors: Vec<ErrorCount>) -> Vec<MetricResult> {
     out
 }
 
+/// Builds startup latency metrics (`startup_ms_*`) and error metrics for a startup scenario.
 pub fn build_startup_metrics(samples_ns: Vec<u64>, errors: Vec<ErrorCount>) -> Vec<MetricResult> {
     let out: Vec<MetricResult> = []
     let lat = build_latency_metrics_ms("startup_ms", samples_ns)
@@ -244,6 +261,8 @@ pub fn build_startup_metrics(samples_ns: Vec<u64>, errors: Vec<ErrorCount>) -> V
     out
 }
 
+/// Builds idle metrics from PSS samples (complete samples only), optional cgroup CPU window and
+/// fd samples. Unavailable measurements are reported as `.Unsupported` with a reason, never zero.
 pub fn build_idle_metrics(
     pss_samples: Vec<PssPoint>,
     pss_unavailable_reason: Option<str>,
@@ -332,6 +351,8 @@ priv fn append_metrics(mut dst: Vec<MetricResult>, src: Vec<MetricResult>) {
     }
 }
 
+/// Builds RPC latency quantiles (ping, echo, pipeline), pipeline throughput/success/error counts,
+/// warmup count and error metrics; a zero-duration pipeline window yields an `.Error` throughput row.
 pub fn build_rpc_metrics(raw: RawData) -> Vec<MetricResult> {
     let out: Vec<MetricResult> = []
     append_metrics(mut out, build_latency_metrics_ms("ping_ms", raw.ping_ns))

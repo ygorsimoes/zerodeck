@@ -1,5 +1,6 @@
 /** Transactional patch of one Steam renderer property. */
 
+/** One discovered property that may be wrapped, with its descriptor and discovery evidence. */
 export interface ComponentCandidate {
   owner: object;
   key: string;
@@ -8,6 +9,7 @@ export interface ComponentCandidate {
   confidence: 'high' | 'low';
 }
 
+/** Installed wrapper handle; `restore` is idempotent and never overwrites a third-party change. */
 export interface PatchHandle {
   wrapper: unknown;
   readonly active: boolean;

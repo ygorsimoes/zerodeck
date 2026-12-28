@@ -28,6 +28,7 @@ Version needs section '.gnu.version_r' contains 3 entries:
 
 
 def run_stdin(label: str, text: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    """Runs the checker in `--stdin` mode with `text` as fake `readelf -V` output."""
     return subprocess.run(
         [str(CHECK), "--stdin", label, *extra],
         input=text,
@@ -38,6 +39,7 @@ def run_stdin(label: str, text: str, *extra: str) -> subprocess.CompletedProcess
 
 
 def assert_ok(name: str, text: str, expect: str, *extra: str) -> None:
+    """Asserts the checker exits 0 and mentions `expect` in stdout."""
     res = run_stdin(name, text, *extra)
     if res.returncode != 0:
         raise AssertionError(
@@ -49,6 +51,7 @@ def assert_ok(name: str, text: str, expect: str, *extra: str) -> None:
 
 
 def assert_fail(name: str, text: str, expect: str, *extra: str) -> None:
+    """Asserts the checker exits non-zero and includes `expect` in its output."""
     res = run_stdin(name, text, *extra)
     if res.returncode == 0:
         raise AssertionError(f"[{name}] expected failure, but passed:\n{res.stdout}{res.stderr}")
@@ -59,6 +62,7 @@ def assert_fail(name: str, text: str, expect: str, *extra: str) -> None:
 
 
 def main() -> int:
+    """Runs the symbol-floor fixture matrix and returns 0 only if every case passes."""
     # 1. Valid baseline at the bookworm ceiling (GLIBC_2.34 + DT_RELR, OPENSSL_3.0.9).
     assert_ok("baseline passes", BASE_FIXTURE, "GLIBC_2.34 (+DT_RELR>=2.36) OPENSSL_3.0.9")
 

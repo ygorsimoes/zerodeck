@@ -1,12 +1,13 @@
 /// Read-only diagnostics for a managed installation (`zerodeckctl doctor`).
 ///
-/// Mirrors the offline checks in `crates/zerodeck-updater/src/doctor.rs`: update root,
-/// environment, active generation, generation files, generation integrity inventory, update
-/// state, pending/quarantine/confirmation, plugin store, root ownership, systemd units, plus
-/// monotonic trust and recovery-journal checks. Every check reports `ok`, `warn` or `fail`; only
+/// Runs the same offline check set as the pre-Blood updater: update root, environment, active
+/// generation, generation files, generation integrity inventory, update state,
+/// pending/quarantine/confirmation, plugin store, root ownership, systemd units, plus monotonic
+/// trust and recovery-journal checks. Every check reports `ok`, `warn` or `fail`; only
 /// `fail` makes the command exit non-zero. Nothing here writes to disk or restarts a service.
 namespace controller
 
+/// Systemd units a complete installation is expected to have installed.
 pub const EXPECTED_UNITS: [str; 6] = [
     "zerodeck.service",
     "zerodeck-apply.service",
@@ -16,13 +17,18 @@ pub const EXPECTED_UNITS: [str; 6] = [
     "zerodeck-check.timer",
 ]
 
+/// Severity of one doctor check; only `Fail` makes `zerodeckctl doctor` exit non-zero.
 @derive(Copy, Eq)
 pub enum CheckStatus {
+    /// Check passed.
     Ok,
+    /// Check found a non-blocking problem or degraded state.
     Warn,
+    /// Check failed and requires operator action.
     Fail,
 }
 
+/// Fixed-width display label used to align the human-readable report.
 pub fn CheckStatus.label(status: CheckStatus) -> str {
     match status {
         .Ok => "ok  ",
@@ -31,6 +37,7 @@ pub fn CheckStatus.label(status: CheckStatus) -> str {
     }
 }
 
+/// Lowercase wire spelling used in JSON output and status documents.
 pub fn CheckStatus.as_str(status: CheckStatus) -> str {
     match status {
         .Ok => "ok",
@@ -39,18 +46,25 @@ pub fn CheckStatus.as_str(status: CheckStatus) -> str {
     }
 }
 
+/// One diagnostic result with its stable check name, severity, detail and optional error code.
 @derive(Eq)
 pub struct Check {
+    /// Stable check identifier (e.g. `update root`, `trust state`).
     pub name: str,
+    /// Severity of the result.
     pub status: CheckStatus,
+    /// Human-readable detail; may include an actionable `next:` hint.
     pub detail: str,
+    /// Optional machine-readable code for scripted diagnosis.
     pub code: Option<str>,
 }
 
+/// Creates a check without an error code.
 pub fn check_new(name: str, status: CheckStatus, detail: str) -> Check {
     Check { name: name.clone(), status, detail: detail.clone(), code: .None }
 }
 
+/// Returns a copy of `check` tagged with a machine-readable diagnostic code.
 pub fn check_with_code(check: Check, code: str) -> Check {
     Check {
         name: check.name.clone(),
@@ -60,20 +74,29 @@ pub fn check_with_code(check: Check, code: str) -> Check {
     }
 }
 
+/// Paths and tools the read-only doctor inspects; injected so tests can run against fixtures.
 @derive(Eq)
 pub struct DoctorOptions {
+    /// Update root containing `state/`, `current`, `generations/`.
     pub root: str,
+    /// Directory containing the expected systemd unit files.
     pub systemd_dir: str,
+    /// Plugin store directory checked for leftovers and ownership.
     pub plugins_dir: str,
+    /// Steam home used to locate the CEF debugging marker.
     pub steam_home: str,
+    /// `systemctl` executable used for the managed-service check.
     pub systemctl: str,
 }
 
+/// Ordered collection of every check produced by `run_doctor`.
 @derive(Eq)
 pub struct DoctorReport {
+    /// Checks in the order they were evaluated.
     pub checks: Vec<Check>,
 }
 
+/// Counts checks with `Fail` severity; `0` means the installation is healthy.
 pub fn DoctorReport.failures(report: DoctorReport) -> u64 {
     let n = 0u64
     for c in report.checks {
@@ -84,6 +107,7 @@ pub fn DoctorReport.failures(report: DoctorReport) -> u64 {
     n
 }
 
+/// Counts checks with `Warn` severity.
 pub fn DoctorReport.warnings(report: DoctorReport) -> u64 {
     let n = 0u64
     for c in report.checks {
@@ -94,10 +118,12 @@ pub fn DoctorReport.warnings(report: DoctorReport) -> u64 {
     n
 }
 
+/// Returns true when no check failed (warnings do not make the report unhealthy).
 pub fn DoctorReport.is_healthy(report: DoctorReport) -> bool {
     report.failures() == 0u64
 }
 
+/// Renders one `status name: detail` line per check followed by an `ok`/`warn`/`fail` summary.
 pub fn DoctorReport.render(report: DoctorReport) -> str {
     let b = std.bytes.Bytes.new()
     for c in report.checks {
@@ -117,7 +143,8 @@ fn doc_push_json_str(mut b: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut b, s, opts)
 }
 
-/// Pretty JSON matching the Rust `render_json` shape (`healthy` + `checks`).
+/// Pretty JSON with a `healthy` boolean and a `checks` array (`code`, `detail`, `name`, `status`),
+/// falling back to compact JSON if pretty-printing fails.
 pub fn DoctorReport.render_json(report: DoctorReport) -> str {
     let w = std.json.Writer.new()
     w.begin_object()

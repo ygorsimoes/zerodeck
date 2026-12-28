@@ -8,33 +8,39 @@ namespace controller
 
 /// Admin-operation deadlines from `docs/architecture/performance-budget.md`.
 pub const NET_CHECK_DEADLINE_NS: u64 = 180u64 * 1_000_000_000u64
+/// Deadline budget for computing an admin plan.
 pub const NET_PLAN_DEADLINE_NS: u64 = 120u64 * 1_000_000_000u64
+/// Deadline budget for applying an admin plan.
 pub const NET_APPLY_DEADLINE_NS: u64 = 30u64 * 1_000_000_000u64
+/// Deadline budget for an admin status query.
 pub const NET_STATUS_DEADLINE_NS: u64 = 15u64 * 1_000_000_000u64
 
-/// Catalog/channel response ceiling: 16 KiB (`catalog.rs:31`).
+/// Catalog/channel response ceiling: 16 KiB (pre-Blood catalog limit).
 pub const NET_CATALOG_MAX_BYTES: u64 = 16u64 * 1024u64
-/// Catalog total timeout: 60 s (`catalog.rs:28`).
+/// Catalog total timeout: 60 s (pre-Blood catalog limit).
 pub const NET_CATALOG_TIMEOUT_NS: u64 = 60u64 * 1_000_000_000u64
-/// Connect timeout: 10 s (`stage.rs:100`, `catalog.rs:29`).
+/// Connect timeout: 10 s (pre-Blood staging/catalog timeout).
 pub const NET_CONNECT_TIMEOUT_MS: u64 = 10_000u64
 /// Default response-header timeout.
 pub const NET_HEADER_TIMEOUT_MS: u64 = 30_000u64
-/// Staging idle timeout between body chunks: 30 s (`stage.rs:27`).
+/// Staging idle timeout between body chunks: 30 s (pre-Blood staging limit).
 pub const NET_IDLE_TIMEOUT_MS: u64 = 30_000u64
-/// Staged release archive ceiling: 512 MiB (`stage.rs:24-25`).
+/// Staged release archive ceiling: 512 MiB (pre-Blood staging limit).
 pub const NET_STAGING_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
-/// Preview descriptor document ceiling: 64 KiB (`preview.rs:26`).
+/// Preview descriptor document ceiling: 64 KiB (pre-Blood preview limit).
 pub const NET_PREVIEW_DESCRIPTOR_MAX_BYTES: u64 = 64u64 * 1024u64
 /// Preview index document ceiling (small signed history).
 pub const NET_PREVIEW_INDEX_MAX_BYTES: u64 = 1024u64 * 1024u64
-/// Preview archive ceiling: 512 MiB (`preview.rs:28`).
+/// Preview archive ceiling: 512 MiB (pre-Blood preview limit).
 pub const NET_PREVIEW_ARCHIVE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 /// Default metadata endpoints (HTTPS requires the native TLS provider).
 pub const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
+/// Default release archive download base URL.
 pub const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
+/// Default signed preview index URL.
 pub const DEFAULT_PREVIEW_INDEX_URL: str =
     "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels/previews.json"
+/// Default preview archive download base URL.
 pub const DEFAULT_PREVIEW_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
 
 const MAX_KEYS_BYTES: u64 = 64u64 * 1024u64
@@ -47,6 +53,8 @@ fn net_trim_trailing_slashes(mut raw: str) -> str {
     raw[0u64..end].clone()
 }
 
+/// Joins a base URL/path and relative path with exactly one slash, trimming trailing slashes from
+/// `base` and leading slashes from `path`.
 pub fn net_join_path(base: str, path: str) -> str {
     let b = net_trim_trailing_slashes(mut base.clone())
     let p = path.trim().clone()
@@ -92,6 +100,7 @@ fn net_hex_nibble(c: u8) -> Option<u8> {
     }
 }
 
+/// Returns true only for exactly 64 lowercase hexadecimal characters (a SHA-256 digest).
 pub fn net_valid_sha256(value: str) -> bool {
     if value.len() != 64u64 {
         return false
@@ -104,6 +113,7 @@ pub fn net_valid_sha256(value: str) -> bool {
     true
 }
 
+/// Returns true only for exactly 40 lowercase hexadecimal characters (a full commit SHA).
 pub fn net_valid_commit(value: str) -> bool {
     if value.len() != 40u64 {
         return false
@@ -139,6 +149,8 @@ fn net_safe_segment(seg: str) -> bool {
     true
 }
 
+/// Returns true when `target` is exactly `<owner>/<name>` with both segments restricted to
+/// ASCII alphanumerics, `.`, `_` and `-` (and neither `.` nor `..`), rejecting path traversal.
 pub fn net_safe_target(target: str) -> bool {
     let slash = 0u64
     let count = 0u64
@@ -357,6 +369,9 @@ fn net_fetch_request_bounded_mode_ca(
     }
 }
 
+/// Sends one bounded HTTP(S) request with the supplied method, headers and body, returning the
+/// response body on `2xx`. Rejects non-loopback `http://`, validates against the outbound policy,
+/// enforces `max_bytes` and timeouts, and maps fetch errors to `OpError`.
 pub fn net_fetch_request_bounded(
     url: str,
     method: network_policy.HttpMethod,
@@ -385,6 +400,8 @@ pub fn net_fetch_request_bounded(
     )
 }
 
+/// Bounded `GET` variant of `net_fetch_request_bounded` using an explicit CA PEM file for TLS
+/// verification.
 pub fn net_fetch_bounded_with_ca(
     url: str,
     max_bytes: u64,
@@ -411,6 +428,8 @@ pub fn net_fetch_bounded_with_ca(
     )
 }
 
+/// Bounded request variant for authenticated loopback calls into the local daemon, enabling the
+/// direct local transport path while still requiring a loopback URL.
 pub fn net_fetch_loopback_auth_request(
     url: str,
     method: network_policy.HttpMethod,
@@ -439,6 +458,7 @@ pub fn net_fetch_loopback_auth_request(
     )
 }
 
+/// Bounded `GET` request returning the response body, with no request body or extra headers.
 pub fn net_fetch_bounded(
     url: str,
     max_bytes: u64,
@@ -464,10 +484,14 @@ pub fn net_fetch_bounded(
 
 /// Trusted public keys pinned in `trusted-root.json` / `preview-root.json`.
 pub struct NetTrustedKeys {
+    /// Decoded 32-byte Ed25519 public keys in document order.
     pub keys: Vec<Vec<u8>>,
+    /// SHA-256 of the exact trusted-keys document bytes, bound into catalog/trust state.
     pub digest: str,
 }
 
+/// Loads a trusted-keys JSON document (`{"keys":["<64-hex>", ...]}`), rejecting unknown fields,
+/// empty key lists, invalid hex and oversized files; returns the decoded keys and document digest.
 pub fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs { std.sys.Fs } {
     let bytes = match read_optional_bytes(path.clone(), MAX_KEYS_BYTES) {
         .Ok(.Some(b)) => b,
@@ -508,6 +532,7 @@ pub fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs
     })
 }
 
+/// Returns true when `raw` is UTF-8 text encoding exactly 64 bytes of hex (an Ed25519 signature).
 pub fn net_signature_hex_valid(raw: [u8]) -> bool {
     let res: Result<str, std.Malformed> = try {
         .Ok(std.bytes.to_str(raw)?)
@@ -546,21 +571,33 @@ pub fn net_verify_detached(
     .Err(op_fail("no trusted key verifies the ${label} signature"))
 }
 
-/// Parsed signed channel document (`catalog.rs:189-201`).
+/// Parsed signed channel document.
 @derive(Eq)
 pub struct NetChannelDoc {
+    /// Channel the document describes; must match the requested channel.
     pub channel: state.Channel,
+    /// Monotonic per-channel catalog sequence used for rollback protection.
     pub sequence: u64,
+    /// Document expiry in Unix seconds.
     pub expires: u64,
+    /// Release semantic version being offered.
     pub version: str,
+    /// Expected SHA-256 of the release archive (64 lowercase hex).
     pub digest: str,
+    /// Expected archive size in bytes.
     pub size: u64,
+    /// Release build identifier.
     pub build_id: str,
+    /// Minimum controller version required to install this release.
     pub min_updater: str,
+    /// Safe `<owner>/<name>` release asset target.
     pub target: str,
+    /// Release tag portion extracted from `target`.
     pub tag: str,
 }
 
+/// Parses and validates a signed channel document for `requested` (schema 1, exact allowed fields,
+/// channel match, valid version/digest/size/build id/min_updater and safe target).
 pub fn net_parse_channel_document(
     bytes: [u8],
     requested: state.Channel,
@@ -720,18 +757,31 @@ pub fn net_fetch_channel(
 /// Chosen release target from signed metadata plus its persisted selection inputs.
 @derive(Eq)
 pub struct NetCandidate {
+    /// Release tag from the signed target.
     pub tag: str,
+    /// Release semantic version.
     pub version: str,
+    /// Expected archive SHA-256 digest.
     pub digest: str,
+    /// Expected archive size in bytes.
     pub size: u64,
+    /// Release build identifier.
     pub build_id: str,
+    /// Minimum updater version required for this release.
     pub min_updater: str,
+    /// Safe release asset target path.
     pub target: str,
+    /// Channel the candidate was selected for.
     pub channel: state.Channel,
+    /// Trust state floor to persist together with the candidate.
     pub next_floor: trust.TrustState,
+    /// Catalog expiry in Unix seconds.
     pub expires: u64,
+    /// Digest of the trusted-keys document that authenticated the catalog.
     pub keys_digest: str,
+    /// Installed release version at evaluation time, when known.
     pub installed_version: Option<str>,
+    /// Installed release digest at evaluation time, when known.
     pub installed_digest: Option<str>,
 }
 
@@ -755,6 +805,8 @@ fn net_reason_error(reason: selection.Reason) -> OpError {
     }
 }
 
+/// Runs the pure selection policy over one parsed channel document, trust state, installed
+/// identity, quarantine list and requested downgrade permission, returning the choice result.
 pub fn net_evaluate_channel(
     doc: NetChannelDoc,
     keys_digest: str,
@@ -816,6 +868,8 @@ pub fn net_evaluate_channel(
     .Ok(result)
 }
 
+/// Projects a channel selection outcome into an updatable candidate; returns `None` for
+/// `NoRelease`/`AlreadyInstalled` and errors for policy refusals or an unexpected pinned release.
 pub fn net_candidate_from_choice(
     choice: selection.ChooseResult,
     doc: NetChannelDoc,

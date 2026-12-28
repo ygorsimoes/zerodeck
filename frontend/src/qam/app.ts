@@ -1,3 +1,11 @@
+/**
+ * React application shell for the QAM panel.
+ *
+ * Owns panel visibility, focus restoration, plugin action RPCs, periodic diagnostics/update polling
+ * and the single `SystemController`. State comes from the plugin loader and validated protocol
+ * replies; this module renders through `QamView` and never grants privileged actions itself.
+ */
+
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
@@ -36,6 +44,7 @@ import {
 
 export { extractAuthorizationCommand } from './system/state.ts';
 
+/** Inputs and injectable seams for mounting one QAM application tree. */
 export interface QamAppProps {
   router: WSRouter;
   loader: PluginLoader;
@@ -71,6 +80,10 @@ interface CefSnapshot {
 
 const CEF_FETCH_TIMEOUT_MS = 5000;
 
+/**
+ * Fetches `/cef/status` with an abortable deadline. Failures resolve to an unavailable snapshot
+ * instead of throwing so one diagnostic poll cannot break the panel.
+ */
 export async function fetchCefState(
   origin: string,
   token: string | undefined,
@@ -126,6 +139,10 @@ function readPluginSnapshot(loader: PluginLoader): PluginSnapshot {
   };
 }
 
+/**
+ * Root QAM component: subscribes to loader, visibility and connection state, drives the system
+ * controller on reconnect, and polls diagnostics only while the system tab is open.
+ */
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const variant = props.surface === 'native' ? 'native' : 'overlay';
   const context = props.context;

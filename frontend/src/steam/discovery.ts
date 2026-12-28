@@ -1,6 +1,13 @@
+/**
+ * Read-only discovery of Steam component exports in a bounded module registry.
+ *
+ * Discovery only inspects descriptors; patching is a separate transactional step in `patch.ts`.
+ */
+
 import type { ComponentCandidate } from './patch.ts';
 import type { ModuleRegistry } from './registry.ts';
 
+/** Export names that may satisfy one component discovery request. */
 export interface ComponentContract {
   exports: string[];
 }

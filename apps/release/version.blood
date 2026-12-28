@@ -1,14 +1,14 @@
-/// Release version markers and local lockfile synchronization.
+/// Release version markers and local version-file synchronization.
 ///
-/// Clean-room Blood port of `crates/zerodeck-release/src/versions.rs`, the `bump_version` marker
-/// rules of `crates/zerodeck-release/src/release.rs:1684-1820`, and the `VERSION` single-source-of-
-/// truth check of `zerodeck-release versions check`. All manifests (`Cargo.toml`, `pyproject.toml`,
-/// `package.json`, `Dockerfile`, `Cargo.lock`, `fuzz/Cargo.lock`) are read and updated purely as
-/// text — zero Cargo invocations.
+/// Owns the `VERSION` single-source-of-truth check (`zerodeck-release versions check`) and pure
+/// text rewrites for Blood `package.blood` manifests, generated version constants
+/// (`packages/contracts/version.blood`, `apps/recover/version.blood`), `hosts/python/pyproject.toml`,
+/// `frontend/package.json`, `Dockerfile` and legacy Cargo fixtures (`Cargo.toml`, `Cargo.lock`,
+/// `fuzz/Cargo.lock`) when present. No Cargo invocation is performed.
 namespace release
 
-/// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`
-/// (`versions.rs:220-245`): `alpha` -> `a`, `beta` -> `b`, `rc` -> `rc`.
+/// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`:
+/// `alpha` -> `a`, `beta` -> `b`, `rc` -> `rc`.
 pub fn python_version(value: str) -> str {
     let dash: u64 = std.bytes.find_byte(value, 0u64, value.len, 45u8)
     if dash >= value.len {
@@ -260,6 +260,7 @@ pub struct CrateManifestInfo {
     pub version_workspace: bool,
 }
 
+/// Parses a legacy `Cargo.toml` `[package]` section into name, version and `version.workspace`.
 pub fn parse_crate_manifest(text: str) -> CrateManifestInfo {
     let name: Option<str> = extract_toml_key(text, "package", "name").map(|move s| strip_quotes(s))
     let vw_raw: Option<str> = extract_toml_key(text, "package", "version.workspace")

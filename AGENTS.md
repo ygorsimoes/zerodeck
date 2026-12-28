@@ -44,6 +44,7 @@ bench ── non-shipped benchmark suite (contracts version dep only; never link
 - **Python (`hosts/python`):** Target `>=3.10`, line length `100`, `ruff` (`E`, `F`, `I`, `UP`, `B`, `SIM`, `RUF`, `ASYNC`, `C4`, `PIE`; `ASYNC` ignored under `tests/`), and `pyright` in `"strict"` mode.
 - **Frontend (`frontend/`):** Use **`pnpm` exclusively** (`pnpm@12.29.0`, pinned by `packageManager` in the root `package.json`; workspace in `pnpm-workspace.yaml`; never create `package-lock.json` or `yarn.lock`). TypeScript `^7.1.2` strict mode + `@biomejs/biome` (`biome.json`: 2-space indent, single quotes in JS/TS, line width `100`).
 - **Editor defaults:** Follow `.editorconfig` (LF, UTF-8, trailing newline, 4 spaces for `.blood`/`.py`/`.toml`/`justfile`, 2 spaces for `.ts`/`.tsx`/`.js`/`.jsx`/`.json`/`.yml`/`.yaml`/`.md`).
+- **Comments:** Follow the [comment standard](CONTRIBUTING.md#comments) — module headers, docs on every `pub`/exported/public API, explain why rather than what, and no commented-out code or stale references.
 
 ## 4. Non-Negotiable Security Invariants
 

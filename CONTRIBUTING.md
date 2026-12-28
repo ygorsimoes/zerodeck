@@ -35,6 +35,23 @@ guides. The [documentation map](docs/README.md) lists the canonical page for eve
 4. **Respectful collaboration.** Participation is governed by the
    [Code of Conduct](CODE_OF_CONDUCT.md).
 
+### Comments
+
+- Start every source file with a module header: a `///` block before `namespace` in Blood, a
+  module docstring in Python, or a top-of-file comment in TypeScript, JavaScript and shell. State
+  the file's responsibility, its public contract, and any invariant or security boundary it owns.
+- Document every `pub` item in Blood with `///`, exported TypeScript APIs with JSDoc
+  (`/** ... */`), and public Python functions and classes with docstrings.
+- Explain **why**, not what: invariants, ordering constraints, protocol or compatibility
+  constraints, failure modes and safety reasoning. Keep comments short and precise.
+- No commented-out code and no stale references to files or versions that no longer exist (such as
+  old Rust-era `crates/...` paths). Do not leave `TODO` or `FIXME` without an owner and a reason,
+  and update the comment whenever the code changes.
+- Write comments in English. Prefer linking the relevant ADR or architecture page to duplicating a
+  long explanation.
+- Keep existing good comments: this standard applies to new and edited code and to the sweep, not
+  to churning correct comments.
+
 ## Development environment
 
 Docker is the default way to develop ZeroDeck. The `dev` stage of the root

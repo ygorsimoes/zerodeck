@@ -3,7 +3,7 @@
 /// Wires `replay.ReplayCache` (per `SyncScope`), `contracts.routes` (25 WS routes), and the
 /// contract route handlers in `ws_routes.blood`.
 ///
-/// Known routes that depend on an unported subsystem return the Rust contract error
+/// Known routes whose subsystem is unavailable return the frozen contract error
 /// (`AdminUnavailableError`, `CefUnavailableError`, `BackendError`). Unknown routes fail closed
 /// with `RouteNotFoundError`.
 namespace daemon
@@ -233,6 +233,11 @@ pub fn call_timeout_ns_for_route(route: str) -> u64 {
     contracts.limits.RPC_TIMEOUT_NS
 }
 
+/// Records a newly admitted call in the coordinator's pending counters and index.
+///
+/// Saturating-adds `encoded_bytes` per plugin, and either increments the active count plus
+/// `pending_ipc_index` when `ipc_id` is non-empty or the waiting count for calls without an IPC
+/// id yet.
 pub fn pending_index_add_entry(
     mut coord: CallCoordinator,
     idx: u64,
@@ -373,6 +378,7 @@ pub struct PluginInstallReservation {
 
 /// Stable structured log event and schema for the daemon counters snapshot (F37).
 pub const EVENT_COUNTERS_SNAPSHOT: str = "counters.snapshot"
+/// Version of the counters snapshot log schema; bump when fields change.
 pub const COUNTERS_SNAPSHOT_SCHEMA: u64 = 1u64
 
 /// Minimal daemon failure/saturation counters for paths changed in this review pass.
@@ -396,6 +402,7 @@ pub struct DaemonCounters {
     pub worker_orphaned_calls: u64,
 }
 
+/// Creates zeroed counters for a fresh coordinator.
 pub fn DaemonCounters.new() -> DaemonCounters {
     DaemonCounters {
         uninstall_partial_purge: 0u64,
@@ -728,8 +735,8 @@ pub enum DispatchAction {
     },
     /// Joined an existing `InFlight` call; reply will arrive when that call completes.
     Joined,
-    /// Admitted as `InFlight` without an execution permit yet; will be promoted on completion
-    /// of an earlier call (or still reattach via `FULL_SYNC` after disconnect).
+    /// Admitted as `InFlight` without an execution permit yet; promoted on completion
+    /// of an earlier call (or still reattaches via `FULL_SYNC` after disconnect).
     Queued,
     /// Execute a transactional plugin install against the daemon's live worker table.
     InstallPlugin {

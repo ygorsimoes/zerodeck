@@ -19,7 +19,8 @@ priv fn has_suffix_ci(s: str, suffix: str) -> bool {
     eq_ci(s[(s.len() - suffix.len())..s.len()], suffix)
 }
 
-/// MIME type inference matching `crates/zerodeck-server/src/routes/static_files.rs`.
+/// Infers the response MIME type from the file extension (case-insensitive), defaulting to
+/// `application/octet-stream`.
 pub fn content_type_for_path(path: str) -> str {
     if has_suffix_ci(path, ".js") || has_suffix_ci(path, ".mjs") {
         "text/javascript; charset=utf-8"
@@ -245,6 +246,7 @@ pub struct PluginDirCache {
     priv inner: std.sync.Shared<std.sync.Mutex<PluginDirCacheState>>,
 }
 
+/// Creates an empty, initially invalid cache rooted at `plugins_dir`.
 pub fn PluginDirCache.new(plugins_dir: str) -> PluginDirCache {
     PluginDirCache {
         plugins_dir: plugins_dir.clone(),
@@ -261,6 +263,7 @@ pub fn PluginDirCache.new(plugins_dir: str) -> PluginDirCache {
     }
 }
 
+/// Returns another reference to the same shared cache; every reference must be released once.
 pub fn PluginDirCache.share(cache: PluginDirCache) -> PluginDirCache {
     PluginDirCache {
         plugins_dir: cache.plugins_dir.clone(),
@@ -268,11 +271,13 @@ pub fn PluginDirCache.share(cache: PluginDirCache) -> PluginDirCache {
     }
 }
 
+/// Drops one reference to the shared cache, freeing its state when the last reference goes.
 pub fn PluginDirCache.release(move cache: PluginDirCache) {
     let PluginDirCache { plugins_dir: _, inner } = move cache
     std.sync.Shared.release_mutex<PluginDirCacheState>(move inner)
 }
 
+/// Marks the cached index stale so the next lookup rescans `plugins_dir`.
 pub fn PluginDirCache.invalidate(cache: PluginDirCache) {
     std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, ()>(
         cache.inner,
@@ -284,6 +289,7 @@ pub fn PluginDirCache.invalidate(cache: PluginDirCache) {
     )
 }
 
+/// Number of times the index has been rebuilt (diagnostics and tests).
 pub fn PluginDirCache.rebuild_count(cache: PluginDirCache) -> u64 {
     std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, u64>(
         cache.inner,
@@ -416,6 +422,8 @@ priv fn PluginDirCache.refresh_if_needed(cache: PluginDirCache) needs { std.sys.
     )
 }
 
+/// Resolves a manifest `name` or directory name to its directory under `plugins_dir`, refreshing
+/// the index first; unsafe names and unknown plugins return `None`.
 pub fn PluginDirCache.resolve_dir(
     cache: PluginDirCache,
     plugin_id: str,
@@ -432,6 +440,8 @@ pub fn PluginDirCache.resolve_dir(
     )
 }
 
+/// Returns all discovered plugin names (manifest `name`, falling back to directory name),
+/// refreshing the index first.
 pub fn PluginDirCache.plugin_names(
     cache: PluginDirCache,
 ) -> Vec<str> needs { std.sys.Fs, storage.SafeFs } {
@@ -489,6 +499,8 @@ priv fn find_plugin_dir(plugins_dir: str, plugin_id: str) -> Option<(str, str)> 
     }
 }
 
+/// Loads a file under `frontend_dir` for one of the `StaticRoot` scopes through `storage.SafePath`,
+/// returning `None` when the frontend directory is unavailable or the path is rejected.
 pub fn load_static_file(
     frontend_dir: Option<str>,
     root: gateway_http.StaticRoot,
@@ -510,6 +522,7 @@ pub fn load_static_file(
     }
 }
 
+/// Metadata-only sibling of `load_static_file` for conditional GET validation.
 pub fn load_static_file_metadata(
     frontend_dir: Option<str>,
     root: gateway_http.StaticRoot,
@@ -610,6 +623,8 @@ priv fn load_plugin_scope_with_dir_metadata(
     }
 }
 
+/// Metadata-only variant of `load_plugin_scope_file` that resolves the plugin directory by
+/// manifest name or directory name.
 pub fn load_plugin_scope_file_metadata(
     plugins_dir: str,
     data_dir: str,
@@ -626,6 +641,7 @@ pub fn load_plugin_scope_file_metadata(
     load_plugin_scope_with_dir_metadata(plugins_dir, data_dir, dir_name, scope, rel_path)
 }
 
+/// Metadata-only variant of `load_plugin_scope_file_cached` using `cache` to resolve the plugin.
 pub fn load_plugin_scope_file_cached_metadata(
     cache: PluginDirCache,
     data_dir: str,
@@ -642,6 +658,8 @@ pub fn load_plugin_scope_file_cached_metadata(
     load_plugin_scope_with_dir_metadata(cache.plugins_dir.clone(), data_dir, dir_name, scope, rel_path)
 }
 
+/// Loads a plugin-scoped asset (`dist`, `assets`, `dist/index.js` or `data`) for `name` after
+/// resolving its directory; every path is jailed via `storage.SafePath`.
 pub fn load_plugin_scope_file(
     plugins_dir: str,
     data_dir: str,
@@ -658,6 +676,7 @@ pub fn load_plugin_scope_file(
     load_plugin_scope_with_dir(plugins_dir, data_dir, dir_name, scope, rel_path)
 }
 
+/// Cached variant of `load_plugin_scope_file` that resolves the plugin directory via `cache`.
 pub fn load_plugin_scope_file_cached(
     cache: PluginDirCache,
     data_dir: str,

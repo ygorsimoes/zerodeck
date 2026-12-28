@@ -29,11 +29,9 @@ pub struct Build {
     pub build_id: str
 }
 
-/// Controller version generated from the root `VERSION` file by `zerodeck-release versions sync`.
-/// Do not edit by hand.
+/// Generated from the root `VERSION` file by `zerodeck-release versions sync`. Do not edit by hand.
 // x-zerodeck-version-start
 pub const DECLARED_VERSION: str = "0.1.0"
-/// Python host version generated from the same `VERSION` file; kept equal to `DECLARED_VERSION`.
 pub const DECLARED_PYTHON_VERSION: str = "0.1.0"
 // x-zerodeck-version-end
 /// Build identity is supplied by CI; an empty value is the declared default.

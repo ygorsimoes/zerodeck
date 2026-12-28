@@ -1,26 +1,40 @@
-/// Pure CLI parser for `zerodeck-install`, matching the Rust clap contract.
+/// Pure CLI parser for `zerodeck-install`.
 ///
-/// Mirrors `crates/zerodeck-updater/src/bin/zerodeck-install.rs:30-180`:
-/// subcommands `verify`, `plan`, `install`, `host`; required/optional flags and defaults;
-/// `--dry-run` alias for `--check`; flag conflicts and requirements; and usage errors (exit 2).
+/// Parses the `verify`, `plan`, `install` and `host` subcommands into typed option records,
+/// enforcing required flags, defaults, `--dry-run` as an alias for `--check`, and flag
+/// conflicts/requirements. Performs no I/O; usage errors carry exit code 2 (`--help` and
+/// `--version` exit 0).
 namespace installer
 
+/// Default channel used when `--channel` is omitted.
 pub const DEFAULT_CHANNEL: str = "stable"
+/// Base URL of the signed channel metadata documents.
 pub const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
+/// Base URL for downloaded release archives.
 pub const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
+/// Default update root holding generations and host state.
 pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+/// Default systemd unit directory for installed services.
 pub const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
+/// Default configuration directory.
 pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+/// Default `atomic-update` keep-list directory.
 pub const DEFAULT_KEEP_LIST_DIR: str = "/etc/atomic-update.conf.d"
+/// Default unprivileged plugin data/homebrew directory.
 pub const DEFAULT_DATA_DIR: str = "/home/deck/homebrew"
+/// Daemon readiness URL polled after a host install.
 pub const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
+/// Default `systemctl` executable used to manage installed units.
 pub const DEFAULT_SYSTEMCTL: str = "systemctl"
 
+/// Process exit status for success (including help and version).
 pub const EXIT_OK: u8 = 0u8
+/// Process exit status for installation, verification or authorization failure.
 pub const EXIT_ERROR: u8 = 1u8
+/// Process exit status for a command-line usage error.
 pub const EXIT_USAGE: u8 = 2u8
 
-/// Stable usage-error kinds (exit code 2).
+/// Stable usage-error kinds, all mapped to exit code 2 except `Help`.
 @derive(Copy, Eq)
 pub enum CliErrorKind {
     Help,
@@ -34,6 +48,7 @@ pub enum CliErrorKind {
     UnexpectedArgument,
 }
 
+/// Usage error carrying a stable kind, a human-readable message and the usage banner.
 @derive(Eq)
 pub struct CliError {
     pub kind: CliErrorKind,
@@ -41,6 +56,7 @@ pub struct CliError {
     pub usage: str,
 }
 
+/// Maps a CLI error to an exit status: help/version is `0`, all usage errors are `2`.
 pub fn CliError.exit_code(err: CliError) -> u8 {
     match err.kind {
         .Help => EXIT_OK,
@@ -48,6 +64,7 @@ pub fn CliError.exit_code(err: CliError) -> u8 {
     }
 }
 
+/// Parsed options for `zerodeck-install verify`: local detached-signature verification.
 @derive(Eq)
 pub struct VerifyCli {
     pub manifest: str,
@@ -59,6 +76,7 @@ pub struct VerifyCli {
     pub report_to_stderr: bool,
 }
 
+/// Parsed options for `zerodeck-install plan`: verification plus disk-space planning.
 @derive(Eq)
 pub struct PlanCli {
     pub manifest: str,
@@ -72,6 +90,8 @@ pub struct PlanCli {
     pub report_to_stderr: bool,
 }
 
+/// Parsed options for `zerodeck-install install`, covering signed online installs,
+/// `--check`/`--dry-run` planning, and local verified-archive installs delegated to `host`.
 @derive(Eq)
 pub struct InstallCli {
     pub channel: str,
@@ -113,6 +133,8 @@ pub struct InstallCli {
     pub convert_existing_zerodeck: bool,
 }
 
+/// Parsed options for `zerodeck-install host`: the native host transaction over local
+/// manually verified archives, with SHA-256 bindings for both archives.
 @derive(Eq)
 pub struct HostCli {
     pub package: str,
@@ -136,6 +158,7 @@ pub struct HostCli {
     pub report_to_stderr: bool,
 }
 
+/// Tagged result of parsing the subcommand and its flags.
 @derive(Eq)
 pub enum ParsedCli {
     Verify(VerifyCli)
@@ -144,6 +167,7 @@ pub enum ParsedCli {
     Host(HostCli)
 }
 
+/// Constructs a usage error of `kind` with the top-level usage string.
 pub fn cli_error(kind: CliErrorKind, message: str) -> CliError {
     CliError {
         kind,
@@ -200,6 +224,8 @@ fn need(field: Option<str>, flag: str) -> Result<str, CliError> {
     }
 }
 
+/// Parses argv (excluding the program name) into a `ParsedCli`, returning a `Help` error
+/// carrying help or version text when `-h`/`--help`/`--version` is requested.
 pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
     if args.len() == 0u64 {
         return .Err(cli_error(.MissingSubcommand, "a subcommand is required: verify, plan, install or host"))
@@ -220,10 +246,12 @@ pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
     }
 }
 
+/// Returns the top-level help text listing subcommands, exit codes and global flags.
 pub fn help_text() -> str {
     "Verify, plan, and install a signed ZeroDeck release\n\nUsage: zerodeck-install <COMMAND> [OPTIONS]\n\nCommands:\n  verify   Verify the detached signature and print the normalized manifest\n  plan     Verify and plan downloads/disk use without changing anything\n  install  Download, verify and install a signed release (or local verified archives)\n  host     Install the host transaction (controller, units, recovery binary and one generation)\n\nNote:\n  Administrative commands (`admin`, `bootstrap`, `adopt-plugin`) live in `zerodeckctl`.\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Success\n  1  Installation, verification, or authorization failure\n  2  Usage error\n\nRun `zerodeck-install <COMMAND> --help` for command-specific options."
 }
 
+/// Returns the help text for `cmd`, falling back to `help_text()` for unknown commands.
 pub fn subcommand_help_text(cmd: str) -> str {
     match cmd {
         "verify" => "Verify the detached signature and print the normalized manifest\n\nUsage: zerodeck-install verify --manifest <PATH> --signature <PATH> --keys <PATH> [OPTIONS]\n\nOptions:\n      --manifest <PATH>       Signed manifest path [required]\n      --signature <PATH>      Detached signature path [required]\n      --keys <PATH>           Trusted root JSON path [required]\n      --channel <CHANNEL>     Channel name [default: stable]\n      --min-sequence <N>      Minimum accepted metadata sequence\n      --json                  Print machine-readable JSON\n      --report-to-stderr      Emit structured report sentinel to stderr\n  -h, --help                  Print help",

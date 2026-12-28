@@ -28,8 +28,12 @@ test "daemon help lists exit codes and port range; invalid port names the range"
             .Ok(_) => assert false,
         }
         match load_config(["--port=0"]) {
-            .Err(msg) => assert std.text.contains(msg.clone(), "1..65535"),
-            .Ok(_) => assert false,
+            .Ok(cfg) => assert cfg.port == 0u16,
+            .Err(_) => assert false,
+        }
+        match load_config(["--port", "0"]) {
+            .Ok(cfg) => assert cfg.port == 0u16,
+            .Err(_) => assert false,
         }
     }
 }

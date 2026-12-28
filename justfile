@@ -628,7 +628,16 @@ _bench profile targets scenario: _bench-build
     done
     cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     mkdir -p "${cache_dir}"
-    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" \
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the measured daemon as the
+        # unprivileged build user and hand over the results directory it writes.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    exec docker run --rm --user "${run_uid}:${run_gid}" \
         -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
         "${env_args[@]+${env_args[@]}}" \
         -v "$PWD:/workspace" \

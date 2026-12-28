@@ -274,7 +274,7 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     let port: u16 = match env_nonempty("SERVER_PORT") {
         .Some(raw) => match parse_port(raw) {
             .Some(p) => p,
-            .None => return .Err("invalid SERVER_PORT: ${raw} (expected 1..65535)"),
+            .None => return .Err("invalid SERVER_PORT: ${raw} (expected 1..65535, or 0 for an ephemeral port)"),
         },
         .None => DEFAULT_PORT,
     }
@@ -326,19 +326,15 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
             }
             let raw = args[i + 1u64]
             match parse_port(raw) {
-                .Some(p) => if p == 0u16 {
-                    return .Err("invalid --port: ${raw}; --port expects 1..65535")
-                } else { port = p },
-                .None => return .Err("invalid --port: ${raw}; --port expects 1..65535"),
+                .Some(p) => port = p,
+                .None => return .Err("invalid --port: ${raw}; --port expects 1..65535 (or 0 for an ephemeral port)"),
             }
             i = i + 2u64
         } else if arg.len() > 7u64 && std.bytes.eq(arg[0u64..7u64], "--port=") {
             let raw = arg[7u64..arg.len()]
             match parse_port(raw) {
-                .Some(p) => if p == 0u16 {
-                    return .Err("invalid --port: ${raw}; --port expects 1..65535")
-                } else { port = p },
-                .None => return .Err("invalid --port: ${raw}; --port expects 1..65535"),
+                .Some(p) => port = p,
+                .None => return .Err("invalid --port: ${raw}; --port expects 1..65535 (or 0 for an ephemeral port)"),
             }
             i = i + 1u64
         } else if arg == "--python-host" {
@@ -441,7 +437,7 @@ pub fn generate_auth_token() -> str needs { std.sys.Random } fails { std.os.Errn
 
 /// Usage text printed by `zerodeckd --help`.
 pub fn help_text() -> str {
-    "ZeroDeck local plugin loader daemon\n\nUsage: zerodeckd [OPTIONS]\n\nOptions:\n  --host <HOST>          Bind host (default 127.0.0.1; env SERVER_HOST)\n  --port <PORT>          Bind port 1..=65535 (default 1337; env SERVER_PORT)\n  --python-host <DIR>    Python host directory (env ZERODECK_PYTHON_HOST)\n  --python-bin <PATH>    Python 3 interpreter (resolved from PATH; env ZERODECK_PYTHON_BIN)\n  --safe-mode            Start without loading plugin workers\n  --check-config         Validate configuration and python host, then exit\n  --healthcheck          Probe GET /healthz on the configured host/port, then exit\n  -h, --help             Print this help\n  -V, --version          Print the daemon version\n\nExit codes:\n  0  Success / help / version / healthcheck ok\n  1  Runtime, healthcheck or check-config failure\n  2  Usage or invalid configuration error\n"
+    "ZeroDeck local plugin loader daemon\n\nUsage: zerodeckd [OPTIONS]\n\nOptions:\n  --host <HOST>          Bind host (default 127.0.0.1; env SERVER_HOST)\n  --port <PORT>          Bind port 1..=65535, or 0 for an ephemeral port (default 1337; env SERVER_PORT)\n  --python-host <DIR>    Python host directory (env ZERODECK_PYTHON_HOST)\n  --python-bin <PATH>    Python 3 interpreter (resolved from PATH; env ZERODECK_PYTHON_BIN)\n  --safe-mode            Start without loading plugin workers\n  --check-config         Validate configuration and python host, then exit\n  --healthcheck          Probe GET /healthz on the configured host/port, then exit\n  -h, --help             Print this help\n  -V, --version          Print the daemon version\n\nExit codes:\n  0  Success / help / version / healthcheck ok\n  1  Runtime, healthcheck or check-config failure\n  2  Usage or invalid configuration error\n"
 }
 
 /// Exit code for meta flags (`-h/--help`, `-V/--version`), or `None` when the daemon should start.

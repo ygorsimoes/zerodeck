@@ -1,6 +1,7 @@
 /// Candidate manifest generation and draft/published candidate inspection.
 namespace release
 
+/// Inputs for generating `candidate.json`: identity, channel/profile and the dist directory.
 pub struct CandidateManifestOptions {
     pub dist: str,
     pub output: str,
@@ -74,6 +75,7 @@ pub fn write_candidate_manifest_file(opts: CandidateManifestOptions) -> Result<V
     .Ok(records)
 }
 
+/// Verified candidate state: build/qualify flags, archive digests and image identity.
 pub struct CandidateOutcome {
     pub tag: str,
     pub state: str,
@@ -86,6 +88,7 @@ pub struct CandidateOutcome {
     pub profile: str,
 }
 
+/// Serializes the candidate outcome as JSON with a trailing newline.
 pub fn CandidateOutcome.to_json(o: CandidateOutcome) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -113,6 +116,7 @@ pub fn CandidateOutcome.to_json(o: CandidateOutcome) -> str {
     out
 }
 
+/// Inputs for verifying a remote candidate: tag, channel, operation, source SHA and work dir.
 pub struct CandidateVerifyOptions {
     pub tag: str,
     pub channel: str,

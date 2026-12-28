@@ -15,7 +15,7 @@ pub struct NamedAsset {
     pub size: u64,
 }
 
-/// Signed release-specific descriptor (`crates/zerodeck-release/src/channel.rs` InstallDescriptor).
+/// Signed release-specific descriptor (schema 1) binding exact assets, identity, sequence and expiry.
 @derive(std.Json, Eq, Show)
 pub struct ReleaseDescriptor {
     pub schema: u32,
@@ -32,11 +32,13 @@ pub struct ReleaseDescriptor {
     pub helper: NamedAsset,
 }
 
+/// Paths of a written release descriptor and its detached signature.
 pub struct AttestOutcome {
     pub descriptor: str,
     pub signature: str,
 }
 
+/// Inputs for building, signing and writing a release descriptor.
 pub struct AttestOptions {
     pub dist: str,
     pub tag: str,
@@ -49,12 +51,14 @@ pub struct AttestOptions {
     pub output: Option<str>,
 }
 
+/// Serializes the descriptor as JSON with a trailing newline; these exact bytes are signed.
 pub fn ReleaseDescriptor.to_json(d: ReleaseDescriptor) -> str {
     let out: str = std.json.encode(d)
     out.push("\n")
     out
 }
 
+/// Parses descriptor JSON, rejecting malformed input; semantic validation happens separately.
 pub fn parse_release_descriptor(text: str) -> Result<ReleaseDescriptor, str> {
     let d: ReleaseDescriptor = try {
         std.json.decode<ReleaseDescriptor>(text)?

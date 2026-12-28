@@ -5,8 +5,11 @@
 /// exact wire bytes before any JSON parsing or reserialization.
 namespace release
 
+/// Maximum accepted private-key file size in bytes.
 pub const MAX_KEY_BYTES: u64 = 4096u64
+/// Maximum accepted detached-signature file size in bytes.
 pub const MAX_SIGNATURE_BYTES: u64 = 1024u64
+/// Maximum accepted trusted-root JSON size in bytes.
 pub const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
 
 /// Reads a private key file and rejects regular-file violations, wide permissions and invalid

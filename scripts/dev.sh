@@ -13,8 +13,11 @@ HOME_SET=0
 PORT="${SERVER_PORT:-1337}"
 SUBCMD="run"
 MODE="${ZERODECK_DEV_RUNTIME:-auto}"
-DEV_IMAGE="${ZERODECK_DEV_IMAGE:-zerodeck-dev:local}"
+FRONTEND_IMAGE="${ZERODECK_FRONTEND_IMAGE:-zerodeck-frontend-build:local}"
 PNPM_VERSION=""
+NODE_VERSION=""
+NODE_SHA256_AMD64=""
+NODE_SHA256_ARM64=""
 BUILD_FRONTEND=1
 DEMO_PLUGIN=1
 CEF_CHECK=1
@@ -111,7 +114,11 @@ Clean options:
 Bootstrap downloads the pinned Blood tarball only after checking the compiler prerequisites
 (Clang >= 16, lld, libssl-dev and libsodium-dev headers); it verifies the SHA-256 from
 tools/blood/toolchain.env fail-closed and installs under
-${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck (bin/, std-store/).
+${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck (bin/, std-store/). With --native, a missing
+frontend toolchain installs the pinned Node.js tarball from tools/node-toolchain.env
+(SHA-256 verified) plus pnpm@<packageManager> via its npm into the same user-space tree.
+Docker frontend builds use the lightweight `frontend-build` image (~450 MB) with a
+persistent pnpm store under ${XDG_CACHE_HOME:-$HOME/.cache}/pnpm.
 
 Options are validated against the selected subcommand; incompatible flags exit 2.
 EOF
@@ -219,6 +226,13 @@ BLOOD_SHA256_ARM64="$(sed -n 's/^BLOOD_SHA256_ARM64=//p' "${TOOLCHAIN_ENV}" | he
 [[ -n "${BLOOD_VERSION}" ]] || die "BLOOD_VERSION is missing from ${TOOLCHAIN_ENV}" "set BLOOD_VERSION in tools/blood/toolchain.env"
 BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:${BLOOD_VERSION}}"
 
+NODE_TOOLCHAIN_ENV="${ROOT}/tools/node-toolchain.env"
+if [[ -f "${NODE_TOOLCHAIN_ENV}" ]]; then
+  NODE_VERSION="$(sed -n 's/^NODE_VERSION=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
+  NODE_SHA256_AMD64="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
+  NODE_SHA256_ARM64="$(sed -n 's/^NODE_SHA256_ARM64=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
+fi
+
 REPO_WRITABLE=0
 if [[ -w "${ROOT}" ]]; then REPO_WRITABLE=1; fi
 if [[ "${HOME_SET}" -eq 0 ]]; then
@@ -238,6 +252,8 @@ XDG_DATA_HOME_EFF="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
 DATA_ROOT="$(canonical_path "${XDG_DATA_HOME_EFF}/zerodeck")"
 USER_BLOOD_BIN="${DATA_ROOT}/bin/blood"
 USER_BLOOD_STORE="${DATA_ROOT}/std-store"
+USER_NODE_DIR="${DATA_ROOT}/node/node-v${NODE_VERSION}"
+USER_PNPM_PREFIX="${DATA_ROOT}/pnpm"
 
 DOT=$'\xc2\xb7'
 
@@ -788,6 +804,162 @@ host_pnpm_ok() {
   [[ "${v}" == "${PNPM_VERSION}" ]]
 }
 
+user_node_ok() {
+  [[ -n "${NODE_VERSION}" && -x "${USER_NODE_DIR}/bin/node" ]] || return 1
+  local v
+  v="$("${USER_NODE_DIR}/bin/node" --version 2>/dev/null || true)"
+  [[ "${v}" == "v${NODE_VERSION}" ]]
+}
+
+user_pnpm_ok() {
+  user_node_ok || return 1
+  [[ -x "${USER_PNPM_PREFIX}/bin/pnpm" ]] || return 1
+  local v
+  v="$(PATH="${USER_NODE_DIR}/bin:${PATH}" "${USER_PNPM_PREFIX}/bin/pnpm" --version 2>/dev/null || true)"
+  [[ "${v}" == "${PNPM_VERSION}" ]]
+}
+
+activate_user_frontend_toolchain() {
+  case ":${PATH}:" in
+    *":${USER_NODE_DIR}/bin:"*) ;;
+    *) export PATH="${USER_NODE_DIR}/bin:${PATH}" ;;
+  esac
+  case ":${PATH}:" in
+    *":${USER_PNPM_PREFIX}/bin:"*) ;;
+    *) export PATH="${USER_PNPM_PREFIX}/bin:${PATH}" ;;
+  esac
+}
+
+frontend_pnpm_store() {
+  if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    printf '%s' "${XDG_CACHE_HOME}/pnpm"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s' "${HOME}/.cache/pnpm"
+  else
+    return 1
+  fi
+}
+
+ensure_frontend_image() {
+  [[ "${RUNTIME}" == "docker" ]] || return 0
+  if docker image inspect "${FRONTEND_IMAGE}" >/dev/null 2>&1; then
+    return 0
+  fi
+  printf 'dev: building lightweight frontend image %s (Node/pnpm toolchain, about 450 MB)...\n' "${FRONTEND_IMAGE}" >&2
+  ensure_free_space "${ROOT}" 819200 "Docker image ${FRONTEND_IMAGE}"
+  local build_args=(
+    --build-arg "PNPM_VERSION=${PNPM_VERSION}"
+    --build-arg "NODE_VERSION=${NODE_VERSION}"
+    --build-arg "NODE_SHA256_AMD64=${NODE_SHA256_AMD64}"
+    --build-arg "NODE_SHA256_ARM64=${NODE_SHA256_ARM64}"
+  )
+  docker build "${build_args[@]}" --target frontend-build \
+    -t "${FRONTEND_IMAGE}" -f "${ROOT}/Dockerfile" "${ROOT}" \
+    || die "failed to build frontend image ${FRONTEND_IMAGE}: check that the Docker daemon is reachable and inspect the build output above" "install Node.js >= 26 and pnpm@${PNPM_VERSION} on the host, use --native, or build ${FRONTEND_IMAGE} manually"
+}
+
+install_user_frontend_toolchain() {
+  if [[ -z "${NODE_VERSION}" ]]; then
+    die "frontend build requires Node.js >= 26 and pnpm ${PNPM_VERSION}; tools/node-toolchain.env is missing the Node pin (native mode never invokes Docker)" "restore tools/node-toolchain.env, install Node.js >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox; run ./scripts/dev doctor"
+  fi
+  local node_arch="" sha="" url="" tarball="" source_label="" bytes="" actual="" listing="" tmp="" node_bin="" src_root="" installed_version=""
+  case "$(uname -m)" in
+    x86_64|amd64) node_arch="x64"; sha="${NODE_SHA256_AMD64}" ;;
+    aarch64|arm64) node_arch="arm64"; sha="${NODE_SHA256_ARM64}" ;;
+    *) die "unsupported architecture for the pinned Node.js ${NODE_VERSION}: $(uname -m)" "install Node.js >= 26 and pnpm@${PNPM_VERSION} on PATH, pass --no-frontend, or use --docker / Distrobox" ;;
+  esac
+  [[ -n "${sha}" ]] || die "tools/node-toolchain.env has no Node.js SHA-256 pin for ${node_arch}" "restore NODE_SHA256_AMD64/NODE_SHA256_ARM64"
+  if [[ -n "${ZERODECK_NODE_TARBALL:-}" ]]; then
+    tarball="${ZERODECK_NODE_TARBALL}"
+    [[ -f "${tarball}" && -r "${tarball}" ]] || die "ZERODECK_NODE_TARBALL is not a readable file: ${tarball}" "point ZERODECK_NODE_TARBALL at the pinned Node.js archive"
+    source_label="${tarball}"
+    bytes="$(wc -c < "${tarball}" | tr -d ' ' || true)"
+  else
+    mkdir -p "${CACHE_HOST}/downloads" || die "cannot create download directory ${CACHE_HOST}/downloads" "set ZERODECK_BLOOD_CACHE, XDG_CACHE_HOME or HOME to a writable directory"
+    tarball="${CACHE_HOST}/downloads/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
+    url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
+    source_label="${url}"
+    if [[ ! -f "${tarball}" ]]; then
+      if [[ "${YES}" -eq 0 ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+          printf 'dev: download pinned Node.js %s (~30 MB archive, ~180 MB extracted) from %s? [y/N] ' "${NODE_VERSION}" "${url}"
+          local ans=""
+          IFS= read -r ans || true
+          case "${ans}" in
+            y|Y|yes|YES) ;;
+            *) die "frontend build requires Node.js >= 26 and pnpm ${PNPM_VERSION}; the pinned download was declined (native mode never invokes Docker)" "run ./scripts/dev bootstrap --native --yes, install Node.js >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox; run ./scripts/dev doctor" ;;
+          esac
+        else
+          die "frontend build requires Node.js >= 26 and pnpm ${PNPM_VERSION} on PATH; downloading the pinned toolchain needs --yes (native mode never invokes Docker)" "rerun ./scripts/dev bootstrap --native --yes, install Node.js >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox; run ./scripts/dev doctor"
+        fi
+      fi
+      printf 'dev: downloading pinned Node.js %s tarball (~30 MB archive, ~180 MB extracted)\n' "${NODE_VERSION}"
+      printf '  url: %s\n  sha256: %s\n' "${url}" "${sha}"
+      ensure_free_space "${CACHE_HOST}" 327680 "pinned Node.js ${NODE_VERSION} download and extraction"
+      if ! download_file "${url}" "${tarball}"; then
+        die "failed to download pinned Node.js ${NODE_VERSION} from ${url}" "check network access, pass --no-frontend, install Node.js >= 26 and pnpm@${PNPM_VERSION}, or use --docker / Distrobox"
+      fi
+    else
+      printf 'dev: using cached Node.js tarball %s\n' "${tarball}"
+    fi
+    bytes=""
+  fi
+  if [[ -n "${ZERODECK_NODE_TARBALL:-}" ]]; then
+    printf 'dev: Node.js tarball: %s (%s bytes)\n  sha256: %s\n' "${source_label}" "${bytes:-unknown}" "${sha}"
+  fi
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify Node.js" "provide sha256sum (GNU coreutils) and retry"
+  actual="$(sha256sum "${tarball}" | awk '{print $1}')"
+  if [[ "${actual}" != "${sha}" ]]; then
+    if [[ -z "${ZERODECK_NODE_TARBALL:-}" ]]; then rm -f "${tarball}" || true; fi
+    die "SHA-256 verification failed for Node.js ${NODE_VERSION} (${source_label}): expected ${sha}, got ${actual}" "refusing to install unverified Node.js; remove ${tarball} and retry, or install Node.js >= 26 and pnpm@${PNPM_VERSION} on PATH"
+  fi
+  if ! listing="$(tar -tJf "${tarball}" 2>/dev/null)"; then
+    die "cannot list Node.js tarball ${tarball} (is xz available?)" "install xz-utils, pass --no-frontend, or use --docker / Distrobox"
+  fi
+  if printf '%s\n' "${listing}" | grep -E '(^/|(^|/)\.\.(/|$))' >/dev/null; then
+    die "refusing Node.js tarball with unsafe paths: ${tarball}" "use the official pinned archive"
+  fi
+  mkdir -p "${DATA_ROOT}/node" || die "cannot create ${DATA_ROOT}/node" "set XDG_DATA_HOME to a writable directory"
+  ensure_free_space "${DATA_ROOT}" 262144 "Node.js ${NODE_VERSION} extraction into ${DATA_ROOT}"
+  tmp="$(mktemp -d "${DATA_ROOT}/node/.node-extract.XXXXXX")" || die "cannot create temp directory under ${DATA_ROOT}/node" "check permissions on ${DATA_ROOT}/node"
+  if ! tar -xJf "${tarball}" -C "${tmp}"; then
+    rm -rf "${tmp}"
+    die "cannot extract Node.js tarball ${tarball}" "remove the archive and retry"
+  fi
+  node_bin="$(find "${tmp}" -maxdepth 4 -type f -path '*/bin/node' -print -quit 2>/dev/null || true)"
+  if [[ -z "${node_bin}" ]]; then
+    rm -rf "${tmp}"
+    die "Node.js tarball does not contain a node executable" "use the official pinned archive"
+  fi
+  src_root="$(dirname "$(dirname "${node_bin}")")"
+  if [[ ! -x "${src_root}/bin/npm" ]]; then
+    rm -rf "${tmp}"
+    die "Node.js tarball does not contain npm" "use the official pinned archive"
+  fi
+  installed_version="$("${node_bin}" --version 2>/dev/null | head -n 1 || true)"
+  if [[ "${installed_version}" != "v${NODE_VERSION}" ]]; then
+    rm -rf "${tmp}"
+    die "Node.js tarball reported '${installed_version:-no version}', expected v${NODE_VERSION}" "use the official pinned archive"
+  fi
+  rm -rf "${USER_NODE_DIR}.new"
+  cp -a "${src_root}" "${USER_NODE_DIR}.new" || { rm -rf "${tmp}"; die "cannot copy Node.js into ${USER_NODE_DIR}" "check permissions on ${DATA_ROOT}/node"; }
+  rm -rf "${USER_NODE_DIR}"
+  mv "${USER_NODE_DIR}.new" "${USER_NODE_DIR}"
+  rm -rf "${tmp}"
+  printf 'dev: installed pinned Node.js %s at %s\n' "${NODE_VERSION}" "${USER_NODE_DIR}"
+  mkdir -p "${USER_PNPM_PREFIX}" || die "cannot create ${USER_PNPM_PREFIX}" "check permissions on ${DATA_ROOT}"
+  if ! PATH="${USER_NODE_DIR}/bin:${PATH}" "${USER_NODE_DIR}/bin/npm" install --global --no-fund --no-audit \
+    --prefix "${USER_PNPM_PREFIX}" "pnpm@${PNPM_VERSION}"; then
+    die "failed to install pnpm@${PNPM_VERSION} with the pinned Node.js ${NODE_VERSION}" "check network access or npm cache, install pnpm@${PNPM_VERSION} on PATH, pass --no-frontend, or use --docker / Distrobox"
+  fi
+  installed_version="$(PATH="${USER_NODE_DIR}/bin:${PATH}" "${USER_PNPM_PREFIX}/bin/pnpm" --version 2>/dev/null || true)"
+  if [[ "${installed_version}" != "${PNPM_VERSION}" ]]; then
+    die "installed pnpm reported '${installed_version:-no version}', expected ${PNPM_VERSION}" "remove ${USER_PNPM_PREFIX} and retry, or use --docker / Distrobox"
+  fi
+  activate_user_frontend_toolchain
+  printf 'dev: installed pnpm %s at %s/bin/pnpm\n' "${PNPM_VERSION}" "${USER_PNPM_PREFIX}"
+}
+
 frontend_stale() {
   local out="$1"
   if [[ ! -f "${out}/index.js" ]]; then return 0; fi
@@ -808,6 +980,29 @@ stage_frontend_sources() {
     "${ROOT}/tsconfig.base.json" "${stage}/"
   cp -R "${ROOT}/frontend" "${stage}/frontend"
   rm -rf "${stage}/frontend/node_modules" "${stage}/frontend/dist"
+}
+
+build_frontend_with_host_pnpm() {
+  local out_dir="$1" use_repo_out="$2" stage="$3"
+  if [[ "${use_repo_out}" -eq 1 ]]; then
+    if [[ ! -d "${ROOT}/frontend/node_modules" ]]; then
+      (cd "${ROOT}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false) \
+        || die "frontend dependency install failed" "check network access and pnpm ${PNPM_VERSION}"
+    fi
+    (cd "${ROOT}" && pnpm --dir frontend build) || die "frontend build failed" "run pnpm --dir frontend build manually"
+    FRONTEND_DIR="${ROOT}/frontend/dist"
+  else
+    stage_frontend_sources "${stage}"
+    if ! (cd "${stage}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build); then
+      rm -rf "${stage}"
+      die "frontend build failed" "check network access and pnpm ${PNPM_VERSION}"
+    fi
+    rm -rf "${out_dir}"
+    mkdir -p "${out_dir}"
+    cp -R "${stage}/frontend/dist/." "${out_dir}/" || { rm -rf "${stage}"; die "failed to copy built frontend" "check permissions on ${out_dir}"; }
+    rm -rf "${stage}"
+    FRONTEND_DIR="${out_dir}"
+  fi
 }
 
 prepare_frontend() {
@@ -833,41 +1028,25 @@ prepare_frontend() {
   printf 'dev: building frontend (frontend/dist)...\n'
   local stage="${HOME_DIR}/frontend-src"
   if host_pnpm_ok; then
-    if [[ "${use_repo_out}" -eq 1 ]]; then
-      if [[ ! -d "${ROOT}/frontend/node_modules" ]]; then
-        (cd "${ROOT}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false) \
-          || die "frontend dependency install failed" "check network access and pnpm ${PNPM_VERSION}"
-      fi
-      (cd "${ROOT}" && pnpm --dir frontend build) || die "frontend build failed" "run pnpm --dir frontend build manually"
-      FRONTEND_DIR="${ROOT}/frontend/dist"
-    else
-      stage_frontend_sources "${stage}"
-      if ! (cd "${stage}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build); then
-        rm -rf "${stage}"
-        die "frontend build failed" "check network access and pnpm ${PNPM_VERSION}"
-      fi
-      rm -rf "${out_dir}"
-      mkdir -p "${out_dir}"
-      cp -R "${stage}/frontend/dist/." "${out_dir}/" || { rm -rf "${stage}"; die "failed to copy built frontend" "check permissions on ${out_dir}"; }
-      rm -rf "${stage}"
-      FRONTEND_DIR="${out_dir}"
-    fi
+    build_frontend_with_host_pnpm "${out_dir}" "${use_repo_out}" "${stage}"
+  elif user_pnpm_ok; then
+    activate_user_frontend_toolchain
+    printf 'dev: using user-space Node.js %s and pnpm %s from %s\n' "${NODE_VERSION}" "${PNPM_VERSION}" "${DATA_ROOT}"
+    build_frontend_with_host_pnpm "${out_dir}" "${use_repo_out}" "${stage}"
   elif [[ "${RUNTIME}" == "native" ]]; then
-    die "frontend build requires Node >= 26 and pnpm ${PNPM_VERSION} on the host (native mode never invokes Docker)" "install Node >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker"
+    install_user_frontend_toolchain
+    build_frontend_with_host_pnpm "${out_dir}" "${use_repo_out}" "${stage}"
   else
-    if ! docker image inspect "${DEV_IMAGE}" >/dev/null 2>&1; then
-      printf 'dev: building dev image %s (Node/pnpm toolchain, about 4 GB)...\n' "${DEV_IMAGE}" >&2
-      ensure_free_space "${ROOT}" 5242880 "Docker image ${DEV_IMAGE}"
-      docker build --target dev --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-        -t "${DEV_IMAGE}" -f "${ROOT}/Dockerfile" "${ROOT}" \
-        || die "failed to build ${DEV_IMAGE}: check that the Docker daemon is reachable and inspect the build output above" "install Node >= 26 and pnpm@${PNPM_VERSION} on the host or build ${DEV_IMAGE} manually"
-    fi
+    ensure_frontend_image
+    local store
+    store="$(frontend_pnpm_store)" || die "cannot locate the pnpm store (set XDG_CACHE_HOME or HOME)" "set XDG_CACHE_HOME to a writable directory"
+    mkdir -p "${store}" || die "cannot create pnpm store ${store}" "check permissions on ${store}"
     stage_frontend_sources "${stage}"
-    if ! docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
-      -v "${stage}:/app" -w /app "${DEV_IMAGE}" \
-      bash -lc 'pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build'; then
+    if ! docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+      -v "${stage}:/app" -v "${store}:/pnpm-store" \
+      "${FRONTEND_IMAGE}" /usr/local/bin/frontend-build; then
       rm -rf "${stage}"
-      die "frontend build in Docker failed" "check that the Docker daemon is reachable, network access and the ${DEV_IMAGE} image"
+      die "frontend build in Docker failed" "check that the Docker daemon is reachable, network access and the ${FRONTEND_IMAGE} image, or use --native with Node.js >= 26 and pnpm@${PNPM_VERSION}"
     fi
     rm -rf "${out_dir}"
     mkdir -p "${out_dir}"
@@ -1682,21 +1861,24 @@ doctor() {
   printf '\nFrontend\n'
   if host_pnpm_ok; then
     doc_ok "host toolchain" "node $(node --version 2>/dev/null || true) / pnpm $(pnpm --version 2>/dev/null || true)"
+  elif user_pnpm_ok; then
+    doc_ok "user toolchain" "node v${NODE_VERSION} / pnpm ${PNPM_VERSION} at ${DATA_ROOT}"
   else
     local have_node="" have_pnpm=""
     have_node="$(node --version 2>/dev/null || true)"
     have_pnpm="$(pnpm --version 2>/dev/null || true)"
+    local pin_hint="pinned Node.js ${NODE_VERSION:-26} and pnpm@${PNPM_VERSION}"
     if [[ -n "${have_node}" || -n "${have_pnpm}" ]]; then
-      doc_warn "host toolchain" "node ${have_node:-missing} / pnpm ${have_pnpm:-missing} (need Node >= 26 and pnpm ${PNPM_VERSION})" "install Node >= 26 and pnpm@${PNPM_VERSION} or use --docker"
+      doc_warn "host toolchain" "node ${have_node:-missing} / pnpm ${have_pnpm:-missing} (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, install Node >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox"
     else
-      doc_warn "host toolchain" "node and pnpm not found (need Node >= 26 and pnpm ${PNPM_VERSION})" "install Node >= 26 and pnpm@${PNPM_VERSION} or use --docker"
+      doc_warn "host toolchain" "node and pnpm not found (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, install Node >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox"
     fi
   fi
   if [[ "${MODE}" != "native" ]] && command -v docker >/dev/null 2>&1 && [[ "${docker_ok}" -eq 1 ]]; then
-    if docker image inspect "${DEV_IMAGE}" >/dev/null 2>&1; then
-      doc_ok "docker image" "${DEV_IMAGE} present"
+    if docker image inspect "${FRONTEND_IMAGE}" >/dev/null 2>&1; then
+      doc_ok "frontend image" "${FRONTEND_IMAGE} present"
     else
-      doc_warn "docker image" "${DEV_IMAGE} not built yet (frontend build will build ~4 GB)" "run ./scripts/dev setup; pass --no-frontend or install host Node/pnpm to avoid the image"
+      doc_warn "frontend image" "${FRONTEND_IMAGE} not built yet (frontend build will build ~450 MB)" "run ./scripts/dev setup; pass --no-frontend or install host Node/pnpm to avoid the image"
     fi
   fi
 

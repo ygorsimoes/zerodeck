@@ -115,7 +115,10 @@ export function sameInstalledIdentity(
   return true;
 }
 
-/** True when a plan has no recorded source or its source matches the installed identity. */
+/**
+ * True when the plan has no recorded source, the installed identity is absent, or the two
+ * identities match.
+ */
 export function planMatchesInstalled(
   plan: AdminPlan | null | undefined,
   installed: InstalledIdentity | null | undefined,
@@ -124,7 +127,10 @@ export function planMatchesInstalled(
   return sameInstalledIdentity(plan.from, installed);
 }
 
-/** Extracts the last snapshot from a remote state, or `null` while still loading. */
+/**
+ * Extracts the last snapshot from a remote state; returns `null` while loading or when an
+ * incompatible/disconnected state has no prior snapshot.
+ */
 export function snapshotOf(state: SystemRemoteState): SystemSnapshot | null {
   switch (state.kind) {
     case 'loading':

@@ -63,7 +63,7 @@ pub struct PublicUpdate {
     pub available_version: Option<str>,
     /// Available release digest, when a candidate exists.
     pub available_digest: Option<str>,
-    /// How long the check result remains valid, in Unix seconds.
+    /// Unix timestamp (seconds) at which the cached check result expires.
     pub valid_until: Option<u64>,
     /// Failure wire name when the check failed.
     pub failure: Option<str>,

@@ -125,8 +125,9 @@ priv fn bytes_to_str_unchecked(b: std.bytes.Bytes) -> str {
 /// Renders one DTO as a TypeScript type plus sorted `import type` lines for its dependencies.
 ///
 /// Struct flattening is expanded inline in declared order (bounded to prevent cycles), and
-/// `tagged_enum` requires a non-empty `tag`. Returns `UnknownFlattenedType`, `FlattenCycle`,
-/// `InvalidField` or `UnsupportedKind` for invalid specs.
+/// `tagged_enum` requires a present `tag` (`parse_dto` additionally rejects an empty tag).
+/// Returns `UnknownFlattenedType`, `FlattenCycle`, `InvalidField` or `UnsupportedKind` for
+/// invalid specs.
 pub fn render_dto(dto: DtoSpec, all: [DtoSpec]) -> Result<str, GenError> {
     let deps = Vec.new<str>()
     let body = std.bytes.Bytes.new()

@@ -238,8 +238,8 @@ priv fn path_starts_with(path: [u8], prefix: str) -> bool {
     std.bytes.eq(path[0u64..n], prefix)
 }
 
-/// True for GET/HEAD plugin assets and bundle loads under `/plugins/{name}/...`. The name
-/// segment must be non-empty and followed by at least one more path segment.
+/// True for plugin asset and bundle paths under `/plugins/{name}/...`. The name segment must
+/// be non-empty and followed by at least one more path segment. Callers enforce GET/HEAD.
 priv fn is_plugin_asset_path(path: [u8]) -> bool {
     let start: u64 = 0u64
     while start < path.len() && path[start] == 47u8 {

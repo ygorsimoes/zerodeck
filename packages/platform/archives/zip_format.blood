@@ -4,9 +4,9 @@
 /// - compressed download cap 128 MiB (`DEFAULT_MAX_ARCHIVE_BYTES`),
 /// - entry cap 10,000 (`DEFAULT_MAX_ENTRIES`),
 /// - total uncompressed cap 512 MiB (`DEFAULT_MAX_TOTAL_BYTES`),
-/// - per-entry cap 64 MiB and the 16,384-entry reference ceiling from the Blood `pkg/zip`
-///   reference reader (`pkg/zip/README.md`), enforced as defence in depth; the project defaults
-///   above are tighter.
+/// - per-entry cap 64 MiB (`DEFAULT_MAX_ENTRY_BYTES`). `PKG_ZIP_REFERENCE_MAX_ENTRIES` (16,384)
+///   records the Blood `pkg/zip` reference ceiling as a parity constant; it is not separately
+///   enforced beyond `limits.max_entries` (default 10,000).
 namespace archives
 
 /// Local file header signature (`PK\x03\x04`).

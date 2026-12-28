@@ -50,8 +50,8 @@ pub fn journal_paths_for(
 
 /// Decides what to do when a host installation fails or is interrupted at `stage`.
 ///
-/// The only commit proof is `RecoveryJournal::is_committed` (the trimmed marker text equals the
-/// journal transaction id).
+/// The only commit proof is `journal.decide` returning `.CleanupOnly` (the trimmed marker
+/// parses as the canonical lower-case UUID equal to the journal transaction id).
 /// A readable but different/non-canonical marker is not a commit proof, so failure restores the
 /// journal exactly like `journal.restore`; when the marker matches, the committed state is
 /// preserved even if cleanup failed.

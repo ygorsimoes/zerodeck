@@ -332,8 +332,9 @@ priv fn abandon_action(
 /// Precedence:
 /// 1. With no pending transaction it is always a no-op (no current cleanup, no stop, no request
 ///    removal), because recovery has no ownership proof over the request slot.
-/// 2. A durable `Confirmed` pending phase commits only when `current == candidate`; it calls
-///    `UpdateState::confirm` and clears the owned request.
+/// 2. A durable `Confirmed` pending phase commits only when `current == candidate`; it returns
+///    `RecoveryOutcome.Confirmed` (applied via `state.confirm()` in `apply_recovery`) and
+///    clears the owned request.
 /// 3. Any other pending intent restores the intact, non-quarantined previous generation when one
 ///    exists; a candidate that was started is quarantined; `was_running` controls restart and
 ///    `BeforeBootStart` performs disk-only recovery.
@@ -344,8 +345,8 @@ priv fn abandon_action(
 /// a no-op.
 pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     let .Some(pending) = journal.state.pending.clone() else {
-        // Without a pending transaction recovery returns Ok(()) without mutating `current`,
-        // the service or the request slot, because it owns no request proof.
+        // Without a pending transaction, recovery returns a no-op `RecoveryAction` without mutating
+        // `current`, the service or the request slot, because it owns no request proof.
         return noop_action()
     };
     let .Some(candidate) = pending.runtime_candidate() else {

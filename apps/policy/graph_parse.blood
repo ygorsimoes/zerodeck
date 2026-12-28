@@ -242,8 +242,8 @@ pub fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
     .None
 }
 
-/// Parses semicolon/comma-separated `key = value` entries from a Blood block body, appending
-/// diagnostics for malformed entries to `errors`.
+/// Parses semicolon/comma/newline-separated `key: value` entries from a Blood block body,
+/// appending diagnostics for malformed entries to `errors`.
 pub fn gp_parse_fields(
     body: str,
     context: str,

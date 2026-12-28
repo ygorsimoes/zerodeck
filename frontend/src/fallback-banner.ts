@@ -1,8 +1,8 @@
 /**
  * Dependency-free fallback banner rendered into the visible Steam document.
  *
- * The banner is injected only by the fallback entry when no panel mounted, so it avoids React and
- * reports the failure through a fixed alert element.
+ * The banner is rendered by the fallback entry and by `index.ts`'s foreign-loader branch when no
+ * panel mounted, so it avoids React and reports the failure through a fixed alert element.
  */
 
 import type { QamContext } from './qam/context.ts';

@@ -805,9 +805,10 @@ class WsSession:
     ) -> dict[str, Any]:
         """Send one RPC call frame and wait for its REPLY/ERROR/DISCARD response.
 
-        Returns an adapter-shaped result dict (`ok`, `id`, cached `elapsed_ns`, plus `value` or
-        `error_class`/message) and never raises for transport/protocol errors; auth tokens in
-        messages are redacted. Unexpected reply ids raise `WsProtocolError`.
+        Returns an adapter-shaped result dict (`ok`, `id`, measured `elapsed_ns` when a frame
+        arrives, plus `value`, `error_class`/`error`, or `error_class`/`message`). Never raises
+        for transport/protocol errors (including unexpected reply/error ids); auth tokens in
+        messages are redacted.
         """
         if not self.is_open():
             return {

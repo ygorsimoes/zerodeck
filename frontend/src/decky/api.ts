@@ -58,8 +58,9 @@ export interface ToastNotification {
 }
 
 /**
- * Decky's router hook surface. This clean-room runtime does not patch Steam's router, so mutation
- * methods throw `UnsupportedFeatureError` and `waitForUnlock` resolves immediately.
+ * Decky's router hook surface. This clean-room runtime does not patch Steam's router: `add*`
+ * methods throw `UnsupportedFeatureError`, `remove*` methods are no-ops, and `waitForUnlock`
+ * resolves immediately.
  */
 export interface RouterHook {
   addRoute(path: string, component: ComponentType<never>): void;

@@ -224,8 +224,9 @@ fn need(field: Option<str>, flag: str) -> Result<str, CliError> {
     }
 }
 
-/// Parses argv (excluding the program name) into a `ParsedCli`, returning a `Help` error
-/// carrying help or version text when `-h`/`--help`/`--version` is requested.
+/// Parses argv (excluding the program name) into a `ParsedCli`; top-level `-h`/`--help`/`--version`
+/// return a `Help` error carrying help/version text, subcommands accept `-h`/`--help`, and
+/// `install --version <V>` selects a release version.
 pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
     if args.len() == 0u64 {
         return .Err(cli_error(.MissingSubcommand, "a subcommand is required: verify, plan, install or host"))

@@ -303,7 +303,8 @@ priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
 /// - Integer `type` outside `-1..=5` -> `.UnknownMessageType(code)`.
 /// - Server-only types (`Error`, `Reply`, `Discard`, `Event`) -> `.UnexpectedMessageDirection(code)`.
 /// - `ReceivedResponse` missing/non-u64 `id` -> `.MissingField("id")`.
-/// - `FullSync` missing/non-object `messages` -> `.MissingField("messages")`.
+/// - `FullSync` missing `messages` -> `.MissingField("messages")`; non-array `messages` ->
+///   `.InvalidJson("messages must be an array")`.
 /// - `Call`/`FullSync` payload decoding failures -> `.InvalidJson(detail)`.
 pub fn parse_client_message(text: str) -> Result<WsMessage, contracts.error.ProtocolError> {
     let value = try {

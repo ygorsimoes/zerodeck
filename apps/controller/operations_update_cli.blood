@@ -26,7 +26,8 @@ pub fn op_update(
 /// Evaluates update/upgrade eligibility: honors pinned selections, active previews and
 /// `--check-only`/`--offline` read-only paths, verifies signed catalog metadata over the given
 /// (or environment-configured) endpoints, and either reports the candidate or activates it when
-/// `apply` is set. Network writes are refused unless `read_only` permits skipping root creation.
+/// `apply` is set. When `read_only` is set, all state writes (root creation, trust floor,
+/// update-check snapshot and catalog candidate) are skipped; network reads still occur.
 pub fn op_update_with_urls(
     root: str,
     channel_req: Option<str>,

@@ -1,11 +1,7 @@
-/// Deterministic release archive writer, validator, mutator, and local packager.
-///
-/// Owns the manual and managed archive layouts (`SHA256SUMS.txt`, `release.json`,
-/// `candidate.json`, systemd units), canonical POSIX permissions (`0755`/`0644`, never `0777`)
-/// and path-traversal validation. Untrusted archives are read through `archives.TarReader` from
-/// `packages/platform/archives`; because `pkg/tar` is not in `package.lock`, this module builds a
-/// minimal deterministic GNU/USTAR tar stream compressed with `std.compress.gzip.compress_level` (canonical
-/// header: `MTIME=0`, `OS=3`).
+/// Archive layout constants, entry types and canonical path/mode/permission helpers for the
+/// release package. The deterministic tar writer lives in `tar_writer.blood`, validation in
+/// `validate.blood`, mutation/packaging in `packaging.blood` and manifest formatting in
+/// `manifest.blood`.
 ///
 /// Docker image extraction and `node --check` frontend verification live in
 /// `docker_package.blood`; GitHub upload/publish, archive attestation and Ed25519 signing live in

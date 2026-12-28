@@ -170,8 +170,8 @@ priv fn restart_invocation(systemctl: str, euid: u32) -> Invocation {
 
 /// Pure target selection for every public subcommand.
 ///
-/// Global flags are resolved during parsing, `--root` is always last for controller and
-/// installer commands, and no argument is ever shell-interpolated.
+/// Global flags are resolved during parsing, `--root` is appended last for controller commands
+/// (repair passes it early among the installer flags), and no argument is ever shell-interpolated.
 pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ResolvedTarget {
     let flags: GlobalFlags = cmd.flags()
     match cmd {

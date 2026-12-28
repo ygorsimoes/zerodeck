@@ -149,8 +149,8 @@ fn net_safe_segment(seg: str) -> bool {
     true
 }
 
-/// Returns true when `target` is exactly `<owner>/<name>` with both segments restricted to
-/// ASCII alphanumerics, `.`, `_` and `-` (and neither `.` nor `..`), rejecting path traversal.
+/// Returns true when `target` is exactly `<tag>/<asset>` with both segments restricted to ASCII
+/// alphanumerics, `.`, `_` and `-` (and neither `.` nor `..`), rejecting path traversal.
 pub fn net_safe_target(target: str) -> bool {
     let slash = 0u64
     let count = 0u64
@@ -428,8 +428,9 @@ pub fn net_fetch_bounded_with_ca(
     )
 }
 
-/// Bounded request variant for authenticated loopback calls into the local daemon, enabling the
-/// direct local transport path while still requiring a loopback URL.
+/// Bounded request variant for authenticated calls into the local daemon, sending raw headers
+/// (`local_direct`) for the daemon's auth path; it does not enforce loopback itself, so callers
+/// must pass a loopback URL.
 pub fn net_fetch_loopback_auth_request(
     url: str,
     method: network_policy.HttpMethod,
@@ -590,7 +591,7 @@ pub struct NetChannelDoc {
     pub build_id: str,
     /// Minimum controller version required to install this release.
     pub min_updater: str,
-    /// Safe `<owner>/<name>` release asset target.
+    /// Safe `<tag>/<asset-name>` release asset target.
     pub target: str,
     /// Release tag portion extracted from `target`.
     pub tag: str,

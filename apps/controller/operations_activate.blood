@@ -372,9 +372,9 @@ fn ops_rollback_inner(root: str, json: bool, result_text: str, start: bool) -> R
     ops_activate_generation(root, state, target, info, selection, data_schema, false, result_text, json, start)
 }
 
-/// Activates the recorded rollback target offline, preferring the rollback selection and data
-/// schema when the target differs from the current generation; refuses when none is recorded or
-/// the target is already active.
+/// Activates the recorded rollback target offline using the retained rollback selection when
+/// valid (otherwise the confirmed selection) and the confirmed data schema; refuses when no
+/// rollback target is recorded or the target is already active.
 pub fn op_rollback(root: str, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient

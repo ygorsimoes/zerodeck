@@ -6,7 +6,7 @@
 /// Zero I/O (`caps: []`). All filesystem metadata is supplied as abstract `FileFact` values.
 namespace plugins
 
-/// POSIX permission mask (`0o777`; matching `packages/lifecycle/backup/manifest.blood`).
+/// POSIX permission mask (`0o777`).
 pub const MODE_MASK: u32 = 511u32          // 0o777
 /// Execute bits for any user class (`0o111`).
 pub const MODE_EXEC_ANY: u32 = 73u32       // 0o111

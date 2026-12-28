@@ -9,8 +9,9 @@ pub const ADMIN_SCHEMA: u32 = 1u32
 pub const ADMIN_PLAN_FILE: str = "state/admin-plan.json"
 /// Relative path of the root-owned admin operation state file under `update_root`.
 pub const ADMIN_OPERATION_FILE: str = "state/admin-operation.json"
-/// Relative path of the root-owned `env` file consumed by `zerodeck-admin.service` (`admin
-/// apply-env`) so the service binds the exact operation id instead of re-reading the slot.
+/// Relative path of the root-owned env file consumed by `zerodeck-admin.service` (`admin
+/// apply-env`), pinning the exact plan id (`ZERODECK_ADMIN_PLAN`) so the service verifies the
+/// stored plan slot still names that plan.
 pub const ADMIN_APPLY_ENV_FILE: str = "state/admin-apply.env"
 priv const ADMIN_MAX_STATE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 priv const ADMIN_LEGACY_SALT: u64 = 1_000_000_000u64

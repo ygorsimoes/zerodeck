@@ -4,7 +4,7 @@
 /// capabilities (`caps: []`).
 Package {
     name: "http_policy"
-    version: "0.1.7"
+    version: "0.1.0"
     caps: []
     test_caps: []
 }

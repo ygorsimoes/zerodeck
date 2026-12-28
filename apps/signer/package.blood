@@ -6,7 +6,7 @@
 /// boundary (no second crypto implementation and no network capability).
 Package {
     name: "signer"
-    version: "0.1.7"
+    version: "0.1.0"
     entry: "signer.main"
     caps: [.Stdio, .Fs, .Env, .Process, .Random]
     test_caps: [.Fs, .Env, .Random, .Stdio]

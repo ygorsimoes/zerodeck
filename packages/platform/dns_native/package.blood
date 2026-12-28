@@ -7,7 +7,7 @@
 Package {
     name: "dns_native"
     src: "."
-    version: "0.1.7"
+    version: "0.1.0"
     caps: [.Net]
     test_caps: [.Net]
     deps: [

@@ -202,7 +202,7 @@ verified. A page token or React confirmation is never authorization.
 
 The panel's ZeroDeck area shows signed update status, channel/version/preview/rollback controls,
 collapsed plan details and diagnostics. A preview shows **Leave preview**; a retained generation
-shows **Offline rollback**. The exact-version field accepts `0.1.7` or `v0.1.7`. Privileged actions
+shows **Offline rollback**. The exact-version field accepts `0.1.0` or `v0.1.0`. Privileged actions
 show the exact `admin authorize --plan <id>` command while in `cli-only` mode; after external
 approval, **Apply plan** applies that exact id. Closing the native panel reopens in the tab instead
 of an empty surface; hiding the tab stops polling. Escape or the close button returns focus to Steam.
@@ -277,7 +277,7 @@ zerodeck upgrade
 
 # Explicit channel and pin operations.
 zerodeck switch beta
-zerodeck switch v0.1.7
+zerodeck switch v0.1.0
 
 # Approved preview; switch back restores the anchor offline.
 zerodeck switch pr 123

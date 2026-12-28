@@ -162,7 +162,7 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
   ```bash
   ZERODECK_BUILD_ID=local-dev just build
-  ZERODECK_EXPECTED_BUILD_ID=local-dev just check-runtime v0.1.7
+  ZERODECK_EXPECTED_BUILD_ID=local-dev just check-runtime v0.1.0
   ```
 
 ## `qam-probe` fails with `unknown argument: --` or cannot reach Steam

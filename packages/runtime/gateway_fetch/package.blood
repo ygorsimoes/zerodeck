@@ -9,7 +9,7 @@
 /// to `network_policy`-pinned IP addresses.
 Package {
     name: "gateway_fetch"
-    version: "0.1.7"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [

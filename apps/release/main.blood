@@ -977,7 +977,7 @@ priv fn main_run() needs {
             }
         }
     } else if cmd == "sign-channel" {
-        let min_updater: str = optional_arg(args.view_of(), "--min-updater".clone()).unwrap_or("0.1.0".clone())
+        let min_updater: str = optional_arg(args.view_of(), "--min-updater".clone()).unwrap_or(CHANNEL_MIN_UPDATER.clone())
         if !is_valid_semver(min_updater.clone()) {
             fail_and_exit("sign-channel failed: --min-updater must be a SemVer")
         }

@@ -992,7 +992,7 @@ fn online_prepare_exact(
         sequence: descriptor.sequence,
         expires_ns: descriptor.expires * 1_000_000_000u64,
         version: descriptor.version.clone(),
-        min_updater: "0.1.0".clone(),
+        min_updater: contracts.version.MIN_UPDATER_VERSION.clone(),
         updater_version: contracts.version.DECLARED_VERSION.clone(),
         trusted_root: ctx.keys_digest.clone(),
         pinned: true,

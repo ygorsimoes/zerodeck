@@ -1,6 +1,6 @@
 Package {
     name: "storage"
-    version: "0.1.7"
+    version: "0.1.0"
     caps: [.Fs, .Clock, .Env]
     test_caps: [.Fs, .Clock, .Env]
     deps: [

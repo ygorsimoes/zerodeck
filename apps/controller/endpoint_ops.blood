@@ -1,0 +1,85 @@
+/// Loopback daemon endpoint discovery and auth-token commands (`url`, `token`).
+namespace controller
+
+fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
+    let endpoint: str = resolve_ready_url()
+    match steam_bundle.parse_loopback_http_endpoint(endpoint.clone()) {
+        .Ok(parsed) => .Ok("http://${parsed.authority}".clone()),
+        .Err(_) => .Err(op_fail("invalid ZERODECK_READY_URL: ${endpoint}\n  next: set ZERODECK_READY_URL to a loopback http://host:port URL (or unset it to use http://127.0.0.1:1337 / ZERODECK_DEV_PORT)")),
+    }
+}
+
+/// Formats the standard unreachable-daemon next-step guidance for a loopback base URL.
+pub fn endpoint_next_hint(base: str, auth_note: bool) -> str {
+    let port_suffix: str = if std.text.ends_with(base.clone(), ":1337".clone()) {
+        "; port 1337 is shared with Decky Loader, so pass --port 1338 in ./scripts/dev.sh when it is busy"
+    } else {
+        ""
+    }
+    let auth_line: str = if auth_note {
+        "\n  auth: the daemon generates a new ephemeral X-Decky-Auth token per process at /auth/token (never reuse a stale env value)"
+    } else {
+        ""
+    }
+    "  next: is zerodeckd running at ${base}? Start it with ./scripts/dev.sh and inspect ./scripts/dev.sh logs -f${port_suffix}${auth_line}"
+}
+
+/// Fetches the live daemon's ephemeral `X-Decky-Auth` token from `${base}/auth/token`.
+pub fn endpoint_fetch_token(base: str) -> Result<str, OpError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, gateway_fetch.HostResolver, tls_native.TlsClient
+} {
+    let token_bytes = match net_fetch_loopback_auth_request(
+        "${base}/auth/token".clone(),
+        .Get,
+        Vec.new<network_policy.HeaderPair>(),
+        Vec.new<u8>(),
+        4096u64,
+        5_000u64,
+        5_000_000_000u64,
+        5_000u64,
+        5_000u64,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(op_fail("token request failed at ${base}/auth/token: ${err.message}\n${endpoint_next_hint(base.clone(), true)}")),
+    }
+    let token_str = match (try std.bytes.to_str(token_bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(op_fail("/auth/token did not return UTF-8 text")),
+    }
+    let token: str = token_str.trim().clone()
+    if token.len == 0u64 {
+        return .Err(op_fail("/auth/token did not return a token\n${endpoint_next_hint(base, true)}"))
+    }
+    .Ok(token)
+}
+
+/// Prints the resolved daemon URL plus its health, readiness and token endpoints.
+pub fn op_url(json: bool) -> OpOutcome needs { std.sys.Env } {
+    let base: str = match endpoint_base_from_env() {
+        .Ok(b) => b,
+        .Err(err) => return op_from_result(.Err(err)),
+    }
+    if json {
+        return op_ok("{\"schema\":1,\"url\":\"${base}\",\"health\":\"${base}/healthz\",\"ready\":\"${base}/readyz\",\"auth_token\":\"${base}/auth/token\",\"auth_header\":\"X-Decky-Auth\"}\n".clone())
+    }
+    op_ok("url:        ${base}\nhealth:     ${base}/healthz\nready:      ${base}/readyz\nauth_token: ${base}/auth/token\nauth_header: X-Decky-Auth\n".clone())
+}
+
+/// Fetches and prints the live daemon's ephemeral auth token (never a stale env value).
+pub fn op_token(json: bool) -> OpOutcome needs {
+    std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, gateway_fetch.HostResolver,
+    tls_native.TlsClient
+} {
+    let base: str = match endpoint_base_from_env() {
+        .Ok(b) => b,
+        .Err(err) => return op_from_result(.Err(err)),
+    }
+    let token: str = match endpoint_fetch_token(base.clone()) {
+        .Ok(t) => t,
+        .Err(err) => return op_from_result(.Err(err)),
+    }
+    if json {
+        return op_ok("{\"schema\":1,\"url\":\"${base}\",\"header\":\"X-Decky-Auth\",\"token\":\"${token}\"}\n".clone())
+    }
+    op_ok("${token}\n".clone())
+}

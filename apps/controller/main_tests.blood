@@ -336,7 +336,9 @@ test "DXB-11/16/17/21 doctor env fallback, systemctl flatten, logs reason, updat
             let logs = run_cli(["--root".clone(), root.clone(), "logs".clone()])
             assert logs.exit_code == 1u8
             assert std.text.contains(logs.stderr.clone(), "cannot run journalctl:")
-            assert std.text.contains(logs.stderr.clone(), "<home>/logs")
+            assert std.text.contains(logs.stderr.clone(), "logs/daemon.log")
+            assert !std.text.contains(logs.stderr.clone(), "<home>")
+            assert std.text.contains(logs.stderr.clone(), "next:")
         }
 
         // DXB-16 unit check for flattening helper.

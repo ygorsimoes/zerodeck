@@ -323,10 +323,10 @@ pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
     gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let result: Result<str, OpError> = {
-        let endpoint = ops_env_nonempty("ZERODECK_READY_URL") ?? "http://127.0.0.1:1337".clone()
+        let endpoint = resolve_ready_url()
         let parsed = match steam_bundle.parse_loopback_http_endpoint(endpoint.clone()) {
             .Ok(ep) => ep,
-            .Err(_) => return op_from_result(.Err(op_fail("invalid ZERODECK_READY_URL: ${endpoint}"))),
+            .Err(_) => return op_from_result(.Err(op_fail("invalid ZERODECK_READY_URL: ${endpoint}\n  next: set ZERODECK_READY_URL to a loopback http://host:port URL (or use ZERODECK_DEV_PORT)"))),
         }
         let base = "http://${parsed.authority}"
         let token_bytes = match net_fetch_loopback_auth_request(
@@ -341,7 +341,7 @@ pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
             5_000u64,
         ) {
             .Ok(v) => v,
-            .Err(err) => return op_from_result(.Err(op_fail("reset-cef request failed: ${err.message}"))),
+            .Err(err) => return op_from_result(.Err(op_fail("reset-cef request failed at ${base}/auth/token: ${err.message}\n${endpoint_next_hint(base.clone(), true)}"))),
         }
         let token_str = match (try std.bytes.to_str(token_bytes.view_of())) {
             .Ok(t) => t,
@@ -349,11 +349,11 @@ pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
         }
         let token = token_str.trim().clone()
         if token.len() == 0u64 {
-            return op_from_result(.Err(op_fail("/auth/token did not return a token")))
+            return op_from_result(.Err(op_fail("/auth/token did not return a token\n${endpoint_next_hint(base, true)}")))
         }
         let reset_response = match ops_loopback_post_reset("${base}/cef/reset".clone(), token) {
             .Ok(v) => v,
-            .Err(err) => return op_from_result(.Err(op_fail("reset-cef request failed: ${err.message}"))),
+            .Err(err) => return op_from_result(.Err(op_fail("reset-cef request failed at ${base}/cef/reset: ${err.message}\n${endpoint_next_hint(base.clone(), false)}"))),
         }
         let value = try {
             std.json.Value.parse_bytes(reset_response.view_of())?
@@ -368,7 +368,7 @@ pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
             .None => false,
         }
         if !is_reset {
-            return op_from_result(.Err(op_fail("CEF safe mode reset was not accepted by the daemon")))
+            return op_from_result(.Err(op_fail("CEF safe mode reset was not accepted by the daemon at ${base}/cef/reset; the daemon may be a minimal/headless instance without CEF supervision")))
         }
         if json {
             .Ok("{\"reset\":true}\n".clone())

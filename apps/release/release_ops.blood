@@ -1232,7 +1232,6 @@ pub fn compute_plan_remote(
 
     let active_draft: Option<ActiveDraft> = .None
     let blocked_reason: Option<str> = .None
-    let tag_conflict_block: bool = false
     let published_tags: Vec<str> = []
     for release in published.clone() {
         if !release.draft {
@@ -1241,7 +1240,6 @@ pub fn compute_plan_remote(
     }
     if published_tags.contains(tag.clone()) {
         blocked_reason = .Some("tag ${tag} is already published")
-        tag_conflict_block = true
     }
     let drafts: Vec<GithubRelease> = []
     for release in published.clone() {
@@ -1256,7 +1254,6 @@ pub fn compute_plan_remote(
         }
         let names_joined: str = std.text.join(names, ", ")
         blocked_reason = .Some("more than one active draft candidate: ${names_joined}; publish or abandon them before a new cut")
-        tag_conflict_block = false
     } else if drafts.len() == 1u64 {
         let draft: GithubRelease = drafts[0u64].clone()
         let draft_source_opt: Option<str> = draft_source(cfg.clone(), draft.clone(), root.clone())?
@@ -1267,7 +1264,6 @@ pub fn compute_plan_remote(
             mut_active_version = stripped
         } else {
             blocked_reason = .Some("draft ${draft.tag_name} is already active; publish it or abandon it before a new cut")
-            tag_conflict_block = false
         }
         let active_tag: str = if resumable { draft.tag_name.clone() } else { tag.clone() }
         active_draft = .Some(ActiveDraft {
@@ -1320,7 +1316,6 @@ pub fn compute_plan_remote(
     }
     if tags.contains(tag.clone()) && !draft_resumable_for_tag {
         blocked_reason = .Some("tag ${tag} is already reserved; omit --version or choose the next number")
-        tag_conflict_block = true
     }
     // First-release exception: when the channel has no published release yet
     // (stable: published_stable is .None; beta: latest_any is .None), deriving
@@ -1330,8 +1325,7 @@ pub fn compute_plan_remote(
     } else {
         latest_any is .Some(_)
     }
-    let only_tag_conflict: bool = blocked_reason is .None || tag_conflict_block
-    if no_new_stable_commits && channel_has_published && only_tag_conflict && !draft_resumable_for_tag {
+    if no_new_stable_commits && channel_has_published && blocked_reason is .None && !draft_resumable_for_tag {
         return .Err("no releasable commits since ${stable_floor}; refusing to cut an empty release")
     }
     .Ok(ReleasePlan {

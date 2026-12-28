@@ -964,7 +964,7 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
     }
 }
 
-test "D1 plan still refuses an empty repeat once stable v0.1.0 is published" {
+test "D1 plan returns a blocked plan for an empty repeat once stable v0.1.0 is published" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls, trust_crypto.SodiumHost } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d1-repeat-plan")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -986,13 +986,15 @@ test "D1 plan still refuses an empty repeat once stable v0.1.0 is published" {
             res
         }
         match result {
-            .Ok(p) => std.test.fail_msg("expected empty-release refusal, got plan ${p.version} ${p.tag}"),
-            .Err(err) => {
-                if !err.contains("no releasable commits since 0.1.0") {
-                    std.test.fail_msg("unexpected error: ${err}")
+            .Ok(p) => {
+                assert p.version == "0.1.0"
+                assert p.tag == "v0.1.0"
+                match p.blocked_reason {
+                    .Some(reason) => assert reason == "tag v0.1.0 is already reserved; omit --version or choose the next number",
+                    .None => std.test.fail_msg("expected blocked plan for an empty repeat"),
                 }
-                assert err.contains("refusing to cut an empty release")
             },
+            .Err(err) => std.test.fail_msg("expected blocked plan, got error: ${err}"),
         }
     }
 }

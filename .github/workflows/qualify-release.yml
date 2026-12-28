@@ -107,6 +107,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          target: release
       # Build zerodeck-dev:local before `just test-qualification` so compose runs the packaged
       # lifecycle suite in the cached dev image instead of auto-building the dev stage.
       - uses: ./.github/actions/dev-image

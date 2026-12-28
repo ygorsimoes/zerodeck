@@ -67,10 +67,12 @@ def make_check_fixture(root: Path) -> None:
         "workspace.blood",
         f'Workspace {{\n    toolchain: "{OLD_VERSION}"\n    members: []\n}}\n',
     )
+    write_file(root, "package.json", '{\n  "name": "zerodeck",\n  "private": true,\n  "packageManager": "pnpm@12.29.0"\n}\n')
     write_file(
         root,
         "Dockerfile",
         "FROM ubuntu:26.04 AS blood\n"
+        "ARG PNPM_VERSION=12.29.0\n"
         "COPY tools/blood/toolchain.env /tmp/blood-toolchain.env\n"
         "RUN set -eu; . /tmp/blood-toolchain.env; echo ${BLOOD_VERSION}\n",
     )
@@ -91,6 +93,7 @@ def make_check_fixture(root: Path) -> None:
         root,
         "scripts/dev.sh",
         "#!/usr/bin/env bash\n"
+        'PNPM_VERSION="12.29.0"\n'
         'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
         'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n'
         'BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:${BLOOD_VERSION}}"\n',
@@ -446,6 +449,35 @@ class CheckTests(unittest.TestCase):
         text = action.read_text(encoding="utf-8")
         action.write_text(text.replace("steps.pin.outputs.version", "steps.other.outputs.version"))
         self.assert_fails("steps.pin.outputs.version")
+
+    def test_dockerfile_pnpm_drift_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("ARG PNPM_VERSION=12.29.0", "ARG PNPM_VERSION=12.28.0"))
+        self.assert_fails("Dockerfile PNPM_VERSION", "does not match package.json")
+
+    def test_dev_script_pnpm_drift_fails(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        text = script.read_text(encoding="utf-8")
+        script.write_text(text.replace('PNPM_VERSION="12.29.0"', 'PNPM_VERSION="12.28.0"'))
+        self.assert_fails("scripts/dev.sh PNPM_VERSION", "does not match package.json")
+
+    def test_dev_script_reading_package_json_passes(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'PNPM_VERSION=""\n'
+            'PNPM_VERSION="$(sed -n \'s/.*"packageManager".*"pnpm@\\([^"]*\\)".*/\\1/p\' package.json)"\n'
+            'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
+            'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n',
+            encoding="utf-8",
+        )
+        result = run_cli("check", "--repo-root", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_pnpm_declarations_fail(self) -> None:
+        (self.root / "package.json").write_text('{"name": "zerodeck"}\n', encoding="utf-8")
+        self.assert_fails("package.json", "packageManager pnpm@")
 
     def test_invalid_pin_values_fail(self) -> None:
         write_file(self.root, "tools/blood/toolchain.env", pin_text(amd64="abc"))

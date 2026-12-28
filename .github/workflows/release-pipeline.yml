@@ -68,6 +68,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          target: release
       - name: Inspect the draft or published candidate
         id: candidate
         env:
@@ -163,6 +165,7 @@ jobs:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
         with:
+          target: release
           restore-only: 'true'
       - name: Verify the checked-out commit
         env:
@@ -365,6 +368,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          target: release
       - name: Confirm the immutable-release policy with the narrow admin token
         env:
           GH_TOKEN: ${{ secrets.PAT_ADM_READ }}
@@ -481,6 +486,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          target: release
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
@@ -513,6 +520,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          target: release
       - name: Enforce the requested operation's postconditions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

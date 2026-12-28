@@ -62,6 +62,8 @@ jobs:
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
+        with:
+          target: release
       - name: Check out the channels branch (created on first use)
         run: |
           if git ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" channels >/dev/null; then

@@ -168,7 +168,8 @@ pub fn write_durable(
 }
 
 /// Opens an exclusive sibling temp file for `leaf` in `parent`, retrying up to
-/// `MAX_TEMP_ATTEMPTS` names with `O_EXCL`, and applies `file_mode` before any byte is written.
+/// `MAX_TEMP_ATTEMPTS` names with `O_EXCL` and initial `file_mode` (still filtered by `umask`;
+/// callers apply the exact mode via `apply_file_mode` before writing).
 fn open_unique_temp(
     parent: str,
     leaf: str,

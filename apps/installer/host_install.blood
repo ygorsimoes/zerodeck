@@ -27,7 +27,8 @@ pub struct HostTrustUpdate {
     pub now_ns: u64,
 }
 
-/// Bounds and extracted byte counts observed while scanning an archive before extraction.
+/// Bounds and extracted byte counts collected while unpacking an archive into a private work
+/// directory.
 @derive(Eq)
 pub struct ArchiveScan {
     pub entry_count: u64,

@@ -212,7 +212,8 @@ class SettingsManager:
         _write_atomic_bytes(backup_path, raw)
 
     def getSetting(self, key: str, default: Any = None) -> Any:
-        """Returns the current value for `key`, or `default` when absent."""
+        """Returns this manager's cached in-memory value for `key`, or `default` when absent (does
+        not reload from disk)."""
         with _in_process_lock(self.path):
             return self.settings.get(key, default)
 

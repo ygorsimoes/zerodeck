@@ -96,8 +96,8 @@ pub fn parse_port(raw: str) -> Option<u16> {
     .Some(acc.to_u16())
 }
 
-/// Parses permissive boolean environment values (`1`, `true`, `yes`, `on` in common casings);
-/// anything else is false.
+/// Parses permissive boolean environment values: exact `1`, `true`/`TRUE`/`True`, `yes`/`YES`,
+/// or `on`/`ON`; anything else is false.
 pub fn parse_boolish(raw: str) -> bool {
     raw == "1"
         || raw == "true"

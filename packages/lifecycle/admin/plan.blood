@@ -190,10 +190,9 @@ priv fn normalize_version(raw: str) -> str {
     }
 }
 
-/// Structural SemVer check covering the numeric release triple used by the plan.
-///
-/// Full prerelease/build parsing lives in `pkg/semver`; closed plans reject malformed exact
-/// targets before they can be persisted.
+/// Lightweight structural check that the release core has three non-empty dot-separated
+/// segments without spaces or slashes (does not verify numeric digits or prerelease syntax).
+/// Full SemVer parsing is performed outside this pure plan validator.
 priv fn valid_semver(raw: str) -> bool {
     let normalized = normalize_version(raw)
     if normalized.is_empty() {

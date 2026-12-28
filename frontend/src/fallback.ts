@@ -62,7 +62,10 @@ export function shouldRenderFallback(scope: FallbackScope, injection: CefInjecti
   return true;
 }
 
-/** Renders the fallback banner when the injected attempt is still current; returns whether shown. */
+/**
+ * Renders the fallback banner when the injected attempt is current; returns whether the attempt
+ * was accepted (not whether a visible document existed).
+ */
 export function showFallback(
   scope: FallbackScope = globalThis as FallbackScope,
   moduleUrl: string = import.meta.url,

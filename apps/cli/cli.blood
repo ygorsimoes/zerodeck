@@ -1,8 +1,8 @@
-/// Pure argument parser and delegation/privilege contract for the public `zerodeck` CLI.
+/// Pure delegation, privilege and flag-support contract for the public `zerodeck` CLI.
 ///
-/// Parses argv into the `Command` model and decides which commands delegate to `zerodeckctl`,
-/// which need elevation, and which flags each subcommand accepts. This module performs no
-/// process, filesystem, network, or terminal I/O; `apps/cli/exec.blood` executes the plan.
+/// Decides which commands delegate to `zerodeckctl`, which need elevation, which flags are
+/// supported, and builds fixed invocations; parsing lives in `parser.blood`/`parse_*.blood` and
+/// this module performs no I/O.
 namespace zerodeck_cli
 
 /// True if the command accepts `--json`.

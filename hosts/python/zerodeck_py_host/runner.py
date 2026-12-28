@@ -190,7 +190,8 @@ class PluginRunner:
             self._on_main_failure(exc)
 
     async def stop_lifecycle(self) -> None:
-        """Cancels `_main`, then runs optional `_unload` and (when uninstalling) `_uninstall`."""
+        """Cancels an async `_main` task (a synchronous `_main` runs in a daemon thread and cannot
+        be cancelled), then runs optional `_unload` and (when uninstalling) `_uninstall`."""
         self._stopping = True
         if self.main_task is not None and not self.main_task.done():
             self.main_task.cancel()
@@ -204,7 +205,8 @@ class PluginRunner:
             await self._invoke("_uninstall")
 
     async def handle_message(self, raw: str) -> str | None:
-        """Dispatches one JSON IPC line and returns the JSON response line (or None for probes).
+        """Dispatches one JSON IPC line and returns the JSON reply/status line, or `None` for an
+        unmatched generation probe or an uninstall control message.
 
         Rejects private `_` methods, enforces the positional/legacy split by `api_version`, and
         turns both handler errors and non-finite results into structured failure responses that

@@ -1,8 +1,9 @@
 /// Semantic version, release tag (`v<SemVer>`), and reserved beta number rules.
 ///
 /// Parses strict SemVer, enforces the `X.Y.Z` / `X.Y.Z-(alpha|beta|rc).N` release version
-/// contract without build metadata, and tracks reserved beta numbers so beta tags are never
-/// reused or skipped.
+/// contract without build metadata, and tracks reserved beta numbers so automatic betas use
+/// max+1 and explicit betas cannot move backwards into an unallocated or reserved number (an
+/// existing exact tag stays valid).
 namespace release
 
 /// Parsed semantic version (numeric core plus optional prerelease/build metadata).

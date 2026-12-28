@@ -31,7 +31,8 @@ fn ops_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Delegates `repair` to the pinned `zerodeck-install` helper next to the controller or under
-/// `<root>/bin`, forwarding the explicit `--check`/`--yes` mode and local signed archive paths.
+/// `<root>/bin`, requiring local `--check` or `--yes` confirmation and forwarding the archive
+/// paths plus `--check` or `--start --convert-existing-zerodeck`.
 /// Fails closed when the installer is missing or required archive digests/paths are absent.
 pub fn op_repair(
     root: str,

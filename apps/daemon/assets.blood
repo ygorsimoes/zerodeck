@@ -658,8 +658,9 @@ pub fn load_plugin_scope_file_cached_metadata(
     load_plugin_scope_with_dir_metadata(cache.plugins_dir.clone(), data_dir, dir_name, scope, rel_path)
 }
 
-/// Loads a plugin-scoped asset (`dist`, `assets`, `dist/index.js` or `data`) for `name` after
-/// resolving its directory; every path is jailed via `storage.SafePath`.
+/// Loads a plugin-scoped asset for `name` after resolving its directory (`FrontendBundle` =
+/// `dist/index.js`, `Dist` = `dist/*`, `Assets` = `assets/*`, `Data` = `<data_dir>/<dir>/*`,
+/// `Relative` = `dist/*` then `assets/*`); every path is jailed via `storage.SafePath`.
 pub fn load_plugin_scope_file(
     plugins_dir: str,
     data_dir: str,

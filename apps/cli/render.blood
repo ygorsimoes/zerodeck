@@ -107,8 +107,8 @@ pub fn status_unavailable_json() -> str {
     "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
 }
 
-/// Redacted pending activation entry nested in `PublicStatus`; only phase and candidate names
-/// are exposed, never local paths.
+/// Redacted pending activation entry nested in `PublicStatus`; exposes only phase,
+/// candidate/previous generation digests and `was_running`, never local paths.
 @derive(Eq)
 pub struct PublicPending {
     pub phase: str,
@@ -287,8 +287,8 @@ fn push_public_update_json(mut b: std.bytes.Bytes, update: Option<PublicUpdate>)
 
 /// Redacted schema v1 `PublicStatus` JSON emitted by `zerodeck status --json`.
 ///
-/// Exposes installed, staged, pending, preview and update-check state without local paths or
-/// trust material; all option fields serialize as `null` when absent.
+/// Exposes installed/current/rollback, pending, preview, quarantine and update-check state without
+/// local paths or trust material; all option fields serialize as `null` when absent.
 pub fn status_public_json(
     controller_version: str,
     current: Option<str>,

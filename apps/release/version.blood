@@ -1,10 +1,6 @@
-/// Release version markers and local version-file synchronization.
-///
-/// Owns the `VERSION` single-source-of-truth check (`zerodeck-release versions check`) and pure
-/// text rewrites for Blood `package.blood` manifests, generated version constants
-/// (`packages/contracts/version.blood`, `apps/recover/version.blood`), `hosts/python/pyproject.toml`,
-/// `frontend/package.json`, `Dockerfile` and legacy Cargo fixtures (`Cargo.toml`, `Cargo.lock`,
-/// `fuzz/Cargo.lock`) when present. No Cargo invocation is performed.
+/// Release version parsing and formatting helpers shared by `zerodeck-release versions`.
+/// Filesystem version checking/sync/bump orchestration lives in `sync.blood`; pure marker text
+/// rewrites live in `bump.blood`.
 namespace release
 
 /// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`:

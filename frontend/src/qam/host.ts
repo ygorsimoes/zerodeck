@@ -1,9 +1,10 @@
 /**
  * Owns mounting one QAM panel into Steam's visible Quick Access Menu or the overlay fallback.
  *
- * Native rendering is preferred when a renderer is supplied and falls back to a degraded overlay
- * on structural failure or when `nativeMode` is disabled. Mounting is transactional; unmount
- * releases every root, listener and shared surface context before a retry.
+ * Native rendering is preferred when a renderer is supplied and `nativeMode` is not disabled;
+ * structural native failures fall back to a degraded overlay, while a renderer-less or `qam off`
+ * overlay is a normal ready overlay. Mounting is transactional; unmount releases every root,
+ * listener and shared surface context before a retry.
  */
 
 import { createElement } from 'react';

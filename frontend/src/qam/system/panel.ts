@@ -1,8 +1,8 @@
 /**
  * React presentation of QAM system administration status and actions.
  *
- * Accepts either one consolidated remote state or legacy individual props; action availability is
- * always derived from `systemAccess`, never from local component state.
+ * Accepts either one consolidated remote state or legacy individual props; base policy gates come
+ * from `systemAccess`, with additional status and local-form guards on individual buttons.
  */
 
 import { createElement, type ReactNode, useState } from 'react';

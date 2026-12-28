@@ -22,8 +22,8 @@ export function formatHealth(entry: QamHealthEntry | undefined): string | null {
 }
 
 /**
- * Renders one selected plugin's detail pane. Backend or frontend load failures replace the plugin
- * content; a disabled plugin shows its disabled notice instead of mounting content.
+ * Renders one selected plugin's detail pane. Frontend load failures or a disabled plugin replace
+ * the plugin content; backend failures show an error paragraph above it.
  */
 export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntry): ReactNode {
   const health = formatHealth(props.health?.[selected.name]);

@@ -1529,8 +1529,9 @@ fn online_preview_summary(preview: OnlinePreviewPlan) -> str {
 }
 
 /// Runs a signed online install: verifies channel/descriptor metadata, checks free space,
-/// downloads both archives with streaming SHA-256 caps, and applies them via `run_host`.
-/// `--check` stops after producing the plan without mutating the host.
+/// downloads both archives with streaming SHA-256 caps, and applies them via
+/// `run_host_with_trust` with the verified trust update. `--check` stops after producing the plan
+/// without mutating the host.
 pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,

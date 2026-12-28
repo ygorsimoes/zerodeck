@@ -280,7 +280,8 @@ function isExactVersion(value: string): boolean {
 
 /**
  * Parses a closed {@link ReleaseTarget} union. `exact_version` requires a SemVer string and
- * `preview` a positive PR number plus `full` flag; other kinds reject unexpected fields.
+ * `preview` a positive PR number plus `full` flag; unknown kinds are rejected, while unexpected
+ * fields are ignored.
  */
 export function parseReleaseTarget(value: unknown, path = '$'): ReleaseTarget {
   const target = record(value, path);
@@ -564,7 +565,8 @@ export function parseAdminCheckResult(value: unknown, path = '$'): AdminCheckRes
 
 /**
  * Parses the full system status snapshot, enforcing the shared schema and validating nested
- * installed, update, preview, operation, plan, QAM and capability data.
+ * installed identity, available target, preview, operation, pending plan, QAM, authorization and
+ * capability data.
  */
 export function parseSystemStatus(value: unknown, path = '$'): SystemStatus {
   const input = record(value, path);

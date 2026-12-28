@@ -156,6 +156,7 @@ def make_upgrade_fixture(root: Path) -> Path:
     write_file(root, "apps/policy/policy_tests.blood", f"refs/tags/v{OLD_VERSION}\n")
     write_file(root, "bench/tests/report_tests.blood", f"blood {OLD_VERSION}\n")
     write_file(root, "packages/runtime/replay/dedup_key.blood", f"Blood {OLD_VERSION}\n")
+    write_file(root, "tools/test-blood-pin.py", f'# Blood {OLD_VERSION}\n')
     write_file(root, "tools/test-fuzz-check.py", f'# Blood {OLD_VERSION}\n')
     write_file(root, "tools/test-test-harness.py", f'# Blood {OLD_VERSION}\n')
     write_file(root, "notes/audit.md", f"Blood {OLD_VERSION}\n")
@@ -419,6 +420,7 @@ class UpgradeTests(unittest.TestCase):
             "apps/policy/policy_tests.blood",
             "bench/tests/report_tests.blood",
             "packages/runtime/replay/dedup_key.blood",
+            "tools/test-blood-pin.py",
             "tools/test-fuzz-check.py",
             "tools/test-test-harness.py",
             "notes/audit.md",

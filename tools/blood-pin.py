@@ -68,6 +68,7 @@ DENY_FILES = {
     "apps/policy/policy_tests.blood",
     "bench/tests/report_tests.blood",
     "packages/runtime/replay/dedup_key.blood",
+    "tools/test-blood-pin.py",
     "tools/test-fuzz-check.py",
     "tools/test-test-harness.py",
 }

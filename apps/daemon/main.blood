@@ -63,6 +63,7 @@ priv fn build_health_json(workers: Vec<PluginWorker>) -> str needs { std.sys.Fs 
 priv const DEFAULT_GLOBAL_WS_RETAINED_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 priv const MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES: u64 = 1_048_576u64
 
+/// Structured log event emitted for a fatal HTTP/WS reactor failure.
 pub const EVENT_REACTOR_FATAL: str = "reactor.fatal"
 
 /// Why the daemon's HTTP/WS reactor loop exited.
@@ -639,6 +640,8 @@ pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.N
     }
 }
 
+/// Probes `GET /healthz` on the configured host/port and returns the process exit code
+/// (`0` when the response reports `200` and `ok`, `1` on connect, parse or response failure).
 pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
     let probe_host = healthcheck_probe_host(host)
     let host_header = healthcheck_host_header(host, port)
@@ -1295,6 +1298,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     }
 }
 
+/// Daemon entrypoint: parses config, handles meta/healthcheck flags, and runs the reactor until
+/// shutdown.
 pub fn main() needs {
     std.sys.Stdio,
     std.sys.Env,

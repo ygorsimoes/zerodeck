@@ -1,3 +1,4 @@
+/// Daemon package manifest: capabilities and internal dependencies for `zerodeckd`.
 Package {
     name: "daemon"
     version: "0.1.0"

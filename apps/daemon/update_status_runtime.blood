@@ -1,7 +1,9 @@
 /// Refreshes the cached `state/update-check.json` snapshot from disk when it changes.
 namespace daemon
 
+/// Hard cap on bytes read from `state/update-check.json` (512 KiB).
 pub const UPDATE_STATUS_MAX_BYTES: u64 = 512u64 * 1024u64
+/// Maximum age before the cached update snapshot is re-statted and reloaded (1 s).
 pub const UPDATE_STATUS_TTL_NS: u64 = 1_000_000_000u64
 
 /// Configures the update-status snapshot path and loads its initial contents.

@@ -624,6 +624,80 @@ touch -d '2020-01-01 00:00:00' "${cache_root}/frontend/src/added.ts"
 if ! frontend_stale_check; then fail "added frontend input did not invalidate cache"; fi
 rm -f "${cache_root}/frontend/src/added.ts"
 
+# --- Single binary build plan computes once and skips cached targets --------------------------
+plan_root="${WORK}/plan-root"
+plan_home="${WORK}/plan-home"
+plan_bin="${WORK}/plan-bin"
+mkdir -p "${plan_root}/apps/daemon" "${plan_root}/packages/runtime" \
+  "${plan_home}/bin" "${plan_bin}"
+printf 'toolchain: "0.0.26"\n' > "${plan_root}/workspace.blood"
+printf 'lock\n' > "${plan_root}/package.lock"
+printf 'fn main() {}\n' > "${plan_root}/apps/daemon/main.blood"
+printf 'fn lib() {}\n' > "${plan_root}/packages/runtime/lib.blood"
+find "${plan_root}" -exec touch -d '2020-01-01 00:00:00' {} +
+for b in zerodeckd zerodeck zerodeckctl; do
+  printf '#!/bin/sh\nexit 0\n' > "${plan_home}/bin/${b}"
+  chmod +x "${plan_home}/bin/${b}"
+done
+touch -d '2021-01-01 00:00:00' "${plan_home}/bin/"*
+real_find="$(command -v find)"
+cat > "${plan_bin}/find" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "\${PLAN_FIND_LOG:-/dev/null}"
+exec "${real_find}" "\$@"
+EOF
+cat > "${plan_bin}/blood" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.26 (fake)"; exit 0; fi
+printf '%s\n' "$*" >> "${PLAN_BLOOD_LOG:-/dev/null}"
+if [ "${1:-}" = "build" ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+      shift
+      mkdir -p "$(dirname "$1")"
+      printf '#!/bin/sh\nexit 0\n' > "$1"
+      chmod +x "$1"
+    fi
+    shift
+  done
+fi
+exit 0
+EOF
+chmod +x "${plan_bin}/find" "${plan_bin}/blood"
+run_build_plan() {
+  local find_log="$1" blood_log="$2" out_file="$3"
+  : > "${find_log}"
+  : > "${blood_log}"
+  env ROOT="${plan_root}" HOME_DIR="${plan_home}" FORCE_REBUILD=0 RUNTIME=native \
+    PATH="${plan_bin}:${BASE_PATH}" PLAN_FIND_LOG="${find_log}" PLAN_BLOOD_LOG="${blood_log}" \
+    bash -c 'set -euo pipefail; die() { printf "die: %s\n" "$1" >&2; exit 1; }; require_cache_writable() { :; }; . "$1/scripts/lib/dev-build.sh"; prepare_binaries' \
+    _ "${ROOT}" >"${out_file}" 2>&1
+}
+plan_find_log="${WORK}/plan-find.log"
+plan_blood_log="${WORK}/plan-blood.log"
+plan_out="${WORK}/plan-out"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}"
+OUT="$(cat "${plan_out}")"
+[[ "$(wc -l < "${plan_find_log}" | tr -d ' ')" -eq 1 ]] \
+  || fail "warm build plan ran dependency discovery more than once: $(cat "${plan_find_log}")"
+[[ ! -s "${plan_blood_log}" ]] || fail "warm cached build still invoked blood: $(cat "${plan_blood_log}")"
+[[ "$(grep -c '^dev: build plan:' "${plan_out}")" -eq 1 ]] || fail "build plan was not printed once"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
+  || fail "warm build plan did not report all targets cached"
+
+rm -f "${plan_home}/bin/zerodeckctl"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}"
+[[ "$(wc -l < "${plan_find_log}" | tr -d ' ')" -eq 1 ]] \
+  || fail "partial build plan ran dependency discovery more than once"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=rebuild' "${plan_out}" \
+  || fail "partial build plan did not report only zerodeckctl=rebuild"
+grep -q 'controller.main' "${plan_blood_log}" || fail "partial build did not build controller.main"
+if grep -q 'daemon.main\|zerodeck_cli.main' "${plan_blood_log}"; then
+  fail "partial build rebuilt cached targets: $(cat "${plan_blood_log}")"
+fi
+[[ -x "${plan_home}/bin/zerodeckctl" ]] || fail "partial build plan did not create zerodeckctl"
+
 # --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
 restricted_bin="${WORK}/restricted-bin"
 make_filtered_bin "${restricted_bin}" clang clang-\* ld.lld lld lld-\* llvm-\* docker blood

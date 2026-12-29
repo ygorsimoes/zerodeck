@@ -249,16 +249,42 @@ run_tool() {
   fi
 }
 
-needs_blood_build() {
-  local out="$1"
-  if [[ ! -f "${out}" ]]; then return 0; fi
-  if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
-  local newer
-  newer="$(find "${ROOT}/apps" "${ROOT}/packages" \
+BLOOD_BUILD_TARGETS=(zerodeckd zerodeck zerodeckctl)
+BLOOD_BUILD_MAINS=(daemon.main zerodeck_cli.main controller.main)
+BLOOD_BUILD_PLAN=()
+BLOOD_BUILD_NEEDED=()
+
+blood_build_depends_on() {
+  local latest="" path
+  while IFS= read -r -d '' path; do
+    if [[ -z "${latest}" || "${path}" -nt "${latest}" ]]; then
+      latest="${path}"
+    fi
+  done < <(find "${ROOT}/apps" "${ROOT}/packages" \
     "${ROOT}/workspace.blood" "${ROOT}/package.lock" \
     ! -path '*/__pycache__/*' ! -name '*.pyc' \
-    -type f -newer "${out}" -print -quit 2>/dev/null || true)"
-  [[ -n "${newer}" ]]
+    -type f -print0 2>/dev/null || true)
+  printf '%s' "${latest}"
+}
+
+compute_blood_build_plan() {
+  local latest="" target out state i
+  if [[ "${FORCE_REBUILD}" -ne 1 ]]; then
+    latest="$(blood_build_depends_on)"
+  fi
+  BLOOD_BUILD_PLAN=()
+  BLOOD_BUILD_NEEDED=()
+  for i in "${!BLOOD_BUILD_TARGETS[@]}"; do
+    target="${BLOOD_BUILD_TARGETS[$i]}"
+    out="${HOME_DIR}/bin/${target}"
+    if [[ "${FORCE_REBUILD}" -eq 1 || ! -f "${out}" || ( -n "${latest}" && "${latest}" -nt "${out}" ) ]]; then
+      state="rebuild"
+      BLOOD_BUILD_NEEDED+=("${target}")
+    else
+      state="cached"
+    fi
+    BLOOD_BUILD_PLAN+=("${target}=${state}")
+  done
 }
 
 prepare_home() {
@@ -268,29 +294,35 @@ prepare_home() {
 }
 
 prepare_binaries() {
-  local need=0
-  needs_blood_build "${HOME_DIR}/bin/zerodeckd" && need=1
-  needs_blood_build "${HOME_DIR}/bin/zerodeck" && need=1
-  needs_blood_build "${HOME_DIR}/bin/zerodeckctl" && need=1
-  if [[ "${need}" -eq 0 ]]; then
+  local target main target_prefix plan_line target_list="" i
+  compute_blood_build_plan
+  plan_line="${BLOOD_BUILD_PLAN[*]}"
+  printf 'dev: build plan: %s\n' "${plan_line}"
+  if [[ ${#BLOOD_BUILD_NEEDED[@]} -eq 0 ]]; then
     printf 'dev: binaries up to date in %s/bin\n' "${HOME_DIR}"
     return 0
   fi
+  for target in "${BLOOD_BUILD_NEEDED[@]}"; do
+    if [[ -n "${target_list}" ]]; then target_list+=", "; fi
+    target_list+="${target}"
+  done
   ensure_blood_image
   require_cache_writable
-  printf 'dev: building zerodeckd, zerodeck and zerodeckctl (%s)...\n' "${RUNTIME}"
+  printf 'dev: building %s (%s)...\n' "${target_list}" "${RUNTIME}"
   (cd "${ROOT}" && run_blood pkg fetch) || die "blood pkg fetch failed" "check network access or seed the Blood cache"
-  local target_prefix="${HOME_DIR}/bin"
+  target_prefix="${HOME_DIR}/bin"
   if [[ "${RUNTIME}" == "docker" ]]; then target_prefix="/dev-home/bin"; fi
-  if needs_blood_build "${HOME_DIR}/bin/zerodeckd"; then
-    run_blood build daemon.main -o "${target_prefix}/zerodeckd" || die "failed to build daemon.main" "run ./scripts/dev check"
-  fi
-  if needs_blood_build "${HOME_DIR}/bin/zerodeck"; then
-    run_blood build zerodeck_cli.main -o "${target_prefix}/zerodeck" || die "failed to build zerodeck_cli.main" "run ./scripts/dev check"
-  fi
-  if needs_blood_build "${HOME_DIR}/bin/zerodeckctl"; then
-    run_blood build controller.main -o "${target_prefix}/zerodeckctl" || die "failed to build controller.main" "run ./scripts/dev check"
-  fi
+  for target in "${BLOOD_BUILD_NEEDED[@]}"; do
+    main=""
+    for i in "${!BLOOD_BUILD_TARGETS[@]}"; do
+      if [[ "${BLOOD_BUILD_TARGETS[$i]}" == "${target}" ]]; then
+        main="${BLOOD_BUILD_MAINS[$i]}"
+        break
+      fi
+    done
+    run_blood build "${main}" -o "${target_prefix}/${target}" \
+      || die "failed to build ${main}" "run ./scripts/dev check"
+  done
   printf 'dev: built binaries in %s/bin\n' "${HOME_DIR}"
 }
 

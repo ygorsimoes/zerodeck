@@ -15,8 +15,10 @@
 # matching `debian:bookworm-slim` and SteamOS. The pinned Blood std-store pulls
 # cfgetispeed/cfgetospeed, which the host glibc 2.43 would version at GLIBC_2.42.
 
-# Shared by the toolchain and frontend stages (kept in step with package.json by `just lint-infra`).
+# Shared by the frontend and toolchain stages. The version matches package.json and the tarball
+# digest matches tools/node-toolchain.env (both enforced by `just lint-infra`).
 ARG PNPM_VERSION=12.29.0
+ARG PNPM_SHA256=4548a52aa9ffc6cfe0e6c4f9cb3cd21a551743f2e9462bab8eb53de67a89c8d6
 
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 
@@ -31,13 +33,25 @@ FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed
 # Node tarball SHA-256 pins for user-space downloads live in tools/node-toolchain.env.
 FROM node AS frontend-build
 ARG PNPM_VERSION
+ARG PNPM_SHA256
 ARG NODE_VERSION=26.15.1
 ARG NODE_SHA256_AMD64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
 ARG NODE_SHA256_ARM64=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
+# The local pnpm tarball is pinned by version and verified against PNPM_SHA256 below.
+# hadolint ignore=DL3016
 RUN test "$(node --version)" = "v${NODE_VERSION}" \
     && test "${#NODE_SHA256_AMD64}" -eq 64 && test "${#NODE_SHA256_ARM64}" -eq 64 \
     && case "${NODE_SHA256_AMD64}${NODE_SHA256_ARM64}" in *[!0-9a-f]*) exit 1 ;; esac \
-    && npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}" \
+    && test "${#PNPM_SHA256}" -eq 64 \
+    && case "${PNPM_SHA256}" in *[!0-9a-f]*) exit 1 ;; esac \
+    && pnpm_tarball="/tmp/pnpm-${PNPM_VERSION}.tgz" \
+    && pnpm_sum="/tmp/pnpm-${PNPM_VERSION}.sha256" \
+    && node -e 'fetch(process.argv[1]).then(r=>{if(!r.ok)process.exit(1);return r.arrayBuffer()}).then(b=>require("fs").writeFileSync(process.argv[2],Buffer.from(b)))' \
+        "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz" "${pnpm_tarball}" \
+    && printf '%s  %s\n' "${PNPM_SHA256}" "${pnpm_tarball}" > "${pnpm_sum}" \
+    && sha256sum -c "${pnpm_sum}" \
+    && npm install --global --no-fund --no-audit "${pnpm_tarball}" \
+    && rm -f "${pnpm_tarball}" "${pnpm_sum}" \
     && npm cache clean --force \
     && pnpm --version \
     && mkdir -p /pnpm-store \
@@ -158,6 +172,7 @@ ARG GH_VERSION=2.106.1
 ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
 ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
 ARG PNPM_VERSION
+ARG PNPM_SHA256
 ARG PYRIGHT_VERSION=1.1.414
 ARG RUFF_VERSION=0.17.6
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -172,9 +187,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Node.js + npm from the official image (same major as the frontend build), then pnpm and pyright.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+# The local pnpm tarball is pinned by version and verified against PNPM_SHA256 below.
+# hadolint ignore=DL3016
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}" "pyright@${PYRIGHT_VERSION}" \
+    && test "${#PNPM_SHA256}" -eq 64 \
+    && case "${PNPM_SHA256}" in *[!0-9a-f]*) exit 1 ;; esac \
+    && pnpm_tarball="/tmp/pnpm-${PNPM_VERSION}.tgz" \
+    && pnpm_sum="/tmp/pnpm-${PNPM_VERSION}.sha256" \
+    && node -e 'fetch(process.argv[1]).then(r=>{if(!r.ok)process.exit(1);return r.arrayBuffer()}).then(b=>require("fs").writeFileSync(process.argv[2],Buffer.from(b)))' \
+        "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz" "${pnpm_tarball}" \
+    && printf '%s  %s\n' "${PNPM_SHA256}" "${pnpm_tarball}" > "${pnpm_sum}" \
+    && sha256sum -c "${pnpm_sum}" \
+    && npm install --global --no-fund --no-audit "${pnpm_tarball}" "pyright@${PYRIGHT_VERSION}" \
+    && rm -f "${pnpm_tarball}" "${pnpm_sum}" \
     && npm cache clean --force
 
 # ruff through uv, installed into a shared tool dir so every user can run it.
@@ -244,8 +270,22 @@ FROM dev AS fuzz
 
 FROM node AS frontend-source
 ARG PNPM_VERSION
+ARG PNPM_SHA256
 WORKDIR /app
-RUN npm install -g "pnpm@${PNPM_VERSION}"
+# The local pnpm tarball is pinned by version and verified against PNPM_SHA256 below.
+# hadolint ignore=DL3016
+RUN test "${#PNPM_SHA256}" -eq 64 \
+    && case "${PNPM_SHA256}" in *[!0-9a-f]*) exit 1 ;; esac \
+    && pnpm_tarball="/tmp/pnpm-${PNPM_VERSION}.tgz" \
+    && pnpm_sum="/tmp/pnpm-${PNPM_VERSION}.sha256" \
+    && node -e 'fetch(process.argv[1]).then(r=>{if(!r.ok)process.exit(1);return r.arrayBuffer()}).then(b=>require("fs").writeFileSync(process.argv[2],Buffer.from(b)))' \
+        "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz" "${pnpm_tarball}" \
+    && printf '%s  %s\n' "${PNPM_SHA256}" "${pnpm_tarball}" > "${pnpm_sum}" \
+    && sha256sum -c "${pnpm_sum}" \
+    && npm install --global --no-fund --no-audit "${pnpm_tarball}" \
+    && rm -f "${pnpm_tarball}" "${pnpm_sum}" \
+    && npm cache clean --force \
+    && pnpm --version
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY frontend/package.json frontend/
 COPY website/package.json website/

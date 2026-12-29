@@ -101,6 +101,7 @@ GITHUB_SOURCE_SUFFIXES = (".yml", ".yaml", ".md")
 LITERAL_TAG_RE = re.compile(r"zerodeck-blood-dev:\d+\.\d+")
 PIN_SOURCE_RE = re.compile(r"(?<!\S)\.\s+(?:/tmp/blood-toolchain\.env|toolchain\.env)(?=\s|;|$)")
 PNPM_ARG_RE = re.compile(r"(?m)^\s*ARG\s+PNPM_VERSION=(\S+)\s*$")
+PNPM_SHA_ARG_RE = re.compile(r"(?m)^\s*ARG\s+PNPM_SHA256=(\S+)\s*$")
 PNPM_DEV_RE = re.compile(r'(?m)^\s*PNPM_VERSION="([^"]*)"\s*$')
 
 SKIP_DIRS = {
@@ -424,6 +425,7 @@ def run_check(repo_root: Path) -> int:
 
     # Node.js + pnpm tarball pin: tools/node-toolchain.env must carry every digest fail-closed
     # and its pnpm version must match package.json.
+    node_pin: dict[str, str] = {}
     node_env_path = repo_root / NODE_TOOLCHAIN_REL
     if not node_env_path.is_file():
         errors.append(f"missing pin file {NODE_TOOLCHAIN_REL}")
@@ -434,6 +436,35 @@ def run_check(repo_root: Path) -> int:
             errors.append(
                 f"{NODE_TOOLCHAIN_REL} PNPM_VERSION {node_pin['PNPM_VERSION']!r} does not match "
                 f"package.json pnpm@{pnpm_version}"
+            )
+
+    dockerfile_path = repo_root / "Dockerfile"
+    if dockerfile_path.is_file():
+        docker_text = read_text(dockerfile_path)
+        pnpm_shas = PNPM_SHA_ARG_RE.findall(docker_text)
+        if not pnpm_shas:
+            errors.append(
+                f"Dockerfile must declare ARG PNPM_SHA256=<digest> matching {NODE_TOOLCHAIN_REL}"
+            )
+        expected_pnpm_sha = node_pin.get("PNPM_SHA256")
+        if expected_pnpm_sha is not None:
+            for value in pnpm_shas:
+                if value != expected_pnpm_sha:
+                    errors.append(
+                        f"Dockerfile PNPM_SHA256 {value!r} does not match "
+                        f"{NODE_TOOLCHAIN_REL} {expected_pnpm_sha!r}"
+                    )
+        active = "\n".join(non_comment_lines(docker_text))
+        if "pnpm-${PNPM_VERSION}.tgz" not in active:
+            errors.append("Dockerfile must download the pinned pnpm-${PNPM_VERSION}.tgz tarball")
+        if "sha256sum -c" not in active or "${PNPM_SHA256}" not in active:
+            errors.append(
+                "Dockerfile must verify the pnpm tarball against PNPM_SHA256 from "
+                f"{NODE_TOOLCHAIN_REL}"
+            )
+        if "pnpm@" in active:
+            errors.append(
+                "Dockerfile must install pnpm from the verified tarball, not pnpm@<version>"
             )
 
     action = repo_root / ".github/actions/blood-image/action.yml"

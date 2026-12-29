@@ -18,8 +18,32 @@ cleanup_temp_dirs() {
     TEMP_DIRS=()
   fi
 }
+track_temp_dir() {
+  local dir="$1" existing
+  if [[ ${#TEMP_DIRS[@]} -gt 0 ]]; then
+    for existing in "${TEMP_DIRS[@]}"; do
+      [[ "${existing}" == "${dir}" ]] && return 0
+    done
+  fi
+  TEMP_DIRS+=("${dir}")
+}
+untrack_temp_dir() {
+  local target="$1" dir next=()
+  if [[ ${#TEMP_DIRS[@]} -gt 0 ]]; then
+    for dir in "${TEMP_DIRS[@]}"; do
+      [[ "${dir}" == "${target}" ]] || next+=("${dir}")
+    done
+  fi
+  if [[ ${#next[@]} -gt 0 ]]; then
+    TEMP_DIRS=("${next[@]}")
+  else
+    TEMP_DIRS=()
+  fi
+}
 trap cleanup_temp_dirs EXIT
-trap 'cleanup_temp_dirs; exit 130' INT TERM HUP
+trap 'cleanup_temp_dirs; exit 130' INT
+trap 'cleanup_temp_dirs; exit 143' TERM
+trap 'cleanup_temp_dirs; exit 129' HUP
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -571,9 +595,17 @@ check_cache_writable() {
   return 0
 }
 
+cache_path_under_home() {
+  local path="$1" home="${HOME:-}"
+  [[ -n "${home}" && "${home}" != "/" && "${path}" != "/" ]] || return 1
+  path="$(canonical_path "${path}")"
+  home="$(canonical_path "${home}")"
+  [[ "${path}" == "${home}" || "${path}" == "${home%/}/"* ]]
+}
+
 cache_fix_hint() {
   local path="${CHECK_PATH:-${CACHE_HOST:-${CACHE_PARENT:-}}}"
-  if [[ -z "${path}" ]]; then
+  if [[ -z "${path}" ]] || ! cache_path_under_home "${path}"; then
     printf 'set ZERODECK_BLOOD_CACHE=<writable-dir>'
   else
     printf 'chown -R "%s:%s" "%s" or set ZERODECK_BLOOD_CACHE=<writable-dir>' "$(id -u)" "$(id -g)" "${path}"
@@ -980,8 +1012,12 @@ ensure_frontend_image() {
   fi
   printf 'dev: building lightweight frontend image %s (Node/pnpm toolchain, about 456 MB)...\n' "${FRONTEND_IMAGE}" >&2
   ensure_free_space "${ROOT}" 819200 "Docker image ${FRONTEND_IMAGE}"
+  if [[ ! "${PNPM_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    die "tools/node-toolchain.env is missing a valid pnpm SHA-256 pin" "restore PNPM_SHA256 (64 hex characters) in tools/node-toolchain.env"
+  fi
   local build_args=(
     --build-arg "PNPM_VERSION=${PNPM_VERSION}"
+    --build-arg "PNPM_SHA256=${PNPM_SHA256}"
     --build-arg "NODE_VERSION=${NODE_VERSION}"
     --build-arg "NODE_SHA256_AMD64=${NODE_SHA256_AMD64}"
     --build-arg "NODE_SHA256_ARM64=${NODE_SHA256_ARM64}"
@@ -1066,7 +1102,7 @@ install_user_frontend_toolchain() {
   mkdir -p "${DATA_ROOT}/node" || die "cannot create ${DATA_ROOT}/node" "set XDG_DATA_HOME to a writable directory"
   ensure_free_space "${DATA_ROOT}" 262144 "Node.js ${NODE_VERSION} extraction into ${DATA_ROOT}"
   tmp="$(mktemp -d "${DATA_ROOT}/node/.node-extract.XXXXXX")" || die "cannot create temp directory under ${DATA_ROOT}/node" "check permissions on ${DATA_ROOT}/node"
-  TEMP_DIRS+=("${tmp}")
+  track_temp_dir "${tmp}"
   if ! tar -xJf "${tarball}" -C "${tmp}"; then
     rm -rf "${tmp}"
     die "cannot extract Node.js tarball ${tarball}" "remove the archive and retry"
@@ -1087,11 +1123,14 @@ install_user_frontend_toolchain() {
     die "Node.js tarball reported '${installed_version:-no version}', expected v${NODE_VERSION}" "use the official pinned archive"
   fi
   rm -rf "${USER_NODE_DIR}.new"
+  track_temp_dir "${USER_NODE_DIR}.new"
   cp -a "${src_root}" "${USER_NODE_DIR}.new" || { rm -rf "${tmp}" "${USER_NODE_DIR}.new"; die "cannot copy Node.js into ${USER_NODE_DIR}" "check permissions on ${DATA_ROOT}/node"; }
   if ! rotate_directory "${USER_NODE_DIR}.new" "${USER_NODE_DIR}"; then
     die "cannot replace ${USER_NODE_DIR} atomically" "check permissions on ${DATA_ROOT}/node; the previous Node.js install was restored"
   fi
+  untrack_temp_dir "${USER_NODE_DIR}.new"
   rm -rf "${tmp}"
+  untrack_temp_dir "${tmp}"
   printf 'dev: installed pinned Node.js %s at %s\n' "${NODE_VERSION}" "${USER_NODE_DIR}"
   if [[ -n "${ZERODECK_PNPM_TARBALL:-}" ]]; then
     pnpm_tarball="${ZERODECK_PNPM_TARBALL}"
@@ -1605,7 +1644,7 @@ bootstrap_install_user_blood() {
   mkdir -p "${DATA_ROOT}" || bootstrap_die "cannot create ${DATA_ROOT}" "set XDG_DATA_HOME to a writable directory"
   ensure_free_space "${DATA_ROOT}" 409600 "Blood extraction into ${DATA_ROOT}"
   tmp="$(mktemp -d "${DATA_ROOT}/.blood-extract.XXXXXX")" || bootstrap_die "cannot create temp directory under ${DATA_ROOT}" "check permissions on ${DATA_ROOT}"
-  TEMP_DIRS+=("${tmp}")
+  track_temp_dir "${tmp}"
   if ! tar -xzf "${tarball}" -C "${tmp}"; then
     rm -rf "${tmp}"
     bootstrap_die "cannot extract Blood tarball ${tarball}" "remove the archive and retry"
@@ -1624,11 +1663,13 @@ bootstrap_install_user_blood() {
   mkdir -p "${DATA_ROOT}/bin" || { rm -rf "${tmp}"; bootstrap_die "cannot create ${DATA_ROOT}/bin" "check permissions on ${DATA_ROOT}"; }
   install -m 0755 "${blood_bin}" "${DATA_ROOT}/bin/blood.new" || { rm -rf "${tmp}"; bootstrap_die "cannot install blood binary" "check permissions on ${DATA_ROOT}/bin"; }
   rm -rf "${DATA_ROOT}/std-store.new"
+  track_temp_dir "${DATA_ROOT}/std-store.new"
   cp -a "${src_root}/std-store" "${DATA_ROOT}/std-store.new" || { rm -rf "${tmp}" "${DATA_ROOT}/std-store.new"; bootstrap_die "cannot copy std-store" "check permissions on ${DATA_ROOT}"; }
   if ! rotate_directory "${DATA_ROOT}/std-store.new" "${DATA_ROOT}/std-store"; then
     rm -f "${DATA_ROOT}/bin/blood.new"
     bootstrap_die "cannot replace ${DATA_ROOT}/std-store atomically" "check permissions on ${DATA_ROOT}; the previous std-store was restored"
   fi
+  untrack_temp_dir "${DATA_ROOT}/std-store.new"
   mv -f "${DATA_ROOT}/bin/blood.new" "${DATA_ROOT}/bin/blood"
   if [[ -d "${src_root}/share/migrations" ]]; then
     mkdir -p "${DATA_ROOT}/share/blood"
@@ -1638,6 +1679,7 @@ bootstrap_install_user_blood() {
   if [[ -f "${src_root}/LICENSE" ]]; then install -m 0644 "${src_root}/LICENSE" "${DATA_ROOT}/LICENSE" || true; fi
   if [[ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" "${DATA_ROOT}/THIRD-PARTY-NOTICES.md" || true; fi
   rm -rf "${tmp}"
+  untrack_temp_dir "${tmp}"
   version_line="$(BLOOD_STD_STORE="${USER_BLOOD_STORE}" "${USER_BLOOD_BIN}" --version 2>/dev/null | head -n 1 || true)"
   version_token="$(version_token_from_line "${version_line}")"
   if [[ "${version_token}" != "${BLOOD_VERSION}" ]]; then

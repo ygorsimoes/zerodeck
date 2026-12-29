@@ -43,7 +43,6 @@ JSON=0
 VERBOSE=0
 NO_COLOR=0
 ONLINE_ARGS_Q=""
-HOST_ARGS_Q=""
 
 usage() {
     cat <<EOF
@@ -118,10 +117,6 @@ quote_arg() {
 
 add_online_arg() {
     ONLINE_ARGS_Q="${ONLINE_ARGS_Q} $(quote_arg "$1")"
-}
-
-add_host_arg() {
-    HOST_ARGS_Q="${HOST_ARGS_Q} $(quote_arg "$1")"
 }
 
 parse_args() {

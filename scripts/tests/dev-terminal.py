@@ -152,6 +152,18 @@ class DevTerminalTest(unittest.TestCase):
                 self.assertEqual("Start here" in output, colored and rc == 1)
                 self.assertIn("Next step", output)
 
+    def test_development_doc_clarifies_color_tty_start_here(self):
+        doc = (ROOT / "docs" / "guides" / "development.md").read_text(encoding="utf-8")
+        rows = [
+            line for line in doc.splitlines()
+            if line.startswith("| `scripts/lib/dev-doctor.sh` |")
+        ]
+        self.assertEqual(len(rows), 1, "dev-doctor module row missing from development.md")
+        row = rows[0]
+        self.assertIn("color-TTY", row)
+        self.assertIn("Start here", row)
+        self.assertIn("summary only", row)
+
     def test_no_color_help_and_global_flags(self):
         help_out = subprocess.run(
             [str(DEV), "--help"],

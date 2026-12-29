@@ -525,5 +525,9 @@ bootstrap_install_user_blood() {
     bootstrap_die "installed Blood at ${USER_BLOOD_BIN} reported '${version_line:-no version}', expected ${BLOOD_VERSION}" "remove ${DATA_ROOT} and retry with the pinned archive"
   fi
   activate_user_blood
+  # The bootstrap resolution probed user-space Blood before installing it; clear the memo so a
+  # later probe in this process sees the newly installed toolchain.
+  USER_BLOOD_PROBED=0
+  USER_BLOOD_OK_STATE=0
   printf 'bootstrap: installed Blood %s at %s (BLOOD_STD_STORE=%s)\n' "${BLOOD_VERSION}" "${USER_BLOOD_BIN}" "${USER_BLOOD_STORE}"
 }

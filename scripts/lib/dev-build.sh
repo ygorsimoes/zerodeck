@@ -225,6 +225,28 @@ ensure_blood_image() {
   fi
 }
 
+ensure_frontend_image() {
+  [[ "${RUNTIME}" == "docker" ]] || return 0
+  if docker image inspect "${FRONTEND_IMAGE}" >/dev/null 2>&1; then
+    return 0
+  fi
+  printf 'dev: building lightweight frontend image %s (Node/pnpm toolchain, about 456 MB)...\n' "${FRONTEND_IMAGE}" >&2
+  ensure_free_space "${ROOT}" 819200 "Docker image ${FRONTEND_IMAGE}"
+  if [[ ! "${PNPM_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    die "tools/node-toolchain.env is missing a valid pnpm SHA-256 pin" "restore PNPM_SHA256 (64 hex characters) in tools/node-toolchain.env"
+  fi
+  local build_args=(
+    --build-arg "PNPM_VERSION=${PNPM_VERSION}"
+    --build-arg "PNPM_SHA256=${PNPM_SHA256}"
+    --build-arg "NODE_VERSION=${NODE_VERSION}"
+    --build-arg "NODE_SHA256_AMD64=${NODE_SHA256_AMD64}"
+    --build-arg "NODE_SHA256_ARM64=${NODE_SHA256_ARM64}"
+  )
+  docker build "${build_args[@]}" --target frontend-build \
+    -t "${FRONTEND_IMAGE}" -f "${ROOT}/Dockerfile" "${ROOT}" \
+    || die "failed to build frontend image ${FRONTEND_IMAGE}: check that the Docker daemon is reachable and inspect the build output above" "install Node.js >= 26 and pnpm@${PNPM_VERSION} on the host, use --native, or build ${FRONTEND_IMAGE} manually"
+}
+
 run_blood() {
   if [[ "${RUNTIME}" == "native" ]]; then
     (cd "${ROOT}" && blood "$@")
@@ -371,7 +393,7 @@ frontend_input_files() {
   local path exclude
   local prune=( -name '*.tsbuildinfo' )
   for exclude in "${FRONTEND_STAGE_EXCLUDES[@]}"; do
-    prune+=( -o -name "${exclude}" )
+    prune+=( -o -path "${ROOT}/frontend/${exclude}" )
   done
   {
     frontend_root_inputs
@@ -383,9 +405,16 @@ frontend_input_files() {
   } | LC_ALL=C sort -u
 }
 
+# Cache manifest lives beside the built directory so it is never served by the daemon.
+frontend_manifest_path() {
+  printf '%s.inputs' "$1"
+}
+
 write_frontend_manifest() {
-  local out="$1" manifest="${1}/.zerodeck-frontend-inputs" tmp
+  local out="$1" manifest tmp
+  manifest="$(frontend_manifest_path "${out}")"
   mkdir -p "${out}" || return 1
+  rm -f "${out}/.zerodeck-frontend-inputs"
   tmp="${manifest}.tmp.$$"
   if ! frontend_input_files > "${tmp}"; then
     rm -f "${tmp}"
@@ -395,7 +424,8 @@ write_frontend_manifest() {
 }
 
 frontend_stale() {
-  local out="$1" manifest="${1}/.zerodeck-frontend-inputs" current rel
+  local out="$1" manifest current rel
+  manifest="$(frontend_manifest_path "${out}")"
   if [[ ! -f "${out}/index.js" ]]; then return 0; fi
   if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
   if [[ ! -f "${manifest}" ]]; then return 0; fi

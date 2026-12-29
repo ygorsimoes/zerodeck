@@ -1,0 +1,328 @@
+# shellcheck shell=bash
+# Runtime, tool, library and header detection for scripts/dev.
+set -euo pipefail
+
+version_token_from_line() {
+  local line="$1"
+  line="${line#"blood "}"
+  printf '%s' "${line%% *}"
+}
+
+blood_version_token() {
+  local bin="$1" line
+  line="$("${bin}" --version 2>/dev/null | head -n 1 || true)"
+  version_token_from_line "${line}"
+}
+
+detect_blood_on_path() {
+  BLOOD_PATH_STATE="missing"
+  BLOOD_PATH_BIN=""
+  BLOOD_PATH_VERSION=""
+  if command -v blood >/dev/null 2>&1; then
+    BLOOD_PATH_BIN="$(command -v blood)"
+    BLOOD_PATH_VERSION="$(blood_version_token "${BLOOD_PATH_BIN}")"
+    if [[ "${BLOOD_PATH_VERSION}" == "${BLOOD_VERSION}" ]]; then
+      BLOOD_PATH_STATE="ok"
+    else
+      BLOOD_PATH_STATE="mismatch"
+    fi
+  fi
+}
+
+user_blood_version_token() {
+  local line
+  line="$(BLOOD_STD_STORE="${USER_BLOOD_STORE}" "${USER_BLOOD_BIN}" --version 2>/dev/null | head -n 1 || true)"
+  version_token_from_line "${line}"
+}
+
+user_blood_ok() {
+  [[ -x "${USER_BLOOD_BIN}" && -d "${USER_BLOOD_STORE}" ]] || return 1
+  [[ "$(user_blood_version_token)" == "${BLOOD_VERSION}" ]]
+}
+
+activate_user_blood() {
+  export BLOOD_STD_STORE="${USER_BLOOD_STORE}"
+  case ":${PATH}:" in
+    *":${DATA_ROOT}/bin:"*) ;;
+    *) export PATH="${DATA_ROOT}/bin:${PATH}" ;;
+  esac
+}
+
+classify_docker() {
+  if [[ "${DOCKER_PROBED}" -eq 1 ]]; then
+    return 0
+  fi
+  DOCKER_PROBED=1
+  DOCKER_STATE="error"
+  DOCKER_DETAIL=""
+  if ! command -v docker >/dev/null 2>&1; then
+    DOCKER_STATE="missing"
+    DOCKER_DETAIL="docker CLI not found on PATH"
+    return 0
+  fi
+  local out="" rc=0 line=""
+  set +e
+  out="$(docker info 2>&1)"
+  rc=$?
+  set -e
+  if [[ "${rc}" -eq 0 ]]; then
+    DOCKER_STATE="ok"
+    return 0
+  fi
+  line="$(printf '%s\n' "${out}" | grep -iE 'permission denied|denied|not running|cannot connect|failed to connect|dial unix|error during connect' | head -n 1 || true)"
+  if [[ -z "${line}" ]]; then
+    line="$(printf '%s\n' "${out}" | sed -n '1p' || true)"
+  fi
+  DOCKER_DETAIL="${line:-docker info exited ${rc}}"
+  case "${out}" in
+    *[Pp][Ee][Rr][Mm][Ii][Ss][Ss][Ii][Oo][Nn]*[Dd][Ee][Nn][Ii][Ee][Dd]*|*[Dd][Ee][Nn][Ii][Ee][Dd]*) DOCKER_STATE="permission_denied" ;;
+    *) DOCKER_STATE="daemon_down" ;;
+  esac
+}
+
+docker_failure_reason() {
+  case "${DOCKER_STATE}" in
+    missing)
+      RUNTIME_REASON="docker CLI not found on PATH"
+      RUNTIME_NEXT="install Docker or run ./scripts/dev bootstrap"
+      ;;
+    daemon_down)
+      RUNTIME_REASON="docker CLI found but the daemon is not reachable (${DOCKER_DETAIL})"
+      RUNTIME_NEXT="start the Docker daemon (or rootless Docker) and retry"
+      ;;
+    permission_denied)
+      RUNTIME_REASON="docker socket permission denied for $(id -un) (${DOCKER_DETAIL})"
+      RUNTIME_NEXT="add $(id -un) to the docker group and re-login, or use rootless Docker"
+      ;;
+    *)
+      RUNTIME_REASON="docker info failed (${DOCKER_DETAIL})"
+      RUNTIME_NEXT="check docker info output and retry"
+      ;;
+  esac
+}
+
+choose_runtime() {
+  RUNTIME=""
+  RUNTIME_REASON=""
+  RUNTIME_NEXT=""
+  RUNTIME_WARNING=""
+  detect_blood_on_path
+  case "${MODE}" in
+    native)
+      if [[ "${BLOOD_PATH_STATE}" == "ok" ]]; then
+        RUNTIME="native"
+        return 0
+      fi
+      if user_blood_ok; then
+        activate_user_blood
+        RUNTIME="native"
+        return 0
+      fi
+      if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
+        RUNTIME_REASON="host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}"
+        RUNTIME_NEXT="run ./scripts/dev bootstrap (installs user-space Blood ${BLOOD_VERSION}) or put Blood ${BLOOD_VERSION} on PATH"
+      else
+        RUNTIME_REASON="Blood ${BLOOD_VERSION} not found on PATH"
+        RUNTIME_NEXT="run ./scripts/dev bootstrap (installs user-space Blood ${BLOOD_VERSION}) or put Blood ${BLOOD_VERSION} on PATH"
+      fi
+      return 1
+      ;;
+    docker)
+      classify_docker
+      if [[ "${DOCKER_STATE}" == "ok" ]]; then
+        RUNTIME="docker"
+        return 0
+      fi
+      docker_failure_reason
+      return 1
+      ;;
+    auto)
+      if [[ "${BLOOD_PATH_STATE}" == "ok" ]]; then
+        RUNTIME="native"
+        return 0
+      fi
+      if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
+        RUNTIME_WARNING="host Blood is ${BLOOD_PATH_VERSION:-unknown}; need ${BLOOD_VERSION}"
+      fi
+      classify_docker
+      if [[ "${DOCKER_STATE}" == "ok" ]]; then
+        RUNTIME="docker"
+        return 0
+      fi
+      if user_blood_ok; then
+        activate_user_blood
+        RUNTIME="native"
+        return 0
+      fi
+      local reasons=()
+      if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
+        reasons+=("host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}")
+      else
+        reasons+=("no Blood ${BLOOD_VERSION} on PATH")
+      fi
+      case "${DOCKER_STATE}" in
+        missing) reasons+=("no Docker CLI on PATH") ;;
+        daemon_down) reasons+=("Docker daemon is not reachable: ${DOCKER_DETAIL}") ;;
+        permission_denied) reasons+=("Docker socket permission denied: ${DOCKER_DETAIL}") ;;
+        *) reasons+=("Docker check failed: ${DOCKER_DETAIL}") ;;
+      esac
+      local joined="" r
+      for r in "${reasons[@]}"; do
+        if [[ -n "${joined}" ]]; then joined+="; "; fi
+        joined+="${r}"
+      done
+      RUNTIME_REASON="${joined}"
+      case "${DOCKER_STATE}" in
+        permission_denied)
+          RUNTIME_NEXT="add $(id -un) to the docker group and re-login, use rootless Docker, or run ./scripts/dev bootstrap"
+          ;;
+        daemon_down)
+          RUNTIME_NEXT="start the Docker daemon (or rootless Docker), or run ./scripts/dev bootstrap"
+          ;;
+        *)
+          RUNTIME_NEXT="run ./scripts/dev bootstrap to install a runtime (or install Blood ${BLOOD_VERSION} / Docker)"
+          ;;
+      esac
+      return 1
+      ;;
+    *)
+      RUNTIME_REASON="invalid runtime mode: ${MODE}"
+      RUNTIME_NEXT="pass --native, --docker or leave runtime selection to auto"
+      return 1
+      ;;
+  esac
+}
+
+ldconfig_binary() {
+  local candidate
+  for candidate in /sbin/ldconfig /usr/sbin/ldconfig; do
+    if [[ -x "${candidate}" ]]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  command -v ldconfig 2>/dev/null || true
+}
+
+library_present() {
+  local lib="$1" ld entries="" found=""
+  ld="$(ldconfig_binary)"
+  if [[ -n "${ld}" ]]; then
+    entries="$("${ld}" -p 2>/dev/null || true)"
+    if [[ "${entries}" == *"${lib} "* ]]; then
+      return 0
+    fi
+  fi
+  found="$(find /lib /usr/lib /lib64 /usr/lib64 /usr/local/lib -maxdepth 4 -name "${lib}" -print -quit 2>/dev/null || true)"
+  [[ -n "${found}" ]]
+}
+
+host_pnpm_ok() {
+  command -v node >/dev/null 2>&1 || return 1
+  command -v pnpm >/dev/null 2>&1 || return 1
+  local node_v major v
+  node_v="$(node --version 2>/dev/null || true)"
+  node_v="${node_v#v}"
+  major="${node_v%%.*}"
+  [[ "${major}" =~ ^[0-9]+$ ]] && (( major >= 26 )) || return 1
+  v="$(pnpm --version 2>/dev/null || true)"
+  [[ "${v}" == "${PNPM_VERSION}" ]]
+}
+
+user_node_ok() {
+  [[ -n "${NODE_VERSION}" && -x "${USER_NODE_DIR}/bin/node" ]] || return 1
+  local v
+  v="$("${USER_NODE_DIR}/bin/node" --version 2>/dev/null || true)"
+  [[ "${v}" == "v${NODE_VERSION}" ]]
+}
+
+user_pnpm_ok() {
+  user_node_ok || return 1
+  [[ -x "${USER_PNPM_PREFIX}/bin/pnpm" ]] || return 1
+  local v
+  v="$(PATH="${USER_NODE_DIR}/bin:${PATH}" "${USER_PNPM_PREFIX}/bin/pnpm" --version 2>/dev/null || true)"
+  [[ "${v}" == "${PNPM_VERSION}" ]]
+}
+
+activate_user_frontend_toolchain() {
+  case ":${PATH}:" in
+    *":${USER_NODE_DIR}/bin:"*) ;;
+    *) export PATH="${USER_NODE_DIR}/bin:${PATH}" ;;
+  esac
+  case ":${PATH}:" in
+    *":${USER_PNPM_PREFIX}/bin:"*) ;;
+    *) export PATH="${USER_PNPM_PREFIX}/bin:${PATH}" ;;
+  esac
+}
+
+frontend_pnpm_store() {
+  if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    printf '%s' "${XDG_CACHE_HOME}/pnpm"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s' "${HOME}/.cache/pnpm"
+  else
+    return 1
+  fi
+}
+
+header_search_dirs() {
+  local dir pkg inc
+  printf '%s\n' /usr/include /usr/local/include
+  for dir in /usr/include/*-linux-gnu; do
+    if [[ -d "${dir}" ]]; then
+      printf '%s\n' "${dir}"
+    fi
+  done
+  if command -v pkg-config >/dev/null 2>&1; then
+    for pkg in openssl libsodium; do
+      inc="$(pkg-config --variable=includedir "${pkg}" 2>/dev/null || true)"
+      if [[ -n "${inc}" && -d "${inc}" ]]; then
+        printf '%s\n' "${inc}"
+      fi
+    done
+  fi
+}
+
+header_present() {
+  local rel="$1" dir
+  while IFS= read -r dir; do
+    if [[ -n "${dir}" && -f "${dir}/${rel}" ]]; then
+      return 0
+    fi
+  done < <(header_search_dirs)
+  return 1
+}
+
+check_bootstrap_toolchain() {
+  TOOLCHAIN_MISSING=""
+  local missing=() clang_bin="" clang_ver="" lld_bin="" tmp=""
+  if command -v clang >/dev/null 2>&1; then
+    clang_bin="$(command -v clang)"
+    clang_ver="$("${clang_bin}" --version 2>/dev/null | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
+    if [[ ! "${clang_ver}" =~ ^[0-9]+$ ]] || (( clang_ver < 16 )); then
+      missing+=("clang >= 16 (found ${clang_ver:-unknown})")
+    fi
+  else
+    missing+=("clang >= 16")
+  fi
+  lld_bin="$(command -v ld.lld 2>/dev/null || command -v lld 2>/dev/null || true)"
+  if [[ -z "${lld_bin}" ]]; then
+    missing+=("lld")
+  fi
+  if ! header_present "openssl/ssl.h"; then
+    missing+=("libssl-dev headers (openssl/ssl.h)")
+  fi
+  if ! header_present "sodium.h"; then
+    missing+=("libsodium-dev headers (sodium.h)")
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    local joined="" m
+    for m in "${missing[@]}"; do
+      if [[ -n "${joined}" ]]; then joined+=", "; fi
+      joined+="${m}"
+    done
+    TOOLCHAIN_MISSING="${joined}"
+    return 1
+  fi
+  return 0
+}

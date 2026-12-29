@@ -1,0 +1,462 @@
+# shellcheck shell=bash
+# Preflight checks, build plan, binaries, frontend staging and dev-home generation.
+set -euo pipefail
+
+free_kb_for_path() {
+  local path="$1" existing="$1" parent kb
+  while [[ ! -e "${existing}" ]]; do
+    parent="$(dirname "${existing}")"
+    if [[ "${parent}" == "${existing}" ]]; then break; fi
+    existing="${parent}"
+  done
+  kb="$(df -Pk "${existing}" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ "${kb}" =~ ^[0-9]+$ ]]; then
+    printf '%s' "${kb}"
+  fi
+}
+
+path_device() {
+  local path="$1" existing="$1" parent
+  while [[ ! -e "${existing}" ]]; do
+    parent="$(dirname "${existing}")"
+    if [[ "${parent}" == "${existing}" ]]; then break; fi
+    existing="${parent}"
+  done
+  stat -c '%d' "${existing}" 2>/dev/null || true
+}
+
+tar_verbose_has_unsafe_links() {
+  local verbose="$1"
+  printf '%s\n' "${verbose}" | awk '
+    function normalize(path, base, parts, n, i, p, depth, out, res) {
+      n = split((base == "" ? path : base "/" path), parts, "/")
+      depth = 0
+      for (i = 1; i <= n; i++) {
+        p = parts[i]
+        if (p == "" || p == ".") continue
+        if (p == "..") {
+          if (depth == 0) return "ESCAPED"
+          depth--
+          out[depth] = ""
+        } else {
+          depth++
+          out[depth] = p
+        }
+      }
+      res = ""
+      for (i = 1; i <= depth; i++) res = (res == "" ? out[i] : res "/" out[i])
+      return res
+    }
+    {
+      line = $0
+      for (i = 0; i < 5; i++) sub(/^[^ ]+ +/, "", line)
+      idx = index(line, " -> ")
+      kind = "symlink"
+      if (idx > 0) {
+        name = substr(line, 1, idx - 1)
+        target = substr(line, idx + 4)
+      } else {
+        idx = index(line, " link to ")
+        if (idx <= 0) next
+        kind = "hardlink"
+        name = substr(line, 1, idx - 1)
+        target = substr(line, idx + 9)
+      }
+      if (target == "") next
+      if (target ~ /^\//) {
+        found = 1
+        next
+      }
+      base = ""
+      if (kind == "symlink") {
+        slash = 0
+        for (i = length(name); i > 0; i--) {
+          if (substr(name, i, 1) == "/") {
+            slash = i
+            break
+          }
+        }
+        if (slash > 0) base = substr(name, 1, slash - 1)
+      }
+      resolved = normalize(target, base)
+      if (resolved == "ESCAPED" || resolved ~ /^\.\.(\/|$)/) found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+rotate_directory() {
+  local staged="$1" target="$2" backup="${2}.old"
+  rm -rf "${backup}" || return 1
+  local had_old=0
+  if [[ -e "${target}" || -L "${target}" ]]; then
+    if ! mv "${target}" "${backup}"; then
+      return 1
+    fi
+    had_old=1
+  fi
+  if ! mv "${staged}" "${target}"; then
+    if [[ "${had_old}" -eq 1 ]]; then
+      mv "${backup}" "${target}" 2>/dev/null || true
+    fi
+    rm -rf "${staged}" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "${backup}" 2>/dev/null || true
+  return 0
+}
+
+ensure_free_space() {
+  local path="$1" need_kb="$2" what="$3" have_kb=""
+  have_kb="$(free_kb_for_path "${path}")"
+  if [[ -n "${have_kb}" ]] && (( have_kb < need_kb )); then
+    local have_mb=$((have_kb / 1024)) need_mb=$((need_kb / 1024))
+    die "not enough free disk space for ${what}: need about ${need_mb} MB, have ${have_mb} MB at ${path}" "free disk space or point XDG_DATA_HOME/XDG_CACHE_HOME at a larger filesystem"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Pre-flight checks (run before any side effect)
+# ---------------------------------------------------------------------------
+
+preflight_port() {
+  if tcp_open 127.0.0.1 "${PORT}"; then
+    if [[ "${PORT}" == "1337" ]]; then
+      die "port 1337 on 127.0.0.1 is already in use (Decky Loader or another zerodeckd may be running)" "stop that process or pass --port 1338"
+    fi
+    die "port ${PORT} on 127.0.0.1 is already in use" "stop that process or pass --port <N> (Decky Loader uses 1337; --port 1338 avoids it)"
+  fi
+}
+
+preflight_python() {
+  local py ver
+  if ! py="$(command -v python3 2>/dev/null)" || [[ -z "${py}" ]]; then
+    die "python3 not found on PATH (need >= 3.10 for the Python worker host)" "put Python >= 3.10 first on PATH"
+  fi
+  if ! "${py}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    ver="$("${py}" --version 2>&1 | head -n 1 || true)"
+    die "python3 at ${py} is ${ver:-unknown} (need >= 3.10)" "put Python >= 3.10 first on PATH"
+  fi
+  PYTHON_BIN="${py}"
+}
+
+preflight_runtime_libs() {
+  local missing=() lib
+  for lib in libssl.so.3 libcrypto.so.3 libsodium.so.23; do
+    if ! library_present "${lib}"; then
+      missing+=("${lib}")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    die "missing runtime shared libraries: ${missing[*]}" "provide OpenSSL 3 (stock SteamOS ships libssl3) and libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run in the container image / a Distrobox; run ./scripts/dev doctor for details"
+  fi
+}
+
+preflight_cache() {
+  if ! check_cache_writable; then
+    die "cannot use Blood cache: ${CHECK_DETAIL}" "$(cache_fix_hint)"
+  fi
+}
+
+preflight_git() {
+  local out="" rc=0
+  if ! command -v git >/dev/null 2>&1; then
+    if [[ "${RUNTIME}" == "native" ]]; then
+      die "git not found on PATH (Blood pkg fetch needs git)" "install git or use --docker"
+    fi
+    return 0
+  fi
+  set +e
+  out="$(git -C "${ROOT}" rev-parse --is-inside-work-tree 2>&1)"
+  rc=$?
+  set -e
+  if [[ "${rc}" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${rc}" -eq 128 && "${out}" == *"dubious ownership"* ]]; then
+    die "git refuses ${ROOT}: dubious ownership (exit 128)" "git config --global --add safe.directory ${ROOT}"
+  fi
+  return 0
+}
+
+preflight_home() {
+  if ! dir_writable_problem "${HOME_DIR}"; then
+    die "cannot use dev home: ${CHECK_DETAIL}" "pass --home DIR pointing to a writable directory"
+  fi
+}
+
+preflight_all() {
+  if [[ "${RUNTIME_RESOLVED}" -eq 0 ]]; then
+    if ! choose_runtime; then
+      die "${RUNTIME_REASON}" "${RUNTIME_NEXT}"
+    fi
+    RUNTIME_RESOLVED=1
+  fi
+  if [[ -n "${RUNTIME_WARNING}" ]]; then
+    printf 'dev: warning: %s\n' "${RUNTIME_WARNING}" >&2
+  fi
+  if [[ "${SUBCMD}" == "run" || ( "${SUBCMD}" == "bootstrap" && "${BUILD_ONLY}" -eq 0 ) ]]; then
+    preflight_port
+  fi
+  preflight_python
+  preflight_runtime_libs
+  preflight_cache
+  preflight_git
+  preflight_home
+}
+
+# ---------------------------------------------------------------------------
+# Build and dev-home preparation
+# ---------------------------------------------------------------------------
+
+tcp_open() {
+  (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
+}
+
+ensure_blood_image() {
+  [[ "${RUNTIME}" == "docker" ]] || return 0
+  if ! docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
+    printf 'dev: building pinned Blood image %s from tools/blood/Dockerfile (about 1.5 GB)...\n' "${BLOOD_IMAGE}" >&2
+    ensure_free_space "${ROOT}" 2097152 "Docker image ${BLOOD_IMAGE}"
+    docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
+      -t "${BLOOD_IMAGE}" -f "${ROOT}/tools/blood/Dockerfile" "${ROOT}/tools/blood" \
+      || die "failed to build Blood image ${BLOOD_IMAGE}" "check network access and tools/blood/Dockerfile, or install Blood ${BLOOD_VERSION} on PATH"
+  fi
+}
+
+run_blood() {
+  if [[ "${RUNTIME}" == "native" ]]; then
+    (cd "${ROOT}" && blood "$@")
+  else
+    docker run --rm --user "$(id -u):$(id -g)" \
+      -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" \
+      -v "${CACHE_HOST}:/home/dev/.cache/blood" \
+      -w /workspace "${BLOOD_IMAGE}" blood "$@"
+  fi
+}
+
+run_tool() {
+  if [[ "${RUNTIME}" == "native" ]]; then
+    (cd "${ROOT}" && "$@")
+  else
+    docker run --rm --user "$(id -u):$(id -g)" \
+      -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+      -v "${ROOT}:/workspace" -v "${HOME_DIR}:/dev-home" \
+      -v "${CACHE_HOST}:/home/dev/.cache/blood" \
+      -w /workspace "${BLOOD_IMAGE}" "$@"
+  fi
+}
+
+needs_blood_build() {
+  local out="$1"
+  if [[ ! -f "${out}" ]]; then return 0; fi
+  if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
+  local newer
+  newer="$(find "${ROOT}/apps" "${ROOT}/packages" \
+    "${ROOT}/workspace.blood" "${ROOT}/package.lock" \
+    ! -path '*/__pycache__/*' ! -name '*.pyc' \
+    -type f -newer "${out}" -print -quit 2>/dev/null || true)"
+  [[ -n "${newer}" ]]
+}
+
+prepare_home() {
+  mkdir -p "${HOME_DIR}/bin" "${HOME_DIR}/plugins" \
+    "${HOME_DIR}/data" "${HOME_DIR}/settings" "${HOME_DIR}/logs" "${HOME_DIR}/update-root" \
+    || die "cannot create dev home ${HOME_DIR}" "pass --home DIR pointing to a writable directory"
+}
+
+prepare_binaries() {
+  local need=0
+  needs_blood_build "${HOME_DIR}/bin/zerodeckd" && need=1
+  needs_blood_build "${HOME_DIR}/bin/zerodeck" && need=1
+  needs_blood_build "${HOME_DIR}/bin/zerodeckctl" && need=1
+  if [[ "${need}" -eq 0 ]]; then
+    printf 'dev: binaries up to date in %s/bin\n' "${HOME_DIR}"
+    return 0
+  fi
+  ensure_blood_image
+  require_cache_writable
+  printf 'dev: building zerodeckd, zerodeck and zerodeckctl (%s)...\n' "${RUNTIME}"
+  (cd "${ROOT}" && run_blood pkg fetch) || die "blood pkg fetch failed" "check network access or seed the Blood cache"
+  local target_prefix="${HOME_DIR}/bin"
+  if [[ "${RUNTIME}" == "docker" ]]; then target_prefix="/dev-home/bin"; fi
+  if needs_blood_build "${HOME_DIR}/bin/zerodeckd"; then
+    run_blood build daemon.main -o "${target_prefix}/zerodeckd" || die "failed to build daemon.main" "run ./scripts/dev check"
+  fi
+  if needs_blood_build "${HOME_DIR}/bin/zerodeck"; then
+    run_blood build zerodeck_cli.main -o "${target_prefix}/zerodeck" || die "failed to build zerodeck_cli.main" "run ./scripts/dev check"
+  fi
+  if needs_blood_build "${HOME_DIR}/bin/zerodeckctl"; then
+    run_blood build controller.main -o "${target_prefix}/zerodeckctl" || die "failed to build controller.main" "run ./scripts/dev check"
+  fi
+  printf 'dev: built binaries in %s/bin\n' "${HOME_DIR}"
+}
+
+frontend_stale() {
+  local out="$1"
+  if [[ ! -f "${out}/index.js" ]]; then return 0; fi
+  if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
+  local newer
+  newer="$(find "${ROOT}/frontend/src" "${ROOT}/frontend/scripts" \
+    "${ROOT}/frontend/package.json" "${ROOT}/frontend/vite.config.ts" \
+    "${ROOT}/frontend/tsconfig.json" "${ROOT}/pnpm-lock.yaml" \
+    -type f -newer "${out}/index.js" -print -quit 2>/dev/null || true)"
+  [[ -n "${newer}" ]]
+}
+
+stage_frontend_sources() {
+  local stage="$1"
+  rm -rf "${stage}"
+  mkdir -p "${stage}"
+  cp "${ROOT}/package.json" "${ROOT}/pnpm-workspace.yaml" "${ROOT}/pnpm-lock.yaml" \
+    "${ROOT}/tsconfig.base.json" "${stage}/"
+  cp -R "${ROOT}/frontend" "${stage}/frontend"
+  rm -rf "${stage}/frontend/node_modules" "${stage}/frontend/dist"
+}
+
+build_frontend_with_host_pnpm() {
+  local out_dir="$1" use_repo_out="$2" stage="$3"
+  if [[ "${use_repo_out}" -eq 1 ]]; then
+    if [[ ! -d "${ROOT}/frontend/node_modules" ]]; then
+      (cd "${ROOT}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false) \
+        || die "frontend dependency install failed" "check network access and pnpm ${PNPM_VERSION}"
+    fi
+    (cd "${ROOT}" && pnpm --dir frontend build) || die "frontend build failed" "run pnpm --dir frontend build manually"
+    FRONTEND_DIR="${ROOT}/frontend/dist"
+  else
+    stage_frontend_sources "${stage}"
+    if ! (cd "${stage}" && pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false && pnpm --dir frontend build); then
+      rm -rf "${stage}"
+      die "frontend build failed" "check network access and pnpm ${PNPM_VERSION}"
+    fi
+    rm -rf "${out_dir}"
+    mkdir -p "${out_dir}"
+    cp -R "${stage}/frontend/dist/." "${out_dir}/" || { rm -rf "${stage}"; die "failed to copy built frontend" "check permissions on ${out_dir}"; }
+    rm -rf "${stage}"
+    FRONTEND_DIR="${out_dir}"
+  fi
+}
+
+prepare_frontend() {
+  if [[ "${BUILD_FRONTEND}" -eq 0 ]]; then
+    FRONTEND_DIR=""
+    FRONTEND_EXPECTED=0
+    printf 'dev: frontend build skipped (--no-frontend)\n'
+    return 0
+  fi
+  local out_dir use_repo_out=0
+  if [[ "${HOME_SET}" -eq 1 || "${REPO_WRITABLE}" -eq 0 ]]; then
+    out_dir="${HOME_DIR}/frontend-dist"
+  else
+    out_dir="${ROOT}/frontend/dist"
+    use_repo_out=1
+  fi
+  if ! frontend_stale "${out_dir}"; then
+    FRONTEND_DIR="${out_dir}"
+    FRONTEND_EXPECTED=1
+    printf 'dev: frontend up to date at %s\n' "${FRONTEND_DIR}"
+    return 0
+  fi
+  printf 'dev: building frontend (frontend/dist)...\n'
+  local stage="${HOME_DIR}/frontend-src"
+  if host_pnpm_ok; then
+    build_frontend_with_host_pnpm "${out_dir}" "${use_repo_out}" "${stage}"
+  elif user_pnpm_ok; then
+    activate_user_frontend_toolchain
+    printf 'dev: using user-space Node.js %s and pnpm %s from %s\n' "${NODE_VERSION}" "${PNPM_VERSION}" "${DATA_ROOT}"
+    build_frontend_with_host_pnpm "${out_dir}" "${use_repo_out}" "${stage}"
+  elif [[ "${RUNTIME}" == "native" ]]; then
+    install_user_frontend_toolchain
+    build_frontend_with_host_pnpm "${out_dir}" "${use_repo_out}" "${stage}"
+  else
+    ensure_frontend_image
+    local store
+    store="$(frontend_pnpm_store)" || die "cannot locate the pnpm store (set XDG_CACHE_HOME or HOME)" "set XDG_CACHE_HOME to a writable directory"
+    mkdir -p "${store}" || die "cannot create pnpm store ${store}" "check permissions on ${store}"
+    stage_frontend_sources "${stage}"
+    if ! docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+      -v "${stage}:/app" -v "${store}:/pnpm-store" \
+      "${FRONTEND_IMAGE}" /usr/local/bin/frontend-build; then
+      rm -rf "${stage}"
+      die "frontend build in Docker failed" "check that the Docker daemon is reachable, network access and the ${FRONTEND_IMAGE} image, or use --native with Node.js >= 26 and pnpm@${PNPM_VERSION}"
+    fi
+    rm -rf "${out_dir}"
+    mkdir -p "${out_dir}"
+    cp -R "${stage}/frontend/dist/." "${out_dir}/" || { rm -rf "${stage}"; die "failed to copy built frontend" "check permissions on ${out_dir}"; }
+    rm -rf "${stage}"
+    FRONTEND_DIR="${out_dir}"
+  fi
+  FRONTEND_EXPECTED=1
+  printf 'dev: built frontend at %s\n' "${FRONTEND_DIR}"
+}
+
+prepare_demo_plugin() {
+  if [[ "${DEMO_PLUGIN}" -eq 0 ]]; then
+    printf 'dev: demo plugin skipped (--no-demo-plugin)\n'
+    return 0
+  fi
+  local src="${ROOT}/deploy/update/tests/fixtures/ci-echo"
+  if [[ ! -d "${src}" ]]; then
+    printf 'dev: warning: demo plugin fixture not found at %s\n' "${src}" >&2
+    return 0
+  fi
+  rm -rf "${HOME_DIR}/plugins/ci-echo"
+  cp -R "${src}" "${HOME_DIR}/plugins/ci-echo" \
+    || die "failed to install demo plugin" "check permissions on ${HOME_DIR}/plugins"
+  printf 'dev: installed demo plugin ci-echo at %s/plugins/ci-echo\n' "${HOME_DIR}"
+}
+
+write_dev_env() {
+  local env_file="${HOME_DIR}/dev.env"
+  if [[ -z "${PYTHON_BIN}" ]]; then
+    PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
+  fi
+  {
+    printf '# Generated by scripts/dev.sh\n'
+    printf 'export ZERODECK_DEV_HOME=%q\n' "${HOME_DIR}"
+    printf 'export UNPRIVILEGED_PATH=%q\n' "${HOME_DIR}"
+    printf 'export PRIVILEGED_PATH=%q\n' "${HOME_DIR}"
+    printf 'export DECKY_USER_HOME=%q\n' "${HOME_DIR}"
+    printf 'export ZERODECK_PYTHON_HOST=%q\n' "${ROOT}/hosts/python"
+    printf 'export PYTHONPATH=%q\n' "${ROOT}/hosts/python"
+    printf 'export ZERODECK_PYTHON_BIN=%q\n' "${PYTHON_BIN}"
+    printf 'export ZERODECK_CONTROLLER=%q\n' "${HOME_DIR}/bin/zerodeckctl"
+    printf 'export ZERODECK_UPDATE_ROOT=%q\n' "${HOME_DIR}/update-root"
+    printf 'export ZERODECK_READY_URL=%q\n' "http://127.0.0.1:${PORT}"
+    printf 'export PYTHONDONTWRITEBYTECODE=1\n'
+    if [[ -n "${FRONTEND_DIR}" ]]; then
+      printf 'export ZERODECK_FRONTEND_DIR=%q\n' "${FRONTEND_DIR}"
+    fi
+  } > "${env_file}" || die "cannot write ${env_file}" "check permissions on ${HOME_DIR}"
+}
+
+write_zd_wrapper() {
+  local zd="${HOME_DIR}/bin/zd"
+  cat > "${zd}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+. "${SELF_DIR}/../dev.env"
+exec "${SELF_DIR}/zerodeck" "$@"
+EOF
+  chmod 0755 "${zd}" || die "cannot make ${zd} executable" "check permissions on ${HOME_DIR}/bin"
+}
+
+prepare_after_preflight() {
+  printf 'dev: dev home: %s\n' "${HOME_DIR}"
+  prepare_home
+  init_cache
+  prepare_binaries
+  prepare_frontend
+  prepare_demo_plugin
+  write_dev_env
+  write_zd_wrapper
+  release_lock
+}
+
+prepare_all() {
+  preflight_all
+  prepare_after_preflight
+}

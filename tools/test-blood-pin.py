@@ -564,6 +564,50 @@ class CheckTests(unittest.TestCase):
         )
         self.assert_fails("scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball")
 
+    def test_dev_script_lib_module_pnpm_drift_fails(self) -> None:
+        write_file(
+            self.root,
+            "scripts/lib/dev-bootstrap.sh",
+            '#!/usr/bin/env bash\nPNPM_VERSION="12.28.0"\n',
+        )
+        self.assert_fails("scripts/dev.sh PNPM_VERSION", "12.28.0")
+
+    def test_dev_script_lib_module_pnpm_tarball_split_passes_and_fails_closed(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'PNPM_VERSION=""\n'
+            'PNPM_VERSION="$(sed -n \'s/.*"packageManager".*"pnpm@\\([^"]*\\)".*/\\1/p\' package.json)"\n'
+            'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
+            'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n',
+            encoding="utf-8",
+        )
+        module = write_file(
+            self.root,
+            "scripts/lib/dev-bootstrap.sh",
+            "#!/usr/bin/env bash\n"
+            f'PNPM_SHA256="{PNPM_SHA256}"\n'
+            'pnpm_tarball="${CACHE_HOST}/downloads/pnpm-${PNPM_VERSION}.tgz"\n',
+        )
+        result = run_cli("check", "--repo-root", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        module.write_text("#!/usr/bin/env bash\n# removed\n", encoding="utf-8")
+        self.assert_fails("scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256")
+        module.write_text(
+            "#!/usr/bin/env bash\n"
+            f'PNPM_SHA256="{PNPM_SHA256}"\n',
+            encoding="utf-8",
+        )
+        self.assert_fails("scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball")
+
+    def test_dev_script_lib_module_literal_tag_fails(self) -> None:
+        write_file(
+            self.root,
+            "scripts/lib/dev-runtime.sh",
+            "#!/usr/bin/env bash\n# zerodeck-blood-dev:0.0.25\n",
+        )
+        self.assert_fails("scripts/lib/dev-runtime.sh", "hardcoded")
+
     def test_node_toolchain_invalid_or_missing_pnpm_pin_fails(self) -> None:
         write_file(
             self.root,

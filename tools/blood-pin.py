@@ -132,6 +132,18 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def dev_shell_sources(repo_root: Path) -> list[Path]:
+    paths = [repo_root / "scripts/dev.sh"]
+    lib_dir = repo_root / "scripts" / "lib"
+    if lib_dir.is_dir():
+        paths.extend(sorted(path for path in lib_dir.glob("*.sh") if path.is_file()))
+    return paths
+
+
+def read_dev_shell(repo_root: Path) -> str:
+    return "\n".join(read_text(path) for path in dev_shell_sources(repo_root) if path.is_file())
+
+
 def parse_semver(value: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
     match = SEMVER_RE.fullmatch(value)
     if match is None:
@@ -360,9 +372,20 @@ def run_check(repo_root: Path) -> int:
                 "derive it from tools/blood/toolchain.env"
             )
 
+    for path in dev_shell_sources(repo_root):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        tag_match = LITERAL_TAG_RE.search(read_text(path))
+        if tag_match is not None:
+            errors.append(
+                f"{rel} contains a hardcoded {tag_match.group(0)} image tag; "
+                "derive it from tools/blood/toolchain.env"
+            )
+
     dev_script = repo_root / "scripts/dev.sh"
     if dev_script.is_file():
-        text = read_text(dev_script)
+        text = read_dev_shell(repo_root)
         if "tools/blood/toolchain.env" not in text:
             errors.append("scripts/dev.sh must read BLOOD_VERSION from tools/blood/toolchain.env")
         if "BLOOD_VERSION" not in text:
@@ -400,7 +423,7 @@ def run_check(repo_root: Path) -> int:
                         f"Dockerfile PNPM_VERSION {value!r} does not match package.json pnpm@{pnpm_version}"
                     )
         if dev_script.is_file():
-            dev_text = read_text(dev_script)
+            dev_text = read_dev_shell(repo_root)
             dev_pnpm = [value for value in PNPM_DEV_RE.findall(dev_text) if value]
             if dev_pnpm:
                 for value in dev_pnpm:

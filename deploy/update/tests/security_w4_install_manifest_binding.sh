@@ -11,6 +11,10 @@ if [[ ! -x "${helper_bin}" ]]; then
     exit 1
 fi
 
+# Compiled-binary presentation contracts: JSON purity, quiet summary semantics, --no-color on
+# every subcommand and CI/--no-color disabling ANSI on a color TTY.
+ZERODECK_INSTALL_BIN="${helper_bin}" python3 "${repo_root}/apps/installer/tests/cli_e2e.py"
+
 tmp="$(mktemp -d "${TMPDIR:-/var/tmp}/zerodeck-w4-p112.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
 

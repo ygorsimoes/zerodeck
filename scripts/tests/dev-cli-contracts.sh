@@ -256,8 +256,8 @@ run_capture "${WORK}/out-repair" env -u ZERODECK_READY_URL \
   "${ZERODECK_BIN}" --check repair
 expect_rc 1 "zd repair in a dev home"
 expect_contains "repair is for managed installs" "zd repair explains it is managed-only"
-expect_contains "./scripts/dev.sh setup" "zd repair points at dev.sh setup"
-expect_contains "./scripts/dev.sh doctor" "zd repair points at dev.sh doctor"
+expect_contains "./scripts/dev setup" "zd repair points at dev setup"
+expect_contains "./scripts/dev doctor" "zd repair points at dev doctor"
 expect_not_contains "install.sh --force-reinstall" "zd repair does not suggest the managed installer command"
 
 # --- Missing libsodium produces the actionable loader hint ------------------------------------
@@ -278,7 +278,7 @@ run_capture "${WORK}/out-libsodium" env -u ZERODECK_READY_URL -u ZERODECK_DEV_HO
 expect_rc 127 "delegated controller loader failure"
 expect_contains "libsodium.so.23" "loader hint names the missing library"
 expect_contains "next:" "loader hint includes a next step"
-expect_contains "./scripts/dev.sh doctor" "loader hint points at dev.sh doctor"
+expect_contains "./scripts/dev doctor" "loader hint points at dev doctor"
 expect_contains "Docker" "loader hint mentions Docker"
 expect_contains "docs/guides/quickstart.md#prerequisites" "loader hint links the prerequisites section"
 

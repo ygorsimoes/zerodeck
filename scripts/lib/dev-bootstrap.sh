@@ -313,7 +313,8 @@ bootstrap_missing_toolchain_error() {
   fi
   printf '    - Distrobox: run inside a Distrobox container that provides Clang >= 16, lld and the dev headers\n' >&2
   printf '    - prebuilt bundle: a prebuilt Blood-era release archive would be the clean path (no compiler on host)\n' >&2
-  printf '  next: run ./scripts/dev bootstrap --docker (or use a Distrobox container)\n' >&2
+  printf '  next: in a Distrobox with the listed build tools, run ./scripts/dev bootstrap --native\n' >&2
+  printf '        or start a working Docker daemon before ./scripts/dev bootstrap --docker\n' >&2
   exit 1
 }
 

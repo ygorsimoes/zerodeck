@@ -267,30 +267,33 @@ frontend_pnpm_store() {
 
 header_search_dirs() {
   local dir pkg inc
-  printf '%s\n' /usr/include /usr/local/include
+  # Advisory listing: callers may stop reading early (for example grep -q in a pipeline), so
+  # tolerate SIGPIPE instead of surfacing a broken-pipe diagnostic as a failed check.
+  printf '%s\n' /usr/include /usr/local/include 2>/dev/null || return 0
   for dir in /usr/include/*-linux-gnu; do
     if [[ -d "${dir}" ]]; then
-      printf '%s\n' "${dir}"
+      printf '%s\n' "${dir}" 2>/dev/null || return 0
     fi
   done
   if command -v pkg-config >/dev/null 2>&1; then
     for pkg in openssl libsodium; do
       inc="$(pkg-config --variable=includedir "${pkg}" 2>/dev/null || true)"
       if [[ -n "${inc}" && -d "${inc}" ]]; then
-        printf '%s\n' "${inc}"
+        printf '%s\n' "${inc}" 2>/dev/null || return 0
       fi
     done
   fi
 }
 
 header_present() {
-  local rel="$1" dir
+  local rel="$1" dir found=1
+  # Consume the full listing so the process-substitution writer never hits an early SIGPIPE.
   while IFS= read -r dir; do
     if [[ -n "${dir}" && -f "${dir}/${rel}" ]]; then
-      return 0
+      found=0
     fi
-  done < <(header_search_dirs)
-  return 1
+  done < <(header_search_dirs || true)
+  [[ "${found}" -eq 0 ]]
 }
 
 check_bootstrap_toolchain() {

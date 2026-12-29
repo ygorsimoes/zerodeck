@@ -155,10 +155,12 @@ doctor() {
     fi
   fi
   if command -v clang >/dev/null 2>&1; then
-    local clang_ver
-    clang_ver="$(clang --version 2>/dev/null | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
+    local clang_bin="" clang_line="" clang_ver=""
+    clang_bin="$(command -v clang)"
+    clang_line="$("${clang_bin}" --version 2>/dev/null | head -n 1 || true)"
+    clang_ver="$(printf '%s\n' "${clang_line}" | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
     if [[ "${clang_ver}" =~ ^[0-9]+$ ]] && (( clang_ver >= 16 )); then
-      doc_ok "clang" "$(clang --version 2>/dev/null | head -n 1) ($(command -v clang))"
+      doc_ok "clang" "${clang_line} (${clang_bin})"
     elif [[ "${native_needed}" -eq 1 ]]; then
       clang_missing=1
       doc_fail "clang" "version ${clang_ver:-unknown} (need >= 16)" "put Clang >= 16 on PATH or use ${docker_alt}"
@@ -173,8 +175,10 @@ doctor() {
     clang_missing=1
     doc_warn "clang" "not found (needed for native Blood builds)" "put Clang >= 16 on PATH or use ${docker_alt}"
   fi
-  if command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
-    doc_ok "lld" "$(command -v ld.lld 2>/dev/null || command -v lld)"
+  local lld_bin=""
+  lld_bin="$(command -v ld.lld 2>/dev/null || command -v lld 2>/dev/null || true)"
+  if [[ -n "${lld_bin}" ]]; then
+    doc_ok "lld" "${lld_bin}"
   elif [[ "${native_needed}" -eq 1 ]]; then
     lld_missing=1
     doc_fail "lld" "not found (needed for native Blood builds)" "put lld on PATH or use ${docker_alt}"
@@ -182,8 +186,10 @@ doctor() {
     lld_missing=1
     doc_warn "lld" "not found (needed for native Blood builds)" "put lld on PATH or use ${docker_alt}"
   fi
-  if command -v xz >/dev/null 2>&1; then
-    doc_ok "xz" "present ($(command -v xz))"
+  local xz_bin=""
+  xz_bin="$(command -v xz 2>/dev/null || true)"
+  if [[ -n "${xz_bin}" ]]; then
+    doc_ok "xz" "present (${xz_bin})"
   elif [[ "${native_needed}" -eq 1 ]]; then
     xz_missing=1
     doc_fail "xz" "not found on PATH (needed to extract the pinned Node.js tarball in native mode)" "use ${docker_alt} (the pinned images include xz-utils), or pass --no-frontend"
@@ -238,14 +244,12 @@ doctor() {
   printf '\n'
   heading "Frontend"
   if host_pnpm_ok; then
-    doc_ok "host toolchain" "node $(node --version 2>/dev/null || true) / pnpm $(pnpm --version 2>/dev/null || true)"
+    doc_ok "host toolchain" "node ${HOST_NODE_VERSION:-} / pnpm ${HOST_PNPM_VERSION:-}"
   elif user_pnpm_ok; then
     doc_ok "user toolchain" "node v${NODE_VERSION} / pnpm ${PNPM_VERSION} at ${DATA_ROOT}"
   else
     host_frontend_missing=1
-    local have_node="" have_pnpm=""
-    have_node="$(node --version 2>/dev/null || true)"
-    have_pnpm="$(pnpm --version 2>/dev/null || true)"
+    local have_node="${HOST_NODE_VERSION:-}" have_pnpm="${HOST_PNPM_VERSION:-}"
     local pin_hint="pinned Node.js ${NODE_VERSION:-26} and pnpm@${PNPM_VERSION}"
     if [[ -n "${have_node}" || -n "${have_pnpm}" ]]; then
       doc_warn "host toolchain" "node ${have_node:-missing} / pnpm ${have_pnpm:-missing} (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, pass --no-frontend, or use ${docker_alt}"

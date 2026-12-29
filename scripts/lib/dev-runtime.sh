@@ -15,6 +15,10 @@ blood_version_token() {
 }
 
 detect_blood_on_path() {
+  if [[ "${BLOOD_PATH_PROBED:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  BLOOD_PATH_PROBED=1
   BLOOD_PATH_STATE="missing"
   BLOOD_PATH_BIN=""
   BLOOD_PATH_VERSION=""
@@ -36,8 +40,18 @@ user_blood_version_token() {
 }
 
 user_blood_ok() {
-  [[ -x "${USER_BLOOD_BIN}" && -d "${USER_BLOOD_STORE}" ]] || return 1
-  [[ "$(user_blood_version_token)" == "${BLOOD_VERSION}" ]]
+  if [[ "${USER_BLOOD_PROBED:-0}" -eq 1 ]]; then
+    [[ "${USER_BLOOD_OK_STATE:-0}" -eq 1 ]]
+    return
+  fi
+  USER_BLOOD_PROBED=1
+  USER_BLOOD_OK_STATE=0
+  if [[ -x "${USER_BLOOD_BIN}" && -d "${USER_BLOOD_STORE}" ]] \
+    && [[ "$(user_blood_version_token)" == "${BLOOD_VERSION}" ]]; then
+    USER_BLOOD_OK_STATE=1
+    return 0
+  fi
+  return 1
 }
 
 activate_user_blood() {
@@ -194,21 +208,33 @@ choose_runtime() {
 }
 
 ldconfig_binary() {
+  if [[ "${LDCONFIG_BIN_PROBED:-0}" -eq 1 ]]; then
+    printf '%s' "${LDCONFIG_BIN:-}"
+    return 0
+  fi
+  LDCONFIG_BIN_PROBED=1
+  LDCONFIG_BIN=""
   local candidate
   for candidate in /sbin/ldconfig /usr/sbin/ldconfig; do
     if [[ -x "${candidate}" ]]; then
-      printf '%s' "${candidate}"
+      LDCONFIG_BIN="${candidate}"
+      printf '%s' "${LDCONFIG_BIN}"
       return 0
     fi
   done
-  command -v ldconfig 2>/dev/null || true
+  LDCONFIG_BIN="$(command -v ldconfig 2>/dev/null || true)"
+  printf '%s' "${LDCONFIG_BIN}"
 }
 
 library_present() {
   local lib="$1" ld entries="" found=""
   ld="$(ldconfig_binary)"
   if [[ -n "${ld}" ]]; then
-    entries="$("${ld}" -p 2>/dev/null || true)"
+    if [[ "${LDCONFIG_ENTRIES_PROBED:-0}" -ne 1 ]]; then
+      LDCONFIG_ENTRIES_PROBED=1
+      LDCONFIG_ENTRIES="$("${ld}" -p 2>/dev/null || true)"
+    fi
+    entries="${LDCONFIG_ENTRIES:-}"
     if [[ "${entries}" == *"${lib} "* ]]; then
       return 0
     fi
@@ -217,16 +243,34 @@ library_present() {
   [[ -n "${found}" ]]
 }
 
+host_node_version() {
+  if [[ "${HOST_NODE_PROBED:-0}" -ne 1 ]]; then
+    HOST_NODE_PROBED=1
+    HOST_NODE_VERSION=""
+    if command -v node >/dev/null 2>&1; then
+      HOST_NODE_VERSION="$(node --version 2>/dev/null || true)"
+    fi
+  fi
+}
+
+host_pnpm_version() {
+  if [[ "${HOST_PNPM_PROBED:-0}" -ne 1 ]]; then
+    HOST_PNPM_PROBED=1
+    HOST_PNPM_VERSION=""
+    if command -v pnpm >/dev/null 2>&1; then
+      HOST_PNPM_VERSION="$(pnpm --version 2>/dev/null || true)"
+    fi
+  fi
+}
+
 host_pnpm_ok() {
-  command -v node >/dev/null 2>&1 || return 1
-  command -v pnpm >/dev/null 2>&1 || return 1
-  local node_v major v
-  node_v="$(node --version 2>/dev/null || true)"
-  node_v="${node_v#v}"
+  host_node_version
+  host_pnpm_version
+  [[ -n "${HOST_NODE_VERSION:-}" && -n "${HOST_PNPM_VERSION:-}" ]] || return 1
+  local node_v="${HOST_NODE_VERSION#v}" major
   major="${node_v%%.*}"
   [[ "${major}" =~ ^[0-9]+$ ]] && (( major >= 26 )) || return 1
-  v="$(pnpm --version 2>/dev/null || true)"
-  [[ "${v}" == "${PNPM_VERSION}" ]]
+  [[ "${HOST_PNPM_VERSION}" == "${PNPM_VERSION:-}" ]]
 }
 
 user_node_ok() {
@@ -285,14 +329,29 @@ header_search_dirs() {
   fi
 }
 
-header_present() {
-  local rel="$1" dir found=1
+header_dirs_load() {
+  if [[ "${HEADER_DIRS_READY:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  HEADER_DIRS=()
+  local dir
   # Consume the full listing so the process-substitution writer never hits an early SIGPIPE.
   while IFS= read -r dir; do
-    if [[ -n "${dir}" && -f "${dir}/${rel}" ]]; then
-      found=0
+    if [[ -n "${dir}" ]]; then
+      HEADER_DIRS+=("${dir}")
     fi
   done < <(header_search_dirs || true)
+  HEADER_DIRS_READY=1
+}
+
+header_present() {
+  local rel="$1" dir found=1
+  header_dirs_load
+  for dir in "${HEADER_DIRS[@]}"; do
+    if [[ -f "${dir}/${rel}" ]]; then
+      found=0
+    fi
+  done
   [[ "${found}" -eq 0 ]]
 }
 

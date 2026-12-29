@@ -451,6 +451,91 @@ run_capture "${out_file}" base_env "${dubious_setup_home}" "${dubious_git_dir}:$
 assert_mentions "dubious ownership" "safe.directory" "doctor"
 [[ ! -e "${dubious_setup_home}/devhome" ]] || fail "dubious-ownership preflight created the dev home"
 
+# --- Single probe per command: doctor spawns each external tool once ---------------------------
+probe_bin="${WORK}/probe-bin"
+mkdir -p "${probe_bin}"
+cat > "${probe_bin}/blood" <<'EOF'
+#!/bin/sh
+printf 'blood %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.26 (probe)"; exit 0; fi
+exit 0
+EOF
+cat > "${probe_bin}/clang" <<'EOF'
+#!/bin/sh
+printf 'clang %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "--version" ]; then echo "clang version 18.0.0 (probe)"; exit 0; fi
+exit 0
+EOF
+cat > "${probe_bin}/pkg-config" <<'EOF'
+#!/bin/sh
+printf 'pkg-config %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "--variable=includedir" ]; then echo "/usr/include"; exit 0; fi
+exit 1
+EOF
+cat > "${probe_bin}/node" <<'EOF'
+#!/bin/sh
+printf 'node %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "--version" ]; then echo "v26.0.0"; exit 0; fi
+exit 0
+EOF
+cat > "${probe_bin}/pnpm" <<'EOF'
+#!/bin/sh
+printf 'pnpm %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "--version" ]; then echo "1.0.0"; exit 0; fi
+exit 0
+EOF
+cat > "${probe_bin}/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "info" ]; then exit 0; fi
+exit 1
+EOF
+chmod +x "${probe_bin}/blood" "${probe_bin}/clang" "${probe_bin}/pkg-config" \
+  "${probe_bin}/node" "${probe_bin}/pnpm" "${probe_bin}/docker"
+probe_home="${WORK}/home-probe-doctor"
+make_home "${probe_home}"
+probe_log="${WORK}/probe-doctor.log"
+: > "${probe_log}"
+run_capture "${out_file}" base_env "${probe_home}" "${probe_bin}:${BASE_PATH}" \
+  PROBE_LOG="${probe_log}" "${DEV}" --home "${probe_home}/devhome" \
+  --port "$(find_free_port)" doctor
+[[ "${RC}" -eq 0 || "${RC}" -eq 1 ]] || fail "probe-count doctor exited ${RC}"
+probe_count() {
+  grep -c "^$1\$" "${probe_log}" || true
+}
+[[ "$(probe_count 'blood --version')" -eq 1 ]] \
+  || fail "doctor probed host Blood more than once: $(cat "${probe_log}")"
+[[ "$(probe_count 'clang --version')" -eq 1 ]] \
+  || fail "doctor probed clang more than once: $(cat "${probe_log}")"
+[[ "$(grep -c '^pkg-config --variable=includedir ' "${probe_log}" || true)" -eq 2 ]] \
+  || fail "doctor probed pkg-config per header instead of once: $(cat "${probe_log}")"
+[[ "$(probe_count 'node --version')" -eq 1 ]] \
+  || fail "doctor probed node more than once: $(cat "${probe_log}")"
+[[ "$(probe_count 'pnpm --version')" -eq 1 ]] \
+  || fail "doctor probed pnpm more than once: $(cat "${probe_log}")"
+[[ "$(probe_count 'docker info')" -eq 1 ]] \
+  || fail "doctor classified Docker more than once: $(cat "${probe_log}")"
+
+user_probe_home="${WORK}/home-probe-user-blood"
+make_home "${user_probe_home}"
+mkdir -p "${user_probe_home}/.local/share/zerodeck/std-store" \
+  "${user_probe_home}/.local/share/zerodeck/bin"
+cat > "${user_probe_home}/.local/share/zerodeck/bin/blood" <<'EOF'
+#!/bin/sh
+printf 'userblood %s\n' "$*" >> "${USER_BLOOD_PROBE_LOG:-/dev/null}"
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.26 (probe)"; exit 0; fi
+exit 0
+EOF
+chmod +x "${user_probe_home}/.local/share/zerodeck/bin/blood"
+user_probe_log="${WORK}/probe-user-blood.log"
+: > "${user_probe_log}"
+run_capture "${out_file}" base_env "${user_probe_home}" "${BASE_PATH}" \
+  USER_BLOOD_PROBE_LOG="${user_probe_log}" "${DEV}" --native --home "${user_probe_home}/devhome" \
+  --port "$(find_free_port)" doctor
+[[ "${RC}" -eq 0 || "${RC}" -eq 1 ]] || fail "user-blood doctor exited ${RC}"
+[[ "$(grep -c '^userblood --version$' "${user_probe_log}" || true)" -eq 1 ]] \
+  || fail "doctor probed user-space Blood more than once: $(cat "${user_probe_log}")"
+
 # --- xz preflight: doctor and native frontend must fail before any download -------------------
 no_xz_bin="${WORK}/no-xz-bin"
 make_filtered_bin "${no_xz_bin}" xz xzcat unxz lzma unlzma

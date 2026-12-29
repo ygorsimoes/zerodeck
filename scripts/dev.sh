@@ -138,6 +138,8 @@ Global options (accepted before or after the subcommand, by every subcommand):
   --root DIR          Repository root containing workspace.blood (default: script parent)
   --home DIR          Dev home directory (default: <repo>/.dev-home when writable,
                       otherwise ${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home)
+  --no-color          Disable developer terminal styling (also: NO_COLOR=1)
+  --color             Force developer terminal styling even when stdout is not a terminal
   -h, --help          Show this help
 
 Run/setup/bootstrap options:
@@ -238,6 +240,8 @@ while [[ $# -gt 0 ]]; do
     --check) CHECK_ONLY=1; shift ;;
     --docker) MODE="docker"; MODE_SET=1; DOCKER_SET=1; shift ;;
     --native) MODE="native"; MODE_SET=1; NATIVE_SET=1; shift ;;
+    --no-color) NO_COLOR=1; export NO_COLOR; COLOR_FLAG="never"; shift ;;
+    --color) COLOR_FLAG="force"; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -y|--yes) YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -246,6 +250,7 @@ while [[ $# -gt 0 ]]; do
     *) if [[ "${SUBCMD_SET}" -eq 1 ]]; then die_usage "unexpected argument: $1"; else die_usage "unknown subcommand: $1"; fi ;;
   esac
 done
+dev_terminal_init
 
 if [[ "${DOCKER_SET}" -eq 1 && "${NATIVE_SET}" -eq 1 ]]; then
   die_usage "the argument '--docker' cannot be used with '--native'"
@@ -324,6 +329,7 @@ USER_PNPM_PREFIX="${DATA_ROOT}/pnpm"
 DOT=$'\xc2\xb7'
 
 run_check() {
+  step "Check"
   if [[ "${RUNTIME_RESOLVED}" -eq 0 ]]; then
     if ! choose_runtime; then
       die "${RUNTIME_REASON}" "${RUNTIME_NEXT}"
@@ -366,12 +372,14 @@ bootstrap() {
   arch="$(uname -m)"
   username="$(id -un)"
   resolve_cache_paths || true
-  printf 'ZeroDeck bootstrap %s - %s/%s - user %s (uid %s)\n' "${version}" "${os}" "${arch}" "${username}" "$(id -u)"
-  printf 'Workspace: %s\n' "${ROOT}"
-  printf 'Data:      %s\n' "${DATA_ROOT}"
-  printf 'Cache:     %s\n' "${CACHE_HOST:-unknown}"
-  printf 'Logs:      %s/logs\n' "${HOME_DIR}"
+  heading "ZeroDeck bootstrap ${version} - ${os}/${arch} - user ${username} (uid $(id -u))"
+  printf 'Workspace: %s\n' "$(dim "${ROOT}")"
+  printf 'Data:      %s\n' "$(dim "${DATA_ROOT}")"
+  printf 'Cache:     %s\n' "$(dim "${CACHE_HOST:-unknown}")"
+  printf 'Logs:      %s/logs\n' "$(dim "${HOME_DIR}")"
+  step "Runtime"
   bootstrap_resolve_runtime
+  step "Preflight"
   preflight_all
   if [[ "${BOOTSTRAP_NEEDS_INSTALL}" -eq 1 ]]; then
     bootstrap_install_user_blood

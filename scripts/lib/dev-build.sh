@@ -187,6 +187,7 @@ preflight_home() {
 
 preflight_all() {
   if [[ "${RUNTIME_RESOLVED}" -eq 0 ]]; then
+    step "Runtime"
     if ! choose_runtime; then
       die "${RUNTIME_REASON}" "${RUNTIME_NEXT}"
     fi
@@ -445,11 +446,15 @@ EOF
 }
 
 prepare_after_preflight() {
-  printf 'dev: dev home: %s\n' "${HOME_DIR}"
+  step "Dev home"
+  printf 'dev: dev home: %s\n' "$(dim "${HOME_DIR}")"
   prepare_home
   init_cache
+  step "Build"
   prepare_binaries
+  step "Frontend"
   prepare_frontend
+  step "Environment"
   prepare_demo_plugin
   write_dev_env
   write_zd_wrapper

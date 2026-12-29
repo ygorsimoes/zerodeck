@@ -4,23 +4,21 @@ set -euo pipefail
 
 doc_ok() {
   DOCTOR_OK=$((DOCTOR_OK + 1))
-  printf '[ok]   %s: %s\n' "$1" "$2"
+  ok "$1: $2"
 }
 
 doc_warn() {
   DOCTOR_WARN=$((DOCTOR_WARN + 1))
-  printf '[warn] %s: %s\n' "$1" "$2"
-  printf '       fix: %s\n' "$3"
+  warn "$1: $2" "$3"
 }
 
 doc_fail() {
   DOCTOR_FAIL=$((DOCTOR_FAIL + 1))
-  printf '[fail] %s: %s\n' "$1" "$2"
-  printf '       fix: %s\n' "$3"
+  fail "$1: $2" "$3"
 }
 
 doc_info() {
-  printf '[info] %s: %s\n' "$1" "$2"
+  info "$1: $2"
 }
 
 doctor() {
@@ -30,12 +28,12 @@ doctor() {
   local runtime_selected="" native_needed=0 docker_ok=0 python_ok=0 python_path="" python_ver=""
   local git_path="" git_ver="" git_dubious=0 git_missing=0
 
-  printf 'ZeroDeck developer diagnostics\n'
-  printf 'Repository: %s\n' "${ROOT}"
-  printf 'Dev home:   %s\n' "${HOME_DIR}"
+  heading "ZeroDeck developer diagnostics"
+  printf 'Repository: %s\n' "$(dim "${ROOT}")"
+  printf 'Dev home:   %s\n' "$(dim "${HOME_DIR}")"
   printf '\n'
 
-  printf 'Runtime\n'
+  heading "Runtime"
   detect_blood_on_path
   if [[ "${BLOOD_PATH_STATE}" == "ok" ]]; then
     doc_ok "blood" "${BLOOD_VERSION} on PATH (${BLOOD_PATH_BIN})"
@@ -86,7 +84,8 @@ doctor() {
     fi
   fi
 
-  printf '\nBuild tools\n'
+  printf '\n'
+  heading "Build tools"
   if python_path="$(command -v python3 2>/dev/null)" && [[ -n "${python_path}" ]]; then
     python_ver="$("${python_path}" --version 2>&1 | head -n 1 || true)"
     if "${python_path}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
@@ -176,7 +175,8 @@ doctor() {
     doc_warn "flock" "not found; concurrent builds may race on the Blood cache" "install util-linux (provides flock)"
   fi
 
-  printf '\nRuntime libraries\n'
+  printf '\n'
+  heading "Runtime libraries"
   local lib
   for lib in libssl.so.3 libcrypto.so.3 libsodium.so.23; do
     if library_present "${lib}"; then
@@ -194,7 +194,8 @@ doctor() {
     fi
   done
 
-  printf '\nFrontend\n'
+  printf '\n'
+  heading "Frontend"
   if host_pnpm_ok; then
     doc_ok "host toolchain" "node $(node --version 2>/dev/null || true) / pnpm $(pnpm --version 2>/dev/null || true)"
   elif user_pnpm_ok; then
@@ -218,7 +219,8 @@ doctor() {
     fi
   fi
 
-  printf '\nPorts\n'
+  printf '\n'
+  heading "Ports"
   if tcp_open 127.0.0.1 "${PORT}"; then
     if [[ "${PORT}" == "1337" ]]; then
       doc_warn "port" "1337 is already in use on 127.0.0.1 (Decky Loader or another zerodeckd)" "pass --port 1338 or stop the other daemon"
@@ -229,7 +231,8 @@ doctor() {
     doc_ok "port" "${PORT} is free on 127.0.0.1"
   fi
 
-  printf '\nSteam/QAM\n'
+  printf '\n'
+  heading "Steam/QAM"
   local cef_marker="${HOME:-/nonexistent}/.steam/steam/.cef-enable-remote-debugging"
   if [[ -f "${cef_marker}" ]]; then
     doc_ok "steam cef marker" "present (${cef_marker})"
@@ -242,7 +245,8 @@ doctor() {
     doc_info "steam cef debugger" "127.0.0.1:8080 not reachable (QAM needs Steam running with remote debugging)"
   fi
 
-  printf '\nDev home\n'
+  printf '\n'
+  heading "Dev home"
   if dir_writable_problem "${ROOT}"; then
     doc_ok "workspace" "${ROOT} writable"
   else
@@ -323,7 +327,8 @@ doctor() {
     fi
   done
 
-  printf '\nNetwork\n'
+  printf '\n'
+  heading "Network"
   if command -v curl >/dev/null 2>&1; then
     doc_ok "http client" "curl ($(command -v curl))"
   elif command -v wget >/dev/null 2>&1; then
@@ -335,7 +340,7 @@ doctor() {
   fi
 
   printf '\n'
-  printf 'doctor: %s ok %s %s warn %s %s fail\n' "${DOCTOR_OK}" "${DOT}" "${DOCTOR_WARN}" "${DOT}" "${DOCTOR_FAIL}"
+  summary "${DOCTOR_OK}" "${DOCTOR_WARN}" "${DOCTOR_FAIL}"
   if [[ "${DOCTOR_FAIL}" -gt 0 ]]; then
     exit 1
   fi

@@ -20,7 +20,7 @@ ARG PNPM_VERSION=12.29.0
 
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS node
 
-# Lightweight frontend build tool image. `scripts/dev` uses this (~400 MB) instead of the full
+# Lightweight frontend build tool image. `scripts/dev` uses this (~456 MB) instead of the full
 # `dev` image (4.03 GB) to run the pnpm build, with the host pnpm store bind-mounted persistently
 # at `/pnpm-store`:
 #   build: docker build -f Dockerfile --target frontend-build -t zerodeck-frontend-build:local .

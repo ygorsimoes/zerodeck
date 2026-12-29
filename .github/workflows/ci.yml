@@ -137,7 +137,7 @@ jobs:
         run: just check-python
       - name: Release tooling script checks
         run: just check-release-scripts
-      - name: Developer entrypoint smoke (scripts/dev.sh)
+      - name: Developer entrypoint smoke (scripts/dev)
         run: just dev-smoke
 
   clean-host:

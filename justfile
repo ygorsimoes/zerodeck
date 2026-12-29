@@ -93,12 +93,12 @@ setup:
 check:
     {{ dev }} just _check
 
-# Build and run zerodeckd via scripts/dev.sh (dev home ./.dev-home; extra args pass to dev.sh, e.g. --port 1400)
+# Build and run zerodeckd via scripts/dev (dev home ./.dev-home; extra args pass to scripts/dev, e.g. --port 1400)
 [group('dev')]
 dev *args:
-    ./scripts/dev.sh run {{ args }}
+    ./scripts/dev run {{ args }}
 
-# Smoke-test scripts/dev.sh end to end: build, startup, /healthz, /readyz/frontend and zd status/doctor
+# Smoke-test scripts/dev end to end: build, startup, /healthz, /readyz/frontend and zd status/doctor
 [group('dev')]
 dev-smoke:
     {{ dev }} just _dev-smoke
@@ -106,7 +106,7 @@ dev-smoke:
 # Stop the dev daemon and remove local dev state, containers, volumes and build outputs
 [group('dev')]
 clean:
-    ./scripts/dev.sh clean --yes
+    ./scripts/dev clean --yes
     docker compose --profile dev --profile fuzz --profile privileged down --volumes --remove-orphans
     rm -rf .blood .dev-homebrew
 

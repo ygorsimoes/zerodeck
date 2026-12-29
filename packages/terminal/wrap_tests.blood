@@ -1,0 +1,49 @@
+/// Display-width and explanation-wrapping tests for plain terminal output.
+namespace terminal
+
+test "display width counts wide CJK and combining scalars" {
+    assert scalar_display_width(65u32) == 1u64
+    assert scalar_display_width(0x754Cu32) == 2u64
+    assert scalar_display_width(0x0301u32) == 0u64
+    assert scalar_display_width(0x1F600u32) == 2u64
+    assert display_width("abc".clone()) == 3u64
+    assert display_width("A界B".clone()) == 4u64
+    assert display_width("\x1b[1;38;2;255;90;31mabc\x1b[0m".clone()) == 3u64
+}
+
+test "wrap_plain keeps short lines byte-identical and preserves newlines" {
+    let text = "short line\n\nsecond\n".clone()
+    assert wrap_plain(text.clone(), 40u64) == text
+    assert wrap_plain(text.clone(), 0u64) == text
+    assert wrap_plain(text.clone(), 2u64) == text
+}
+
+test "wrap_plain wraps explanations to width without truncating commands" {
+    let explanation = "first time? run `zerodeck bootstrap` and then check `zerodeck doctor` for diagnostics".clone()
+    let wrapped = wrap_plain(explanation.clone(), 32u64)
+    assert wrapped.contains("\n")
+    assert wrapped.contains("`zerodeck bootstrap`")
+    assert wrapped.contains("`zerodeck doctor`")
+    assert !wrapped.contains("...")
+    for line in std.text.lines(wrapped.clone()) {
+        assert display_width(line.clone()) <= 32u64
+    }
+
+    let command = "next: run `zerodeck switch pr 123456 --full --offline --root /home/.zerodeck` now".clone()
+    let wrapped_cmd = wrap_plain(command, 20u64)
+    assert wrapped_cmd.contains("`zerodeck switch pr 123456 --full --offline --root /home/.zerodeck`")
+    assert !wrapped_cmd.contains("zerodeck switch pr\n")
+
+    let path = "log path: /home/deck/.local/state/zerodeck/logs/install-1234567890-abcdef.log".clone()
+    let wrapped_path = wrap_plain(path.clone(), 20u64)
+    assert wrapped_path.contains("/home/deck/.local/state/zerodeck/logs/install-1234567890-abcdef.log")
+}
+
+test "wrap_plain wraps long help-style table explanations" {
+    let help = "      --output <OUTPUT>          Output archive path; must not already exist (existing files, symlinks and directories are refused)".clone()
+    let wrapped = wrap_plain(help.clone(), 60u64)
+    assert wrapped.starts_with("      --output <OUTPUT>")
+    assert wrapped.contains("refused")
+    assert wrapped.contains("\n")
+    assert display_width("      --output <OUTPUT>".clone()) <= 60u64
+}

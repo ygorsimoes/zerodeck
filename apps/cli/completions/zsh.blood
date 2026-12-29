@@ -23,6 +23,7 @@ _zerodeck() {
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -46,6 +47,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -61,6 +63,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -75,6 +78,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -89,6 +93,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -105,6 +110,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -120,6 +126,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -135,6 +142,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -150,6 +158,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -164,6 +173,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -178,6 +188,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -192,6 +203,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -209,6 +221,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -225,6 +238,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -242,6 +256,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -256,6 +271,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \
@@ -270,6 +286,7 @@ _arguments "${_arguments_options[@]}" : \
 '--json[Print machine-readable JSON where supported (all controller commands except \`repair\`)]' \
 '--quiet[Suppress human-oriented status lines; JSON and machine-consumed streams are preserved]' \
 '--no-color[Disable color in delegated output]' \
+'--color[Force color output even when stdout is not a TTY]' \
 '--check[Verify only (\`update\`, \`upgrade\`, \`repair\`)]' \
 '--yes[Assume yes for confirmations (\`repair\`, \`uninstall\`)]' \
 '--offline[Stay offline (\`update\`, \`status\`, \`doctor\`, \`logs\`, \`rollback\`, \`completions\`, \`switch back\`)]' \

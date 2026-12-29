@@ -218,6 +218,13 @@ fn validate_command(cmd: Command) -> Result<(), CliError> {
             .Usage,
         ))
     }
+    if flags.color && !supports_color(cmd) {
+        return .Err(CliError.new(
+            .UnsupportedFlag,
+            "--color is not supported by this command",
+            .Usage,
+        ))
+    }
     if flags.check && !supports_check(cmd) {
         match cmd {
             .Backup { .. } => return .Err(CliError.new(
@@ -283,6 +290,7 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
     let seen_json = false
     let seen_quiet = false
     let seen_no_color = false
+    let seen_color = false
     let seen_check = false
     let seen_yes = false
     let seen_offline = false
@@ -334,7 +342,18 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
 
         if raw == "-h" || raw == "--help" {
             let target: HelpTarget = match sub_name {
-                .None => .Root,
+                .None => {
+                    // Accept `zerodeck --help <command>` as well as `zerodeck <command> --help`.
+                    if i < args.len() {
+                        let next_name = args[i].clone()
+                        match HelpTarget.parse(next_name.clone()) {
+                            .Some(t) => t,
+                            .None => .Root,
+                        }
+                    } else {
+                        .Root
+                    }
+                }
                 .Some(name) => match HelpTarget.parse(name) {
                     .Some(t) => t,
                     .None => if name == "help" {
@@ -373,9 +392,30 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
                 }
                 "--no-color" => {
                     if seen_no_color { return .Err(duplicate_arg("--no-color")) }
+                    if seen_color {
+                        return .Err(CliError.new(
+                            .Conflict,
+                            "the argument '--color' cannot be used with '--no-color'",
+                            .Usage,
+                        ))
+                    }
                     reject_bool_value("--no-color", inline)?
                     seen_no_color = true
                     flags.no_color = true
+                    continue
+                }
+                "--color" => {
+                    if seen_color { return .Err(duplicate_arg("--color")) }
+                    if seen_no_color {
+                        return .Err(CliError.new(
+                            .Conflict,
+                            "the argument '--color' cannot be used with '--no-color'",
+                            .Usage,
+                        ))
+                    }
+                    reject_bool_value("--color", inline)?
+                    seen_color = true
+                    flags.color = true
                     continue
                 }
                 "--check" => {
@@ -469,7 +509,7 @@ pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError
     let .Some(name) = sub_name else {
         return .Err(CliError.new(
             .MissingSubcommand,
-            "a subcommand is required but one was not provided\n\nRun 'zerodeck --help' for usage.",
+            "a subcommand is required but one was not provided\n\n  next: run ./scripts/dev bootstrap from the checkout (or `zerodeck bootstrap`) for a user-owned dev home\n  next: check `zerodeck doctor`, open `zerodeck dashboard`, or read `zerodeck logs`\n\nRun 'zerodeck --help' for usage.",
             .Usage,
         ))
     }

@@ -75,6 +75,23 @@ test "dashboard draws a frame, loads facts and restores the terminal on q" {
     }
 }
 
+test "dashboard restores the terminal and exits 130 on Ctrl-C" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, TtyFake } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-int")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let script = std.path.join(root.clone(), "zerodeckctl")
+        dash_write_exec(script.clone(), DASH_SCRIPT.clone())?
+        std.sys.Stdio.Capture.feed_text("\x03")
+        let out = run_dashboard_command(dash_flags(root, script), dash_env())
+        assert out.exit_code == 130u8
+        assert out.error_message is .None
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("\x1b[?25h")
+        assert text.contains("\x1b[?1049l")
+    }
+}
+
 test "dashboard reloads status and doctor after r and switches tabs on Tab" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture, TtyFake } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-keys")?

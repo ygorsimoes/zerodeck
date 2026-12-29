@@ -94,8 +94,12 @@ def make_check_fixture(root: Path) -> None:
         "Dockerfile",
         "FROM ubuntu:26.04 AS blood\n"
         "ARG PNPM_VERSION=12.29.0\n"
+        f"ARG PNPM_SHA256={PNPM_SHA256}\n"
         "COPY tools/blood/toolchain.env /tmp/blood-toolchain.env\n"
-        "RUN set -eu; . /tmp/blood-toolchain.env; echo ${BLOOD_VERSION}\n",
+        "RUN set -eu; . /tmp/blood-toolchain.env; echo ${BLOOD_VERSION}\n"
+        "RUN tarball=/tmp/pnpm-${PNPM_VERSION}.tgz; "
+        'echo "${PNPM_SHA256}  ${tarball}" | sha256sum -c -; '
+        'npm install --global "${tarball}"\n',
     )
     write_file(
         root,
@@ -480,6 +484,41 @@ class CheckTests(unittest.TestCase):
         text = dockerfile.read_text(encoding="utf-8")
         dockerfile.write_text(text.replace("ARG PNPM_VERSION=12.29.0", "ARG PNPM_VERSION=12.28.0"))
         self.assert_fails("Dockerfile PNPM_VERSION", "does not match package.json")
+
+    def test_dockerfile_pnpm_sha_drift_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(
+            text.replace(
+                f"ARG PNPM_SHA256={PNPM_SHA256}",
+                f"ARG PNPM_SHA256={'d' * 64}",
+            )
+        )
+        self.assert_fails("Dockerfile PNPM_SHA256", "does not match tools/node-toolchain.env")
+
+    def test_dockerfile_missing_pnpm_sha_arg_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace(f"ARG PNPM_SHA256={PNPM_SHA256}\n", ""))
+        self.assert_fails("Dockerfile must declare ARG PNPM_SHA256")
+
+    def test_dockerfile_missing_pnpm_tarball_download_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("pnpm-${PNPM_VERSION}.tgz", "pnpm.tgz"))
+        self.assert_fails("Dockerfile must download the pinned pnpm-${PNPM_VERSION}.tgz tarball")
+
+    def test_dockerfile_missing_pnpm_checksum_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("sha256sum -c -", "true"))
+        self.assert_fails("Dockerfile must verify the pnpm tarball")
+
+    def test_dockerfile_npm_registry_pnpm_install_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        with dockerfile.open("a", encoding="utf-8") as handle:
+            handle.write('RUN npm install --global "pnpm@${PNPM_VERSION}"\n')
+        self.assert_fails("Dockerfile must install pnpm from the verified tarball")
 
     def test_dev_script_pnpm_drift_fails(self) -> None:
         script = self.root / "scripts/dev.sh"

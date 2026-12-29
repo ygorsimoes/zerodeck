@@ -331,7 +331,8 @@ if [[ "$(id -u)" -ne 0 ]]; then
     "${DEV}" --native --home "${cache_home}/devhome" --no-frontend --no-demo-plugin setup
   chmod 0755 "${cache_home}/.cache/blood"
   [[ "${RC}" -eq 1 ]] || fail "read-only cache expected exit 1, got ${RC}"
-  assert_mentions "cannot use Blood cache" "ZERODECK_BLOOD_CACHE" "doctor"
+  assert_mentions "cannot use Blood cache" "ZERODECK_BLOOD_CACHE" "doctor" \
+    "chown -R \"$(id -u):$(id -g)\" \"${cache_home}/.cache/blood\""
   assert_not_mentions "zerodeck-dev.lock: Permission denied"
   [[ ! -e "${cache_home}/devhome" ]] || fail "cache preflight created the dev home before failing"
 
@@ -347,12 +348,24 @@ if [[ "$(id -u)" -ne 0 ]]; then
   assert_mentions "[ok]   blood cache: ${sticky_cache} writable"
   [[ "${OUT}" != *"[fail] blood cache"* ]] || fail "sticky /tmp cache parent was rejected"
 
-  # A non-sticky root-owned parent fails and the fix hint names the actual failing path.
+  # A non-sticky root-owned parent fails and the fix hint omits the unsafe system chown.
   bad_parent_cache="/zerodeck-direct-cache-$$"
   run_capture "${out_file}" base_env "${sticky_home}" "${fake_blood_dir}:${BASE_PATH}" \
     ZERODECK_BLOOD_CACHE="${bad_parent_cache}" \
     "${DEV}" --native --home "${sticky_home}/devhome" --port "$(find_free_port)" doctor
-  assert_mentions "[fail] blood cache:" "is not writable" "chown -R \"$(id -u):$(id -g)\" \"/\""
+  assert_mentions "[fail] blood cache:" "is not writable" "set ZERODECK_BLOOD_CACHE=<writable-dir>"
+  assert_not_mentions "chown -R"
+
+  # A failing cache path outside HOME also recommends only ZERODECK_BLOOD_CACHE.
+  external_cache="${WORK}/external-cache"
+  mkdir -p "${external_cache}"
+  chmod 0555 "${external_cache}"
+  run_capture "${out_file}" base_env "${sticky_home}" "${fake_blood_dir}:${BASE_PATH}" \
+    ZERODECK_BLOOD_CACHE="${external_cache}" \
+    "${DEV}" --native --home "${sticky_home}/devhome" --port "$(find_free_port)" doctor
+  chmod 0755 "${external_cache}"
+  assert_mentions "[fail] blood cache:" "is not writable" "set ZERODECK_BLOOD_CACHE=<writable-dir>"
+  assert_not_mentions "chown -R"
 fi
 
 # --- Doctor output format and exit codes ------------------------------------------------------
@@ -598,6 +611,50 @@ grep -q '^export ZERODECK_PYTHON_BIN=' "${good_home}/devhome/dev.env" || fail "b
 if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootstrap dev.env still exports ZERODECK_DEV_PORT"; fi
 [[ ! -e "${good_home}/devhome/homebrew" ]] || fail "bootstrap created unused homebrew directory"
 
+# A successful bootstrap clears std-store.new from TEMP_DIRS so later paths are not deleted on exit.
+clear_root="${WORK}/clear-root"
+mkdir -p "${clear_root}/blood-0.0.25/std-store/v1"
+printf 'store\n' > "${clear_root}/blood-0.0.25/std-store/v1/marker"
+cat > "${clear_root}/blood-0.0.25/blood" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.25 (fake)"; exit 0; fi
+if [ "${1:-}" = "pkg" ]; then
+  mkdir -p "${XDG_DATA_HOME}/zerodeck/std-store.new"
+  printf 'keep\n' > "${XDG_DATA_HOME}/zerodeck/std-store.new/sentinel"
+  exit 0
+fi
+if [ "${1:-}" = "build" ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+      shift
+      mkdir -p "$(dirname "$1")"
+      printf '#!/bin/sh\nexit 0\n' > "$1"
+      chmod +x "$1"
+    fi
+    shift
+  done
+  exit 0
+fi
+exit 0
+EOF
+chmod 0755 "${clear_root}/blood-0.0.25/blood"
+clear_tarball="${WORK}/clear-blood.tar.gz"
+tar -czf "${clear_tarball}" -C "${clear_root}" .
+clear_home="${WORK}/home-boot-clear"
+make_home "${clear_home}"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+  HOME="${clear_home}" XDG_CACHE_HOME="${clear_home}/.cache" XDG_DATA_HOME="${clear_home}/.local/share" \
+  XDG_STATE_HOME="${clear_home}/.local/state" PATH="${stub_bin}:${BASE_PATH}" \
+  ZERODECK_BLOOD_TARBALL="${clear_tarball}" \
+  "${DEV}" --native --home "${clear_home}/devhome" --port "$(find_free_port)" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 0 ]] || fail "bootstrap with recreated std-store.new expected exit 0, got ${RC}"
+[[ -f "${clear_home}/.local/share/zerodeck/std-store.new/sentinel" ]] \
+  || fail "successful bootstrap deleted a later std-store.new directory left untracked by rotate"
+
 # A Blood archive with a symlink escaping the extraction tree is rejected as defense-in-depth.
 link_blood_root="${WORK}/blood-link-root"
 cp -a "${tar_root}" "${link_blood_root}"
@@ -657,9 +714,7 @@ assert_mentions "cannot replace" "std-store atomically"
 [[ ! -e "${rot_home}/.local/share/zerodeck/bin/blood" && ! -e "${rot_home}/.local/share/zerodeck/bin/blood.new" ]] \
   || fail "failed std-store rotation left a partial Blood binary"
 
-# An interrupted extraction cleans up registered mktemp extraction dirs via the signal trap.
-sig_home="${WORK}/home-boot-sig"
-make_home "${sig_home}"
+# Interrupted extraction and staging clean up registered temp dirs with signal-specific exits.
 real_tar="$(command -v tar)"
 sig_bin="${WORK}/sig-bin"
 mkdir -p "${sig_bin}"
@@ -674,7 +729,7 @@ if [ "\${1:-}" = "-xzf" ]; then
     shift
   done
   : > "\${dest}/partial"
-  kill -TERM "\$PPID" 2>/dev/null || true
+  kill -"\${SIGNAL:-TERM}" "\$PPID" 2>/dev/null || true
   exit 0
 fi
 exec "${real_tar}" "\$@"
@@ -684,20 +739,62 @@ cat > "${sig_bin}/sha256sum" <<EOF
 echo "${pin_sha}  \${1:-}"
 EOF
 chmod 0755 "${sig_bin}/tar" "${sig_bin}/sha256sum"
+for spec in TERM:143 INT:130 HUP:129; do
+  sig="${spec%%:*}"
+  want="${spec##*:}"
+  sig_home="${WORK}/home-boot-sig-${sig}"
+  make_home "${sig_home}"
+  run_capture "${out_file}" env \
+    -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+    -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+    HOME="${sig_home}" XDG_CACHE_HOME="${sig_home}/.cache" XDG_DATA_HOME="${sig_home}/.local/share" \
+    XDG_STATE_HOME="${sig_home}/.local/state" PATH="${sig_bin}:${BASE_PATH}" \
+    SIGNAL="${sig}" ZERODECK_BLOOD_TARBALL="${good_tarball}" \
+    "${DEV}" --native --home "${sig_home}/devhome" --port "$(find_free_port)" \
+    --no-frontend --no-demo-plugin bootstrap --yes --build-only
+  [[ "${RC}" -eq "${want}" ]] || fail "interrupted bootstrap (${sig}) expected exit ${want}, got ${RC}"
+  if find "${sig_home}/.local/share/zerodeck" -maxdepth 1 -name '.blood-extract.*' -print -quit 2>/dev/null | grep -q .; then
+    fail "interrupted bootstrap (${sig}) left extraction temp directories behind"
+  fi
+  [[ ! -e "${sig_home}/.local/share/zerodeck/bin/blood" ]] \
+    || fail "interrupted bootstrap (${sig}) installed Blood"
+done
+
+# An interrupted std-store staging copy removes std-store.new via TEMP_DIRS.
+new_sig_home="${WORK}/home-boot-new-sig"
+make_home "${new_sig_home}"
+real_cp="$(command -v cp)"
+cp_sig_bin="${WORK}/cp-sig-bin"
+mkdir -p "${cp_sig_bin}"
+cat > "${cp_sig_bin}/cp" <<EOF
+#!/bin/bash
+last=""
+for arg in "\$@"; do last="\${arg}"; done
+case "\${last}" in
+  */std-store.new)
+    mkdir -p "\${last}"
+    : > "\${last}/partial"
+    kill -TERM "\$PPID" 2>/dev/null || true
+    exit 0
+    ;;
+esac
+exec "${real_cp}" "\$@"
+EOF
+chmod 0755 "${cp_sig_bin}/cp"
 run_capture "${out_file}" env \
   -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
   -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
-  HOME="${sig_home}" XDG_CACHE_HOME="${sig_home}/.cache" XDG_DATA_HOME="${sig_home}/.local/share" \
-  XDG_STATE_HOME="${sig_home}/.local/state" PATH="${sig_bin}:${BASE_PATH}" \
+  HOME="${new_sig_home}" XDG_CACHE_HOME="${new_sig_home}/.cache" XDG_DATA_HOME="${new_sig_home}/.local/share" \
+  XDG_STATE_HOME="${new_sig_home}/.local/state" PATH="${cp_sig_bin}:${stub_bin}:${BASE_PATH}" \
   ZERODECK_BLOOD_TARBALL="${good_tarball}" \
-  "${DEV}" --native --home "${sig_home}/devhome" --port "$(find_free_port)" \
+  "${DEV}" --native --home "${new_sig_home}/devhome" --port "$(find_free_port)" \
   --no-frontend --no-demo-plugin bootstrap --yes --build-only
-[[ "${RC}" -eq 130 ]] || fail "interrupted bootstrap expected exit 130, got ${RC}"
-if find "${sig_home}/.local/share/zerodeck" -maxdepth 1 -name '.blood-extract.*' -print -quit | grep -q .; then
-  fail "interrupted bootstrap left extraction temp directories behind"
+[[ "${RC}" -eq 143 ]] || fail "interrupted std-store staging expected exit 143, got ${RC}"
+[[ ! -e "${new_sig_home}/.local/share/zerodeck/std-store.new" ]] \
+  || fail "interrupted bootstrap left std-store.new staging directory behind"
+if find "${new_sig_home}/.local/share/zerodeck" -maxdepth 1 -name '.blood-extract.*' -print -quit 2>/dev/null | grep -q .; then
+  fail "interrupted std-store staging left extraction temp directories behind"
 fi
-[[ ! -e "${sig_home}/.local/share/zerodeck/bin/blood" ]] \
-  || fail "interrupted bootstrap installed Blood"
 
 # --- User-space Node.js + pnpm download (checksum-verified) ----------------------------------
 node_version="$(sed -n 's/^NODE_VERSION=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
@@ -739,6 +836,10 @@ fi
 exit 0
 PNPM
 chmod 0755 "${prefix}/bin/pnpm"
+if [ -n "${NODE_NEW_PROBE:-}" ]; then
+  mkdir -p "$(dirname "${NODE_NEW_PROBE}")"
+  printf 'keep\n' > "${NODE_NEW_PROBE}"
+fi
 exit 0
 EOF
 chmod 0755 "${node_root}/node-v${node_version}/bin/node" "${node_root}/node-v${node_version}/bin/npm"
@@ -760,6 +861,47 @@ case "\${1:-}" in
 esac
 EOF
 chmod 0755 "${node_sha_bin}/sha256sum"
+
+# An interrupted Node.js staging copy removes node-v*.new via TEMP_DIRS.
+node_new_home="${WORK}/home-node-new-sig"
+make_home "${node_new_home}"
+mkdir -p "${node_new_home}/.local/share/zerodeck/bin" "${node_new_home}/.local/share/zerodeck/std-store"
+write_fake_blood "${node_new_home}/.local/share/zerodeck/bin/blood"
+node_new_cp_bin="${WORK}/cp-node-sig-bin"
+mkdir -p "${node_new_cp_bin}"
+cat > "${node_new_cp_bin}/cp" <<EOF
+#!/bin/bash
+last=""
+for arg in "\$@"; do last="\${arg}"; done
+case "\${last}" in
+  */node-v*.new)
+    mkdir -p "\${last}"
+    : > "\${last}/partial"
+    kill -TERM "\$PPID" 2>/dev/null || true
+    exit 0
+    ;;
+esac
+exec "${real_cp}" "\$@"
+EOF
+chmod 0755 "${node_new_cp_bin}/cp"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL -u ZERODECK_PNPM_TARBALL \
+  HOME="${node_new_home}" XDG_CACHE_HOME="${node_new_home}/.cache" XDG_DATA_HOME="${node_new_home}/.local/share" \
+  XDG_STATE_HOME="${node_new_home}/.local/state" PATH="${node_new_cp_bin}:${node_sha_bin}:${BASE_PATH}" \
+  ZERODECK_NODE_TARBALL="${node_tarball}" ZERODECK_PNPM_TARBALL="${pnpm_tarball}" \
+  "${DEV}" --native --home "${node_new_home}/devhome" --port "$(find_free_port)" \
+  --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 143 ]] || fail "interrupted Node.js staging expected exit 143, got ${RC}"
+[[ ! -e "${node_new_home}/.local/share/zerodeck/node/node-v${node_version}.new" ]] \
+  || fail "interrupted Node.js bootstrap left node-v*.new staging directory behind"
+if find "${node_new_home}/.local/share/zerodeck" -maxdepth 2 -name '.node-extract.*' -print -quit 2>/dev/null | grep -q .; then
+  fail "interrupted Node.js staging left extraction temp directories behind"
+fi
+[[ ! -e "${node_new_home}/.local/share/zerodeck/node/node-v${node_version}" ]] \
+  || fail "interrupted Node.js bootstrap installed Node.js"
+
 node_npm_log="${WORK}/node-npm.log"
 node_port="$(find_free_port)"
 run_capture "${out_file}" env \
@@ -770,6 +912,7 @@ run_capture "${out_file}" env \
   XDG_STATE_HOME="${good_home}/.local/state" PATH="${node_sha_bin}:${BASE_PATH}" \
   ZERODECK_NODE_TARBALL="${node_tarball}" ZERODECK_PNPM_TARBALL="${pnpm_tarball}" \
   FAKE_NPM_LOG="${node_npm_log}" \
+  NODE_NEW_PROBE="${good_home}/.local/share/zerodeck/node/node-v${node_version}.new/sentinel" \
   "${DEV}" --native --home "${good_home}/devhome" --port "${node_port}" \
   --no-demo-plugin bootstrap --yes --build-only
 [[ "${RC}" -eq 0 ]] || fail "user-space Node/pnpm bootstrap expected exit 0, got ${RC}"
@@ -788,6 +931,8 @@ fi
 if find "${good_home}/.local/share/zerodeck" -maxdepth 2 \( -name '.node-extract.*' -o -name '.blood-extract.*' \) -print -quit | grep -q .; then
   fail "extraction temp directories were left behind"
 fi
+[[ -f "${good_home}/.local/share/zerodeck/node/node-v${node_version}.new/sentinel" ]] \
+  || fail "successful Node install deleted a later node-v*.new directory left untracked by rotate"
 
 # A missing user-space Blood can also be built from scratch when Node is fetched; here we only
 # verify the tampered Node archive fails closed.

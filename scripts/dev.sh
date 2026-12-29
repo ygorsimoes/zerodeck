@@ -6,6 +6,21 @@
 # prepares a dev home and runs zerodeckd on 127.0.0.1:1337.
 set -euo pipefail
 
+TEMP_DIRS=()
+cleanup_temp_dirs() {
+  local dir
+  if [[ ${#TEMP_DIRS[@]} -gt 0 ]]; then
+    for dir in "${TEMP_DIRS[@]}"; do
+      if [[ -n "${dir}" && -d "${dir}" ]]; then
+        rm -rf "${dir}" 2>/dev/null || true
+      fi
+    done
+    TEMP_DIRS=()
+  fi
+}
+trap cleanup_temp_dirs EXIT
+trap 'cleanup_temp_dirs; exit 130' INT TERM HUP
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 HOME_DIR=""
@@ -18,6 +33,7 @@ PNPM_VERSION=""
 NODE_VERSION=""
 NODE_SHA256_AMD64=""
 NODE_SHA256_ARM64=""
+PNPM_SHA256=""
 BUILD_FRONTEND=1
 DEMO_PLUGIN=1
 CEF_CHECK=1
@@ -45,6 +61,7 @@ CACHE_PARENT=""
 LOCK_PATH=""
 LOCK_FD=""
 CHECK_DETAIL=""
+CHECK_PATH=""
 PYTHON_BIN=""
 FRONTEND_DIR=""
 FRONTEND_EXPECTED=0
@@ -54,6 +71,8 @@ LOG_FILE=""
 SUBCMD_SET=0
 PORT_SET=0
 MODE_SET=0
+DOCKER_SET=0
+NATIVE_SET=0
 BOOTSTRAP_NEEDS_INSTALL=0
 DOCTOR_OK=0
 DOCTOR_WARN=0
@@ -75,8 +94,8 @@ Usage:
   ./scripts/dev --help               show this help
 
 Entry point:
-  ./scripts/dev is the canonical command. ./scripts/dev.sh is an equivalent alias and
-  ./scripts/dev-run.sh is a legacy compatibility shim; all three accept the same arguments.
+  ./scripts/dev is the canonical command. ./scripts/dev.sh is an equivalent alias; both
+  accept the same arguments.
 
 Global options (accepted before or after the subcommand, by every subcommand):
   --root DIR          Repository root containing workspace.blood (default: script parent)
@@ -99,7 +118,7 @@ Run/bootstrap options:
   --yes, -y           Non-interactive (bootstrap downloads, clean removal)
 
 Run options:
-  --check             Legacy dev-run.sh option: run `check` instead of launching
+  --check             Run `check` instead of launching
 
 Doctor options:
   --port N            Port to probe (default: 1337 or $SERVER_PORT)
@@ -115,9 +134,9 @@ Bootstrap downloads the pinned Blood tarball only after checking the compiler pr
 (Clang >= 16, lld, libssl-dev and libsodium-dev headers); it verifies the SHA-256 from
 tools/blood/toolchain.env fail-closed and installs under
 ${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck (bin/, std-store/). With --native, a missing
-frontend toolchain installs the pinned Node.js tarball from tools/node-toolchain.env
-(SHA-256 verified) plus pnpm@<packageManager> via its npm into the same user-space tree.
-Docker frontend builds use the lightweight `frontend-build` image (~450 MB) with a
+frontend toolchain installs the pinned Node.js tarball and the pinned pnpm tarball from
+tools/node-toolchain.env (both SHA-256 verified fail-closed) into the same user-space tree.
+Docker frontend builds use the lightweight `frontend-build` image (~456 MB) with a
 persistent pnpm store under ${XDG_CACHE_HOME:-$HOME/.cache}/pnpm.
 
 Options are validated against the selected subcommand; incompatible flags exit 2.
@@ -180,8 +199,8 @@ while [[ $# -gt 0 ]]; do
     --build-only) BUILD_ONLY=1; shift ;;
     --force-rebuild|--rebuild) FORCE_REBUILD=1; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    --docker) MODE="docker"; MODE_SET=1; shift ;;
-    --native) MODE="native"; MODE_SET=1; shift ;;
+    --docker) MODE="docker"; MODE_SET=1; DOCKER_SET=1; shift ;;
+    --native) MODE="native"; MODE_SET=1; NATIVE_SET=1; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -y|--yes) YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -191,6 +210,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "${DOCKER_SET}" -eq 1 && "${NATIVE_SET}" -eq 1 ]]; then
+  die_usage "the argument '--docker' cannot be used with '--native'"
+fi
 [[ "${PORT}" =~ ^[1-9][0-9]*$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
   || die_usage "invalid port: ${PORT} (expected 1-65535)"
 [[ "${PORT_SET}" -eq 0 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" || "${SUBCMD}" == "doctor" ]] \
@@ -231,6 +253,7 @@ if [[ -f "${NODE_TOOLCHAIN_ENV}" ]]; then
   NODE_VERSION="$(sed -n 's/^NODE_VERSION=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
   NODE_SHA256_AMD64="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
   NODE_SHA256_ARM64="$(sed -n 's/^NODE_SHA256_ARM64=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
+  PNPM_SHA256="$(sed -n 's/^PNPM_SHA256=//p' "${NODE_TOOLCHAIN_ENV}" | head -n 1)"
 fi
 
 REPO_WRITABLE=0
@@ -239,6 +262,9 @@ if [[ "${HOME_SET}" -eq 0 ]]; then
   if [[ "${REPO_WRITABLE}" -eq 1 ]]; then
     HOME_DIR="${ROOT}/.dev-home"
   else
+    if [[ -z "${XDG_STATE_HOME:-}" && -z "${HOME:-}" ]]; then
+      die "cannot resolve the default dev home: HOME is unset and XDG_STATE_HOME is empty" "set HOME or XDG_STATE_HOME, or pass --home DIR"
+    fi
     HOME_DIR="${XDG_STATE_HOME:-${HOME:-}/.local/state}/zerodeck/dev-home"
   fi
 fi
@@ -248,6 +274,9 @@ case "${HOME_DIR}" in
 esac
 HOME_DIR="$(canonical_path "${HOME_DIR}")"
 
+if [[ -z "${XDG_DATA_HOME:-}" && -z "${HOME:-}" ]]; then
+  die "cannot resolve the user-space data directory: HOME is unset and XDG_DATA_HOME is empty" "set HOME or XDG_DATA_HOME, or pass --home DIR"
+fi
 XDG_DATA_HOME_EFF="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
 DATA_ROOT="$(canonical_path "${XDG_DATA_HOME_EFF}/zerodeck")"
 USER_BLOOD_BIN="${DATA_ROOT}/bin/blood"
@@ -478,24 +507,30 @@ resolve_cache_paths() {
 }
 
 dir_writable_problem() {
-  local path="$1" existing="$1" parent owner
+  local path="$1" existing="$1" parent owner mode allow_sticky="${2:-0}"
   while [[ ! -e "${existing}" ]]; do
     parent="$(dirname "${existing}")"
     if [[ "${parent}" == "${existing}" ]]; then break; fi
     existing="${parent}"
   done
   if [[ ! -d "${existing}" ]]; then
-    CHECK_DETAIL="${path} exists but is not a directory"
+    CHECK_PATH="${existing}"
+    CHECK_DETAIL="${existing} exists but is not a directory (for ${path})"
     return 1
   fi
   if [[ "${existing}" == "${path}" ]]; then
     owner="$(stat -c '%u' "${path}" 2>/dev/null || printf '?')"
     if [[ "${owner}" != "$(id -u)" ]]; then
-      CHECK_DETAIL="${path} is owned by uid ${owner} (you are uid $(id -u))"
-      return 1
+      mode="$(stat -c '%a' "${path}" 2>/dev/null || printf '0')"
+      if ! { [[ "${allow_sticky}" -eq 1 ]] && (( (8#${mode:-0} & 8#1000) != 0 )) && (( (8#${mode:-0} & 8#0002) != 0 )); }; then
+        CHECK_PATH="${path}"
+        CHECK_DETAIL="${path} is owned by uid ${owner} (you are uid $(id -u))"
+        return 1
+      fi
     fi
   fi
   if [[ ! -w "${existing}" || ! -x "${existing}" ]]; then
+    CHECK_PATH="${existing}"
     CHECK_DETAIL="${path} is not writable by $(id -un) (uid $(id -u))"
     return 1
   fi
@@ -509,10 +544,12 @@ lock_file_problem() {
   local owner
   owner="$(stat -c '%u' "${LOCK_PATH}" 2>/dev/null || printf '?')"
   if [[ "${owner}" != "$(id -u)" ]]; then
+    CHECK_PATH="${LOCK_PATH}"
     CHECK_DETAIL="lock file ${LOCK_PATH} is owned by uid ${owner} (you are uid $(id -u))"
     return 1
   fi
   if [[ ! -w "${LOCK_PATH}" ]]; then
+    CHECK_PATH="${LOCK_PATH}"
     CHECK_DETAIL="lock file ${LOCK_PATH} is not writable by $(id -un)"
     return 1
   fi
@@ -520,11 +557,12 @@ lock_file_problem() {
 }
 
 check_cache_writable() {
+  CHECK_PATH=""
   resolve_cache_paths || { CHECK_DETAIL="cannot locate the Blood cache (set ZERODECK_BLOOD_CACHE, XDG_CACHE_HOME or HOME)"; return 1; }
   if ! dir_writable_problem "${CACHE_HOST}"; then
     return 1
   fi
-  if [[ "${CACHE_PARENT}" != "${CACHE_HOST}" ]] && ! dir_writable_problem "${CACHE_PARENT}"; then
+  if [[ "${CACHE_PARENT}" != "${CACHE_HOST}" ]] && ! dir_writable_problem "${CACHE_PARENT}" 1; then
     return 1
   fi
   if ! lock_file_problem; then
@@ -533,9 +571,13 @@ check_cache_writable() {
   return 0
 }
 
-cache_guidance() {
-  local detail="$1"
-  printf '%s' "${detail}; chown -R \"$(id -u):$(id -g)\" the cache path or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+cache_fix_hint() {
+  local path="${CHECK_PATH:-${CACHE_HOST:-${CACHE_PARENT:-}}}"
+  if [[ -z "${path}" ]]; then
+    printf 'set ZERODECK_BLOOD_CACHE=<writable-dir>'
+  else
+    printf 'chown -R "%s:%s" "%s" or set ZERODECK_BLOOD_CACHE=<writable-dir>' "$(id -u)" "$(id -g)" "${path}"
+  fi
 }
 
 free_kb_for_path() {
@@ -549,6 +591,97 @@ free_kb_for_path() {
   if [[ "${kb}" =~ ^[0-9]+$ ]]; then
     printf '%s' "${kb}"
   fi
+}
+
+path_device() {
+  local path="$1" existing="$1" parent
+  while [[ ! -e "${existing}" ]]; do
+    parent="$(dirname "${existing}")"
+    if [[ "${parent}" == "${existing}" ]]; then break; fi
+    existing="${parent}"
+  done
+  stat -c '%d' "${existing}" 2>/dev/null || true
+}
+
+tar_verbose_has_unsafe_links() {
+  local verbose="$1"
+  printf '%s\n' "${verbose}" | awk '
+    function normalize(path, base, parts, n, i, p, depth, out, res) {
+      n = split((base == "" ? path : base "/" path), parts, "/")
+      depth = 0
+      for (i = 1; i <= n; i++) {
+        p = parts[i]
+        if (p == "" || p == ".") continue
+        if (p == "..") {
+          if (depth == 0) return "ESCAPED"
+          depth--
+          out[depth] = ""
+        } else {
+          depth++
+          out[depth] = p
+        }
+      }
+      res = ""
+      for (i = 1; i <= depth; i++) res = (res == "" ? out[i] : res "/" out[i])
+      return res
+    }
+    {
+      line = $0
+      for (i = 0; i < 5; i++) sub(/^[^ ]+ +/, "", line)
+      idx = index(line, " -> ")
+      kind = "symlink"
+      if (idx > 0) {
+        name = substr(line, 1, idx - 1)
+        target = substr(line, idx + 4)
+      } else {
+        idx = index(line, " link to ")
+        if (idx <= 0) next
+        kind = "hardlink"
+        name = substr(line, 1, idx - 1)
+        target = substr(line, idx + 9)
+      }
+      if (target == "") next
+      if (target ~ /^\//) {
+        found = 1
+        next
+      }
+      base = ""
+      if (kind == "symlink") {
+        slash = 0
+        for (i = length(name); i > 0; i--) {
+          if (substr(name, i, 1) == "/") {
+            slash = i
+            break
+          }
+        }
+        if (slash > 0) base = substr(name, 1, slash - 1)
+      }
+      resolved = normalize(target, base)
+      if (resolved == "ESCAPED" || resolved ~ /^\.\.(\/|$)/) found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+rotate_directory() {
+  local staged="$1" target="$2" backup="${2}.old"
+  rm -rf "${backup}" || return 1
+  local had_old=0
+  if [[ -e "${target}" || -L "${target}" ]]; then
+    if ! mv "${target}" "${backup}"; then
+      return 1
+    fi
+    had_old=1
+  fi
+  if ! mv "${staged}" "${target}"; then
+    if [[ "${had_old}" -eq 1 ]]; then
+      mv "${backup}" "${target}" 2>/dev/null || true
+    fi
+    rm -rf "${staged}" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "${backup}" 2>/dev/null || true
+  return 0
 }
 
 ensure_free_space() {
@@ -623,7 +756,7 @@ preflight_runtime_libs() {
 
 preflight_cache() {
   if ! check_cache_writable; then
-    die "cannot use Blood cache: ${CHECK_DETAIL}" "chown -R \"$(id -u):$(id -g)\" \"${CACHE_HOST:-${CACHE_PARENT:-}}\" or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+    die "cannot use Blood cache: ${CHECK_DETAIL}" "$(cache_fix_hint)"
   fi
 }
 
@@ -685,7 +818,7 @@ tcp_open() {
 init_cache() {
   resolve_cache_paths || die "cannot locate the Blood cache" "set ZERODECK_BLOOD_CACHE, XDG_CACHE_HOME or HOME to a directory outside the checkout"
   if ! check_cache_writable; then
-    die "cannot use Blood cache: ${CHECK_DETAIL}" "chown -R \"$(id -u):$(id -g)\" \"${CACHE_HOST:-${CACHE_PARENT:-}}\" or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+    die "cannot use Blood cache: ${CHECK_DETAIL}" "$(cache_fix_hint)"
   fi
   mkdir -p "${CACHE_HOST}" || die "cannot create Blood cache ${CACHE_HOST}" "set ZERODECK_BLOOD_CACHE to a writable directory"
   if command -v flock >/dev/null 2>&1 && [[ -z "${LOCK_FD}" ]]; then
@@ -700,7 +833,7 @@ init_cache() {
 
 require_cache_writable() {
   if ! check_cache_writable; then
-    die "cannot use Blood cache: ${CHECK_DETAIL}" "chown -R \"$(id -u):$(id -g)\" \"${CACHE_HOST:-${CACHE_PARENT:-}}\" or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+    die "cannot use Blood cache: ${CHECK_DETAIL}" "$(cache_fix_hint)"
   fi
 }
 
@@ -845,7 +978,7 @@ ensure_frontend_image() {
   if docker image inspect "${FRONTEND_IMAGE}" >/dev/null 2>&1; then
     return 0
   fi
-  printf 'dev: building lightweight frontend image %s (Node/pnpm toolchain, about 450 MB)...\n' "${FRONTEND_IMAGE}" >&2
+  printf 'dev: building lightweight frontend image %s (Node/pnpm toolchain, about 456 MB)...\n' "${FRONTEND_IMAGE}" >&2
   ensure_free_space "${ROOT}" 819200 "Docker image ${FRONTEND_IMAGE}"
   local build_args=(
     --build-arg "PNPM_VERSION=${PNPM_VERSION}"
@@ -862,7 +995,14 @@ install_user_frontend_toolchain() {
   if [[ -z "${NODE_VERSION}" ]]; then
     die "frontend build requires Node.js >= 26 and pnpm ${PNPM_VERSION}; tools/node-toolchain.env is missing the Node pin (native mode never invokes Docker)" "restore tools/node-toolchain.env, install Node.js >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox; run ./scripts/dev doctor"
   fi
-  local node_arch="" sha="" url="" tarball="" source_label="" bytes="" actual="" listing="" tmp="" node_bin="" src_root="" installed_version=""
+  if ! command -v xz >/dev/null 2>&1; then
+    die "xz is required to extract the pinned Node.js ${NODE_VERSION} tarball, but xz was not found on PATH (native mode never invokes Docker)" "use Docker (--docker) or a Distrobox container (the pinned images include xz-utils), pass --no-frontend, or run ./scripts/dev doctor"
+  fi
+  if [[ ! "${PNPM_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    die "tools/node-toolchain.env is missing a valid pnpm SHA-256 pin" "restore PNPM_SHA256 (64 hex characters) in tools/node-toolchain.env"
+  fi
+  local node_arch="" sha="" url="" tarball="" source_label="" bytes="" actual="" listing="" verbose="" tmp="" node_bin="" src_root="" installed_version=""
+  local pnpm_tarball="" pnpm_url="" pnpm_source_label="" pnpm_bytes="" pnpm_actual=""
   case "$(uname -m)" in
     x86_64|amd64) node_arch="x64"; sha="${NODE_SHA256_AMD64}" ;;
     aarch64|arm64) node_arch="arm64"; sha="${NODE_SHA256_ARM64}" ;;
@@ -914,14 +1054,19 @@ install_user_frontend_toolchain() {
     die "SHA-256 verification failed for Node.js ${NODE_VERSION} (${source_label}): expected ${sha}, got ${actual}" "refusing to install unverified Node.js; remove ${tarball} and retry, or install Node.js >= 26 and pnpm@${PNPM_VERSION} on PATH"
   fi
   if ! listing="$(tar -tJf "${tarball}" 2>/dev/null)"; then
-    die "cannot list Node.js tarball ${tarball} (is xz available?)" "install xz-utils, pass --no-frontend, or use --docker / Distrobox"
+    die "cannot list Node.js tarball ${tarball}" "use --docker or a Distrobox container with xz, pass --no-frontend, or run ./scripts/dev doctor"
   fi
   if printf '%s\n' "${listing}" | grep -E '(^/|(^|/)\.\.(/|$))' >/dev/null; then
     die "refusing Node.js tarball with unsafe paths: ${tarball}" "use the official pinned archive"
   fi
+  verbose="$(tar -tJvf "${tarball}" 2>/dev/null)" || die "cannot inspect Node.js tarball ${tarball}" "use the official pinned archive"
+  if tar_verbose_has_unsafe_links "${verbose}"; then
+    die "refusing Node.js tarball with unsafe link targets: ${tarball}" "use the official pinned archive"
+  fi
   mkdir -p "${DATA_ROOT}/node" || die "cannot create ${DATA_ROOT}/node" "set XDG_DATA_HOME to a writable directory"
   ensure_free_space "${DATA_ROOT}" 262144 "Node.js ${NODE_VERSION} extraction into ${DATA_ROOT}"
   tmp="$(mktemp -d "${DATA_ROOT}/node/.node-extract.XXXXXX")" || die "cannot create temp directory under ${DATA_ROOT}/node" "check permissions on ${DATA_ROOT}/node"
+  TEMP_DIRS+=("${tmp}")
   if ! tar -xJf "${tarball}" -C "${tmp}"; then
     rm -rf "${tmp}"
     die "cannot extract Node.js tarball ${tarball}" "remove the archive and retry"
@@ -942,15 +1087,60 @@ install_user_frontend_toolchain() {
     die "Node.js tarball reported '${installed_version:-no version}', expected v${NODE_VERSION}" "use the official pinned archive"
   fi
   rm -rf "${USER_NODE_DIR}.new"
-  cp -a "${src_root}" "${USER_NODE_DIR}.new" || { rm -rf "${tmp}"; die "cannot copy Node.js into ${USER_NODE_DIR}" "check permissions on ${DATA_ROOT}/node"; }
-  rm -rf "${USER_NODE_DIR}"
-  mv "${USER_NODE_DIR}.new" "${USER_NODE_DIR}"
+  cp -a "${src_root}" "${USER_NODE_DIR}.new" || { rm -rf "${tmp}" "${USER_NODE_DIR}.new"; die "cannot copy Node.js into ${USER_NODE_DIR}" "check permissions on ${DATA_ROOT}/node"; }
+  if ! rotate_directory "${USER_NODE_DIR}.new" "${USER_NODE_DIR}"; then
+    die "cannot replace ${USER_NODE_DIR} atomically" "check permissions on ${DATA_ROOT}/node; the previous Node.js install was restored"
+  fi
   rm -rf "${tmp}"
   printf 'dev: installed pinned Node.js %s at %s\n' "${NODE_VERSION}" "${USER_NODE_DIR}"
+  if [[ -n "${ZERODECK_PNPM_TARBALL:-}" ]]; then
+    pnpm_tarball="${ZERODECK_PNPM_TARBALL}"
+    [[ -f "${pnpm_tarball}" && -r "${pnpm_tarball}" ]] || die "ZERODECK_PNPM_TARBALL is not a readable file: ${pnpm_tarball}" "point ZERODECK_PNPM_TARBALL at the pinned pnpm archive"
+    pnpm_source_label="${pnpm_tarball}"
+    pnpm_bytes="$(wc -c < "${pnpm_tarball}" | tr -d ' ' || true)"
+  else
+    mkdir -p "${CACHE_HOST}/downloads" || die "cannot create download directory ${CACHE_HOST}/downloads" "set ZERODECK_BLOOD_CACHE, XDG_CACHE_HOME or HOME to a writable directory"
+    pnpm_tarball="${CACHE_HOST}/downloads/pnpm-${PNPM_VERSION}.tgz"
+    pnpm_url="https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz"
+    pnpm_source_label="${pnpm_url}"
+    if [[ ! -f "${pnpm_tarball}" ]]; then
+      if [[ "${YES}" -eq 0 ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+          printf 'dev: download pinned pnpm %s from %s? [y/N] ' "${PNPM_VERSION}" "${pnpm_url}"
+          local ans=""
+          IFS= read -r ans || true
+          case "${ans}" in
+            y|Y|yes|YES) ;;
+            *) die "frontend build requires pnpm ${PNPM_VERSION}; the pinned pnpm download was declined (native mode never invokes Docker)" "run ./scripts/dev bootstrap --native --yes, install pnpm@${PNPM_VERSION} on PATH, pass --no-frontend, or use --docker / Distrobox; run ./scripts/dev doctor" ;;
+          esac
+        else
+          die "frontend build requires pnpm ${PNPM_VERSION}; downloading the pinned pnpm tarball needs --yes (native mode never invokes Docker)" "rerun ./scripts/dev bootstrap --native --yes, install pnpm@${PNPM_VERSION} on PATH, pass --no-frontend, or use --docker / Distrobox; run ./scripts/dev doctor"
+        fi
+      fi
+      printf 'dev: downloading pinned pnpm %s tarball\n' "${PNPM_VERSION}"
+      printf '  url: %s\n  sha256: %s\n' "${pnpm_url}" "${PNPM_SHA256}"
+      ensure_free_space "${CACHE_HOST}" 16384 "pinned pnpm ${PNPM_VERSION} download"
+      if ! download_file "${pnpm_url}" "${pnpm_tarball}"; then
+        die "failed to download pinned pnpm ${PNPM_VERSION} from ${pnpm_url}" "check network access, pass --no-frontend, install pnpm@${PNPM_VERSION} on PATH, or use --docker / Distrobox"
+      fi
+    else
+      printf 'dev: using cached pnpm tarball %s\n' "${pnpm_tarball}"
+    fi
+    pnpm_bytes=""
+  fi
+  if [[ -n "${ZERODECK_PNPM_TARBALL:-}" ]]; then
+    printf 'dev: pnpm tarball: %s (%s bytes)\n  sha256: %s\n' "${pnpm_source_label}" "${pnpm_bytes:-unknown}" "${PNPM_SHA256}"
+  fi
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify pnpm" "provide sha256sum (GNU coreutils) and retry"
+  pnpm_actual="$(sha256sum "${pnpm_tarball}" | awk '{print $1}')"
+  if [[ "${pnpm_actual}" != "${PNPM_SHA256}" ]]; then
+    if [[ -z "${ZERODECK_PNPM_TARBALL:-}" ]]; then rm -f "${pnpm_tarball}" || true; fi
+    die "SHA-256 verification failed for pnpm ${PNPM_VERSION} (${pnpm_source_label}): expected ${PNPM_SHA256}, got ${pnpm_actual}" "refusing to install unverified pnpm; remove ${pnpm_tarball} and retry, or install pnpm@${PNPM_VERSION} on PATH"
+  fi
   mkdir -p "${USER_PNPM_PREFIX}" || die "cannot create ${USER_PNPM_PREFIX}" "check permissions on ${DATA_ROOT}"
   if ! PATH="${USER_NODE_DIR}/bin:${PATH}" "${USER_NODE_DIR}/bin/npm" install --global --no-fund --no-audit \
-    --prefix "${USER_PNPM_PREFIX}" "pnpm@${PNPM_VERSION}"; then
-    die "failed to install pnpm@${PNPM_VERSION} with the pinned Node.js ${NODE_VERSION}" "check network access or npm cache, install pnpm@${PNPM_VERSION} on PATH, pass --no-frontend, or use --docker / Distrobox"
+    --prefix "${USER_PNPM_PREFIX}" "${pnpm_tarball}"; then
+    die "failed to install pinned pnpm ${PNPM_VERSION} from ${pnpm_tarball} with the pinned Node.js ${NODE_VERSION}" "check permissions on ${USER_PNPM_PREFIX}, install pnpm@${PNPM_VERSION} on PATH, pass --no-frontend, or use --docker / Distrobox"
   fi
   installed_version="$(PATH="${USER_NODE_DIR}/bin:${PATH}" "${USER_PNPM_PREFIX}/bin/pnpm" --version 2>/dev/null || true)"
   if [[ "${installed_version}" != "${PNPM_VERSION}" ]]; then
@@ -1168,6 +1358,34 @@ run_check() {
 # Bootstrap (user-space Blood install)
 # ---------------------------------------------------------------------------
 
+header_search_dirs() {
+  local dir pkg inc
+  printf '%s\n' /usr/include /usr/local/include
+  for dir in /usr/include/*-linux-gnu; do
+    if [[ -d "${dir}" ]]; then
+      printf '%s\n' "${dir}"
+    fi
+  done
+  if command -v pkg-config >/dev/null 2>&1; then
+    for pkg in openssl libsodium; do
+      inc="$(pkg-config --variable=includedir "${pkg}" 2>/dev/null || true)"
+      if [[ -n "${inc}" && -d "${inc}" ]]; then
+        printf '%s\n' "${inc}"
+      fi
+    done
+  fi
+}
+
+header_present() {
+  local rel="$1" dir
+  while IFS= read -r dir; do
+    if [[ -n "${dir}" && -f "${dir}/${rel}" ]]; then
+      return 0
+    fi
+  done < <(header_search_dirs)
+  return 1
+}
+
 check_bootstrap_toolchain() {
   TOOLCHAIN_MISSING=""
   local missing=() clang_bin="" clang_ver="" lld_bin="" tmp=""
@@ -1184,10 +1402,10 @@ check_bootstrap_toolchain() {
   if [[ -z "${lld_bin}" ]]; then
     missing+=("lld")
   fi
-  if [[ ! -f /usr/include/openssl/ssl.h && ! -f /usr/local/include/openssl/ssl.h ]]; then
+  if ! header_present "openssl/ssl.h"; then
     missing+=("libssl-dev headers (openssl/ssl.h)")
   fi
-  if [[ ! -f /usr/include/sodium.h && ! -f /usr/local/include/sodium.h ]]; then
+  if ! header_present "sodium.h"; then
     missing+=("libsodium-dev headers (sodium.h)")
   fi
   if [[ ${#missing[@]} -gt 0 ]]; then
@@ -1296,7 +1514,8 @@ bootstrap_resolve_runtime() {
 }
 
 download_file() {
-  local url="$1" out="$2" tmp="${out}.part"
+  local url="$1" out="$2"
+  local tmp="${out}.part"
   rm -f "${tmp}"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --retry 2 -o "${tmp}" "${url}" || { rm -f "${tmp}"; return 1; }
@@ -1321,7 +1540,7 @@ PY
 }
 
 bootstrap_install_user_blood() {
-  local arch sha url tarball source_label actual bytes tmp blood_bin src_root version_line version_token
+  local arch sha url tarball source_label actual bytes tmp blood_bin src_root version_line version_token verbose=""
   case "$(uname -m)" in
     x86_64|amd64) arch="x86_64"; sha="${BLOOD_SHA256_AMD64}" ;;
     aarch64|arm64) arch="aarch64"; sha="${BLOOD_SHA256_ARM64}" ;;
@@ -1379,9 +1598,14 @@ bootstrap_install_user_blood() {
   if printf '%s\n' "${listing}" | grep -E '(^/|(^|/)\.\.(/|$))' >/dev/null; then
     bootstrap_die "refusing Blood tarball with unsafe paths: ${tarball}" "use the official pinned archive"
   fi
+  verbose="$(tar -tzvf "${tarball}" 2>/dev/null)" || bootstrap_die "cannot inspect Blood tarball ${tarball}" "use the official pinned archive"
+  if tar_verbose_has_unsafe_links "${verbose}"; then
+    bootstrap_die "refusing Blood tarball with unsafe link targets: ${tarball}" "use the official pinned archive"
+  fi
   mkdir -p "${DATA_ROOT}" || bootstrap_die "cannot create ${DATA_ROOT}" "set XDG_DATA_HOME to a writable directory"
   ensure_free_space "${DATA_ROOT}" 409600 "Blood extraction into ${DATA_ROOT}"
   tmp="$(mktemp -d "${DATA_ROOT}/.blood-extract.XXXXXX")" || bootstrap_die "cannot create temp directory under ${DATA_ROOT}" "check permissions on ${DATA_ROOT}"
+  TEMP_DIRS+=("${tmp}")
   if ! tar -xzf "${tarball}" -C "${tmp}"; then
     rm -rf "${tmp}"
     bootstrap_die "cannot extract Blood tarball ${tarball}" "remove the archive and retry"
@@ -1401,8 +1625,10 @@ bootstrap_install_user_blood() {
   install -m 0755 "${blood_bin}" "${DATA_ROOT}/bin/blood.new" || { rm -rf "${tmp}"; bootstrap_die "cannot install blood binary" "check permissions on ${DATA_ROOT}/bin"; }
   rm -rf "${DATA_ROOT}/std-store.new"
   cp -a "${src_root}/std-store" "${DATA_ROOT}/std-store.new" || { rm -rf "${tmp}" "${DATA_ROOT}/std-store.new"; bootstrap_die "cannot copy std-store" "check permissions on ${DATA_ROOT}"; }
-  rm -rf "${DATA_ROOT}/std-store"
-  mv "${DATA_ROOT}/std-store.new" "${DATA_ROOT}/std-store"
+  if ! rotate_directory "${DATA_ROOT}/std-store.new" "${DATA_ROOT}/std-store"; then
+    rm -f "${DATA_ROOT}/bin/blood.new"
+    bootstrap_die "cannot replace ${DATA_ROOT}/std-store atomically" "check permissions on ${DATA_ROOT}; the previous std-store was restored"
+  fi
   mv -f "${DATA_ROOT}/bin/blood.new" "${DATA_ROOT}/bin/blood"
   if [[ -d "${src_root}/share/migrations" ]]; then
     mkdir -p "${DATA_ROOT}/share/blood"
@@ -1558,6 +1784,7 @@ stop_daemon() {
 
 on_signal() {
   stop_daemon
+  cleanup_temp_dirs
   printf '\ndev: stopped.\n' >&2
   exit 0
 }
@@ -1604,7 +1831,7 @@ launch_daemon() {
   DAEMON_PID=$!
   printf '%s\n' "${DAEMON_PID}" > "${HOME_DIR}/daemon.pid"
   trap on_signal INT TERM
-  trap 'rm -f "${HOME_DIR}/daemon.pid" 2>/dev/null || true' EXIT
+  trap 'cleanup_temp_dirs; rm -f "${HOME_DIR}/daemon.pid" 2>/dev/null || true' EXIT
 
   local deadline=$((SECONDS + 20)) ready=0 token="" body=""
   while (( SECONDS < deadline )); do
@@ -1820,14 +2047,21 @@ doctor() {
   else
     doc_warn "lld" "not found (needed for native Blood builds)" "put lld on PATH or use --docker"
   fi
-  if [[ -f /usr/include/openssl/ssl.h || -f /usr/local/include/openssl/ssl.h ]]; then
+  if command -v xz >/dev/null 2>&1; then
+    doc_ok "xz" "present ($(command -v xz))"
+  elif [[ "${native_needed}" -eq 1 ]]; then
+    doc_fail "xz" "not found on PATH (needed to extract the pinned Node.js tarball in native mode)" "use Docker (--docker) or a Distrobox container (the pinned images include xz-utils), or pass --no-frontend"
+  else
+    doc_warn "xz" "not found on PATH (needed to extract the pinned Node.js tarball in native mode)" "use Docker (--docker) or a Distrobox container (the pinned images include xz-utils), or pass --no-frontend"
+  fi
+  if header_present "openssl/ssl.h"; then
     doc_ok "libssl-dev" "headers present (openssl/ssl.h)"
   elif [[ "${native_needed}" -eq 1 ]]; then
     doc_fail "libssl-dev" "headers missing (openssl/ssl.h)" "provide OpenSSL development headers or use --docker"
   else
     doc_warn "libssl-dev" "headers missing (openssl/ssl.h)" "provide OpenSSL development headers for native builds or use --docker"
   fi
-  if [[ -f /usr/include/sodium.h || -f /usr/local/include/sodium.h ]]; then
+  if header_present "sodium.h"; then
     doc_ok "libsodium-dev" "headers present (sodium.h)"
   elif [[ "${native_needed}" -eq 1 ]]; then
     doc_fail "libsodium-dev" "headers missing (sodium.h)" "provide libsodium development headers or use --docker"
@@ -1878,7 +2112,7 @@ doctor() {
     if docker image inspect "${FRONTEND_IMAGE}" >/dev/null 2>&1; then
       doc_ok "frontend image" "${FRONTEND_IMAGE} present"
     else
-      doc_warn "frontend image" "${FRONTEND_IMAGE} not built yet (frontend build will build ~450 MB)" "run ./scripts/dev setup; pass --no-frontend or install host Node/pnpm to avoid the image"
+      doc_warn "frontend image" "${FRONTEND_IMAGE} not built yet (frontend build will build ~456 MB)" "run ./scripts/dev setup; pass --no-frontend or install host Node/pnpm to avoid the image"
     fi
   fi
 
@@ -1948,10 +2182,11 @@ doctor() {
   if check_cache_writable; then
     doc_ok "blood cache" "${CACHE_HOST} writable (lock ${LOCK_PATH})"
   else
-    doc_fail "blood cache" "${CHECK_DETAIL}" "chown -R \"$(id -u):$(id -g)\" \"${CACHE_HOST:-${CACHE_PARENT:-}}\" or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+    doc_fail "blood cache" "${CHECK_DETAIL}" "$(cache_fix_hint)"
   fi
-  local free_kb disk_path
+  local free_kb disk_path disk_dev extra_path extra_dev disk_label
   disk_path="${HOME_DIR}"
+  disk_dev="$(path_device "${disk_path}")"
   free_kb="$(free_kb_for_path "${disk_path}")"
   if [[ -n "${free_kb}" ]]; then
     if (( free_kb < 6291456 )); then
@@ -1962,6 +2197,29 @@ doctor() {
   else
     doc_warn "disk space" "could not determine free space at ${disk_path}" "check df -h output"
   fi
+  for extra_path in "${DATA_ROOT}" "${CACHE_HOST}"; do
+    [[ -n "${extra_path}" ]] || continue
+    [[ "${extra_path}" == "${disk_path}" ]] && continue
+    extra_dev="$(path_device "${extra_path}")"
+    if [[ -z "${disk_dev}" || -z "${extra_dev}" || "${extra_dev}" == "${disk_dev}" ]]; then
+      continue
+    fi
+    if [[ "${extra_path}" == "${DATA_ROOT}" ]]; then
+      disk_label="data"
+    else
+      disk_label="cache"
+    fi
+    free_kb="$(free_kb_for_path "${extra_path}")"
+    if [[ -n "${free_kb}" ]]; then
+      if (( free_kb < 6291456 )); then
+        doc_warn "disk space ${disk_label}" "$(awk -v kb="${free_kb}" 'BEGIN {printf "%.1f", kb / 1048576}') GiB free at ${extra_path} (warn below 6 GiB)" "free disk space or pass --no-frontend to skip the large frontend image"
+      else
+        doc_ok "disk space ${disk_label}" "$(awk -v kb="${free_kb}" 'BEGIN {printf "%.1f", kb / 1048576}') GiB free at ${extra_path}"
+      fi
+    else
+      doc_warn "disk space ${disk_label}" "could not determine free space at ${extra_path}" "check df -h output"
+    fi
+  done
 
   printf '\nNetwork\n'
   if command -v curl >/dev/null 2>&1; then

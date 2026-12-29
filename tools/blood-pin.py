@@ -29,6 +29,7 @@ WORKSPACE_REL = Path("workspace.blood")
 PACKAGE_LOCK_REL = Path("package.lock")
 LICENSES_REL = Path("package-licenses.json")
 PACKAGE_JSON_REL = Path("package.json")
+NODE_TOOLCHAIN_REL = Path("tools/node-toolchain.env")
 BLOOD_REPO_NORMALIZED = "https://github.com/anomalyco/blood"
 BLOOD_RELEASES_URL = "https://github.com/anomalyco/blood/releases/download"
 BLOOD_API_COMMITS_URL = "https://api.github.com/repos/anomalyco/blood/commits"
@@ -38,6 +39,14 @@ PIN_KEYS = (
     "BLOOD_SHA256_AMD64",
     "BLOOD_SHA256_ARM64",
     "BLOOD_COMMIT",
+)
+
+NODE_PIN_KEYS = (
+    "NODE_VERSION",
+    "NODE_SHA256_AMD64",
+    "NODE_SHA256_ARM64",
+    "PNPM_VERSION",
+    "PNPM_SHA256",
 )
 
 SHOW_FIELDS = {
@@ -171,6 +180,40 @@ def parse_pin_text(text: str) -> tuple[dict[str, str], list[str]]:
     for key in PIN_KEYS:
         if key not in values:
             errors.append(f"{PIN_REL}: missing pin key {key}")
+    return values, errors
+
+
+def parse_node_toolchain_text(text: str) -> tuple[dict[str, str], list[str]]:
+    values: dict[str, str] = {}
+    errors: list[str] = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            errors.append(f"{NODE_TOOLCHAIN_REL}:{lineno}: expected KEY=VALUE")
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key not in NODE_PIN_KEYS:
+            errors.append(f"{NODE_TOOLCHAIN_REL}:{lineno}: unknown pin key {key!r}")
+            continue
+        if key in values:
+            errors.append(f"{NODE_TOOLCHAIN_REL}:{lineno}: duplicate pin key {key}")
+            continue
+        values[key] = value
+    for key in NODE_PIN_KEYS:
+        if key not in values:
+            errors.append(f"{NODE_TOOLCHAIN_REL}: missing pin key {key}")
+    for key in ("NODE_SHA256_AMD64", "NODE_SHA256_ARM64", "PNPM_SHA256"):
+        value = values.get(key)
+        if value is not None and SHA256_RE.fullmatch(value) is None:
+            errors.append(f"pin {key} must be 64 hex characters: {value!r}")
+    for key in ("NODE_VERSION", "PNPM_VERSION"):
+        value = values.get(key)
+        if value is not None and parse_semver(value) is None:
+            errors.append(f"pin {key} is not valid SemVer: {value!r}")
     return values, errors
 
 
@@ -369,6 +412,29 @@ def run_check(repo_root: Path) -> int:
                     'scripts/dev.sh must declare PNPM_VERSION="<version>" or read packageManager '
                     'pnpm@<version> from package.json'
                 )
+            if "PNPM_SHA256" not in dev_text:
+                errors.append(
+                    "scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256 from "
+                    "tools/node-toolchain.env"
+                )
+            if "pnpm-${PNPM_VERSION}.tgz" not in dev_text and "pnpm-${pnpm_version}.tgz" not in dev_text:
+                errors.append(
+                    "scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball"
+                )
+
+    # Node.js + pnpm tarball pin: tools/node-toolchain.env must carry every digest fail-closed
+    # and its pnpm version must match package.json.
+    node_env_path = repo_root / NODE_TOOLCHAIN_REL
+    if not node_env_path.is_file():
+        errors.append(f"missing pin file {NODE_TOOLCHAIN_REL}")
+    else:
+        node_pin, node_errors = parse_node_toolchain_text(read_text(node_env_path))
+        errors.extend(node_errors)
+        if pnpm_version is not None and node_pin.get("PNPM_VERSION") not in (None, pnpm_version):
+            errors.append(
+                f"{NODE_TOOLCHAIN_REL} PNPM_VERSION {node_pin['PNPM_VERSION']!r} does not match "
+                f"package.json pnpm@{pnpm_version}"
+            )
 
     action = repo_root / ".github/actions/blood-image/action.yml"
     if action.is_file():

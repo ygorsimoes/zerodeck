@@ -56,7 +56,7 @@ cd zerodeck
 
 - Stock SteamOS ships neither Docker nor Blood `0.0.26` nor Clang/lld/OpenSSL/libsodium dev headers.
   Building from source requires a compiler toolchain or Docker (`linux/amd64` images); without
-  either, use a prebuilt user-space runtime payload (`~9.9 MB`: `zerodeckd`, `zerodeck`,
+  either, use a prebuilt user-space runtime payload (`~7.7 MB`: `zerodeckd`, `zerodeck`,
   `zerodeckctl`, `hosts/python`, `frontend/dist`) built on another Linux `x86_64` host.
 - Use `./scripts/dev bootstrap` to verify compiler prerequisites and install the pinned,
   SHA-256-verified user-space Blood tarball (and, with `--native`, the pinned Node.js tarball and

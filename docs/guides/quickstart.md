@@ -26,7 +26,7 @@ Be realistic about what `./scripts/dev` can do on a freshly formatted Deck with 
   `libssl-dev`, and `git`. Installing only the Blood tarball in user space is not enough to link
   ZeroDeck.
 - **Prebuilt bundle path:** if your Deck has neither a native compiler toolchain nor Docker, build
-  on another Linux `x86_64` host (with Docker or native Blood `0.0.26`) and copy the `~9.9 MB`
+  on another Linux `x86_64` host (with Docker or native Blood `0.0.26`) and copy the `~7.7 MB`
   runtime payload (`zerodeckd`, `zerodeck`, `zerodeckctl`, `hosts/python`, `frontend/dist`, and a
   plugin fixture) to `~/.local/share/zerodeck/`. `./scripts/dev bootstrap` installs the pinned,
   SHA-256-verified Blood tarball under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck` only after
@@ -94,14 +94,14 @@ No root privileges are needed.
 
 | Path / Artifact | Approximate size | Notes |
 |---|---|---|
-| Blood `0.0.26` tarball | `~137.5 MiB` (`~254 MiB` extracted) | SHA-256 verified against `tools/blood/toolchain.env` |
+| Blood `0.0.26` tarball | `~137.5 MiB` (`~253.4 MiB` extracted) | SHA-256 verified against `tools/blood/toolchain.env` |
 | Node.js `26.15.1` tarball (native frontend) | `~30 MB` (`~180 MB` extracted) | SHA-256 verified against `tools/node-toolchain.env`; installed with `pnpm@12.29.0` in user space |
-| Blood package cache | `~35 MB` fresh / `~238 MB` built | Stored outside the checkout (`${XDG_CACHE_HOME:-$HOME/.cache}/blood`) |
+| Blood package cache | `~38.0 MB` fresh / `~241.9 MB` built | Stored outside the checkout (`${XDG_CACHE_HOME:-$HOME/.cache}/blood`); decimal MB, measured on `0.0.26` |
 | pnpm store (Docker frontend) | `~108 MB` after first frontend build | Persistent cache under `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm` |
 | `zerodeck-frontend-build:local` | `~456 MB` displayed (`~115 MB` content) | Lightweight Node/pnpm image used by `./scripts/dev` for Docker frontend builds |
 | `zerodeck-blood-dev:0.0.26` | `~1.49 GB` displayed (`~384 MB` content) | Blood-only `linux/amd64` image used by `./scripts/dev --docker` and `just check-blood` |
 | `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image for `just setup` / `just check` (`~5.5 GB` combined with Blood image before cache/volumes) |
-| Prebuilt runtime payload | `~9.9 MB` | `zerodeckd` (`3.02 MiB`), `zerodeckctl` (`2.62 MiB`), `zerodeck` (`991 KiB`), Python host, `frontend/dist` |
+| Prebuilt runtime payload | `~7.7 MB` | `zerodeckd` (`3.02 MiB`), `zerodeckctl` (`2.62 MiB`), `zerodeck` (`991 KiB`), Python host, `frontend/dist`; decimal MB, measured on `0.0.26` |
 
 ### What `./scripts/dev` does
 

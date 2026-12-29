@@ -158,12 +158,13 @@ user.
 ## Build Cache (`$HOME/.cache/blood`)
 
 Blood `0.0.26` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
-in `v1/ws/<key>/f37/`, and fetched packages with their provenance receipts in `v1/pkgs/` (the old
-in-checkout `.blood/` cache was removed in `0.0.23`; `just` still uses `.blood/bin/` and
-`.blood/dto-gen-out/` for built scratch binaries and DTO output). Keep the cache outside the
-checkout, create the host directory before binding it (otherwise Docker creates it as `root:root`
-and Blood rejects it under `--user`), and never share the dev cache with root. The `just` Blood
-wrapper creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}` automatically and mounts it at
+in `v1/ws/<key>/f<CACHE_FORMAT>/` (`f43/` for `0.0.26`), and fetched packages with their provenance
+receipts in `v1/pkgs/` (the old in-checkout `.blood/` cache was removed in `0.0.23`; `just` still
+uses `.blood/bin/` and `.blood/dto-gen-out/` for built scratch binaries and DTO output). Keep the
+cache outside the checkout, create the host directory before binding it (otherwise Docker creates
+it as `root:root` and Blood rejects it under `--user`), and never share the dev cache with root.
+The `just` Blood wrapper creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}` automatically and
+mounts it at
 `/home/dev/.cache/blood`; use `ZERODECK_BLOOD_CACHE` to point it elsewhere, and `DEV_UID`/`DEV_GID`
 to control the image's `dev` user. For repeated manual runs, reuse the same mounted cache:
 

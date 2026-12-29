@@ -185,7 +185,7 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
     `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`. See the copy-paste user-space recipe in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
   - **Option B — Docker on another machine (prebuilt bundle path):** build on a Linux `x86_64`
-    host with Docker and copy the `~9.9 MB` payload (`zerodeckd`, `zerodeck`, `zerodeckctl`,
+    host with Docker and copy the `~7.7 MB` payload (`zerodeckd`, `zerodeck`, `zerodeckctl`,
     `hosts/python`, and `frontend/dist`) to `~/.local/share/zerodeck/` on the Deck. Note
     `./scripts/dev` has no Podman fallback, and the Blood Docker images are `linux/amd64` only.
 
@@ -298,10 +298,11 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   `zerodeck-frontend-build:local` image (`~456 MB` displayed / `~115 MB` content) with a persistent
   pnpm store (`~108 MB` after first build), not `zerodeck-dev:local`. `just setup` builds
   `zerodeck-dev:local` (~4.03 GB) and `zerodeck-blood-dev:0.0.26` (~1.49 GB) — about **5.5 GB**
-  combined before Docker build cache and named volumes. `blood check` uses about **934 MiB RSS**.
+  combined before Docker build cache and named volumes. Blood `0.0.26` `blood check` uses about
+  **1173 MiB (1.17 GiB) RSS**.
 - **Fix:**
   - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.26`, a prebuilt runtime
-    payload (`~9.9 MB`), or pass `--no-frontend` to `./scripts/dev` to skip building
+    payload (`~7.7 MB`), or pass `--no-frontend` to `./scripts/dev` to skip building
     `zerodeck-frontend-build:local`.
   - Clean local state and compose volumes with `just clean` or `./scripts/dev clean --yes`.
   - Remove bootstrapped user-space caches with `rm -rf ~/.local/share/zerodeck ~/.cache/zerodeck`.

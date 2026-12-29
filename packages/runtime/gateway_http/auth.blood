@@ -22,18 +22,10 @@ pub enum AuthVerdict {
 }
 
 /// Returns `true` when `a` and `b` match ASCII case-insensitively.
+///
+/// Delegates to the shared pure helper in `http_policy`.
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0u64..a.len() {
-        let ca = to_ascii_lower(a.byte(i))
-        let cb = to_ascii_lower(b.byte(i))
-        if ca != cb {
-            return false
-        }
-    }
-    true
+    http_policy.eq_ascii_ci(a, b)
 }
 
 priv fn to_ascii_lower(b: u8) -> u8 {

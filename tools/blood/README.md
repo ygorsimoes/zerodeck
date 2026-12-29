@@ -38,8 +38,8 @@ The pinned image downloads and verifies the same upstream release (the concrete 
 below are kept in sync with `toolchain.env` by `just blood-upgrade`; run
 `just blood-pin` for the live values):
 
-- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz`
-- SHA-256: `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`
+- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz`
+- SHA-256: `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`
 
 Native builds require Clang `>= 16`, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `curl`, `tar`,
 `binutils` (`readelf` for the symbol-floor gate), and Python `>= 3.10` for the worker host. Install
@@ -49,11 +49,11 @@ into a user-writable prefix (so SteamOS does not need `steamos-readonly disable`
 prefix="$HOME/.local/blood"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-tarball="blood-0.0.25-linux-x86_64.tar.gz"
+tarball="blood-0.0.26-linux-x86_64.tar.gz"
 curl -fsSL -o "$tmp/$tarball" \
-  "https://github.com/anomalyco/blood/releases/download/v0.0.25/$tarball"
+  "https://github.com/anomalyco/blood/releases/download/v0.0.26/$tarball"
 printf '%s  %s\n' \
-  "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" "$tmp/$tarball" \
+  "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" "$tmp/$tarball" \
   | sha256sum -c -
 mkdir -p "$tmp/extract" "$prefix/bin"
 tar -xzf "$tmp/$tarball" -C "$tmp/extract"
@@ -109,7 +109,7 @@ mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.25 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
   sh -lc 'blood check'
 ```
 
@@ -119,13 +119,13 @@ Build a release binary and run native tests with the same cache mount:
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.25 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
   sh -lc 'blood --version && blood check && blood build --release daemon.main -o /tmp/zd-daemon'
 
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.25 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
   sh -lc 'blood test --engine native packages/runtime/ws_session'
 ```
 
@@ -145,7 +145,7 @@ the dev cache:
 ```sh
 docker run --rm --user 0:0 -e HOME=/root -e BLOOD_CACHE_DIR=/root/.cache/blood \
   -v zerodeck-priv-blood-cache:/root/.cache/blood \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.25 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
   sh -lc 'blood test --engine native'
 ```
 
@@ -157,7 +157,7 @@ user.
 
 ## Build Cache (`$HOME/.cache/blood`)
 
-Blood `0.0.25` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
+Blood `0.0.26` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
 in `v1/ws/<key>/f37/`, and fetched packages with their provenance receipts in `v1/pkgs/` (the old
 in-checkout `.blood/` cache was removed in `0.0.23`; `just` still uses `.blood/bin/` and
 `.blood/dto-gen-out/` for built scratch binaries and DTO output). Keep the cache outside the
@@ -173,11 +173,11 @@ mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
   -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.25 sh -lc 'blood check'
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 sh -lc 'blood check'
 ```
 
 This lets repeated checks, tests, builds and offline `blood check`/`blood map` reuse cached
-artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.25` can
+artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.26` can
 fail with `error: source was superseded by a newer owner` or a missing `k2/journal` entry. Use a
 separate `ZERODECK_BLOOD_CACHE` per parallel job, or serialize shared runs (`scripts/dev.sh` takes a
 `flock` lock before its build).
@@ -212,7 +212,7 @@ Blood is pre-1.0. Keep compiler upgrades isolated from functional pull requests,
 `toolchain` in `workspace.blood`, `toolchain.env`, digest-pinned base images,
 `just lint-infra`, or `zerodeck-release versions check`.
 
-Empirical Blood `0.0.25` behavior observed in this repository:
+Empirical Blood `0.0.26` behavior observed in this repository:
 
 - **`--fuzz` and `--seeds` are not combinable:** `blood test` rejects combining
   `--seeds START:COUNT` and `--fuzz <sec>s` in one invocation. Seed-only `(seed: u64)` tests run
@@ -220,7 +220,7 @@ Empirical Blood `0.0.25` behavior observed in this repository:
   `(seed: u64, word: u64)` or `(seed: u64, mut t: std.Tape)` run in the VM `--fuzz` lane.
   `just fuzz-all` runs the lanes independently through `tools/fuzz-check.py`, failing closed on
   `executed=0`, `failed>0`, or `refused>0`.
-- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.25` style advisories and is
+- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.26` style advisories and is
   not part of CI gates.
 - **`BLOOD_OFFLINE=1` requires a warm cache:** run `blood pkg fetch` online once before offline
   `blood pkg fetch`, `blood check`, or `blood test`.
@@ -230,11 +230,11 @@ Empirical Blood `0.0.25` behavior observed in this repository:
 
 ### Workaround Register
 
-| Workaround | Reason (Blood `0.0.25`) | Removal criterion |
+| Workaround | Reason (Blood `0.0.26`) | Removal criterion |
 |---|---|---|
 | `tools/test-harness.py` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
 | Split `--seeds` / `--fuzz` lanes + `tools/fuzz-check.py` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
-| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.25` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
+| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.26` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
 | `BLOOD_TEST_VM=1` filtering in `tools/test-harness.py` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
 | Minimal ANSI canvas in `packages/terminal` | `pkg/tui` is not available offline in the pinned package cache | `pkg/tui` is pinned, license-reviewed, and available offline |
 | Bookworm glibc sysroot (`BLOOD_CC`, `BLOOD_DIRECT_LD=0`) | Host Ubuntu 26.04 glibc/OpenSSL exceeds the `debian:bookworm-slim` runtime ABI floor | Runtime base image meets or exceeds builder ABI floor, or Blood ships portable target linking |

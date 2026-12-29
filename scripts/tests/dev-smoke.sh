@@ -8,7 +8,7 @@
 # Runtime selection: `ZERODECK_SMOKE_RUNTIME=auto|native|docker` or argv[1] = native|docker.
 #
 # Runnable from a checkout inside the pinned images:
-#   # Host with Docker and zerodeck-blood-dev:0.0.25 + zerodeck-frontend-build:local images:
+#   # Host with Docker and zerodeck-blood-dev:0.0.26 + zerodeck-frontend-build:local images:
 #   ZERODECK_SMOKE_RUNTIME=docker bash scripts/tests/dev-smoke.sh
 #   # Inside the dev image (native Blood + Node/pnpm; writable checkout mount for frontend/dist):
 #   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \

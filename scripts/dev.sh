@@ -1599,7 +1599,7 @@ bootstrap_install_user_blood() {
     if [[ ! -f "${tarball}" ]]; then
       if [[ "${YES}" -eq 0 ]]; then
         if [[ -t 0 && -t 1 ]]; then
-          printf 'bootstrap: download pinned Blood %s (~134 MB archive, ~257 MB extracted) from %s? [y/N] ' "${BLOOD_VERSION}" "${url}"
+          printf 'bootstrap: download pinned Blood %s (~138 MB archive, ~254 MB extracted) from %s? [y/N] ' "${BLOOD_VERSION}" "${url}"
           local ans=""
           IFS= read -r ans || true
           case "${ans}" in
@@ -1610,7 +1610,7 @@ bootstrap_install_user_blood() {
           bootstrap_die "bootstrap needs --yes to download Blood ${BLOOD_VERSION} without a terminal" "rerun with --yes"
         fi
       fi
-      printf 'bootstrap: downloading Blood %s tarball (~134 MB archive, ~257 MB extracted)\n' "${BLOOD_VERSION}"
+      printf 'bootstrap: downloading Blood %s tarball (~138 MB archive, ~254 MB extracted)\n' "${BLOOD_VERSION}"
       printf '  url: %s\n  sha256: %s\n' "${url}" "${sha}"
       ensure_free_space "${CACHE_HOST}" 614400 "pinned Blood ${BLOOD_VERSION} download and extraction"
       if ! download_file "${url}" "${tarball}"; then

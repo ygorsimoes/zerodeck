@@ -89,7 +89,7 @@ write_fake_blood() {
   cat > "${path}" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
-  echo "blood 0.0.25 (fake)"
+  echo "blood 0.0.26 (fake)"
   exit 0
 fi
 if [ "${1:-}" = "pkg" ]; then
@@ -155,7 +155,7 @@ out_file="${WORK}/out-no-runtime"
 run_capture "${out_file}" base_env "${no_runtime_home}" "${BASE_PATH}" \
   "${DEV}" --home "${no_runtime_home}/devhome" setup --no-frontend --no-demo-plugin
 [[ "${RC}" -eq 1 ]] || fail "no-runtime expected exit 1, got ${RC}"
-assert_mentions "no Blood 0.0.25 on PATH" "no Docker CLI on PATH" "next:" "doctor"
+assert_mentions "no Blood 0.0.26 on PATH" "no Docker CLI on PATH" "next:" "doctor"
 assert_not_mentions "pass --native"
 [[ ! -e "${no_runtime_home}/devhome" ]] || fail "failed preflight created the dev home"
 
@@ -171,7 +171,7 @@ make_home "${wrong_home}"
 run_capture "${out_file}" base_env "${wrong_home}" "${wrong_dir}:${BASE_PATH}" \
   "${DEV}" --home "${wrong_home}/devhome" setup --no-frontend --no-demo-plugin
 [[ "${RC}" -eq 1 ]] || fail "wrong-version expected exit 1, got ${RC}"
-assert_mentions "host Blood is 0.0.24, need 0.0.25" "next:"
+assert_mentions "host Blood is 0.0.24, need 0.0.26" "next:"
 [[ ! -e "${wrong_home}/devhome" ]] || fail "wrong-version preflight created the dev home"
 
 docker_missing_home="${WORK}/home-docker-missing"
@@ -577,9 +577,9 @@ assert_mentions "SHA-256 verification failed" "refusing to install unverified Bl
 good_home="${WORK}/home-boot-good"
 make_home "${good_home}"
 tar_root="${WORK}/tar-root"
-mkdir -p "${tar_root}/blood-0.0.25/std-store/v1"
-write_fake_blood "${tar_root}/blood-0.0.25/blood"
-printf 'store\n' > "${tar_root}/blood-0.0.25/std-store/v1/marker"
+mkdir -p "${tar_root}/blood-0.0.26/std-store/v1"
+write_fake_blood "${tar_root}/blood-0.0.26/blood"
+printf 'store\n' > "${tar_root}/blood-0.0.26/std-store/v1/marker"
 good_tarball="${WORK}/good-blood.tar.gz"
 tar -czf "${good_tarball}" -C "${tar_root}" .
 stub_bin="${WORK}/sha-stub"
@@ -600,7 +600,7 @@ run_capture "${out_file}" env \
   "${DEV}" --native --home "${good_home}/devhome" --port "${good_port}" \
   --no-frontend --no-demo-plugin bootstrap --yes --build-only
 [[ "${RC}" -eq 0 ]] || fail "user-space bootstrap expected exit 0, got ${RC}"
-assert_mentions "installed Blood 0.0.25" "build-only"
+assert_mentions "installed Blood 0.0.26" "build-only"
 data_root="${good_home}/.local/share/zerodeck"
 [[ -x "${data_root}/bin/blood" ]] || fail "bootstrap did not install ${data_root}/bin/blood"
 [[ -d "${data_root}/std-store" && -f "${data_root}/std-store/v1/marker" ]] || fail "bootstrap did not install std-store"
@@ -613,11 +613,11 @@ if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootst
 
 # A successful bootstrap clears std-store.new from TEMP_DIRS so later paths are not deleted on exit.
 clear_root="${WORK}/clear-root"
-mkdir -p "${clear_root}/blood-0.0.25/std-store/v1"
-printf 'store\n' > "${clear_root}/blood-0.0.25/std-store/v1/marker"
-cat > "${clear_root}/blood-0.0.25/blood" <<'EOF'
+mkdir -p "${clear_root}/blood-0.0.26/std-store/v1"
+printf 'store\n' > "${clear_root}/blood-0.0.26/std-store/v1/marker"
+cat > "${clear_root}/blood-0.0.26/blood" <<'EOF'
 #!/bin/sh
-if [ "${1:-}" = "--version" ]; then echo "blood 0.0.25 (fake)"; exit 0; fi
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.26 (fake)"; exit 0; fi
 if [ "${1:-}" = "pkg" ]; then
   mkdir -p "${XDG_DATA_HOME}/zerodeck/std-store.new"
   printf 'keep\n' > "${XDG_DATA_HOME}/zerodeck/std-store.new/sentinel"
@@ -638,7 +638,7 @@ if [ "${1:-}" = "build" ]; then
 fi
 exit 0
 EOF
-chmod 0755 "${clear_root}/blood-0.0.25/blood"
+chmod 0755 "${clear_root}/blood-0.0.26/blood"
 clear_tarball="${WORK}/clear-blood.tar.gz"
 tar -czf "${clear_tarball}" -C "${clear_root}" .
 clear_home="${WORK}/home-boot-clear"
@@ -658,7 +658,7 @@ run_capture "${out_file}" env \
 # A Blood archive with a symlink escaping the extraction tree is rejected as defense-in-depth.
 link_blood_root="${WORK}/blood-link-root"
 cp -a "${tar_root}" "${link_blood_root}"
-ln -s "../../outside" "${link_blood_root}/blood-0.0.25/escape"
+ln -s "../../outside" "${link_blood_root}/blood-0.0.26/escape"
 link_blood_tarball="${WORK}/link-blood.tar.gz"
 tar -czf "${link_blood_tarball}" -C "${link_blood_root}" .
 link_blood_home="${WORK}/home-boot-link"

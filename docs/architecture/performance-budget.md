@@ -18,21 +18,21 @@ never gate a merge or a channel.
 | Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
 | Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
 
-## Current release binary sizes (Blood 0.0.25, Linux x86_64)
+## Current release binary sizes (Blood 0.0.26, Linux x86_64)
 
-All seven release binaries from the container build, measured on Linux x86_64 with Blood 0.0.25:
+All seven release binaries from the container build, measured on Linux x86_64 with Blood 0.0.26:
 
 | Binary | Size |
 |---|---:|
-| `zerodeckd` | **2.99 MiB** |
-| `zerodeckctl` | **2.54 MiB** |
-| `zerodeck-release` | **2.29 MiB** |
-| `zerodeck-install` | **1.57 MiB** |
-| `zerodeck` | **985 KiB** |
-| `zerodeck-recover` | **420 KiB** |
-| `zerodeck-signer` | **327 KiB** |
+| `zerodeckd` | **3.02 MiB** |
+| `zerodeckctl` | **2.62 MiB** |
+| `zerodeck-release` | **2.39 MiB** |
+| `zerodeck-install` | **1.63 MiB** |
+| `zerodeck` | **991 KiB** |
+| `zerodeck-recover` | **426 KiB** |
+| `zerodeck-signer` | **337 KiB** |
 
-Startup latency and idle RSS have not been re-measured for the Blood 0.0.25 Linux x86_64 build yet;
+Startup latency and idle RSS have not been re-measured for the Blood 0.0.26 Linux x86_64 build yet;
 re-run `just perf` on the target host to record them.
 
 ## Budgets

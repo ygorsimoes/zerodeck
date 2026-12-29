@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a Blood fuzz/seed test command and fail closed on empty or refused runs.
 
-In Blood 0.0.25, `--fuzz` and `--seeds START:COUNT` are not combinable:
+In Blood 0.0.26, `--fuzz` and `--seeds START:COUNT` are not combinable:
 - `(seed: u64)` tests run only under `--seeds START:COUNT` (skipped under `--fuzz`).
 - `(seed: u64, word: u64)` / `(seed: u64, mut t: std.Tape)` tests run under `--fuzz Ns`
   (and also under `--seeds START:COUNT` for fixed seeds).

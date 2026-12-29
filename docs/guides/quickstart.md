@@ -21,12 +21,12 @@ Be realistic about what `./scripts/dev` can do on a freshly formatted Deck with 
 - **Works without root:** managing local dev state in `./.dev-home` (or XDG state if the checkout
   is not writable), detecting existing Blood/Docker runtimes, running diagnostics (`./scripts/dev
   doctor`), running HTTP/WS endpoints without Steam, and stopping cleanly with `Ctrl-C`.
-- **Requires a compiler or Docker for source builds:** stock SteamOS ships neither Blood `0.0.25`
+- **Requires a compiler or Docker for source builds:** stock SteamOS ships neither Blood `0.0.26`
   nor Docker Engine, and compiling Blood from source requires Clang >= 16, `lld`, `libsodium-dev`,
   `libssl-dev`, and `git`. Installing only the Blood tarball in user space is not enough to link
   ZeroDeck.
 - **Prebuilt bundle path:** if your Deck has neither a native compiler toolchain nor Docker, build
-  on another Linux `x86_64` host (with Docker or native Blood `0.0.25`) and copy the `~9.7 MB`
+  on another Linux `x86_64` host (with Docker or native Blood `0.0.26`) and copy the `~9.9 MB`
   runtime payload (`zerodeckd`, `zerodeck`, `zerodeckctl`, `hosts/python`, `frontend/dist`, and a
   plugin fixture) to `~/.local/share/zerodeck/`. `./scripts/dev bootstrap` installs the pinned,
   SHA-256-verified Blood tarball under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck` only after
@@ -75,7 +75,7 @@ No root privileges are needed.
 - **Toolchain** (one of):
   - **Docker** Engine with Compose v2.20+ (ZeroDeck invokes `docker` directly; no Podman fallback;
     images are `linux/amd64` only), **or**
-  - **Native Blood `0.0.25`** on `PATH` with `BLOOD_STD_STORE`, Clang >= 16, `lld`,
+  - **Native Blood `0.0.26`** on `PATH` with `BLOOD_STD_STORE`, Clang >= 16, `lld`,
     `libsodium-dev`, `libssl-dev`, and `git` (see the copy-paste user-space Blood installer in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64)).
 - **`python3` >= 3.10** (runs the pure-stdlib Python worker host).
@@ -94,18 +94,18 @@ No root privileges are needed.
 
 | Path / Artifact | Approximate size | Notes |
 |---|---|---|
-| Blood `0.0.25` tarball | `~133.6 MiB` (`~257 MiB` extracted) | SHA-256 verified against `tools/blood/toolchain.env` |
+| Blood `0.0.26` tarball | `~137.5 MiB` (`~254 MiB` extracted) | SHA-256 verified against `tools/blood/toolchain.env` |
 | Node.js `26.15.1` tarball (native frontend) | `~30 MB` (`~180 MB` extracted) | SHA-256 verified against `tools/node-toolchain.env`; installed with `pnpm@12.29.0` in user space |
 | Blood package cache | `~35 MB` fresh / `~238 MB` built | Stored outside the checkout (`${XDG_CACHE_HOME:-$HOME/.cache}/blood`) |
 | pnpm store (Docker frontend) | `~108 MB` after first frontend build | Persistent cache under `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm` |
 | `zerodeck-frontend-build:local` | `~456 MB` displayed (`~115 MB` content) | Lightweight Node/pnpm image used by `./scripts/dev` for Docker frontend builds |
-| `zerodeck-blood-dev:0.0.25` | `~1.54 GB` displayed (`~414 MB` content) | Blood-only `linux/amd64` image used by `./scripts/dev --docker` and `just check-blood` |
-| `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image for `just setup` / `just check` (`~5.6 GB` combined with Blood image before cache/volumes) |
-| Prebuilt runtime payload | `~9.7 MB` | `zerodeckd` (`2.99 MiB`), `zerodeckctl` (`2.54 MiB`), `zerodeck` (`985 KiB`), Python host, `frontend/dist` |
+| `zerodeck-blood-dev:0.0.26` | `~1.49 GB` displayed (`~384 MB` content) | Blood-only `linux/amd64` image used by `./scripts/dev --docker` and `just check-blood` |
+| `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image for `just setup` / `just check` (`~5.5 GB` combined with Blood image before cache/volumes) |
+| Prebuilt runtime payload | `~9.9 MB` | `zerodeckd` (`3.02 MiB`), `zerodeckctl` (`2.62 MiB`), `zerodeck` (`991 KiB`), Python host, `frontend/dist` |
 
 ### What `./scripts/dev` does
 
-1. Detects host Blood `0.0.25` or a reachable Docker daemon (and surfaces distinct diagnostics for
+1. Detects host Blood `0.0.26` or a reachable Docker daemon (and surfaces distinct diagnostics for
    missing CLI, stopped daemon, or socket permission denied).
 2. Creates `./.dev-home/` (gitignored, or `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home`
    when the checkout is read-only) with `bin/`, `plugins/`, `data/`, `settings/`, `logs/`, and
@@ -138,12 +138,12 @@ Repository: /workspace
 Dev home:   /tmp/zd-home/.local/state/zerodeck/dev-home
 
 Runtime
-[warn] blood: Blood 0.0.25 not found on PATH
+[warn] blood: Blood 0.0.26 not found on PATH
        fix: run ./scripts/dev bootstrap
 [warn] docker: CLI not found on PATH
        fix: run ./scripts/dev bootstrap --docker or install Docker
-[fail] runtime: no Blood 0.0.25 on PATH; no Docker CLI on PATH
-       fix: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.25 / Docker)
+[fail] runtime: no Blood 0.0.26 on PATH; no Docker CLI on PATH
+       fix: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.26 / Docker)
 
 Build tools
 [fail] python3: not found on PATH (need >= 3.10 for the Python worker host)
@@ -192,11 +192,11 @@ for the full task runner (optional for `./scripts/dev`).
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-just setup          # optional: prebuilds dev (~4.03 GB) and Blood (~1.54 GB) images + deps
+just setup          # optional: prebuilds dev (~4.03 GB) and Blood (~1.49 GB) images + deps
 ./scripts/dev       # or: just dev (forwards args, e.g. just dev --port 1400)
 ```
 
-Use `./scripts/dev --docker` to force Docker when host Blood `0.0.25` is also installed, or
+Use `./scripts/dev --docker` to force Docker when host Blood `0.0.26` is also installed, or
 `./scripts/dev --native` to never start Docker. The Blood container images are `linux/amd64` only.
 
 ## Verify it is running

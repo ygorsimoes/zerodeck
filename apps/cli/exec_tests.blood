@@ -504,7 +504,7 @@ test "execute_command logs install reads the newest report and formats JSON" {
 test "execute_command completions emits the exact captured scripts" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let cases: [Shell] = [.Bash, .Zsh, .Fish, .Elvish, .PowerShell]
-        let lengths: [u64] = [27742u64, 26482u64, 31655u64, 19632u64, 36564u64]
+        let lengths: [u64] = [27878u64, 27536u64, 33858u64, 20924u64, 39097u64]
         let default_cmd = cmd_of(["completions"])
         let default_out: ExecOutcome = execute_command(default_cmd, test_paths(), test_env(1000u32))
         assert default_out.exit_code == 0u8

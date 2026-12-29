@@ -220,17 +220,8 @@ fn dash_execute_action(ctx: terminal.CommandContext, action: terminal.Action) ->
     }
 }
 
-fn dash_theme(flags: GlobalFlags) -> terminal.Theme needs { std.sys.Env } {
-    let no_color: bool = flags.no_color
-    let env_no_color: bool = match std.sys.Env.var("NO_COLOR") {
-        .Some(v) => v.len > 0u64,
-        .None => false,
-    }
-    if no_color || env_no_color {
-        terminal.Theme.monochrome()
-    } else {
-        terminal.Theme.color()
-    }
+fn dash_theme(flags: GlobalFlags, stdout_tty: bool) -> terminal.Theme needs { std.sys.Env } {
+    theme_for_tty(flags, stdout_tty)
 }
 
 fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
@@ -296,7 +287,7 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
         no_color: flags.no_color,
     }
     let (cols, rows) = dash_word_size()
-    let machine = terminal.Machine.with_theme_size(dash_theme(flags.clone()), cols, rows)
+    let machine = terminal.Machine.with_theme_size(dash_theme(flags.clone(), env.stdout_tty), cols, rows)
     let saved_mode: std.sys.TtyMode = match dash_enter_raw() {
         .Ok(mode) => mode,
         .Err(err) => {
@@ -331,6 +322,7 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
     let mode_ref = saved_mode
     let active_mode = mode_ref
     let quit = false
+    let interrupted = false
     while !quit {
         let buf = std.bytes.Bytes.with_capacity(64u64)
         let read_res: Result<u64, std.sys.IoError> = try {
@@ -347,6 +339,9 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
         }
         let keys = decoder.feed(buf.view_of())
         for key in keys {
+            if key == .CtrlC {
+                interrupted = true
+            }
             let effect = machine.handle_event(.Key(key))
             if effect.quit {
                 quit = true
@@ -412,7 +407,7 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
     dash_restore_raw(active_mode)
     dash_write_ignore(ALT_LEAVE)
     ExecOutcome {
-        exit_code: 0u8,
+        exit_code: if interrupted { 130u8 } else { 0u8 },
         stdout: "".clone(),
         stderr: "".clone(),
         error_message: .None,

@@ -67,12 +67,16 @@ pub fn supports_yes(cmd: Command) -> bool {
     }
 }
 
-/// True if the command accepts `--no-color`.
+/// True if the command accepts `--no-color`; the flag is global and accepted everywhere.
 pub fn supports_no_color(cmd: Command) -> bool {
-    match cmd {
-        .Restart { .. } | .Completions { .. } => false,
-        _ => true,
-    }
+    let _ = cmd
+    true
+}
+
+/// True if the command accepts `--color`; the flag is global and accepted everywhere.
+pub fn supports_color(cmd: Command) -> bool {
+    let _ = cmd
+    true
 }
 
 /// True if the command accepts `--check`.

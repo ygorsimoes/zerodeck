@@ -1,0 +1,224 @@
+/// DX v2 CLI color policy, global color flags, styled help/errors and discoverability tests.
+namespace zerodeck_cli
+
+fn color_strip_sgr(text: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            i = i + 2u64
+            while i < text.len {
+                let c = text.byte(i)
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out
+}
+
+fn color_flags() -> GlobalFlags {
+    GlobalFlags.from_defaults(EnvDefaults.default())
+}
+
+fn assert_flag_accepted(args: [str], flag: str) needs { std.test.Asserts } {
+    let argv = Vec.new<str>()
+    argv.push(flag.clone())
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    match parse(argv.view_of()) {
+        .Ok(cmd) => {
+            let flags = cmd.flags()
+            if flag == "--no-color" {
+                assert flags.no_color
+            } else {
+                assert flags.color
+            }
+        }
+        .Err(err) => std.test.fail_msg("expected ${flag} accepted, got: ${err.message}"),
+    }
+}
+
+test "color policy matrix honors flags NO_COLOR non-TTY and TERM=dumb" {
+    let plain = color_flags()
+    let auto_tty = theme_for_facts(plain.clone(), true, false, false)
+    assert auto_tty.is_colored()
+    assert !theme_for_facts(plain.clone(), false, false, false).is_colored()
+    assert !theme_for_facts(plain.clone(), true, true, false).is_colored()
+    assert !theme_for_facts(plain.clone(), true, false, true).is_colored()
+
+    let forced = color_flags()
+    forced.color = true
+    assert theme_for_facts(forced.clone(), false, true, true).is_colored()
+    let disabled = color_flags()
+    disabled.no_color = true
+    assert !theme_for_facts(disabled, true, false, false).is_colored()
+}
+
+test "--no-color and --color are accepted by every subcommand and global positions" {
+    assert_flag_accepted(["qam".clone(), "status".clone()], "--no-color".clone())
+    assert_flag_accepted(["qam".clone(), "status".clone()], "--color".clone())
+    assert_flag_accepted(["status".clone()], "--no-color".clone())
+    assert_flag_accepted(["status".clone()], "--color".clone())
+    assert_flag_accepted(["restart".clone()], "--no-color".clone())
+    assert_flag_accepted(["restart".clone()], "--color".clone())
+    assert_flag_accepted(["reset-cef".clone()], "--no-color".clone())
+    assert_flag_accepted(["reset-cef".clone()], "--color".clone())
+    assert_flag_accepted(["update".clone()], "--no-color".clone())
+    assert_flag_accepted(["update".clone()], "--color".clone())
+    assert_flag_accepted(["upgrade".clone(), "--check".clone()], "--no-color".clone())
+    assert_flag_accepted(["upgrade".clone(), "--check".clone()], "--color".clone())
+    assert_flag_accepted(["switch".clone(), "stable".clone()], "--no-color".clone())
+    assert_flag_accepted(["switch".clone(), "stable".clone()], "--color".clone())
+    assert_flag_accepted(["rollback".clone()], "--no-color".clone())
+    assert_flag_accepted(["rollback".clone()], "--color".clone())
+    assert_flag_accepted(["repair".clone(), "--check".clone()], "--no-color".clone())
+    assert_flag_accepted(["repair".clone(), "--check".clone()], "--color".clone())
+    assert_flag_accepted(["doctor".clone()], "--no-color".clone())
+    assert_flag_accepted(["doctor".clone()], "--color".clone())
+    assert_flag_accepted(["dashboard".clone()], "--no-color".clone())
+    assert_flag_accepted(["dashboard".clone()], "--color".clone())
+    assert_flag_accepted(["logs".clone()], "--no-color".clone())
+    assert_flag_accepted(["logs".clone()], "--color".clone())
+    assert_flag_accepted(["backup".clone(), "--output".clone(), "/tmp/b.tar.gz".clone()], "--no-color".clone())
+    assert_flag_accepted(["backup".clone(), "--output".clone(), "/tmp/b.tar.gz".clone()], "--color".clone())
+    assert_flag_accepted(["restore".clone(), "--archive".clone(), "a".clone(), "--sha256".clone(), "b".clone()], "--no-color".clone())
+    assert_flag_accepted(["restore".clone(), "--archive".clone(), "a".clone(), "--sha256".clone(), "b".clone()], "--color".clone())
+    assert_flag_accepted(["uninstall".clone()], "--no-color".clone())
+    assert_flag_accepted(["uninstall".clone()], "--color".clone())
+    assert_flag_accepted(["completions".clone()], "--no-color".clone())
+    assert_flag_accepted(["completions".clone()], "--color".clone())
+    assert_flag_accepted(["bootstrap".clone()], "--no-color".clone())
+    assert_flag_accepted(["bootstrap".clone()], "--color".clone())
+    assert_flag_accepted(["url".clone()], "--no-color".clone())
+    assert_flag_accepted(["url".clone()], "--color".clone())
+    assert_flag_accepted(["token".clone()], "--no-color".clone())
+    assert_flag_accepted(["token".clone()], "--color".clone())
+    assert_flag_accepted(["help".clone()], "--no-color".clone())
+    assert_flag_accepted(["help".clone()], "--color".clone())
+
+    // Flags are global and also accepted after the subcommand.
+    match parse(["status".clone(), "--no-color".clone()]) {
+        .Ok(.Status { flags, .. }) => assert flags.no_color,
+        _ => assert false,
+    }
+    match parse(["status".clone(), "--color".clone()]) {
+        .Ok(.Status { flags, .. }) => assert flags.color,
+        _ => assert false,
+    }
+    match parse(["--color".clone(), "--no-color".clone(), "status".clone()]) {
+        .Err(err) => assert err.kind == .Conflict,
+        .Ok(_) => assert false,
+    }
+}
+
+test "help lists both color flags and next-step commands for every topic" {
+    assert parse(["--help".clone(), "doctor".clone()]) is .Ok(.Help { target: .Doctor, .. })
+    let root = help_text(.Root)
+    assert root.contains("--no-color")
+    assert root.contains("--color")
+    assert root.contains("zerodeck bootstrap")
+    assert root.contains("./scripts/dev bootstrap")
+    assert root.contains("zerodeck doctor")
+    assert root.contains("zerodeck dashboard")
+    assert root.contains("zerodeck logs")
+    let targets: [HelpTarget] = [
+        .Root, .Qam, .Status, .Restart, .ResetCef, .Update, .Upgrade, .Switch,
+        .Rollback, .Repair, .Doctor, .Dashboard, .Logs, .Backup, .Restore,
+        .Uninstall, .Completions, .Bootstrap, .Url, .Token,
+    ]
+    let i = 0u64
+    while i < targets.len() {
+        let text = help_text(targets[i])
+        assert text.contains("--no-color")
+        assert text.contains("--color")
+        assert text.contains("next:")
+        i = i + 1u64
+    }
+}
+
+test "no-args output points at bootstrap doctor dashboard and logs" {
+    match parse([]) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.kind == .MissingSubcommand
+            assert err.message.contains("./scripts/dev bootstrap")
+            assert err.message.contains("zerodeck bootstrap")
+            assert err.message.contains("zerodeck doctor")
+            assert err.message.contains("zerodeck dashboard")
+            assert err.message.contains("zerodeck logs")
+            assert err.message.contains("--help")
+        }
+    }
+}
+
+test "styled help errors and url remain plain when monochrome and strip back when colored" {
+    let mono = terminal.Theme.monochrome()
+    let color = terminal.Theme.color()
+    let env = EnvDefaults.default()
+    let plain_help = help_text_with_defaults(.Root, env.clone())
+    assert help_text_with_defaults_themed(mono, .Root, env.clone()) == plain_help
+    assert !help_text_with_defaults_themed(mono, .Root, env.clone()).contains("\x1b[")
+    let colored_help = help_text_with_defaults_themed(color, .Root, env)
+    assert colored_help.contains("\x1b[1;38;2;255;90;31m")
+    assert colored_help.contains("\x1b[38;2;88;166;255m")
+    assert color_strip_sgr(colored_help) == plain_help
+
+    let err = CliError.new(.UnknownCommand, "unrecognized subcommand 'x'\n  next: run `zerodeck doctor`\n  fix: check the command name".clone(), .Usage)
+    let plain_err = usage_error(err.clone())
+    assert usage_error_themed(mono, err.clone()) == plain_err
+    let colored_err = usage_error_themed(color, err)
+    assert colored_err.contains("\x1b[1;38;2;248;81;73m")
+    assert colored_err.contains("\x1b[1;38;2;255;90;31m")
+    assert color_strip_sgr(colored_err) == plain_err
+
+    let message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>`".clone()
+    assert error_message_themed(mono, message.clone()) == "zerodeck: ${message}"
+    let colored_message = error_message_themed(color, message)
+    assert colored_message.contains("\x1b[1;38;2;248;81;73m")
+    assert colored_message.contains("\x1b[38;2;88;166;255m")
+    assert color_strip_sgr(colored_message) == "zerodeck: ${message}"
+
+    let url = "url:        http://127.0.0.1:1337\nhealth:     http://127.0.0.1:1337/healthz\n".clone()
+    assert url_output_themed(mono, url.clone()) == url
+    let colored_url = url_output_themed(color, url.clone())
+    assert colored_url.contains("\x1b[38;2;88;166;255m")
+    assert colored_url.contains("\x1b[2;38;2;139;148;158m")
+    assert color_strip_sgr(colored_url) == url
+
+    assert version_text_themed(mono, "1.2.3".clone()) == "zerodeck 1.2.3"
+    let colored_version = version_text_themed(color, "1.2.3".clone())
+    assert colored_version.contains("\x1b[1;38;2;255;90;31m")
+    assert color_strip_sgr(colored_version) == "zerodeck 1.2.3"
+}
+
+test "output wrapping wraps explanations but keeps copyable commands and pipe output stable" {
+    let text = "run `zerodeck bootstrap --root /home/deck/.local/share/zerodeck` then `zerodeck doctor`".clone()
+    assert wrap_output(text.clone(), 0u64) == text
+    let wrapped = wrap_output(text.clone(), 36u64)
+    assert wrapped.contains("\n")
+    assert wrapped.contains("`zerodeck bootstrap --root /home/deck/.local/share/zerodeck`")
+    assert wrapped.contains("`zerodeck doctor`")
+    assert terminal.display_width("`zerodeck doctor`".clone()) <= 36u64
+}
+
+test "process theme honors --color even with NO_COLOR and non-TTY stdout" {
+    let map = std.sys.EnvMap.from([
+        ("NO_COLOR", "1"),
+        ("TERM", "xterm-256color"),
+    ])?
+    provide { std.sys.Env.Fixed(move map), std.sys.Stdio.Null } {
+        assert !theme_from_flags(color_flags()).is_colored()
+        let forced = color_flags()
+        forced.color = true
+        assert theme_from_flags(forced).is_colored()
+        assert !theme_from_args(["--no-color".clone(), "status".clone()]).is_colored()
+    }
+}

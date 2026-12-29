@@ -1,0 +1,85 @@
+/// Shared color policy and plain-output preservation tests for `packages/terminal`.
+namespace terminal
+
+fn strip_sgr(text: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            i = i + 2u64
+            while i < text.len {
+                let c = text.byte(i)
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out
+}
+
+test "color policy resolves Auto, Always and Never from terminal facts" {
+    assert ColorMode.enabled(.Auto, true, false, false)
+    assert !ColorMode.enabled(.Auto, false, false, false)
+    assert !ColorMode.enabled(.Auto, true, true, false)
+    assert !ColorMode.enabled(.Auto, true, false, true)
+    assert ColorMode.enabled(.Always, false, true, true)
+    assert !ColorMode.enabled(.Never, true, false, false)
+
+    assert Theme.from_policy(.Auto, true, false, false).is_colored()
+    assert !Theme.from_policy(.Auto, false, false, false).is_colored()
+    assert !Theme.from_policy(.Never, true, false, false).is_colored()
+    assert Theme.from_policy(.Always, false, true, true).is_colored()
+}
+
+test "plain paint help and error preserve bytes without ANSI escapes" {
+    let mono = Theme.monochrome()
+    let code = "next: run ./scripts/dev bootstrap"
+    assert mono.paint(.Danger, code.clone()) == code
+    assert mono.style_help(HELP.clone()) == HELP
+    assert mono.style_error(ERROR.clone()) == ERROR
+    assert !mono.paint(.Accent, code).contains("\x1b[")
+}
+
+test "colored paint help and error use semantic roles and strip back to plain" {
+    let theme = Theme.color()
+    let painted = theme.paint(.Danger, "boom".clone())
+    assert std.text.contains(painted.clone(), "\x1b[1;38;2;248;81;73m")
+    assert strip_sgr(painted) == "boom"
+
+    let help = theme.style_help(HELP.clone())
+    assert help.contains("\x1b[1;38;2;255;90;31m")
+    assert help.contains("\x1b[38;2;88;166;255m")
+    assert strip_sgr(help) == HELP
+    assert !HELP.contains("\x1b[")
+
+    let error = theme.style_error(ERROR.clone())
+    assert error.contains("\x1b[1;38;2;248;81;73m")
+    assert error.contains("\x1b[1;38;2;255;90;31m")
+    assert error.contains("\x1b[38;2;88;166;255m")
+    assert strip_sgr(error) == ERROR
+}
+
+const HELP: str = r#"ZeroDeck plugin loader
+
+Usage: zerodeck [OPTIONS] <COMMAND>
+
+Commands:
+  bootstrap    Prepare a developer checkout
+  doctor       Print read-only diagnostics
+
+Next steps:
+  next: run `zerodeck bootstrap` (or `./scripts/dev bootstrap`)
+  next: check `zerodeck doctor`, `zerodeck dashboard`, or `zerodeck logs`
+"#
+
+const ERROR: str = r#"zerodeck: cannot run zerodeckctl: No such file or directory
+  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout
+  hint: pass `--controller <PATH>`
+  detail: path is /home/.zerodeck/bin/zerodeckctl
+Run 'zerodeck --help' for usage."#

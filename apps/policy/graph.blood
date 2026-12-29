@@ -258,7 +258,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("apps/installer", gp_str_list([
             "contracts", "archives", "dns_native", "host", "host_fs", "journal",
             "journal_fs", "boot_fs", "storage", "hash", "gateway_fetch",
-            "network_policy", "selection", "tls_native", "trust", "trust_crypto",
+            "network_policy", "selection", "terminal", "tls_native", "trust", "trust_crypto",
         ])),
         g_set("apps/policy", gp_str_list(["contracts"])),
         g_set("apps/recover", gp_str_list(["recover_reader"])),
@@ -329,7 +329,7 @@ priv fn g_rules() -> GraphRuleSet {
             "Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random", "Scheduler", "Tty",
         ])),
         g_set("apps/installer", gp_str_list([
-            "Stdio", "Env", "Fs", "Process", "Clock", "Random", "Net", "Scheduler",
+            "Stdio", "Env", "Fs", "Process", "Clock", "Random", "Net", "Scheduler", "Tty",
         ])),
         g_set("apps/policy", gp_str_list(["Fs", "Stdio", "Env", "Process"])),
         g_set("apps/recover", gp_str_list(["Fs", "Stdio", "Env", "Process", "Clock"])),

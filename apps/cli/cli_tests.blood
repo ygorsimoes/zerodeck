@@ -88,7 +88,7 @@ test "status accepts json offline and keeps stdout without privilege" {
     assert chk.exit_code == .Usage
 }
 
-test "restart rejects json check offline quiet no-color yes and delegates outside controller" {
+test "restart rejects json check offline quiet yes accepts color flags and delegates outside controller" {
     let cmd = parse_ok(["restart"])
     assert cmd is .Restart { .. }
     assert !needs_privilege(cmd)
@@ -97,7 +97,10 @@ test "restart rejects json check offline quiet no-color yes and delegates outsid
     assert parse_err(["--check", "restart"]).kind == .UnsupportedFlag
     assert parse_err(["--offline", "restart"]).kind == .UnsupportedFlag
     assert parse_err(["--quiet", "restart"]).kind == .UnsupportedFlag
-    assert parse_err(["--no-color", "restart"]).kind == .UnsupportedFlag
+    let no_color = parse_ok(["--no-color", "restart"])
+    assert no_color.flags().no_color
+    let color = parse_ok(["--color", "restart"])
+    assert color.flags().color
     assert parse_err(["--yes", "restart"]).kind == .UnsupportedFlag
     assert parse_err(["restart", "extra"]).kind == .UnexpectedArgument
 }

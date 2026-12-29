@@ -1,0 +1,197 @@
+/// Display-width measurement and explanation wrapping for plain (non-dashboard) terminal output.
+///
+/// Pure (`caps: []`): callers decide whether stdout is a TTY and pass the width. Wide CJK/emoji
+/// scalars count as two cells, combining marks as zero; copyable command tokens (including
+/// backtick spans and long paths/URLs) are never split or truncated.
+namespace terminal
+
+/// Display cells occupied by one Unicode scalar (wide CJK/emoji = 2, combining/zero-width = 0).
+pub fn scalar_display_width(cp: u32) -> u64 {
+    if cp == 0u32 || cp < 32u32 || (cp >= 0x7Fu32 && cp < 0xA0u32) {
+        return 0u64
+    }
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0xFEFFu32
+    {
+        return 0u64
+    }
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE4Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFD)
+    {
+        return 2u64
+    }
+    1u64
+}
+
+/// Display width of `text` in cells, ignoring ANSI SGR escape sequences.
+pub fn display_width(text: str) -> u64 {
+    let width = 0u64
+    let i = 0u64
+    while i < text.len {
+        if text.byte(i) == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            i = i + 2u64
+            while i < text.len {
+                let c = text.byte(i)
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+            continue
+        }
+        let (cp, next) = utf8_next(text.clone(), i)
+        width = width + scalar_display_width(cp)
+        i = next
+    }
+    width
+}
+
+fn wrap_find_double_space(text: str) -> Option<u64> {
+    if text.len < 3u64 {
+        return .None
+    }
+    let limit = text.len - 1u64
+    let i = 0u64
+    while i < limit {
+        if text.byte(i) == 32u8 && text.byte(i + 1u64) == 32u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn split_tokens(text: str) -> Vec<str> {
+    let tokens = Vec.new<str>()
+    let current = ""
+    let in_code = false
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 96u8 {
+            in_code = !in_code
+            current.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 32u8 && !in_code {
+            if current.len > 0u64 {
+                tokens.push(current.clone())
+                current.clear()
+            }
+            i = i + 1u64
+            continue
+        }
+        current.push_byte(b)
+        i = i + 1u64
+    }
+    if current.len > 0u64 {
+        tokens.push(current.clone())
+    }
+    tokens
+}
+
+fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str) -> str {
+    let out = ""
+    let line = first_prefix.clone()
+    let has_token = false
+    for token in tokens {
+        if !has_token {
+            line.push(token.clone())
+            has_token = true
+            continue
+        }
+        let candidate_width = display_width(line.clone()) + 1u64 + display_width(token.clone())
+        if candidate_width <= width {
+            line.push(" ")
+            line.push(token.clone())
+        } else {
+            if out.len > 0u64 {
+                out.push("\n")
+            }
+            out.push(line.clone())
+            line = cont_indent.clone()
+            line.push(token.clone())
+        }
+    }
+    if out.len > 0u64 {
+        out.push("\n")
+    }
+    out.push(line)
+    out
+}
+
+fn wrap_line(line: str, width: u64) -> str {
+    if display_width(line.clone()) <= width {
+        return line.clone()
+    }
+    let indent = 0u64
+    while indent < line.len && line.byte(indent) == 32u8 {
+        indent = indent + 1u64
+    }
+    let leading = line[0u64..indent].clone()
+    let content = line[indent..line.len].clone()
+    if content.len == 0u64 {
+        return line.clone()
+    }
+    let cont_indent = "${leading}  "
+    match wrap_find_double_space(content.clone()) {
+        .Some(pos) => {
+            if pos > 0u64 {
+                let token = content[0u64..pos].clone()
+                let rest_start = pos
+                while rest_start < content.len && content.byte(rest_start) == 32u8 {
+                    rest_start = rest_start + 1u64
+                }
+                if rest_start < content.len {
+                    let prefix = "${leading}${token}${content[pos..rest_start].clone()}"
+                    let rest = content[rest_start..content.len].clone()
+                    let tokens = split_tokens(rest)
+                    if tokens.len() > 0u64 {
+                        return wrap_tokens(tokens, width, prefix, cont_indent)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let tokens = split_tokens(content)
+    wrap_tokens(tokens, width, leading, cont_indent)
+}
+
+/// Wraps plain text to `width` display cells, preserving line structure and trailing newline.
+///
+/// Lines already fitting `width` are byte-identical. Explanations wrap at spaces while tokens
+/// inside backticks (or single unbreakable words longer than `width`) stay intact rather than
+/// being split or truncated. `width == 0` returns `text` unchanged (pipe/CI stable output).
+pub fn wrap_plain(text: str, width: u64) -> str {
+    if width == 0u64 || width < 4u64 {
+        return text.clone()
+    }
+    let parts = std.text.split(text, "\n")
+    let out = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(wrap_line(parts[i].clone(), width))
+        i = i + 1u64
+    }
+    out
+}

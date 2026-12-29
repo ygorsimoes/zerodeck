@@ -27,7 +27,12 @@ chmod 0755 "${tmp}/bin/curl"
 cat >"${tmp}/fake-helper" <<'HELPER'
 #!/usr/bin/env sh
 printf '%s\n' "$@" >> "${FAKE_HELPER_LOG}"
-exit 0
+for arg in "$@"; do
+    if [ "$arg" = "--json" ]; then
+        printf '{"plan":"ok"}\n'
+    fi
+done
+exit "${FAKE_HELPER_RC:-0}"
 HELPER
 chmod 0755 "${tmp}/fake-helper"
 
@@ -118,5 +123,101 @@ grep -qx "${tmp}/root" "${log}"
 grep -qx -- '--config-dir' "${log}"
 grep -qx "${tmp}/config" "${log}"
 grep -qx -- '--yes' "${log}"
+
+# --json stdout is a single JSON document on both paths; human output stays on stderr.
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --channel beta --version v0.1.7 \
+        --metadata-url http://127.0.0.1:9/channels \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${tmp}/root-json-online" --yes --no-sudo --allow-http --json \
+        >"${tmp}/online-json.out" 2>"${tmp}/online-json.err"
+[[ "$(cat "${tmp}/online-json.out")" == '{"plan":"ok"}' ]] || {
+    echo "online --json stdout is not pure JSON: $(cat "${tmp}/online-json.out")" >&2
+    exit 1
+}
+if grep -q 'ZeroDeck installed' "${tmp}/online-json.out" "${tmp}/online-json.err"; then
+    echo "online --json printed the human success line" >&2
+    exit 1
+fi
+
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --package "${tmp}/manual.tar" --sha256 "${manual_sha}" \
+        --generation "${tmp}/managed.tar" --generation-sha256 "${managed_sha}" \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${tmp}/root-json-local" --yes --no-sudo --allow-http --json \
+        >"${tmp}/local-json.out" 2>"${tmp}/local-json.err"
+[[ "$(cat "${tmp}/local-json.out")" == '{"plan":"ok"}' ]] || {
+    echo "local --json stdout is not pure JSON: $(cat "${tmp}/local-json.out")" >&2
+    exit 1
+}
+if grep -q 'ZeroDeck installed' "${tmp}/local-json.out" "${tmp}/local-json.err"; then
+    echo "local --json printed the human success line" >&2
+    exit 1
+fi
+
+# Caller arguments with spaces and quotes are forwarded intact (pass-through and --trusted-root).
+weird_dir="${tmp}/weird dir 'single' \"double\""
+mkdir -p "${weird_dir}"
+printf 'manual weird\n' > "${weird_dir}/manual pkg.tar"
+printf 'managed weird\n' > "${weird_dir}/managed pkg.tar"
+weird_manual_sha="$(sha256sum "${weird_dir}/manual pkg.tar" | cut -d' ' -f1)"
+weird_managed_sha="$(sha256sum "${weird_dir}/managed pkg.tar" | cut -d' ' -f1)"
+printf '{"keys":[]}\n' > "${weird_dir}/keys file.json"
+
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --channel beta --version v0.1.7 \
+        --metadata-url http://127.0.0.1:9/channels \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${weird_dir}/root dir" --yes --no-sudo --allow-http --quiet \
+        >/dev/null 2>"${tmp}/weird-online.err"
+grep -Fxq -- "${weird_dir}/root dir" "${log}" || {
+    echo "online pass-through mangled a path with spaces and quotes: $(cat "${log}")" >&2
+    exit 1
+}
+
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --package "${weird_dir}/manual pkg.tar" --sha256 "${weird_manual_sha}" \
+        --generation "${weird_dir}/managed pkg.tar" --generation-sha256 "${weird_managed_sha}" \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${weird_dir}/root local" --yes --no-sudo --allow-http --quiet \
+        >/dev/null 2>"${tmp}/weird-local.err"
+grep -Fxq -- "${weird_dir}/manual pkg.tar" "${log}" || {
+    echo "local pass-through mangled --package: $(cat "${log}")" >&2
+    exit 1
+}
+grep -Fxq -- "${weird_dir}/root local" "${log}" || {
+    echo "local pass-through mangled --root: $(cat "${log}")" >&2
+    exit 1
+}
+
+: >"${log}"
+PATH="${tmp}/bin:${PATH}" FAKE_HELPER_SRC="${tmp}/fake-helper" FAKE_HELPER_LOG="${log}" \
+    bash "${tmp}/install.sh" \
+        --package "${weird_dir}/manual pkg.tar" --sha256 "${weird_manual_sha}" \
+        --generation "${weird_dir}/managed pkg.tar" --generation-sha256 "${weird_managed_sha}" \
+        --trusted-root "${weird_dir}/keys file.json" \
+        --targets-url http://127.0.0.1:9/releases \
+        --root "${weird_dir}/root trusted" --yes --no-sudo --allow-http --quiet \
+        >/dev/null 2>"${tmp}/weird-trusted.err"
+grep -Fxq -- "${weird_dir}/keys file.json" "${log}" || {
+    echo "local --trusted-root did not forward --keys with spaces/quotes: $(cat "${log}")" >&2
+    exit 1
+}
+grep -Fxq -- "${weird_dir}/root trusted" "${log}" || {
+    echo "local --trusted-root mangled --root: $(cat "${log}")" >&2
+    exit 1
+}
+if grep -Fxq -- '--trusted-root' "${log}"; then
+    echo "local --trusted-root leaked the bootstrap flag to the helper" >&2
+    exit 1
+fi
 
 echo "install.sh local and online e2e passed"

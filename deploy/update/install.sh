@@ -124,46 +124,49 @@ add_host_arg() {
     HOST_ARGS_Q="${HOST_ARGS_Q} $(quote_arg "$1")"
 }
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --package) need_value "$@"; PACKAGE="$2"; LOCAL_MODE=1; shift 2 ;;
-        --sha256) need_value "$@"; PACKAGE_SHA256="$2"; LOCAL_MODE=1; shift 2 ;;
-        --generation) need_value "$@"; GENERATION="$2"; LOCAL_MODE=1; shift 2 ;;
-        --generation-sha256) need_value "$@"; GENERATION_SHA256="$2"; LOCAL_MODE=1; shift 2 ;;
-        --manifest) need_value "$@"; MANIFEST="$2"; LOCAL_MODE=1; shift 2 ;;
-        --signature) need_value "$@"; SIGNATURE="$2"; LOCAL_MODE=1; shift 2 ;;
-        --expected-version) need_value "$@"; EXPECTED_VERSION="$2"; LOCAL_MODE=1; shift 2 ;;
-        --expected-build-id) need_value "$@"; EXPECTED_BUILD_ID="$2"; LOCAL_MODE=1; shift 2 ;;
-        --root) need_value "$@"; ROOT="$2"; add_online_arg --root; add_online_arg "$2"; shift 2 ;;
-        --controller-root) need_value "$@"; CONTROLLER_ROOT="$2"; add_online_arg --controller-root; add_online_arg "$2"; shift 2 ;;
-        --systemd-dir) need_value "$@"; SYSTEMD_DIR="$2"; add_online_arg --systemd-dir; add_online_arg "$2"; shift 2 ;;
-        --config-dir) need_value "$@"; CONFIG_DIR="$2"; add_online_arg --config-dir; add_online_arg "$2"; shift 2 ;;
-        --keep-list-dir) need_value "$@"; KEEP_LIST_DIR="$2"; add_online_arg --keep-list-dir; add_online_arg "$2"; shift 2 ;;
-        --data-dir) need_value "$@"; DATA_DIR="$2"; add_online_arg --data-dir; add_online_arg "$2"; shift 2 ;;
-        --ready-url) need_value "$@"; READY_URL="$2"; add_online_arg --ready-url; add_online_arg "$2"; shift 2 ;;
-        --systemctl) need_value "$@"; SYSTEMCTL="$2"; add_online_arg --systemctl; add_online_arg "$2"; shift 2 ;;
-        --channel) need_value "$@"; CHANNEL="$2"; add_online_arg --channel; add_online_arg "$2"; shift 2 ;;
-        --version|--pr) need_value "$@"; ONLINE_SELECTOR=1; add_online_arg "$1"; add_online_arg "$2"; shift 2 ;;
-        --beta|--full) ONLINE_SELECTOR=1; add_online_arg "$1"; shift ;;
-        --metadata-url) need_value "$@"; METADATA_URL="$2"; add_online_arg --metadata-url; add_online_arg "$2"; shift 2 ;;
-        --targets-url) need_value "$@"; TARGETS_URL="$2"; add_online_arg --targets-url; add_online_arg "$2"; shift 2 ;;
-        --check|--dry-run) CHECK_ONLY=1; add_online_arg "$1"; shift ;;
-        --quiet) QUIET=1; add_online_arg --quiet; shift ;;
-        --verbose) VERBOSE=1; add_online_arg --verbose; shift ;;
-        --no-color) NO_COLOR=1; add_online_arg --no-color; shift ;;
-        --json) JSON=1; add_online_arg --json; shift ;;
-        --yes) YES=1; add_online_arg --yes; shift ;;
-        --no-sudo) NO_SUDO=1; add_online_arg --no-sudo; shift ;;
-        --force-reinstall) CONVERT=1; add_online_arg --force-reinstall; shift ;;
-        --allow-http) ALLOW_HTTP=1; add_online_arg --allow-http; shift ;;
-        --trusted-root) need_value "$@"; TRUSTED_ROOT="$2"; shift 2 ;;
-        --help|-h) usage ;;
-        --uninstall)
-            die "--uninstall is handled by uninstall.sh, not the installer helper" \
-                "run uninstall.sh from the release, or \`zerodeck uninstall\` once installed" ;;
-        *) die "unknown argument: $1" "run ${PROGRAM} --help to see supported options" ;;
-    esac
-done
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --package) need_value "$@"; PACKAGE="$2"; LOCAL_MODE=1; shift 2 ;;
+            --sha256) need_value "$@"; PACKAGE_SHA256="$2"; LOCAL_MODE=1; shift 2 ;;
+            --generation) need_value "$@"; GENERATION="$2"; LOCAL_MODE=1; shift 2 ;;
+            --generation-sha256) need_value "$@"; GENERATION_SHA256="$2"; LOCAL_MODE=1; shift 2 ;;
+            --manifest) need_value "$@"; MANIFEST="$2"; LOCAL_MODE=1; shift 2 ;;
+            --signature) need_value "$@"; SIGNATURE="$2"; LOCAL_MODE=1; shift 2 ;;
+            --expected-version) need_value "$@"; EXPECTED_VERSION="$2"; LOCAL_MODE=1; shift 2 ;;
+            --expected-build-id) need_value "$@"; EXPECTED_BUILD_ID="$2"; LOCAL_MODE=1; shift 2 ;;
+            --root) need_value "$@"; ROOT="$2"; add_online_arg --root; add_online_arg "$2"; shift 2 ;;
+            --controller-root) need_value "$@"; CONTROLLER_ROOT="$2"; add_online_arg --controller-root; add_online_arg "$2"; shift 2 ;;
+            --systemd-dir) need_value "$@"; SYSTEMD_DIR="$2"; add_online_arg --systemd-dir; add_online_arg "$2"; shift 2 ;;
+            --config-dir) need_value "$@"; CONFIG_DIR="$2"; add_online_arg --config-dir; add_online_arg "$2"; shift 2 ;;
+            --keep-list-dir) need_value "$@"; KEEP_LIST_DIR="$2"; add_online_arg --keep-list-dir; add_online_arg "$2"; shift 2 ;;
+            --data-dir) need_value "$@"; DATA_DIR="$2"; add_online_arg --data-dir; add_online_arg "$2"; shift 2 ;;
+            --ready-url) need_value "$@"; READY_URL="$2"; add_online_arg --ready-url; add_online_arg "$2"; shift 2 ;;
+            --systemctl) need_value "$@"; SYSTEMCTL="$2"; add_online_arg --systemctl; add_online_arg "$2"; shift 2 ;;
+            --channel) need_value "$@"; CHANNEL="$2"; add_online_arg --channel; add_online_arg "$2"; shift 2 ;;
+            --version|--pr) need_value "$@"; ONLINE_SELECTOR=1; add_online_arg "$1"; add_online_arg "$2"; shift 2 ;;
+            --beta|--full) ONLINE_SELECTOR=1; add_online_arg "$1"; shift ;;
+            --metadata-url) need_value "$@"; METADATA_URL="$2"; add_online_arg --metadata-url; add_online_arg "$2"; shift 2 ;;
+            --targets-url) need_value "$@"; TARGETS_URL="$2"; add_online_arg --targets-url; add_online_arg "$2"; shift 2 ;;
+            --check|--dry-run) CHECK_ONLY=1; add_online_arg "$1"; shift ;;
+            --quiet) QUIET=1; add_online_arg --quiet; shift ;;
+            --verbose) VERBOSE=1; add_online_arg --verbose; shift ;;
+            --no-color) NO_COLOR=1; add_online_arg --no-color; shift ;;
+            --json) JSON=1; add_online_arg --json; shift ;;
+            --yes) YES=1; add_online_arg --yes; shift ;;
+            --no-sudo) NO_SUDO=1; add_online_arg --no-sudo; shift ;;
+            --force-reinstall) CONVERT=1; add_online_arg --force-reinstall; shift ;;
+            --allow-http) ALLOW_HTTP=1; add_online_arg --allow-http; shift ;;
+            --trusted-root) need_value "$@"; TRUSTED_ROOT="$2"; shift 2 ;;
+            --help|-h) usage ;;
+            --uninstall)
+                die "--uninstall is handled by uninstall.sh, not the installer helper" \
+                    "run uninstall.sh from the release, or \`zerodeck uninstall\` once installed" ;;
+            *) die "unknown argument: $1" "run ${PROGRAM} --help to see supported options" ;;
+        esac
+    done
+}
+parse_args "$@"
 
 if [ "${LOCAL_MODE}" -eq 1 ] && [ "${ONLINE_SELECTOR}" -eq 1 ]; then
     die "online selection flags (--version/--pr/--beta/--full) are not supported with local archives" \
@@ -238,17 +241,30 @@ fi
         "download install.sh again from the same release and retry"
 chmod 0755 "${helper}"
 
-if [ "${LOCAL_MODE}" -eq 0 ]; then
-    eval "set -- install --keys $(quote_arg "${keys}")${ONLINE_ARGS_Q}"
-    # `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give
-    # the helper the terminal for confirmation while bash keeps reading the pipe.
+run_installer() {
+    helper_rc=0
+    # `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available,
+    # give the helper the terminal for confirmation while bash keeps reading the pipe.
     if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null && ( : >/dev/tty ) 2>/dev/null; then
-        "${helper}" "$@" </dev/tty
+        "${helper}" "$@" </dev/tty || helper_rc=$?
     else
-        "${helper}" "$@"
+        "${helper}" "$@" || helper_rc=$?
     fi
-    if [ "${CHECK_ONLY}" -eq 0 ] && [ "${QUIET}" -eq 0 ]; then
-        printf '\nZeroDeck installed. Run `zerodeck doctor` to verify the service.\n'
+    if [ "${helper_rc}" -ne 0 ]; then
+        return "${helper_rc}"
+    fi
+    if [ "${CHECK_ONLY}" -eq 0 ] && [ "${QUIET}" -eq 0 ] && [ "${JSON}" -eq 0 ]; then
+        printf '\nZeroDeck installed. Run `zerodeck doctor` to verify the service.\n' >&2
+    fi
+    return 0
+}
+
+if [ "${LOCAL_MODE}" -eq 0 ]; then
+    if [ -z "${TRUSTED_ROOT}" ]; then
+        run_installer install --keys "${keys}" "$@"
+    else
+        eval "set -- install --keys $(quote_arg "${keys}")${ONLINE_ARGS_Q}"
+        run_installer "$@"
     fi
     exit 0
 fi
@@ -257,60 +273,57 @@ fi
 # manifest is bound to the explicit digests, confirmation and elevation are handled by the helper,
 # and no loose hash is forwarded around the manifest check.
 announce "Verifying the signed local install manifest..."
-add_local_arg() {
-    LOCAL_ARGS_Q="${LOCAL_ARGS_Q} $(quote_arg "$1")"
-}
-LOCAL_ARGS_Q=""
-add_local_arg install
-add_local_arg --keys
-add_local_arg "${keys}"
-add_local_arg --channel
-add_local_arg "${CHANNEL}"
-[ -n "${METADATA_URL}" ] && add_local_arg --metadata-url && add_local_arg "${METADATA_URL}"
-add_local_arg --targets-url
-add_local_arg "${TARGETS_URL}"
-add_local_arg --package
-add_local_arg "${PACKAGE}"
-[ -n "${PACKAGE_SHA256}" ] && add_local_arg --sha256 && add_local_arg "${PACKAGE_SHA256}"
-add_local_arg --generation
-add_local_arg "${GENERATION}"
-[ -n "${GENERATION_SHA256}" ] && add_local_arg --generation-sha256 && add_local_arg "${GENERATION_SHA256}"
-[ -n "${MANIFEST}" ] && add_local_arg --manifest && add_local_arg "${MANIFEST}"
-[ -n "${SIGNATURE}" ] && add_local_arg --signature && add_local_arg "${SIGNATURE}"
-[ -n "${EXPECTED_VERSION}" ] && add_local_arg --expected-version && add_local_arg "${EXPECTED_VERSION}"
-[ -n "${EXPECTED_BUILD_ID}" ] && add_local_arg --expected-build-id && add_local_arg "${EXPECTED_BUILD_ID}"
-[ -n "${ROOT}" ] && add_local_arg --root && add_local_arg "${ROOT}"
-[ -n "${CONTROLLER_ROOT}" ] && add_local_arg --controller-root && add_local_arg "${CONTROLLER_ROOT}"
-[ -n "${SYSTEMD_DIR}" ] && add_local_arg --systemd-dir && add_local_arg "${SYSTEMD_DIR}"
-[ -n "${CONFIG_DIR}" ] && add_local_arg --config-dir && add_local_arg "${CONFIG_DIR}"
-[ -n "${KEEP_LIST_DIR}" ] && add_local_arg --keep-list-dir && add_local_arg "${KEEP_LIST_DIR}"
-[ -n "${DATA_DIR}" ] && add_local_arg --data-dir && add_local_arg "${DATA_DIR}"
-[ -n "${READY_URL}" ] && add_local_arg --ready-url && add_local_arg "${READY_URL}"
-[ -n "${SYSTEMCTL}" ] && add_local_arg --systemctl && add_local_arg "${SYSTEMCTL}"
-[ "${QUIET}" -eq 1 ] && add_local_arg --quiet
-[ "${VERBOSE}" -eq 1 ] && add_local_arg --verbose
-[ "${NO_COLOR}" -eq 1 ] && add_local_arg --no-color
-[ "${JSON}" -eq 1 ] && add_local_arg --json
-[ "${YES}" -eq 1 ] && add_local_arg --yes
-[ "${NO_SUDO}" -eq 1 ] && add_local_arg --no-sudo
-[ "${ALLOW_HTTP}" -eq 1 ] && add_local_arg --allow-http
-[ "${CONVERT}" -eq 1 ] && add_local_arg --force-reinstall
 if [ "${CHECK_ONLY}" -eq 1 ]; then
-    add_local_arg --check
     announce "Checking the signed local install plan..."
 else
     announce "Installing ZeroDeck from local verified archives..."
 fi
-eval "set -- ${LOCAL_ARGS_Q}"
-
-# `curl ... | bash` leaves stdin attached to the script pipe. If a terminal is available, give the
-# helper the terminal for confirmation while bash keeps reading the pipe.
-if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null && ( : >/dev/tty ) 2>/dev/null; then
-    "${helper}" "$@" </dev/tty
+if [ -z "${TRUSTED_ROOT}" ]; then
+    # Forward the caller's original arguments unchanged; the helper owns product validation.
+    run_installer install --keys "${keys}" "$@"
 else
-    "${helper}" "$@"
-fi
-
-if [ "${CHECK_ONLY}" -eq 0 ] && [ "${QUIET}" -eq 0 ]; then
-    printf '\nZeroDeck installed. Run `zerodeck doctor` to verify the service.\n'
+    # --trusted-root is bootstrap-only; replace it with the helper's required --keys argument.
+    add_local_arg() {
+        LOCAL_ARGS_Q="${LOCAL_ARGS_Q} $(quote_arg "$1")"
+    }
+    LOCAL_ARGS_Q=""
+    add_local_arg install
+    add_local_arg --keys
+    add_local_arg "${keys}"
+    add_local_arg --channel
+    add_local_arg "${CHANNEL}"
+    [ -n "${METADATA_URL}" ] && add_local_arg --metadata-url && add_local_arg "${METADATA_URL}"
+    add_local_arg --targets-url
+    add_local_arg "${TARGETS_URL}"
+    add_local_arg --package
+    add_local_arg "${PACKAGE}"
+    [ -n "${PACKAGE_SHA256}" ] && add_local_arg --sha256 && add_local_arg "${PACKAGE_SHA256}"
+    add_local_arg --generation
+    add_local_arg "${GENERATION}"
+    [ -n "${GENERATION_SHA256}" ] && add_local_arg --generation-sha256 && add_local_arg "${GENERATION_SHA256}"
+    [ -n "${MANIFEST}" ] && add_local_arg --manifest && add_local_arg "${MANIFEST}"
+    [ -n "${SIGNATURE}" ] && add_local_arg --signature && add_local_arg "${SIGNATURE}"
+    [ -n "${EXPECTED_VERSION}" ] && add_local_arg --expected-version && add_local_arg "${EXPECTED_VERSION}"
+    [ -n "${EXPECTED_BUILD_ID}" ] && add_local_arg --expected-build-id && add_local_arg "${EXPECTED_BUILD_ID}"
+    [ -n "${ROOT}" ] && add_local_arg --root && add_local_arg "${ROOT}"
+    [ -n "${CONTROLLER_ROOT}" ] && add_local_arg --controller-root && add_local_arg "${CONTROLLER_ROOT}"
+    [ -n "${SYSTEMD_DIR}" ] && add_local_arg --systemd-dir && add_local_arg "${SYSTEMD_DIR}"
+    [ -n "${CONFIG_DIR}" ] && add_local_arg --config-dir && add_local_arg "${CONFIG_DIR}"
+    [ -n "${KEEP_LIST_DIR}" ] && add_local_arg --keep-list-dir && add_local_arg "${KEEP_LIST_DIR}"
+    [ -n "${DATA_DIR}" ] && add_local_arg --data-dir && add_local_arg "${DATA_DIR}"
+    [ -n "${READY_URL}" ] && add_local_arg --ready-url && add_local_arg "${READY_URL}"
+    [ -n "${SYSTEMCTL}" ] && add_local_arg --systemctl && add_local_arg "${SYSTEMCTL}"
+    [ "${QUIET}" -eq 1 ] && add_local_arg --quiet
+    [ "${VERBOSE}" -eq 1 ] && add_local_arg --verbose
+    [ "${NO_COLOR}" -eq 1 ] && add_local_arg --no-color
+    [ "${JSON}" -eq 1 ] && add_local_arg --json
+    [ "${YES}" -eq 1 ] && add_local_arg --yes
+    [ "${NO_SUDO}" -eq 1 ] && add_local_arg --no-sudo
+    [ "${ALLOW_HTTP}" -eq 1 ] && add_local_arg --allow-http
+    [ "${CONVERT}" -eq 1 ] && add_local_arg --force-reinstall
+    if [ "${CHECK_ONLY}" -eq 1 ]; then
+        add_local_arg --check
+    fi
+    eval "set -- ${LOCAL_ARGS_Q}"
+    run_installer "$@"
 fi

@@ -24,11 +24,11 @@ All seven release binaries from the container build, measured on Linux x86_64 wi
 
 | Binary | Size |
 |---|---:|
-| `zerodeckd` | **3.0 MiB** |
-| `zerodeckctl` | **2.5 MiB** |
-| `zerodeck-release` | **2.3 MiB** |
-| `zerodeck-install` | **1.6 MiB** |
-| `zerodeck` | **896 KiB** |
+| `zerodeckd` | **2.99 MiB** |
+| `zerodeckctl` | **2.54 MiB** |
+| `zerodeck-release` | **2.29 MiB** |
+| `zerodeck-install` | **1.57 MiB** |
+| `zerodeck` | **985 KiB** |
 | `zerodeck-recover` | **420 KiB** |
 | `zerodeck-signer` | **327 KiB** |
 

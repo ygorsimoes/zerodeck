@@ -55,10 +55,8 @@ Important notes:
 after the subcommand; flags that do not apply to the selected subcommand are rejected with exit
 code 2.
 
-> **Entrypoint and shims:** `./scripts/dev` is the canonical command (a thin wrapper that `exec`s
-> `scripts/dev.sh`). `./scripts/dev.sh` is an equivalent alias, and `./scripts/dev-run.sh` is a
-> legacy compatibility shim forwarding to `./scripts/dev` (`--check` is a legacy `dev-run.sh` alias
-> for `check`). Prefer `./scripts/dev` in all new docs and scripts.
+> **Entrypoint:** `./scripts/dev` is the canonical command (a thin wrapper that `exec`s
+> `scripts/dev.sh`). Prefer `./scripts/dev` in all docs and scripts.
 
 ### Subcommands
 
@@ -88,7 +86,6 @@ code 2.
 | `--docker` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.25` even if host Blood exists |
 | `--native` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use host/user-space Blood `0.0.25` and never start Docker |
 | `--yes`, `-y` | `run`, `bootstrap`, `clean` | Non-interactive (bootstrap downloads, clean removal) |
-| `--check` | `run` | Legacy `dev-run.sh` alias: runs `check` instead of launching |
 | `-f`, `--follow` | `logs` | Follow `<home>/logs/daemon.log` |
 | `-h`, `--help` | all | Show help |
 

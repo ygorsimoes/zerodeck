@@ -101,7 +101,7 @@ No root privileges are needed.
 | `zerodeck-frontend-build:local` | `~456 MB` displayed (`~115 MB` content) | Lightweight Node/pnpm image used by `./scripts/dev` for Docker frontend builds |
 | `zerodeck-blood-dev:0.0.25` | `~1.54 GB` displayed (`~414 MB` content) | Blood-only `linux/amd64` image used by `./scripts/dev --docker` and `just check-blood` |
 | `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image for `just setup` / `just check` (`~5.6 GB` combined with Blood image before cache/volumes) |
-| Prebuilt runtime payload | `~9.7 MB` | `zerodeckd` (`3.0 MiB`), `zerodeckctl` (`2.5 MiB`), `zerodeck` (`896 KiB`), Python host, `frontend/dist` |
+| Prebuilt runtime payload | `~9.7 MB` | `zerodeckd` (`2.99 MiB`), `zerodeckctl` (`2.54 MiB`), `zerodeck` (`985 KiB`), Python host, `frontend/dist` |
 
 ### What `./scripts/dev` does
 

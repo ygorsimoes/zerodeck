@@ -1718,6 +1718,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
         expected_build_id: .Some(plan.build_id.clone()),
         check: false,
         json: false,
+        no_color: cli.no_color,
         report_to_stderr: cli.report_to_stderr,
     };
     let trust_update = HostTrustUpdate {

@@ -550,6 +550,7 @@ fn run_install_local(
         expected_build_id: expected_build,
         check: cli.check,
         json: cli.json,
+        no_color: cli.no_color,
         report_to_stderr: cli.report_to_stderr,
     };
     match run_host(host_cli.clone()) {

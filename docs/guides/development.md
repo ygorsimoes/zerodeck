@@ -58,6 +58,23 @@ code 2.
 > **Entrypoint:** `./scripts/dev` is the canonical command (a thin wrapper that `exec`s
 > `scripts/dev.sh`). Prefer `./scripts/dev` in all docs and scripts.
 
+### Script layout
+
+`./scripts/dev` is a thin wrapper around `scripts/dev.sh`, which owns argument parsing, usage,
+lifecycle dispatch (`run`/`setup`/`doctor`/`logs`/`clean`/`check`/`bootstrap`) and launch. Shared
+helpers live in `scripts/lib/`:
+
+| Module | Responsibility |
+|---|---|
+| `scripts/lib/dev-terminal.sh` | Color policy, `ui_heading`/`ui_stage`/`ui_row` formatting, `NO_COLOR`/`CI`/`TERM=dumb`/TTY handling, and summary/fix helpers |
+| `scripts/lib/dev-runtime.sh` | Blood/Docker detection, `choose_runtime`, library/header probes, and frontend toolchain checks |
+| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution |
+| `scripts/lib/dev-build.sh` | Preflight checks, build plan, binary builds, frontend staging/build, dev home and `dev.env` generation |
+| `scripts/lib/dev-doctor.sh` | Grouped `doctor` report, `fix:` lines, `Next step`/`Start here` guidance, and exit status |
+
+Both `scripts/dev.sh` and `scripts/lib/*.sh` keep `set -euo pipefail`; module paths are resolved
+from `BASH_SOURCE` so `./scripts/dev` works from any working directory.
+
 ### Subcommands
 
 | Subcommand | Description |
@@ -86,6 +103,8 @@ code 2.
 | `--docker` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.26` even if host Blood exists |
 | `--native` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use host/user-space Blood `0.0.26` and never start Docker |
 | `--yes`, `-y` | `run`, `bootstrap`, `clean` | Non-interactive (bootstrap downloads, clean removal) |
+| `--no-color` | all | Disable developer terminal styling and export `NO_COLOR=1` (colors are also off when piped, in `CI`, for `TERM=dumb`, or when `NO_COLOR` is set) |
+| `--color` | all | Force developer terminal styling even when stdout is not a terminal |
 | `-f`, `--follow` | `logs` | Follow `<home>/logs/daemon.log` |
 | `-h`, `--help` | all | Show help |
 

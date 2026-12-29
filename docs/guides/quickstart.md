@@ -127,10 +127,18 @@ No root privileges are needed.
 `./scripts/dev doctor` prints a grouped diagnostics report covering Runtime, Build tools, Runtime
 libraries, Frontend, Ports, Steam/QAM, Dev home, and Network. Each check prints `[ok]`, `[warn]`,
 `[fail]`, or `[info]`; non-passing checks include a `fix:` line with the exact command or action
-to resolve it, and the command exits `1` whenever any `[fail]` check is reported.
+to resolve it, and the command exits `1` whenever any `[fail]` check is reported. Each report ends
+with a `Next step` block naming one concrete command (or an honest host requirement when the
+needed tool is absent).
+
+On a color terminal, headings and labels are highlighted and a failure report repeats the first
+blocker and fix in a `Start here` block at the end. Run `./scripts/dev doctor --no-color` or set
+`NO_COLOR=1` for plain output; pipes, non-TTY output, `CI`, and `TERM=dumb` disable color
+automatically. The `[ok]`/`[warn]`/`[fail]`/`[info]` tokens, `fix:` lines, and `doctor:` summary
+line stay plain and machine-parseable in every mode.
 
 Sample output captured in a bare Debian container (uid `1000`, read-only checkout, no Blood or
-Docker on `PATH`):
+Docker on `PATH`), with colors off:
 
 ```text
 ZeroDeck developer diagnostics
@@ -141,9 +149,9 @@ Runtime
 [warn] blood: Blood 0.0.26 not found on PATH
        fix: run ./scripts/dev bootstrap
 [warn] docker: CLI not found on PATH
-       fix: run ./scripts/dev bootstrap --docker or install Docker
+       fix: install Docker and start its daemon, or use a native toolchain
 [fail] runtime: no Blood 0.0.26 on PATH; no Docker CLI on PATH
-       fix: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.26 / Docker)
+       fix: install Docker and start its daemon, or in a Distrobox install Clang >= 16, lld, libssl-dev, libsodium-dev and git and run ./scripts/dev bootstrap --native
 
 Build tools
 [fail] python3: not found on PATH (need >= 3.10 for the Python worker host)
@@ -160,7 +168,7 @@ Runtime libraries
 
 Frontend
 [warn] host toolchain: node and pnpm not found (need Node >= 26 and pnpm 12.29.0)
-       fix: run ./scripts/dev bootstrap --native --yes to install pinned Node.js 26.15.1 and pnpm@12.29.0 in user space, pass --no-frontend, or use --docker / Distrobox
+       fix: run ./scripts/dev bootstrap --native --yes to install pinned Node.js 26.15.1 and pnpm@12.29.0 in user space, pass --no-frontend, or use a Docker or Distrobox container
 
 Ports
 [ok]   port: 1337 is free on 127.0.0.1
@@ -181,6 +189,9 @@ Network
        fix: install curl or wget, or put python3 >= 3.10 on PATH
 
 doctor: 4 ok · 10 warn · 6 fail
+
+Next step
+  this host needs Docker or a Distrobox container with Clang >= 16, lld, libssl-dev and libsodium-dev; install Docker or run inside Distrobox (see docs/guides/quickstart.md#prerequisites).
 ```
 
 ## Desktop Linux or macOS (Docker)

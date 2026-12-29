@@ -170,8 +170,12 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   ```
 
   When running `./scripts/dev bootstrap` without host compilers (`Clang >= 16`, `lld`,
-  `libssl-dev`, `libsodium-dev`), it exits `1` with:
-  `bootstrap: error: cannot bootstrap natively on this host: missing build prerequisites: ...`.
+  `libssl-dev`, `libsodium-dev`), it exits `1` with
+  `bootstrap: error: cannot bootstrap natively on this host: missing build prerequisites: ...` and
+  `next: in a Distrobox with the listed build tools, run ./scripts/dev bootstrap --native` /
+  `or start a working Docker daemon before ./scripts/dev bootstrap --docker`.
+  `./scripts/dev doctor` also ends with one concrete `Next step` (or states that Docker/Distrobox
+  is required when Docker is absent).
 - **Cause:** stock SteamOS ships neither Blood `0.0.26` nor Docker, and its root filesystem is
   read-only and reset across SteamOS updates.
 - **Fix:**

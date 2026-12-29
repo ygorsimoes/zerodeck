@@ -8,7 +8,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 DEV="${ROOT}/scripts/dev"
 DEV_SH="${ROOT}/scripts/dev.sh"
-DEV_LEGACY="${ROOT}/scripts/dev-run.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/zd-dev-bootstrap.XXXXXX")"
 PIDS=()
 BASE_PATH="/usr/bin:/bin"
@@ -65,7 +64,7 @@ base_env() {
   local home="$1" path="$2"; shift 2
   env -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME \
     -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE \
-    -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE \
+    -u ZERODECK_NODE_TARBALL -u ZERODECK_PNPM_TARBALL -u ZERODECK_FRONTEND_IMAGE \
     -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
     HOME="${home}" XDG_CACHE_HOME="${home}/.cache" XDG_DATA_HOME="${home}/.local/share" \
     XDG_STATE_HOME="${home}/.local/state" PATH="${path}" "$@"
@@ -138,10 +137,16 @@ make_filtered_bin() {
 # --- Canonical entrypoint parity -------------------------------------------------------------
 help_dev="$("${DEV}" --help 2>&1)" || fail "scripts/dev --help failed"
 help_sh="$("${DEV_SH}" --help 2>&1)" || fail "scripts/dev.sh --help failed"
-help_legacy="$("${DEV_LEGACY}" --help 2>&1)" || fail "scripts/dev-run.sh --help failed"
 [[ "${help_dev}" == "${help_sh}" ]] || fail "scripts/dev and scripts/dev.sh --help differ"
-[[ "${help_dev}" == "${help_legacy}" ]] || fail "scripts/dev-run.sh --help is not at parity"
 [[ "${help_dev}" == *"./scripts/dev"* && "${help_dev}" == *"bootstrap"* ]] || fail "--help does not document canonical entrypoint and bootstrap"
+[[ ! -e "${ROOT}/scripts/dev-run.sh" ]] || fail "legacy scripts/dev-run.sh shim still exists"
+set +e
+legacy_out="$("${ROOT}/scripts/dev-run.sh" --help 2>&1)"
+legacy_rc=$?
+set -e
+[[ "${legacy_rc}" -ne 0 ]] || fail "removed scripts/dev-run.sh shim unexpectedly succeeded"
+[[ "${legacy_out}" == *"No such file or directory"* || "${legacy_out}" == *"not found"* ]] \
+  || fail "scripts/dev-run.sh did not fail as an unknown file: ${legacy_out}"
 
 # --- Runtime failure diagnostics (five distinct cases) ---------------------------------------
 no_runtime_home="${WORK}/home-no-runtime"
@@ -271,7 +276,7 @@ marker2="${WORK}/docker-invoked-frontend"
 run_capture "${out_file}" env \
   -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
   -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  -u ZERODECK_NODE_TARBALL -u ZERODECK_PNPM_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
   HOME="${frontend_home}" XDG_CACHE_HOME="${frontend_home}/.cache" XDG_DATA_HOME="${frontend_home}/.local/share" \
   XDG_STATE_HOME="${frontend_home}/.local/state" PATH="${poison_dir}:${fake_blood_dir}:${BASE_PATH}" \
   DOCKER_MARKER="${marker2}" FAKE_BLOOD_LOG="${fake_log}" \
@@ -329,6 +334,25 @@ if [[ "$(id -u)" -ne 0 ]]; then
   assert_mentions "cannot use Blood cache" "ZERODECK_BLOOD_CACHE" "doctor"
   assert_not_mentions "zerodeck-dev.lock: Permission denied"
   [[ ! -e "${cache_home}/devhome" ]] || fail "cache preflight created the dev home before failing"
+
+  # A root-owned sticky world-writable parent such as /tmp is a valid cache parent.
+  sticky_home="${WORK}/home-sticky-cache"
+  make_home "${sticky_home}"
+  sticky_cache="/tmp/zd-direct-cache-$$-${RANDOM}"
+  rm -rf "${sticky_cache}"
+  run_capture "${out_file}" base_env "${sticky_home}" "${fake_blood_dir}:${BASE_PATH}" \
+    ZERODECK_BLOOD_CACHE="${sticky_cache}" \
+    "${DEV}" --native --home "${sticky_home}/devhome" --port "$(find_free_port)" doctor
+  rm -rf "${sticky_cache}"
+  assert_mentions "[ok]   blood cache: ${sticky_cache} writable"
+  [[ "${OUT}" != *"[fail] blood cache"* ]] || fail "sticky /tmp cache parent was rejected"
+
+  # A non-sticky root-owned parent fails and the fix hint names the actual failing path.
+  bad_parent_cache="/zerodeck-direct-cache-$$"
+  run_capture "${out_file}" base_env "${sticky_home}" "${fake_blood_dir}:${BASE_PATH}" \
+    ZERODECK_BLOOD_CACHE="${bad_parent_cache}" \
+    "${DEV}" --native --home "${sticky_home}/devhome" --port "$(find_free_port)" doctor
+  assert_mentions "[fail] blood cache:" "is not writable" "chown -R \"$(id -u):$(id -g)\" \"/\""
 fi
 
 # --- Doctor output format and exit codes ------------------------------------------------------
@@ -395,6 +419,69 @@ run_capture "${out_file}" base_env "${dubious_setup_home}" "${dubious_git_dir}:$
 assert_mentions "dubious ownership" "safe.directory" "doctor"
 [[ ! -e "${dubious_setup_home}/devhome" ]] || fail "dubious-ownership preflight created the dev home"
 
+# --- xz preflight: doctor and native frontend must fail before any download -------------------
+no_xz_bin="${WORK}/no-xz-bin"
+make_filtered_bin "${no_xz_bin}" xz xzcat unxz lzma unlzma
+[[ ! -e "${no_xz_bin}/xz" ]] || fail "no-xz-bin still contains xz"
+xz_doc_home="${WORK}/home-doctor-no-xz"
+make_home "${xz_doc_home}"
+run_capture "${out_file}" base_env "${xz_doc_home}" "${fake_blood_dir}:${no_xz_bin}" \
+  "${DEV}" --native --home "${xz_doc_home}/devhome" --port "$(find_free_port)" doctor
+[[ "${RC}" -eq 1 ]] || fail "doctor without xz expected exit 1, got ${RC}"
+assert_mentions "[fail] xz:" "fix:" "not found on PATH" "Docker" "Distrobox"
+assert_not_mentions "apt install" "pacman" "steamos-readonly"
+
+xz_front_home="${WORK}/home-frontend-no-xz"
+make_home "${xz_front_home}"
+run_capture "${out_file}" base_env "${xz_front_home}" "${fake_blood_dir}:${no_xz_bin}" \
+  "${DEV}" --native --home "${xz_front_home}/devhome" --port "$(find_free_port)" \
+  --no-demo-plugin setup
+[[ "${RC}" -eq 1 ]] || fail "native frontend without xz expected exit 1, got ${RC}"
+assert_mentions "xz is required" "Docker" "Distrobox" "doctor"
+assert_not_mentions "downloading pinned Node.js" "apt install" "pacman" "steamos-readonly"
+[[ ! -e "${xz_front_home}/.cache/blood/downloads" ]] \
+  || fail "native frontend preflight created the downloads directory before checking xz"
+
+# --- Doctor checks free space for DATA_ROOT on a different device -----------------------------
+disk_home="${WORK}/home-doctor-disk"
+make_home "${disk_home}"
+mkdir -p "${disk_home}/.local/share/zerodeck"
+disk_stub="${WORK}/disk-stub"
+mkdir -p "${disk_stub}"
+real_stat="$(command -v stat)"
+real_df="$(command -v df)"
+cat > "${disk_stub}/stat" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-c" ] && [ "\${2:-}" = "%d" ] && [ "\${3:-}" = "\${FAKE_DEV_PATH:-}" ]; then
+  echo 424242
+  exit 0
+fi
+exec "${real_stat}" "\$@"
+EOF
+cat > "${disk_stub}/df" <<EOF
+#!/bin/sh
+last=""
+for arg in "\$@"; do last="\${arg}"; done
+if [ -n "\${FAKE_LOW_PATH:-}" ] && [ "\${last}" = "\${FAKE_LOW_PATH}" ]; then
+  printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n'
+  printf 'fake 100000 1 100 1%% /fake\\n'
+  exit 0
+fi
+exec "${real_df}" "\$@"
+EOF
+chmod +x "${disk_stub}/stat" "${disk_stub}/df"
+disk_data_root="${disk_home}/.local/share/zerodeck"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE -u ZERODECK_NODE_TARBALL -u GIT_CONFIG_GLOBAL \
+  HOME="${disk_home}" XDG_CACHE_HOME="${disk_home}/.cache" XDG_DATA_HOME="${disk_home}/.local/share" \
+  XDG_STATE_HOME="${disk_home}/.local/state" PATH="${fake_blood_dir}:${disk_stub}:${BASE_PATH}" \
+  FAKE_DEV_PATH="${disk_data_root}" FAKE_LOW_PATH="${disk_data_root}" \
+  "${DEV}" --native --home "${disk_home}/devhome" --port "$(find_free_port)" doctor
+[[ "${RC}" -eq 0 ]] || fail "doctor with separate low-space DATA_ROOT expected exit 0, got ${RC}"
+assert_mentions "[warn] disk space data:" "0.0 GiB free at ${disk_data_root}"
+
 # --- Default dev home falls back to XDG state when the checkout is not writable --------------
 if [[ "$(id -u)" -ne 0 ]]; then
   ro_root="${WORK}/readonly-root"
@@ -412,6 +499,24 @@ if [[ "$(id -u)" -ne 0 ]]; then
   expected_home="${ro_home}/.local/state/zerodeck/dev-home"
   [[ -f "${expected_home}/dev.env" ]] || fail "XDG state dev home was not created at ${expected_home}"
   [[ ! -e "${ro_root}/.dev-home" ]] || fail "setup wrote a dev home into the read-only checkout"
+
+  # Empty HOME plus empty XDG_STATE_HOME on a read-only checkout fails before resolving /.local.
+  ro_state_root="${WORK}/readonly-root-state"
+  mkdir -p "${ro_state_root}/tools/blood"
+  cp "${ROOT}/workspace.blood" "${ROOT}/package.json" "${ro_state_root}/"
+  cp "${ROOT}/tools/blood/toolchain.env" "${ro_state_root}/tools/blood/"
+  chmod 0555 "${ro_state_root}"
+  set +e
+  state_out="$(env -u HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u ZERODECK_BLOOD_CACHE \
+    XDG_DATA_HOME="${WORK}/state-data" PATH="${fake_blood_dir}:${BASE_PATH}" \
+    "${DEV}" --native --root "${ro_state_root}" doctor 2>&1)"
+  state_rc=$?
+  set -e
+  chmod 0755 "${ro_state_root}"
+  [[ "${state_rc}" -eq 1 ]] || fail "empty HOME/XDG_STATE_HOME expected exit 1, got ${state_rc}"
+  [[ "${state_out}" == *"HOME is unset and XDG_STATE_HOME is empty"* ]] \
+    || fail "empty HOME/XDG_STATE_HOME lacks actionable error: ${state_out}"
+  [[ "${state_out}" != *"/.local/state"* ]] || fail "empty HOME resolved /.local/state: ${state_out}"
 fi
 
 # --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
@@ -493,6 +598,107 @@ grep -q '^export ZERODECK_PYTHON_BIN=' "${good_home}/devhome/dev.env" || fail "b
 if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootstrap dev.env still exports ZERODECK_DEV_PORT"; fi
 [[ ! -e "${good_home}/devhome/homebrew" ]] || fail "bootstrap created unused homebrew directory"
 
+# A Blood archive with a symlink escaping the extraction tree is rejected as defense-in-depth.
+link_blood_root="${WORK}/blood-link-root"
+cp -a "${tar_root}" "${link_blood_root}"
+ln -s "../../outside" "${link_blood_root}/blood-0.0.25/escape"
+link_blood_tarball="${WORK}/link-blood.tar.gz"
+tar -czf "${link_blood_tarball}" -C "${link_blood_root}" .
+link_blood_home="${WORK}/home-boot-link"
+make_home "${link_blood_home}"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+  HOME="${link_blood_home}" XDG_CACHE_HOME="${link_blood_home}/.cache" XDG_DATA_HOME="${link_blood_home}/.local/share" \
+  XDG_STATE_HOME="${link_blood_home}/.local/state" PATH="${stub_bin}:${BASE_PATH}" \
+  ZERODECK_BLOOD_TARBALL="${link_blood_tarball}" \
+  "${DEV}" --native --home "${link_blood_home}/devhome" --port "$(find_free_port)" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 1 ]] || fail "Blood symlink escape tarball expected exit 1, got ${RC}"
+assert_mentions "refusing Blood tarball with unsafe link targets"
+[[ ! -e "${link_blood_home}/.local/share/zerodeck/bin/blood" ]] \
+  || fail "Blood symlink escape tarball installed Blood"
+
+# A failed std-store swap restores the previous std-store and removes staged/partial files.
+rot_home="${WORK}/home-boot-rotate"
+make_home "${rot_home}"
+mkdir -p "${rot_home}/.local/share/zerodeck/std-store/v1"
+printf 'old-store\n' > "${rot_home}/.local/share/zerodeck/std-store/v1/marker"
+real_mv="$(command -v mv)"
+rot_bin="${WORK}/rotate-bin"
+mkdir -p "${rot_bin}"
+cat > "${rot_bin}/mv" <<EOF
+#!/bin/bash
+prev=""
+last=""
+for arg in "\$@"; do prev="\${last}"; last="\${arg}"; done
+case "\${last}" in
+  */std-store) case "\${prev}" in */std-store.new) echo "injected mv failure" >&2; exit 1 ;; esac ;;
+esac
+exec "${real_mv}" "\$@"
+EOF
+chmod 0755 "${rot_bin}/mv"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+  HOME="${rot_home}" XDG_CACHE_HOME="${rot_home}/.cache" XDG_DATA_HOME="${rot_home}/.local/share" \
+  XDG_STATE_HOME="${rot_home}/.local/state" PATH="${rot_bin}:${stub_bin}:${BASE_PATH}" \
+  ZERODECK_BLOOD_TARBALL="${good_tarball}" \
+  "${DEV}" --native --home "${rot_home}/devhome" --port "$(find_free_port)" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 1 ]] || fail "std-store rotation failure expected exit 1, got ${RC}"
+assert_mentions "cannot replace" "std-store atomically"
+[[ -f "${rot_home}/.local/share/zerodeck/std-store/v1/marker" ]] \
+  || fail "failed std-store rotation did not restore the previous std-store"
+[[ ! -e "${rot_home}/.local/share/zerodeck/std-store.old" ]] \
+  || fail "failed std-store rotation left std-store.old behind"
+[[ ! -e "${rot_home}/.local/share/zerodeck/std-store.new" ]] \
+  || fail "failed std-store rotation left std-store.new behind"
+[[ ! -e "${rot_home}/.local/share/zerodeck/bin/blood" && ! -e "${rot_home}/.local/share/zerodeck/bin/blood.new" ]] \
+  || fail "failed std-store rotation left a partial Blood binary"
+
+# An interrupted extraction cleans up registered mktemp extraction dirs via the signal trap.
+sig_home="${WORK}/home-boot-sig"
+make_home "${sig_home}"
+real_tar="$(command -v tar)"
+sig_bin="${WORK}/sig-bin"
+mkdir -p "${sig_bin}"
+cat > "${sig_bin}/tar" <<EOF
+#!/bin/bash
+if [ "\${1:-}" = "-xzf" ]; then
+  shift
+  shift
+  dest=""
+  while [ \$# -gt 0 ]; do
+    if [ "\${1:-}" = "-C" ]; then dest="\${2:-}"; shift; fi
+    shift
+  done
+  : > "\${dest}/partial"
+  kill -TERM "\$PPID" 2>/dev/null || true
+  exit 0
+fi
+exec "${real_tar}" "\$@"
+EOF
+cat > "${sig_bin}/sha256sum" <<EOF
+#!/bin/sh
+echo "${pin_sha}  \${1:-}"
+EOF
+chmod 0755 "${sig_bin}/tar" "${sig_bin}/sha256sum"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
+  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
+  HOME="${sig_home}" XDG_CACHE_HOME="${sig_home}/.cache" XDG_DATA_HOME="${sig_home}/.local/share" \
+  XDG_STATE_HOME="${sig_home}/.local/state" PATH="${sig_bin}:${BASE_PATH}" \
+  ZERODECK_BLOOD_TARBALL="${good_tarball}" \
+  "${DEV}" --native --home "${sig_home}/devhome" --port "$(find_free_port)" \
+  --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 130 ]] || fail "interrupted bootstrap expected exit 130, got ${RC}"
+if find "${sig_home}/.local/share/zerodeck" -maxdepth 1 -name '.blood-extract.*' -print -quit | grep -q .; then
+  fail "interrupted bootstrap left extraction temp directories behind"
+fi
+[[ ! -e "${sig_home}/.local/share/zerodeck/bin/blood" ]] \
+  || fail "interrupted bootstrap installed Blood"
+
 # --- User-space Node.js + pnpm download (checksum-verified) ----------------------------------
 node_version="$(sed -n 's/^NODE_VERSION=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
 node_pin_sha="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
@@ -537,14 +743,21 @@ exit 0
 EOF
 chmod 0755 "${node_root}/node-v${node_version}/bin/node" "${node_root}/node-v${node_version}/bin/npm"
 node_pnpm_version="$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([^"]*\)".*/\1/p' "${ROOT}/package.json" | head -n 1)"
+pnpm_pin_sha="$(sed -n 's/^PNPM_SHA256=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
 sed -i "s/@@PNPM_VERSION@@/${node_pnpm_version}/" "${node_root}/node-v${node_version}/bin/npm"
 node_tarball="${WORK}/node-v${node_version}.tar.xz"
 tar -cJf "${node_tarball}" -C "${node_root}" "node-v${node_version}"
+pnpm_tarball="${WORK}/pnpm-${node_pnpm_version}.tgz"
+printf 'fake pnpm archive\n' > "${pnpm_tarball}"
+real_sha256sum="$(command -v sha256sum)"
 node_sha_bin="${WORK}/node-sha-bin"
 mkdir -p "${node_sha_bin}"
 cat > "${node_sha_bin}/sha256sum" <<EOF
 #!/bin/sh
-echo "${node_pin_sha}  \${1:-}"
+case "\${1:-}" in
+  *pnpm-*.tgz) echo "${pnpm_pin_sha}  \${1:-}" ;;
+  *) echo "${node_pin_sha}  \${1:-}" ;;
+esac
 EOF
 chmod 0755 "${node_sha_bin}/sha256sum"
 node_npm_log="${WORK}/node-npm.log"
@@ -552,10 +765,11 @@ node_port="$(find_free_port)"
 run_capture "${out_file}" env \
   -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
   -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL -u ZERODECK_PNPM_TARBALL \
   HOME="${good_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
   XDG_STATE_HOME="${good_home}/.local/state" PATH="${node_sha_bin}:${BASE_PATH}" \
-  ZERODECK_NODE_TARBALL="${node_tarball}" FAKE_NPM_LOG="${node_npm_log}" \
+  ZERODECK_NODE_TARBALL="${node_tarball}" ZERODECK_PNPM_TARBALL="${pnpm_tarball}" \
+  FAKE_NPM_LOG="${node_npm_log}" \
   "${DEV}" --native --home "${good_home}/devhome" --port "${node_port}" \
   --no-demo-plugin bootstrap --yes --build-only
 [[ "${RC}" -eq 0 ]] || fail "user-space Node/pnpm bootstrap expected exit 0, got ${RC}"
@@ -566,7 +780,14 @@ assert_mentions "installed pinned Node.js ${node_version}" "installed pnpm ${nod
   || fail "bootstrap did not install pnpm into user space"
 [[ -f "${good_home}/devhome/frontend-dist/index.js" ]] \
   || fail "user-space frontend build did not produce frontend-dist/index.js"
-grep -q "pnpm@${node_pnpm_version}" "${node_npm_log}" || fail "pinned Node.js npm did not install pnpm@${node_pnpm_version}: $(cat "${node_npm_log}")"
+grep -q "${pnpm_tarball}" "${node_npm_log}" \
+  || fail "pinned Node.js npm did not install from the verified pnpm tarball: $(cat "${node_npm_log}")"
+if grep -q "pnpm@" "${node_npm_log}"; then
+  fail "pinned Node.js npm still installed pnpm from an unpinned registry spec: $(cat "${node_npm_log}")"
+fi
+if find "${good_home}/.local/share/zerodeck" -maxdepth 2 \( -name '.node-extract.*' -o -name '.blood-extract.*' \) -print -quit | grep -q .; then
+  fail "extraction temp directories were left behind"
+fi
 
 # A missing user-space Blood can also be built from scratch when Node is fetched; here we only
 # verify the tampered Node archive fails closed.
@@ -578,7 +799,7 @@ printf 'not a real Node archive\n' > "${WORK}/bad-node.tar.xz"
 run_capture "${out_file}" env \
   -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
   -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL -u ZERODECK_PNPM_TARBALL \
   HOME="${bad_node_home}" XDG_CACHE_HOME="${bad_node_home}/.cache" XDG_DATA_HOME="${bad_node_home}/.local/share" \
   XDG_STATE_HOME="${bad_node_home}/.local/state" PATH="${BASE_PATH}" \
   ZERODECK_NODE_TARBALL="${WORK}/bad-node.tar.xz" \
@@ -591,6 +812,63 @@ assert_mentions "SHA-256 verification failed for Node.js" "refusing to install u
 [[ ! -e "${bad_node_home}/devhome/frontend-dist/index.js" ]] \
   || fail "tampered Node tarball produced a frontend bundle"
 
+# A tampered pnpm tarball fails closed after the verified Node.js install.
+bad_pnpm_home="${WORK}/home-bad-pnpm"
+make_home "${bad_pnpm_home}"
+mkdir -p "${bad_pnpm_home}/.local/share/zerodeck/bin" "${bad_pnpm_home}/.local/share/zerodeck/std-store"
+write_fake_blood "${bad_pnpm_home}/.local/share/zerodeck/bin/blood"
+printf 'tampered pnpm archive\n' > "${WORK}/bad-pnpm.tgz"
+node_sha_real="${WORK}/node-sha-real"
+mkdir -p "${node_sha_real}"
+cat > "${node_sha_real}/sha256sum" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  *node-v*) echo "${node_pin_sha}  \${1:-}" ;;
+  *) exec "${real_sha256sum}" "\$@" ;;
+esac
+EOF
+chmod 0755 "${node_sha_real}/sha256sum"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL -u ZERODECK_PNPM_TARBALL \
+  HOME="${bad_pnpm_home}" XDG_CACHE_HOME="${bad_pnpm_home}/.cache" XDG_DATA_HOME="${bad_pnpm_home}/.local/share" \
+  XDG_STATE_HOME="${bad_pnpm_home}/.local/state" PATH="${node_sha_real}:${BASE_PATH}" \
+  ZERODECK_NODE_TARBALL="${node_tarball}" ZERODECK_PNPM_TARBALL="${WORK}/bad-pnpm.tgz" \
+  "${DEV}" --native --home "${bad_pnpm_home}/devhome" --port "$(find_free_port)" \
+  --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 1 ]] || fail "tampered pnpm tarball expected exit 1, got ${RC}"
+assert_mentions "SHA-256 verification failed for pnpm" "refusing to install unverified pnpm"
+[[ ! -e "${bad_pnpm_home}/.local/share/zerodeck/pnpm/bin/pnpm" ]] \
+  || fail "tampered pnpm tarball installed pnpm"
+if find "${bad_pnpm_home}/.local/share/zerodeck" -maxdepth 2 -name '.node-extract.*' -print -quit | grep -q .; then
+  fail "tampered pnpm run left Node extraction temp directories behind"
+fi
+
+# A Node archive containing a symlink escaping the extraction tree is rejected.
+node_link_root="${WORK}/node-link-root"
+cp -a "${node_root}" "${node_link_root}"
+ln -s "../../outside" "${node_link_root}/node-v${node_version}/escape"
+node_link_tarball="${WORK}/node-link.tar.xz"
+tar -cJf "${node_link_tarball}" -C "${node_link_root}" "node-v${node_version}"
+link_node_home="${WORK}/home-node-link"
+make_home "${link_node_home}"
+mkdir -p "${link_node_home}/.local/share/zerodeck/bin" "${link_node_home}/.local/share/zerodeck/std-store"
+write_fake_blood "${link_node_home}/.local/share/zerodeck/bin/blood"
+run_capture "${out_file}" env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL -u ZERODECK_PNPM_TARBALL \
+  HOME="${link_node_home}" XDG_CACHE_HOME="${link_node_home}/.cache" XDG_DATA_HOME="${link_node_home}/.local/share" \
+  XDG_STATE_HOME="${link_node_home}/.local/state" PATH="${node_sha_bin}:${BASE_PATH}" \
+  ZERODECK_NODE_TARBALL="${node_link_tarball}" ZERODECK_PNPM_TARBALL="${pnpm_tarball}" \
+  "${DEV}" --native --home "${link_node_home}/devhome" --port "$(find_free_port)" \
+  --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 1 ]] || fail "Node symlink escape tarball expected exit 1, got ${RC}"
+assert_mentions "refusing Node.js tarball with unsafe link targets"
+[[ ! -e "${link_node_home}/.local/share/zerodeck/node/node-v${node_version}" ]] \
+  || fail "Node symlink escape tarball installed Node.js"
+
 # An already installed user-space toolchain is reused by a fresh dev home without downloading.
 reuse_home="${WORK}/home-reuse-node"
 make_home "${reuse_home}"
@@ -599,7 +877,7 @@ reuse_marker="${WORK}/reuse-docker-marker"
 run_capture "${out_file}" env \
   -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
   -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u ZERODECK_NODE_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
+  -u ZERODECK_NODE_TARBALL -u ZERODECK_PNPM_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
   HOME="${reuse_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
   XDG_STATE_HOME="${reuse_home}/.local/state" PATH="${poison_dir}:${BASE_PATH}" \
   DOCKER_MARKER="${reuse_marker}" FAKE_BLOOD_LOG="${fake_log}" \

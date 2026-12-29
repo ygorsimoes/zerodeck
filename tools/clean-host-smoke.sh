@@ -161,24 +161,58 @@ expect_absent() {
   esac
 }
 
-if [[ "${MODE}" == "bootstrap" ]]; then
-  # Fixture run with bind-mounted fake compiler headers/runtime libs and stub tools, used to
-  # exercise the bootstrap downloader's fail-closed SHA-256 verification on a corrupted archive.
-  mkdir -p "${WORK}/bin-stub"
-  write_stub "${WORK}/bin-stub/clang" '#!/bin/sh
+write_bootstrap_stubs() {
+  local dir="$1" with_blood="$2" with_xz="$3"
+  mkdir -p "${dir}"
+  write_stub "${dir}/clang" '#!/bin/sh
 if [ "${1:-}" = "--version" ]; then echo "clang version 18.0.0"; exit 0; fi
 exit 0'
-  write_stub "${WORK}/bin-stub/ld.lld" '#!/bin/sh
+  write_stub "${dir}/ld.lld" '#!/bin/sh
 echo "LLD 18.0.0"
 exit 0'
-  write_stub "${WORK}/bin-stub/python3" '#!/bin/sh
+  write_stub "${dir}/python3" '#!/bin/sh
 case "${1:-}" in
   --version) echo "Python 3.11.0" ;;
   -c) exit 0 ;;
   *) exit 1 ;;
 esac'
-  write_stub "${WORK}/bin-stub/git" '#!/bin/sh
+  write_stub "${dir}/git" '#!/bin/sh
 exit 0'
+  if [[ "${with_blood}" == "1" ]]; then
+    write_stub "${dir}/blood" '#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "blood 0.0.25 (fixture)"; exit 0; fi
+if [ "${1:-}" = "pkg" ]; then exit 0; fi
+if [ "${1:-}" = "build" ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+      shift
+      mkdir -p "$(dirname "$1")"
+      printf "#!/bin/sh\nexit 0\n" > "$1"
+      chmod 0755 "$1"
+    fi
+    shift
+  done
+  exit 0
+fi
+exit 0'
+  fi
+  if [[ "${with_xz}" == "1" ]]; then
+    write_stub "${dir}/xz" '#!/bin/sh
+exit 0'
+  fi
+}
+
+if [[ "${MODE}" == "bootstrap" ]]; then
+  # Fixture runs with bind-mounted fake compiler headers/runtime libs and stub tools, used to
+  # exercise the bootstrap downloader's fail-closed verification and prerequisites offline.
+  node_version="$(sed -n 's/^NODE_VERSION=//p' "${REPO}/tools/node-toolchain.env" | head -n 1)"
+  pnpm_version="$(sed -n 's/^PNPM_VERSION=//p' "${REPO}/tools/node-toolchain.env" | head -n 1)"
+  node_pin_sha="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${REPO}/tools/node-toolchain.env" | head -n 1)"
+  if [[ "$(uname -m)" != "x86_64" && "$(uname -m)" != "amd64" ]]; then
+    node_pin_sha="$(sed -n 's/^NODE_SHA256_ARM64=//p' "${REPO}/tools/node-toolchain.env" | head -n 1)"
+  fi
+  write_bootstrap_stubs "${WORK}/bin-stub" 0 0
   printf 'not the pinned Blood archive\n' > "${WORK}/corrupt-blood.tar.gz"
   EXTRA_ENV=("ZERODECK_BLOOD_TARBALL=${WORK}/corrupt-blood.tar.gz")
   run_dev bootstrap-fixture "${WORK}/bin-stub" \
@@ -192,7 +226,106 @@ exit 0'
     fail "corrupted Blood tarball still populated the user-space install"
   fi
   pass "corrupted Blood tarball left the user-space install empty"
-  printf 'clean-host-smoke: corrupted tarball failed closed\n'
+
+  # Corrupted Node.js archive fails closed once a valid host Blood is available.
+  write_bootstrap_stubs "${WORK}/bin-host-xz" 1 1
+  printf 'not the pinned Node archive\n' > "${WORK}/corrupt-node.tar.xz"
+  EXTRA_ENV=("ZERODECK_NODE_TARBALL=${WORK}/corrupt-node.tar.xz")
+  run_dev bootstrap-node-fixture "${WORK}/bin-host-xz" \
+    bootstrap --native --build-only --yes --no-demo-plugin \
+    --home "${WORK}/home-bootstrap-node-fixture/dev-home" --port 19337
+  expect_nonzero "corrupted Node.js tarball fails closed"
+  expect_contains "SHA-256 verification failed for Node.js" "corrupted Node.js tarball reports the digest mismatch"
+  expect_contains "refusing to install unverified Node.js" "corrupted Node.js tarball refuses installation"
+  expect_absent "installed pinned Node.js" "corrupted Node.js tarball is not installed"
+  if [[ -e "${WORK}/home-bootstrap-node-fixture/.local/share/zerodeck/node" ]]; then
+    fail "corrupted Node.js tarball populated the user-space install"
+  fi
+  pass "corrupted Node.js tarball left the user-space install empty"
+
+  # Missing xz is preflighted before any Node.js download or checksum work.
+  write_bootstrap_stubs "${WORK}/bin-host-no-xz" 1 0
+  no_xz_path="${WORK}/path-no-xz"
+  mkdir -p "${no_xz_path}"
+  for f in /usr/bin/* /bin/*; do
+    [[ -e "${f}" ]] || continue
+    base="${f##*/}"
+    case "${base}" in
+      xz|xzcat|unxz|lzma|unlzma|lzmadec) continue ;;
+    esac
+    [[ -e "${no_xz_path}/${base}" ]] || ln -s "${f}" "${no_xz_path}/${base}" 2>/dev/null || true
+  done
+  printf 'not the pinned Node archive\n' > "${WORK}/dummy-node.tar.xz"
+  EXTRA_ENV=(
+    "PATH=${WORK}/bin-host-no-xz:${no_xz_path}"
+    "ZERODECK_NODE_TARBALL=${WORK}/dummy-node.tar.xz"
+  )
+  run_dev bootstrap-no-xz "${WORK}/bin-host-no-xz" \
+    bootstrap --native --build-only --yes --no-demo-plugin \
+    --home "${WORK}/home-bootstrap-no-xz/dev-home" --port 19337
+  expect_nonzero "missing xz fails before Node.js download"
+  expect_contains "xz is required" "missing xz names the extraction requirement"
+  expect_contains "--docker" "missing xz names the Docker alternative"
+  expect_contains "Distrobox" "missing xz names the Distrobox alternative"
+  expect_absent "SHA-256 verification failed" "missing xz fails before checksum verification"
+  expect_absent "installed pinned Node.js" "missing xz does not install Node.js"
+  if [[ -e "${WORK}/home-bootstrap-no-xz/.local/share/zerodeck/node" ]]; then
+    fail "missing xz still populated the user-space Node install"
+  fi
+  pass "missing xz failed closed before downloading"
+
+  # pnpm tarball checksum mismatch fails closed after the verified Node.js extraction.
+  pnpm_bin="${WORK}/bin-pnpm"
+  write_bootstrap_stubs "${pnpm_bin}" 1 1
+  cat > "${pnpm_bin}/tar" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  -tJf|-tJvf)
+    printf 'node-v${node_version}/bin/node\\nnode-v${node_version}/bin/npm\\n'
+    exit 0
+    ;;
+  -xJf)
+    shift
+    dest=""
+    while [ \$# -gt 0 ]; do
+      if [ "\${1:-}" = "-C" ]; then dest="\${2:-}"; shift; fi
+      shift
+    done
+    mkdir -p "\${dest}/node-v${node_version}/bin"
+    printf '#!/bin/sh\\nif [ "\${1:-}" = "--version" ]; then echo "v${node_version}"; exit 0; fi\\nexit 0\\n' > "\${dest}/node-v${node_version}/bin/node"
+    printf '#!/bin/sh\\nexit 0\\n' > "\${dest}/node-v${node_version}/bin/npm"
+    chmod 0755 "\${dest}/node-v${node_version}/bin/node" "\${dest}/node-v${node_version}/bin/npm"
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+  cat > "${pnpm_bin}/sha256sum" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  *node-v*) echo "${node_pin_sha}  \${1:-}" ;;
+  *) exec /usr/bin/sha256sum "\$@" ;;
+esac
+EOF
+  chmod 0755 "${pnpm_bin}/tar" "${pnpm_bin}/sha256sum"
+  printf 'stub node archive\n' > "${WORK}/node-v${node_version}-linux-x64.tar.xz"
+  printf 'not the pinned pnpm archive\n' > "${WORK}/bad-pnpm.tgz"
+  EXTRA_ENV=(
+    "ZERODECK_NODE_TARBALL=${WORK}/node-v${node_version}-linux-x64.tar.xz"
+    "ZERODECK_PNPM_TARBALL=${WORK}/bad-pnpm.tgz"
+  )
+  run_dev bootstrap-pnpm-fixture "${pnpm_bin}" \
+    bootstrap --native --build-only --yes --no-demo-plugin \
+    --home "${WORK}/home-bootstrap-pnpm-fixture/dev-home" --port 19337
+  expect_nonzero "corrupted pnpm tarball fails closed"
+  expect_contains "SHA-256 verification failed for pnpm" "corrupted pnpm tarball reports the digest mismatch"
+  expect_contains "refusing to install unverified pnpm" "corrupted pnpm tarball refuses installation"
+  expect_absent "installed pnpm ${pnpm_version}" "corrupted pnpm tarball is not installed"
+  if [[ -e "${WORK}/home-bootstrap-pnpm-fixture/.local/share/zerodeck/pnpm/bin/pnpm" ]]; then
+    fail "corrupted pnpm tarball still populated the user-space pnpm prefix"
+  fi
+  pass "corrupted pnpm tarball left the user-space prefix empty"
+  printf 'clean-host-smoke: bootstrap fixtures failed closed\n'
   exit 0
 fi
 
@@ -258,7 +391,24 @@ expect_ci_contains 'doctor: [0-9]+ ok' "doctor prints the summary line"
 expect_ci_contains 'warn' "doctor summary lists warn count"
 expect_ci_contains 'fail' "doctor summary lists fail count"
 
-# 6. The repo checkout was never modified (the CI mount is read-only anyway).
+# 6. Header detection also probes multiarch/pkg-config include directories.
+mkdir -p "${WORK}/stub-include/openssl" "${WORK}/pkgconfig-bin"
+: > "${WORK}/stub-include/openssl/ssl.h"
+: > "${WORK}/stub-include/sodium.h"
+cat > "${WORK}/pkgconfig-bin/pkg-config" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  --variable=includedir) echo "${WORK}/stub-include" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 0755 "${WORK}/pkgconfig-bin/pkg-config"
+run_dev doctor-pkgconfig "${WORK}/pkgconfig-bin" doctor --home "${WORK}/home-doctor-pkgconfig/dev-home"
+expect_nonzero "doctor on a bare host still reports failing runtime checks"
+expect_contains "[ok]   libssl-dev" "doctor finds OpenSSL headers via pkg-config include dir"
+expect_contains "[ok]   libsodium-dev" "doctor finds libsodium headers via pkg-config include dir"
+
+# 7. The repo checkout was never modified (the CI mount is read-only anyway).
 for side_effect in ".dev-home" "dev-home" "frontend-src"; do
   if [[ -e "${REPO}/${side_effect}" ]]; then
     fail "diagnostics created unexpected path in the checkout: ${side_effect}"

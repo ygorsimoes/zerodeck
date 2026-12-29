@@ -62,6 +62,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
         lld \
         python3 \
+        xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Pinned bookworm sysroot for linking: every absolute symlink is rewritten relative so no

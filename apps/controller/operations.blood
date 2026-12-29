@@ -82,6 +82,18 @@ fn ops_json_writer_text(move w: std.json.Writer) -> str {
     }
 }
 
+fn ops_json_writer_compact_text(move w: std.json.Writer) -> str {
+    let text = w.finish()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
 fn ops_json_escape(mut w: std.json.Writer, s: str) {
     w.str(s)
 }

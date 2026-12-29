@@ -278,10 +278,10 @@ priv fn format_spawn_error(program: str, err: std.sys.IoError, controller: str, 
     let detail: str = io_kind_detail(err.kind)
     let base: str = "cannot run ${program}: ${detail}"
     if program == "sudo" {
-        return "${base}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout for a user-owned dev home\n  hint: for a user-writable dev root, run `${controller} ... --root ${root}` directly (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
+        return "${base}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout for a user-owned dev home\n  hint: for a user-writable dev root, run `${controller} ... --root ${root}` directly (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
     }
     if err.kind == .NotFound && (program == controller || program == DEFAULT_CONTROLLER || program == "zerodeckctl") {
-        return "${base}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
+        return "${base}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
     }
     base
 }
@@ -425,7 +425,7 @@ pub fn translate_loader_failure(stderr: str, exit_code: u8) -> str {
         .Err(_) => {}
     }
     let base: str = if std.text.ends_with(stderr.clone(), "\n".clone()) { stderr } else { "${stderr}\n" }
-    "${base}  next: ${mut_lib} is missing; run ./scripts/dev.sh doctor or use Docker (see docs/guides/quickstart.md#prerequisites)\n"
+    "${base}  next: ${mut_lib} is missing; run ./scripts/dev doctor or use Docker (see docs/guides/quickstart.md#prerequisites)\n"
 }
 
 priv fn strip_sudo_for_dev_root(cmd: Command, invocation: Invocation, euid: u32, env: TargetEnv) -> Invocation needs { std.sys.Fs } {
@@ -444,6 +444,112 @@ priv fn strip_sudo_for_dev_root(cmd: Command, invocation: Invocation, euid: u32,
     }
 }
 
+/// Runs `cmd` with captured stdio and forwards its stdout chunks to the active `Stdio` layer
+/// immediately, so follow-mode commands stream instead of buffering until exit.
+priv fn run_streamed_command(
+    cmd: std.sys.Command,
+    role: TargetRole,
+    program: str,
+    controller: str,
+    root: str,
+) -> ExecOutcome needs { std.sys.Process, std.sys.Stdio } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => .Err(err)
+    }
+    let child: std.sys.IoChild = match child_res {
+        .Ok(value) => value,
+        .Err(err) => return failure(format_spawn_error(program, err, controller, root)),
+    }
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        scratch.clear()
+        let got_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_some(mut child, mut scratch)?)
+        } catch {
+            err => .Err(err)
+        }
+        let got: u64 = match got_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                return failure("cannot read ${program} output: ${io_kind_detail(err.kind)}")
+            }
+        }
+        if got == 0u64 {
+            break
+        }
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(scratch.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        match write_res {
+            .Ok(()) => {}
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                return failure("cannot write ${program} output: ${io_kind_detail(err.kind)}")
+            }
+        }
+    }
+    let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.IoChild.close(move child)?)
+    } catch {
+        err => .Err(err)
+    }
+    let output: std.sys.Output = match close_res {
+        .Ok(value) => value,
+        .Err(err) => return failure(format_spawn_error(program, err, controller, root)),
+    }
+    if output.stdout.len > 0u64 {
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(output.stdout.clone()).view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        let _ = write_res
+    }
+    let code: u8 = match output.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { .. } => 1u8,
+        std.sys.Exit.Unknown => 1u8,
+    }
+    let stderr: str = translate_loader_failure(output.stderr.clone(), code)
+    if stderr.len > 0u64 {
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str(stderr.clone()).view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        let _ = write_res
+    }
+    if role == .Systemd && code != 0u8 {
+        return ExecOutcome {
+            exit_code: 1u8,
+            stdout: "",
+            stderr: "",
+            error_message: .Some("daemon restart failed".clone()),
+        }
+    }
+    ExecOutcome {
+        exit_code: code,
+        stdout: "",
+        stderr: "",
+        error_message: .None,
+    }
+}
+
 priv fn run_invocation(
     invocation: Invocation,
     role: TargetRole,
@@ -451,7 +557,8 @@ priv fn run_invocation(
     no_color_env: bool,
     controller: str,
     root: str,
-) -> ExecOutcome needs { std.sys.Process, std.sys.Env } {
+    stream_output: bool,
+) -> ExecOutcome needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let c: std.sys.Command = std.sys.command(invocation.program)
     let i: u64 = 0u64
     while i < invocation.args.len() {
@@ -461,6 +568,15 @@ priv fn run_invocation(
     if no_color_env {
         let entries: Vec<str> = child_env_with_no_color()
         c.env = std.Option.Some(entries)
+    }
+    if stream_output {
+        return run_streamed_command(
+            c,
+            role,
+            invocation.program.clone(),
+            controller,
+            root,
+        )
     }
     let run: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
     let output: std.sys.Output = match run {
@@ -603,7 +719,7 @@ pub fn execute_bootstrap(cmd: Command) -> ExecOutcome {
         exit_code: 1u8,
         stdout: "".clone(),
         stderr: "".clone(),
-        error_message: .Some("bootstrap prepares a developer checkout before the CLI binary is built\n  next: run ./scripts/dev.sh bootstrap${extra} (or ./scripts/dev.sh) from the checkout"),
+        error_message: .Some("bootstrap prepares a developer checkout before the CLI binary is built\n  next: run ./scripts/dev bootstrap${extra} (or ./scripts/dev) from the checkout"),
     }
 }
 
@@ -614,13 +730,17 @@ pub fn execute_bootstrap(cmd: Command) -> ExecOutcome {
 /// nonzero status is propagated verbatim for controller and installer targets (including 75);
 /// a failed daemon restart reports exit code `1` with `daemon restart failed`.
 pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ExecOutcome
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let stream_output: bool = match cmd {
+        .Logs { follow, .. } => follow,
+        _ => false,
+    }
     match resolve_target(cmd, paths, env) {
         .External { invocation, role, suppress_stdout, no_color_env } => {
             let flags: GlobalFlags = cmd.flags()
             if role == .Installer {
                 if dev_home_marked(cmd.clone(), env.clone()) {
-                    return failure("repair is for managed installs; in a dev home use ./scripts/dev.sh setup or ./scripts/dev.sh doctor\n  next: run ./scripts/dev.sh setup to refresh the dev home, or ./scripts/dev.sh doctor for diagnostics")
+                    return failure("repair is for managed installs; in a dev home use ./scripts/dev setup or ./scripts/dev doctor\n  next: run ./scripts/dev setup to refresh the dev home, or ./scripts/dev doctor for diagnostics")
                 }
                 // Consent is a usage error and is checked before probing the pinned installer, so
                 // `zerodeck repair` without `--yes` never reports a missing helper as a runtime
@@ -637,7 +757,7 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
                 let installer: str = repair_installer_path(flags)
                 if !is_regular_file(installer) {
                     return failure(
-                        "repair requires the pinned installer at ${installer}; use the signed ZeroDeck installer (install.sh) or ./scripts/dev.sh setup for a dev home",
+                        "repair requires the pinned installer at ${installer}; use the signed ZeroDeck installer (install.sh) or ./scripts/dev setup for a dev home",
                     )
                 }
             }
@@ -653,6 +773,7 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
                 no_color_env,
                 flags.controller.clone(),
                 flags.root.clone(),
+                stream_output,
             )
         }
         .Completions { shell } => ExecOutcome {
@@ -666,7 +787,7 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
             if json {
                 ExecOutcome {
                     exit_code: 0u8,
-                    stdout: "{\"schema\":1,\"url\":\"${base}\",\"health\":\"${base}/healthz\",\"ready\":\"${base}/readyz\",\"auth_token\":\"${base}/auth/token\",\"auth_header\":\"X-Decky-Auth\"}\n".clone(),
+                    stdout: url_json(base),
                     stderr: "".clone(),
                     error_message: .None,
                 }

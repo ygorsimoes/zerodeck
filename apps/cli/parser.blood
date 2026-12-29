@@ -525,7 +525,11 @@ fn parse_subcommand(
             let target_name = tokens[0u64].clone()
             match HelpTarget.parse(target_name.clone()) {
                 .Some(target) => .Ok(.Help { flags, target }),
-                .None => .Err(unknown_subcommand_error(target_name)),
+                .None => if target_name == "help" {
+                    .Ok(.Help { flags, target: .Root })
+                } else {
+                    .Err(unknown_subcommand_error(target_name))
+                },
             }
         }
         "qam" => parse_qam(tokens, flags),

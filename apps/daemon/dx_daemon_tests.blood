@@ -44,7 +44,8 @@ test "healthcheck failure text names endpoint and next step" {
     assert std.text.contains(text.clone(), "next: is zerodeckd running?")
     assert std.text.contains(text.clone(), "Decky Loader")
     assert std.text.contains(text.clone(), "--port 1338")
-    assert std.text.contains(text.clone(), "./scripts/dev.sh")
+    assert std.text.contains(text.clone(), "./scripts/dev")
+    assert !std.text.contains(text.clone(), "./scripts/dev.sh")
 }
 
 test "python interpreter resolution searches PATH before standard locations" {

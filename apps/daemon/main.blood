@@ -647,7 +647,7 @@ pub fn healthcheck_failure_text(kind: str, addr: str, host_header: str) -> str {
     } else {
         "check --host/--port (SERVER_HOST/SERVER_PORT) or ZERODECK_READY_URL"
     }
-    "healthcheck failed: ${kind} ${addr} (http://${host_header}/healthz)\n  next: is zerodeckd running? Start it with ./scripts/dev.sh; ${port_hint}"
+    "healthcheck failed: ${kind} ${addr} (http://${host_header}/healthz)\n  next: is zerodeckd running? Start it with ./scripts/dev; ${port_hint}"
 }
 
 /// Probes `GET /healthz` on the configured host/port and returns `0` when the response text

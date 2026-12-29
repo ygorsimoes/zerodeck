@@ -257,32 +257,181 @@ fn is_known_release_command(name: str) -> bool {
     }
 }
 
-fn is_known_release_flag(name: str) -> bool {
-    match name {
-        "--allowlist" | "--api-base" | "--archive" | "--artifact-id"
-        | "--asset" | "--assets" | "--base-sha" | "--body"
-        | "--body-text" | "--build-id" | "--channel" | "--completed-at"
-        | "--current" | "--descriptor" | "--digest" | "--directory"
-        | "--dist" | "--expected-managed-sha256" | "--expected-manual-sha256" | "--expected-tag"
-        | "--expires" | "--expires-days" | "--file" | "--from-draft"
-        | "--gh" | "--harness-sha" | "--head-sha" | "--image"
-        | "--image-digest" | "--image-version" | "--index" | "--input"
-        | "--installer" | "--json" | "--key" | "--keys"
-        | "--managed" | "--manual" | "--min-updater" | "--mode"
-        | "--name" | "--no-draft" | "--now" | "--offline"
-        | "--operation" | "--out" | "--outdir" | "--output"
-        | "--output-index" | "--pr" | "--prerelease" | "--profile"
-        | "--publish" | "--qualification" | "--recover" | "--release-id"
-        | "--release-sha" | "--remote" | "--repo" | "--repository"
-        | "--require" | "--root" | "--run-attempt" | "--run-id"
-        | "--scenario" | "--scenarios-file" | "--scope" | "--sequence"
-        | "--sequence-floor" | "--sha" | "--signature" | "--source-ref"
-        | "--source-sha" | "--tag" | "--target-commitish" | "--tested-sha"
-        | "--trusted-root" | "--upload-base" | "--verify" | "--version"
-        | "--work-dir"
-        | "--help" | "--version" => true,
+fn release_command_allows_flag(cmd: str, name: str) -> bool {
+    if name == "--help" {
+        return true
+    }
+    match cmd {
+        "versions" => false,
+        "archive" => name == "--current",
+        "assets" => match name {
+            "--dist" | "--tag" | "--output" => true,
+            _ => false,
+        },
+        "body" => match name {
+            "--input" | "--assets" | "--output" => true,
+            _ => false,
+        },
+        "package" => match name {
+            "--mode" | "--tag" | "--image" | "--outdir" => true,
+            _ => false,
+        },
+        "manifest" => match name {
+            "--dist" | "--output" | "--tag" | "--version" | "--channel" | "--release-id"
+            | "--source-sha" | "--release-sha" | "--build-id" | "--image-digest"
+            | "--profile" => true,
+            _ => false,
+        },
+        "candidate" => match name {
+            "--dist" | "--output" | "--tag" | "--version" | "--channel" | "--release-id"
+            | "--source-sha" | "--release-sha" | "--build-id" | "--image-digest"
+            | "--profile" | "--verify" | "--work-dir" | "--operation" => true,
+            _ => false,
+        },
+        "tag" => match name {
+            "--tag" | "--target-commitish" | "--channel" | "--name" | "--body"
+            | "--body-text" | "--no-draft" | "--prerelease" => true,
+            _ => false,
+        },
+        "publish" => match name {
+            "--release-id" | "--tag" | "--dist" | "--publish" | "--prerelease"
+            | "--from-draft" | "--body" | "--profile" | "--source-sha" => true,
+            _ => false,
+        },
+        "attest" => match name {
+            "--dist" | "--tag" | "--version" | "--build-id" | "--source-sha" | "--expires"
+            | "--sequence" | "--key" | "--output" => true,
+            _ => false,
+        },
+        "verify" => match name {
+            "--channel" | "--operation" | "--tag" | "--release-id" => true,
+            _ => false,
+        },
+        "verify-descriptor" => match name {
+            "--descriptor" | "--input" | "--signature" | "--keys" | "--trusted-root"
+            | "--tag" | "--now" | "--sequence-floor" => true,
+            _ => false,
+        },
+        "plan" => match name {
+            "--channel" | "--sha" | "--version" | "--output" => true,
+            _ => false,
+        },
+        "cut" => match name {
+            "--channel" | "--operation" | "--sha" | "--version" | "--tag" | "--offline" => true,
+            _ => false,
+        },
+        "promote-image-aliases" => match name {
+            "--tag" | "--digest" | "--image-version" => true,
+            _ => false,
+        },
+        "docs-links" => name == "--require",
+        "qualify" => match name {
+            "--dist" | "--tag" | "--profile" | "--source-sha" | "--source-ref"
+            | "--release-id" | "--run-id" | "--run-attempt" | "--harness-sha"
+            | "--expected-manual-sha256" | "--expected-managed-sha256"
+            | "--scenarios-file" | "--scenario" | "--completed-at" | "--output" => true,
+            _ => false,
+        },
+        "verify-predicate" => name == "--input",
+        "provenance" => match name {
+            "--file" | "--tag" | "--source-sha" | "--source-ref" | "--profile" => true,
+            _ => false,
+        },
+        "verify-channel" => match name {
+            "--channel" | "--directory" | "--trusted-root" | "--expected-tag" | "--remote" => true,
+            _ => false,
+        },
+        "sign-channel" => match name {
+            "--archive" | "--manual" | "--tag" | "--channel" | "--repository"
+            | "--source-sha" | "--sequence" | "--key" | "--out" | "--min-updater"
+            | "--expires-days" => true,
+            _ => false,
+        },
+        "update-channels" => match name {
+            "--directory" | "--key" | "--allowlist" | "--trusted-root" => true,
+            _ => false,
+        },
+        "preview-prepare" => match name {
+            "--pr" | "--head-sha" | "--tested-sha" | "--base-sha" | "--run-id"
+            | "--run-attempt" | "--artifact-id" | "--scope" | "--managed" | "--manual"
+            | "--installer" | "--recover" | "--qualification" | "--expires-days" | "--key"
+            | "--output" | "--version" | "--build-id" => true,
+            _ => false,
+        },
+        "preview-publish" => match name {
+            "--tag" | "--release-id" | "--descriptor" | "--signature" | "--asset"
+            | "--index" | "--key" | "--output-index" | "--sequence" | "--expires" => true,
+            _ => false,
+        },
+        "preview-revoke" => match name {
+            "--pr" | "--digest" | "--index" | "--key" | "--output-index" | "--sequence" => true,
+            _ => false,
+        },
+        "sign-preview-index" => match name {
+            "--input" | "--key" | "--output" => true,
+            _ => false,
+        },
+        "verify-preview-index" => match name {
+            "--input" | "--signature" | "--keys" | "--sequence-floor" | "--now" => true,
+            _ => false,
+        },
+        "doctor" => match name {
+            "--dist" | "--tag" | "--descriptor" | "--signature" | "--trusted-root"
+            | "--keys" | "--now" | "--json" => true,
+            _ => false,
+        },
         _ => false,
     }
+}
+
+fn release_flag_takes_value(name: str) -> bool {
+    match name {
+        "--current" | "--verify" | "--no-draft" | "--prerelease" | "--publish"
+        | "--from-draft" | "--offline" | "--remote" | "--json" | "--help" => false,
+        _ => true,
+    }
+}
+
+/// Splits a long flag token into its name and whether it used an inline `=value` form.
+fn release_flag_name(a: str) -> (str, bool) {
+    let find_res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(a.clone(), "=".clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    match find_res {
+        .Ok(eq) => (a[0u64..eq].clone(), true),
+        .Err(_) => (a.clone(), false),
+    }
+}
+
+/// Removes the first standalone `--` separator before dispatch so positional arguments after it
+/// are not mistaken for flags or flag values.
+fn strip_release_separator(cmd: str, args: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    let saw_sep = false
+    while i < args.len() {
+        let a: str = args[i]
+        if !saw_sep && a == "--" {
+            saw_sep = true
+            i = i + 1u64
+            continue
+        }
+        out.push(a.clone())
+        if !saw_sep && std.text.starts_with(a.clone(), "--".clone()) {
+            let (name, has_eq) = release_flag_name(a.clone())
+            if !has_eq && release_command_allows_flag(cmd.clone(), name.clone())
+                && release_flag_takes_value(name) && i + 1u64 < args.len()
+            {
+                out.push(args[i + 1u64].clone())
+                i = i + 2u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
 }
 
 /// Returns the first unknown flag in `args` for a known release subcommand.
@@ -294,21 +443,18 @@ pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
     while i < args.len() {
         let a: str = args[i]
         if a == "--" {
-            i = i + 1u64
-            continue
+            break
         }
         if std.text.starts_with(a.clone(), "--".clone()) {
-            let find_res: Result<u64, std.NotFound> = try {
-                .Ok(std.text.find(a.clone(), "=".clone())?)
-            } catch {
-                err => .Err(err)
-            }
-            let name: str = match find_res {
-                .Ok(eq) => a[0u64..eq].clone(),
-                .Err(_) => a.clone(),
-            }
-            if !is_known_release_flag(name.clone()) {
+            let (name, has_eq) = release_flag_name(a.clone())
+            if !release_command_allows_flag(cmd.clone(), name.clone()) {
                 return .Some(name)
+            }
+            if !has_eq && release_flag_takes_value(name) {
+                if i + 1u64 < args.len() {
+                    i = i + 2u64
+                    continue
+                }
             }
         } else if std.text.starts_with(a.clone(), "-".clone()) && a.len > 1u64 {
             return .Some(a.clone())
@@ -460,6 +606,8 @@ priv fn main_run() needs {
         ai = ai + 1u64
     }
     validate_release_flags(cmd, args.view_of())
+    let dispatch_args = strip_release_separator(cmd, args.view_of())
+    let args = dispatch_args
     let token: str = env_token()
 
     if cmd == "versions" {

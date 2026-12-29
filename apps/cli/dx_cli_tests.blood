@@ -134,13 +134,16 @@ test "help prints resolved defaults and lists bootstrap url token and privileges
 
     let bootstrap_help = help_text(.Bootstrap)
     assert bootstrap_help.contains("Usage: zerodeck bootstrap")
-    assert bootstrap_help.contains("./scripts/dev.sh bootstrap")
+    assert bootstrap_help.contains("./scripts/dev bootstrap")
+    assert !bootstrap_help.contains("./scripts/dev.sh")
     let url_help = help_text(.Url)
     assert url_help.contains("Usage: zerodeck url")
     assert url_help.contains("--json")
+    assert url_help.contains("--no-sudo")
     let token_help = help_text(.Token)
     assert token_help.contains("Usage: zerodeck token")
     assert token_help.contains("X-Decky-Auth")
+    assert token_help.contains("--no-sudo")
     assert help_text(.Restart).contains("--controller")
     assert help_text(.Restart).contains("--root")
     assert help_text(.Completions).contains("--controller")
@@ -154,8 +157,9 @@ test "bootstrap is a first-run command and never claims success" {
     let outcome = execute_bootstrap(cmd)
     assert outcome.exit_code != 0u8
     let text = outcome.error_message ?? ""
-    assert text.contains("./scripts/dev.sh bootstrap")
-    assert text.contains("./scripts/dev.sh")
+    assert text.contains("./scripts/dev bootstrap")
+    assert text.contains("./scripts/dev")
+    assert !text.contains("./scripts/dev.sh")
 }
 
 test "url renders the endpoint locally and token delegates to the controller" {
@@ -183,6 +187,14 @@ test "url renders the endpoint locally and token delegates to the controller" {
     assert std.text.join(token_args, " ").starts_with("token --json --root ")
     assert dx_parse_err(["url", "extra"]).kind == .UnexpectedArgument
     assert dx_parse_err(["token", "extra"]).kind == .UnexpectedArgument
+}
+
+test "help help matches --help help and renders root help" {
+    let direct = dx_parse_ok(["help", "help"])
+    assert direct is .Help { target: .Root, .. }
+    let flag = dx_parse_ok(["--help", "help"])
+    assert flag is .Help { target: .Root, .. }
+    assert dx_parse_err(["help", "not-a-command"]).kind == .UnknownCommand
 }
 
 test "unknown subcommands suggest near matches and --help does not mask them" {
@@ -244,7 +256,8 @@ test "loader failures translate exit 127 into a next hint naming the library" {
     )
     assert translated.contains("libsodium.so.23")
     assert translated.contains("next:")
-    assert translated.contains("./scripts/dev.sh doctor")
+    assert translated.contains("./scripts/dev doctor")
+    assert !translated.contains("./scripts/dev.sh")
     assert translated.contains("Docker")
     assert translated.contains("docs/guides/quickstart.md#prerequisites")
 }
@@ -265,14 +278,15 @@ test "repair in a dev home explains managed-only repair" {
         dev_home: .Some("/devhome".clone()),
     }
     let cmd = dx_parse_ok(["--check", "--controller", "/devhome/bin/zerodeckctl", "--root", "/devhome/update-root", "repair"])
-    let outcome: ExecOutcome = provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    let outcome: ExecOutcome = provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         execute_command(cmd, paths, env)
     }
     assert outcome.exit_code == 1u8
     let msg = outcome.error_message ?? ""
     assert msg.contains("repair is for managed installs")
-    assert msg.contains("./scripts/dev.sh setup")
-    assert msg.contains("./scripts/dev.sh doctor")
+    assert msg.contains("./scripts/dev setup")
+    assert msg.contains("./scripts/dev doctor")
+    assert !msg.contains("./scripts/dev.sh")
     assert !msg.contains("install.sh --force-reinstall")
 }
 
@@ -293,7 +307,7 @@ test "bootstrap parses docker native and port flags" {
 }
 
 test "execute_command in a dev home invokes the controller directly even as non-root" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-devhome")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
@@ -345,7 +359,7 @@ test "load_target_env consumes ZERODECK_DEV_PORT when READY_URL is unset" {
 }
 
 test "dev.env marker suppresses sudo without ZERODECK_DEV_HOME in the environment" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-marker")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
@@ -375,7 +389,7 @@ test "dev.env marker suppresses sudo without ZERODECK_DEV_HOME in the environmen
 }
 
 test "execute_command translates a delegated loader crash into a next hint" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-dx-loader")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()

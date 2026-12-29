@@ -294,8 +294,164 @@ fn ops_render_log_lines(redacted_lines: Vec<str>, json: bool) -> Result<str, OpE
     }
 }
 
+fn ops_write_stdout_checked(bytes: [u8]) -> Result<(), OpError> needs { std.sys.Stdio } {
+    if bytes.len == 0u64 {
+        return .Ok(())
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot write log output: ${err.kind}")),
+    }
+}
+
+fn ops_json_quote(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+/// Redacts one line and appends it to `out`; returns the updated JSON first-entry flag.
+fn ops_stream_emit_line(line: str, json: bool, first_json: bool, mut out: std.bytes.Bytes) -> bool {
+    let redacted = ops_redact_log_line(line)
+    if json {
+        if !first_json {
+            out.push_byte(44u8)
+        }
+        out.push_str(ops_json_quote(redacted))
+        false
+    } else {
+        if redacted.len > 0u64 {
+            out.push_str(redacted)
+            out.push_byte(10u8)
+        }
+        first_json
+    }
+}
+
+/// Streams a follow-mode child's stdout line by line, redacting each line and writing it
+/// immediately so `logs --follow` never buffers until the child exits.
+fn ops_follow_stream(
+    cmd: std.sys.Command,
+    json: bool,
+    spawn_prefix: str,
+    spawn_suffix: str,
+    exit_prefix: str,
+    exit_suffix: str,
+) -> Result<str, OpError> needs { std.sys.Process, std.sys.Stdio } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => .Err(err)
+    }
+    let child: std.sys.IoChild = match child_res {
+        .Ok(c) => c,
+        .Err(err) => return .Err(op_fail("${spawn_prefix}${err.kind}${spawn_suffix}")),
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(8192u64)
+    if json {
+        out_buf.push_str("{\"lines\":[")
+    }
+    match ops_write_stdout_checked(out_buf.view_of()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            return .Err(err)
+        }
+    }
+    out_buf.clear()
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let line_buf = std.bytes.Bytes.new()
+    let first_json = true
+    loop {
+        scratch.clear()
+        let got_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_some(mut child, mut scratch)?)
+        } catch {
+            err => .Err(err)
+        }
+        let got: u64 = match got_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                return .Err(op_fail("${exit_prefix} (${err.kind})${exit_suffix}"))
+            }
+        }
+        if got == 0u64 {
+            break
+        }
+        line_buf.push_bytes(scratch.view_of())
+        let start: u64 = 0u64
+        while start < line_buf.len() {
+            let nl: u64 = std.bytes.find_byte(line_buf.view_of(), start, line_buf.len(), 10u8)
+            if nl >= line_buf.len() {
+                break
+            }
+            let line = std.text.from_utf8_lossy(line_buf.view_range(start, nl))
+            first_json = ops_stream_emit_line(line, json, first_json, mut out_buf)
+            start = nl + 1u64
+        }
+        if start > 0u64 {
+            line_buf.consume(start)
+        }
+        if out_buf.len() > 0u64 {
+            match ops_write_stdout_checked(out_buf.view_of()) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    return .Err(err)
+                }
+            }
+            out_buf.clear()
+        }
+    }
+    let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.IoChild.close(move child)?)
+    } catch {
+        err => .Err(err)
+    }
+    let output: std.sys.Output = match close_res {
+        .Ok(value) => value,
+        .Err(err) => return .Err(op_fail("${exit_prefix} (${err.kind})${exit_suffix}")),
+    }
+    let code = match output.status {
+        .Code { code } => code,
+        .Signal { .. } => 1u8,
+        .Unknown => 1u8,
+    }
+    if code != 0u8 {
+        return .Err(op_fail("${exit_prefix} (${code})${exit_suffix}"))
+    }
+    if line_buf.len() > 0u64 {
+        let line = std.text.from_utf8_lossy(line_buf.view_of())
+        first_json = ops_stream_emit_line(line, json, first_json, mut out_buf)
+    }
+    if json {
+        out_buf.push_str("]}\n")
+    }
+    if out_buf.len() > 0u64 {
+        match ops_write_stdout_checked(out_buf.view_of()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Ok("".clone())
+}
+
 fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio
 } {
     let path: str = std.path.join_in(.Posix, dev_home, "logs/daemon.log")
     let exists: bool = match (try std.sys.Fs.exists(path.clone())) {
@@ -303,7 +459,7 @@ fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Res
         .Err(_) => false,
     }
     if !exists {
-        return .Err(op_fail("dev daemon log not found at ${path}\n  next: start the daemon with ./scripts/dev.sh, then read ${path} or run ./scripts/dev.sh logs -f"))
+        return .Err(op_fail("dev daemon log not found at ${path}\n  next: start the daemon with ./scripts/dev, then read ${path} or run ./scripts/dev logs -f"))
     }
     if follow {
         let program = ops_resolve_program("tail".clone())
@@ -312,24 +468,14 @@ fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Res
         std.sys.arg(mut cmd, "${lines}")
         std.sys.arg(mut cmd, "-f".clone())
         std.sys.arg(mut cmd, path.clone())
-        match ops_run_status(cmd) {
-            .Err(err) => return .Err(op_fail("cannot read dev daemon log ${path}: ${err.kind}")),
-            .Ok(out) => {
-                let code = match out.status {
-                    .Code { code } => code,
-                    .Signal { .. } => 1u8,
-                    .Unknown => 1u8,
-                }
-                if code != 0u8 {
-                    return .Err(op_fail("cannot follow dev daemon log ${path} (tail exited ${code})"))
-                }
-                let redacted_lines = Vec.new<str>()
-                for raw_line in out.stdout.split("\n") {
-                    redacted_lines.push(ops_redact_log_line(raw_line.clone()))
-                }
-                return ops_render_log_lines(redacted_lines, json)
-            }
-        }
+        return ops_follow_stream(
+            cmd,
+            json,
+            "cannot read dev daemon log ${path}: ".clone(),
+            "".clone(),
+            "cannot follow dev daemon log ${path}".clone(),
+            "".clone(),
+        )
     }
     let read_result: Result<str, str> = try {
         .Ok(std.sys.Fs.read_text(path.clone())?)
@@ -359,14 +505,14 @@ fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Res
 /// renders a JSON `lines` object or newline-delimited text. Fails with guidance when journalctl
 /// cannot be run or access is denied.
 pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
 } {
     op_logs_at("".clone(), follow, lines, json)
 }
 
 /// Like `op_logs`, but also detects a dev home from the explicit `--root` path and its parent.
 pub fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
 } {
     let result: Result<str, OpError> = {
         match ops_dev_home_path_for(root) {
@@ -377,22 +523,34 @@ pub fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome 
                 for arg in ops_journal_arguments(follow, lines) {
                     std.sys.arg(mut cmd, arg)
                 }
-                match ops_run_status(cmd) {
-                    .Err(err) => .Err(op_fail("cannot run journalctl: ${err.kind}; for local dev runs check ${ops_logs_dev_path_hint()}\n  next: use ./scripts/dev.sh logs -f or set ZERODECK_DEV_HOME")),
-                    .Ok(out) => {
-                        let code = match out.status {
-                            .Code { code } => code,
-                            .Signal { .. } => 1u8,
-                            .Unknown => 1u8,
-                        }
-                        if code != 0u8 {
-                            .Err(op_fail("journalctl failed (${code}); reading the ZeroDeck journal may require the adm group or sudo\n  next: for local dev runs check ${ops_logs_dev_path_hint()} or use ./scripts/dev.sh logs -f"))
-                        } else {
-                            let redacted_lines = Vec.new<str>()
-                            for raw_line in out.stdout.split("\n") {
-                                redacted_lines.push(ops_redact_log_line(raw_line.clone()))
+                if follow {
+                    let hint = ops_logs_dev_path_hint()
+                    ops_follow_stream(
+                        cmd,
+                        json,
+                        "cannot run journalctl: ".clone(),
+                        "; for local dev runs check ${hint}\n  next: use ./scripts/dev logs -f or set ZERODECK_DEV_HOME".clone(),
+                        "journalctl failed".clone(),
+                        "; reading the ZeroDeck journal may require the adm group or sudo\n  next: for local dev runs check ${hint} or use ./scripts/dev logs -f".clone(),
+                    )
+                } else {
+                    match ops_run_status(cmd) {
+                        .Err(err) => .Err(op_fail("cannot run journalctl: ${err.kind}; for local dev runs check ${ops_logs_dev_path_hint()}\n  next: use ./scripts/dev logs -f or set ZERODECK_DEV_HOME")),
+                        .Ok(out) => {
+                            let code = match out.status {
+                                .Code { code } => code,
+                                .Signal { .. } => 1u8,
+                                .Unknown => 1u8,
                             }
-                            ops_render_log_lines(redacted_lines, json)
+                            if code != 0u8 {
+                                .Err(op_fail("journalctl failed (${code}); reading the ZeroDeck journal may require the adm group or sudo\n  next: for local dev runs check ${ops_logs_dev_path_hint()} or use ./scripts/dev logs -f"))
+                            } else {
+                                let redacted_lines = Vec.new<str>()
+                                for raw_line in out.stdout.split("\n") {
+                                    redacted_lines.push(ops_redact_log_line(raw_line.clone()))
+                                }
+                                ops_render_log_lines(redacted_lines, json)
+                            }
                         }
                     }
                 }

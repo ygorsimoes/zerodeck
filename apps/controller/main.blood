@@ -902,7 +902,7 @@ fn main_root_is_dir(root: str) -> bool needs { std.sys.Fs } {
 
 fn main_status(root: str, json: bool) -> OpOutcome needs { std.sys.Fs, std.sys.Clock } {
     if !main_root_is_dir(root.clone()) {
-        return op_from_result(.Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout, or pass --root <PATH>")))
+        return op_from_result(.Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>")))
     }
     match read_state(root.clone()) {
         .Ok(.Some(state)) => {

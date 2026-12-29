@@ -12,7 +12,7 @@ fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
 /// Formats the standard unreachable-daemon next-step guidance for a loopback base URL.
 pub fn endpoint_next_hint(base: str, auth_note: bool) -> str {
     let port_suffix: str = if std.text.ends_with(base.clone(), ":1337".clone()) {
-        "; port 1337 is shared with Decky Loader, so pass --port 1338 in ./scripts/dev.sh when it is busy"
+        "; port 1337 is shared with Decky Loader, so pass --port 1338 in ./scripts/dev when it is busy"
     } else {
         ""
     }
@@ -21,7 +21,7 @@ pub fn endpoint_next_hint(base: str, auth_note: bool) -> str {
     } else {
         ""
     }
-    "  next: is zerodeckd running at ${base}? Start it with ./scripts/dev.sh and inspect ./scripts/dev.sh logs -f${port_suffix}${auth_line}"
+    "  next: is zerodeckd running at ${base}? Start it with ./scripts/dev and inspect ./scripts/dev logs -f${port_suffix}${auth_line}"
 }
 
 /// Fetches the live daemon's ephemeral `X-Decky-Auth` token from `${base}/auth/token`.
@@ -60,7 +60,16 @@ pub fn op_url(json: bool) -> OpOutcome needs { std.sys.Env } {
         .Err(err) => return op_from_result(.Err(err)),
     }
     if json {
-        return op_ok("{\"schema\":1,\"url\":\"${base}\",\"health\":\"${base}/healthz\",\"ready\":\"${base}/readyz\",\"auth_token\":\"${base}/auth/token\",\"auth_header\":\"X-Decky-Auth\"}\n".clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("schema", 1u64)
+        w.field_str("url", base.clone())
+        w.field_str("health", "${base}/healthz")
+        w.field_str("ready", "${base}/readyz")
+        w.field_str("auth_token", "${base}/auth/token")
+        w.field_str("auth_header", "X-Decky-Auth".clone())
+        w.end_object()
+        return op_ok(ops_json_writer_compact_text(move w))
     }
     op_ok("url:        ${base}\nhealth:     ${base}/healthz\nready:      ${base}/readyz\nauth_token: ${base}/auth/token\nauth_header: X-Decky-Auth\n".clone())
 }
@@ -79,7 +88,14 @@ pub fn op_token(json: bool) -> OpOutcome needs {
         .Err(err) => return op_from_result(.Err(err)),
     }
     if json {
-        return op_ok("{\"schema\":1,\"url\":\"${base}\",\"header\":\"X-Decky-Auth\",\"token\":\"${token}\"}\n".clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("schema", 1u64)
+        w.field_str("url", base.clone())
+        w.field_str("header", "X-Decky-Auth".clone())
+        w.field_str("token", token.clone())
+        w.end_object()
+        return op_ok(ops_json_writer_compact_text(move w))
     }
     op_ok("${token}\n".clone())
 }

@@ -157,7 +157,7 @@ test "dashboard --json returns the status snapshot before or after subcommand" {
 }
 
 test "dashboard --json delegates the snapshot to the controller status query" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-dash-json")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()

@@ -271,7 +271,7 @@ priv fn bootstrap_inner(
     confirm: bool,
 ) -> Result<str, OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     if !doc_dir_exists(root.clone()) {
-        return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout, or pass --root <PATH>"))
+        return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>"))
     }
     if confirm {
         let outcome = bootstrap_confirm_from_pending(root.clone())?

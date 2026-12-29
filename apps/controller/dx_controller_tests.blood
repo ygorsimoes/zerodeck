@@ -295,6 +295,158 @@ test "token --json returns the live token with the auth header" {
     }
 }
 
+test "token --json escapes hostile token characters as valid JSON" {
+    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+        let (l1, p1) = nt_listen()?
+        defer std.sys.Net.close_quiet(move l1)
+        let hostile = "tok\"en\\bad"
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p1}".clone()),
+            ("PATH".clone(), "".clone()),
+        ])?
+        let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
+            scope {
+                let srv = fork { ot_serve_reset(l1, hostile.clone(), "{\"reset\":true}".clone(), .None, 1u64) }
+                let o = run_cli(["token".clone(), "--json".clone()])
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+                o
+            }
+        }
+        if out.exit_code != 0u8 {
+            std.test.fail_msg("token json hostile failed: ${out.exit_code} ${out.stderr}")
+            return
+        }
+        let parsed = match (try std.json.Value.parse(out.stdout.clone())) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("token --json emitted malformed JSON: ${out.stdout}")
+                return
+            }
+        }
+        let token_value = match parsed.get_view("token") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        assert token_value == hostile
+        let header = match parsed.get_view("header") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        assert header == "X-Decky-Auth"
+    }
+}
+
+test "logs --follow streams dev daemon lines before tail exits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dx-follow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let logs = host.path_join(base.clone(), "logs")
+        ot_mkdir(logs.clone())
+        ot_write(host.path_join(logs, "daemon.log"), "seed\n", 0o644u32)
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let release = host.path_join(base.clone(), "release")
+        let body = "printf 'first-line token=supersecret\\n'\nn=0\nwhile [ ! -f '${release}' ]; do\n  n=$$((n+1))\n  if [ \"$$n\" -ge 100 ]; then : > '${release}'; break; fi\n  sleep 0.02\ndone\nprintf 'second-line\\n'\nexit 0\n"
+        let _ = ot_script(bin.clone(), "tail".clone(), body)
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_DEV_HOME".clone(), base.clone()),
+            ("PATH".clone(), "${bin}:/usr/bin:/bin".clone()),
+        ])?
+        let saw_first: bool = provide { std.sys.Env.Fixed(move env_map) } {
+            scope {
+                let task = fork { op_logs(true, 5u16, false) }
+                let saw = false
+                let polls = 0u64
+                while polls < 300u64 {
+                    let captured = match (try std.sys.Stdio.Capture.stdout_text()) {
+                        .Ok(t) => t,
+                        .Err(_) => "".clone(),
+                    }
+                    if std.text.contains(captured.clone(), "first-line") {
+                        saw = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                    polls = polls + 1u64
+                }
+                let write_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write(release.clone(), std.bytes.of_str("go\n"))?
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                let _ = write_res
+                let outcome: OpOutcome = std.tasks.Task.join_ok<OpOutcome>(move task)
+                assert outcome.exit_code == 0u8
+                saw
+            }
+        }
+        assert saw_first
+        let captured: str = std.sys.Stdio.Capture.stdout_text()?
+        assert captured.contains("first-line")
+        assert captured.contains("second-line")
+        assert !captured.contains("supersecret")
+        assert captured.contains("token=<redacted>")
+    }
+}
+
+test "logs --follow --json streams a valid lines object" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dx-follow-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let logs = host.path_join(base.clone(), "logs")
+        ot_mkdir(logs.clone())
+        ot_write(host.path_join(logs, "daemon.log"), "seed\n", 0o644u32)
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let body = "printf 'json-one\\njson-\"two\\n'\nexit 0\n"
+        let _ = ot_script(bin.clone(), "tail".clone(), body)
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_DEV_HOME".clone(), base.clone()),
+            ("PATH".clone(), "${bin}:/usr/bin:/bin".clone()),
+        ])?
+        let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
+            op_logs(true, 5u16, true)
+        }
+        assert out.exit_code == 0u8
+        let captured: str = std.sys.Stdio.Capture.stdout_text()?
+        let parsed = match (try std.json.Value.parse(captured.clone())) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("follow JSON was malformed: ${captured}")
+                return
+            }
+        }
+        let lines_value = match parsed.get_view("lines") {
+            .Some(v) => v,
+            .None => {
+                std.test.fail_msg("follow JSON lacks lines: ${captured}")
+                return
+            }
+        }
+        let lines = match lines_value {
+            .List(items) => items,
+            _ => {
+                std.test.fail_msg("follow JSON lines is not a list: ${captured}")
+                return
+            }
+        }
+        assert lines.len() == 2u64
+        let first = match lines[0u64].as_str() {
+            .Some(v) => v,
+            .None => "",
+        }
+        let second = match lines[1u64].as_str() {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert first == "json-one"
+        assert second == "json-\"two"
+    }
+}
+
 test "url --json via CLI reports the configured dev endpoint" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs,

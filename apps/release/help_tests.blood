@@ -106,3 +106,30 @@ test "release help lists exit codes and CLI validation helpers reject unknown fl
     assert missing[0u64] == "--tag"
     assert missing[1u64] == "--output"
 }
+
+test "release flag parser stops at --, scopes flags per subcommand, and skips dash-prefixed values" {
+    assert first_unknown_release_arg("versions", ["check".clone(), "--".clone(), "--not-a-flag".clone()]) is .None
+    assert first_unknown_release_arg("assets", ["--dist".clone(), "/d".clone(), "--".clone(), "--bogus".clone()]) is .None
+    assert first_unknown_release_arg("doctor", ["--output".clone(), "/tmp".clone()]) == .Some("--output".clone())
+    assert first_unknown_release_arg("versions", ["check".clone(), "--dist".clone(), "/tmp".clone()]) == .Some("--dist".clone())
+    assert first_unknown_release_arg("archive", ["validate".clone(), "a".clone(), "manual".clone(), "--current".clone()]) is .None
+    assert first_unknown_release_arg("archive", ["validate".clone(), "a".clone(), "manual".clone(), "--bogus".clone()]) == .Some("--bogus".clone())
+    assert first_unknown_release_arg("manifest", ["--version".clone(), "-1".clone()]) is .None
+    assert first_unknown_release_arg("doctor", ["--dist".clone(), "-weird".clone()]) is .None
+    assert first_unknown_release_arg("tag", ["--body-text".clone(), "--not-a-flag".clone()]) is .None
+    assert first_unknown_release_arg("tag", ["--body-text=--not-a-flag".clone()]) is .None
+    assert first_unknown_release_arg("doctor", ["-x".clone()]) == .Some("-x".clone())
+    assert first_unknown_release_arg("doctor", ["--version".clone(), "1.0.0".clone()]) == .Some("--version".clone())
+
+    let stripped = strip_release_separator("versions", ["check".clone(), "--".clone(), "--not-a-flag".clone()])
+    assert stripped.len() == 2u64
+    assert stripped[0u64] == "check"
+    assert stripped[1u64] == "--not-a-flag"
+
+    let kept_value = strip_release_separator("tag", ["--body".clone(), "--".clone(), "--tag".clone(), "v1".clone()])
+    assert kept_value.len() == 4u64
+    assert kept_value[0u64] == "--body"
+    assert kept_value[1u64] == "--"
+    assert kept_value[2u64] == "--tag"
+    assert kept_value[3u64] == "v1"
+}

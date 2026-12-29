@@ -207,7 +207,7 @@ fn entry_recover_result(
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     if !doc_dir_exists(root.clone()) {
-        return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout, or pass --root <PATH>"))
+        return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>"))
     }
     let loaded_state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,

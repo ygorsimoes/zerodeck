@@ -322,7 +322,7 @@ fn ops_rollback_inner(root: str, json: bool, result_text: str, start: bool) -> R
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     if !doc_dir_exists(root.clone()) {
-        return .Err(op_fail("update root not found\n  next: run ./scripts/dev.sh bootstrap (or ./scripts/dev.sh) from the checkout, or pass --root <PATH>"))
+        return .Err(op_fail("update root not found\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>"))
     }
     let state = match read_state(root.clone()) {
         .Ok(.Some(s)) => s,

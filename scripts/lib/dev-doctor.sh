@@ -25,6 +25,30 @@ doc_info() {
   ui_row info "$1" "$2"
 }
 
+doctor_clang_probe() {
+  if [[ "${DOCTOR_CLANG_PROBED:-0}" -eq 1 ]]; then return 0; fi
+  DOCTOR_CLANG_PROBED=1
+  DOCTOR_CLANG_BIN=""
+  DOCTOR_CLANG_LINE=""
+  DOCTOR_CLANG_VER=""
+  if command -v clang >/dev/null 2>&1; then
+    DOCTOR_CLANG_BIN="$(command -v clang)"
+    DOCTOR_CLANG_LINE="$("${DOCTOR_CLANG_BIN}" --version 2>/dev/null | head -n 1 || true)"
+    DOCTOR_CLANG_VER="$(printf '%s\n' "${DOCTOR_CLANG_LINE}" | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
+  fi
+}
+
+doctor_native_tools_present() {
+  doctor_clang_probe
+  [[ -n "${DOCTOR_CLANG_BIN}" ]] || return 1
+  [[ "${DOCTOR_CLANG_VER}" =~ ^[0-9]+$ ]] && (( DOCTOR_CLANG_VER >= 16 )) || return 1
+  command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1 || return 1
+  command -v git >/dev/null 2>&1 || return 1
+  header_present "openssl/ssl.h" || return 1
+  header_present "sodium.h" || return 1
+  return 0
+}
+
 doctor() {
   DOCTOR_OK=0
   DOCTOR_WARN=0
@@ -96,7 +120,11 @@ doctor() {
     runtime_missing=1
     local runtime_fix="${RUNTIME_NEXT:-run ./scripts/dev bootstrap}"
     if [[ "${docker_cli}" -eq 0 ]]; then
-      runtime_fix="install Docker and start its daemon, or in a Distrobox install Clang >= 16, lld, libssl-dev, libsodium-dev and git and run ./scripts/dev bootstrap --native"
+      if doctor_native_tools_present; then
+        runtime_fix="run ./scripts/dev bootstrap"
+      else
+        runtime_fix="install Docker and start its daemon, or in a Distrobox install Clang >= 16, lld, libssl-dev, libsodium-dev and git and run ./scripts/dev bootstrap --native"
+      fi
     fi
     doc_fail "runtime" "${RUNTIME_REASON}" "${runtime_fix}"
   fi
@@ -154,13 +182,11 @@ doctor() {
       doc_warn "git" "not found on PATH" "install git for native Blood builds and git status"
     fi
   fi
-  if command -v clang >/dev/null 2>&1; then
-    local clang_bin="" clang_line="" clang_ver=""
-    clang_bin="$(command -v clang)"
-    clang_line="$("${clang_bin}" --version 2>/dev/null | head -n 1 || true)"
-    clang_ver="$(printf '%s\n' "${clang_line}" | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
+  doctor_clang_probe
+  if [[ -n "${DOCTOR_CLANG_BIN}" ]]; then
+    local clang_line="${DOCTOR_CLANG_LINE}" clang_ver="${DOCTOR_CLANG_VER}"
     if [[ "${clang_ver}" =~ ^[0-9]+$ ]] && (( clang_ver >= 16 )); then
-      doc_ok "clang" "${clang_line} (${clang_bin})"
+      doc_ok "clang" "${clang_line} (${DOCTOR_CLANG_BIN})"
     elif [[ "${native_needed}" -eq 1 ]]; then
       clang_missing=1
       doc_fail "clang" "version ${clang_ver:-unknown} (need >= 16)" "put Clang >= 16 on PATH or use ${docker_alt}"

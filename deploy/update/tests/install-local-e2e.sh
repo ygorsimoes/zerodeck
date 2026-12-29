@@ -44,6 +44,11 @@ sed \
     -e "s/__ZERODECK_TRUSTED_KEYS__/${keys}/" \
     "${repo_root}/deploy/update/install.sh" >"${tmp}/install.sh"
 
+if grep -Eq 'HOST_ARGS_Q|add_host_arg' "${repo_root}/deploy/update/install.sh" "${tmp}/install.sh"; then
+    echo "install.sh still contains dead host-argument plumbing" >&2
+    exit 1
+fi
+
 printf 'manual\n' >"${tmp}/manual.tar"
 printf 'managed\n' >"${tmp}/managed.tar"
 manual_sha="$(sha256sum "${tmp}/manual.tar" | cut -d' ' -f1)"

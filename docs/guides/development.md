@@ -70,7 +70,7 @@ helpers live in `scripts/lib/`:
 | `scripts/lib/dev-runtime.sh` | Blood/Docker detection, `choose_runtime`, library/header probes, and frontend toolchain checks |
 | `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution |
 | `scripts/lib/dev-build.sh` | Preflight checks, build plan, binary builds, frontend staging/build, dev home and `dev.env` generation |
-| `scripts/lib/dev-doctor.sh` | Grouped `doctor` report, `fix:` lines, `Next step`/`Start here` guidance, and exit status |
+| `scripts/lib/dev-doctor.sh` | Grouped `doctor` report, `fix:` lines, `Next step` guidance, color-TTY `Start here` on failing runs (plain/pipe output keeps the summary only), and exit status |
 
 Both `scripts/dev.sh` and `scripts/lib/*.sh` keep `set -euo pipefail`; module paths are resolved
 from `BASH_SOURCE` so `./scripts/dev` works from any working directory.

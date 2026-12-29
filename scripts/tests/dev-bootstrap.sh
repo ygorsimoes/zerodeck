@@ -424,6 +424,48 @@ assert_mentions "[fail] runtime:" "fix:" "fail"
 summary="$(grep '^doctor: ' "${out_file}" | tail -n 1 || true)"
 [[ "${summary}" == *" 0 fail" ]] && fail "doctor fail case reported 0 fail: '${summary}'"
 
+# Doctor with native build tools present and no Docker recommends bootstrap, not Distrobox.
+native_base="${WORK}/native-base"
+make_filtered_bin "${native_base}" docker blood clang 'clang-*' ld.lld lld 'lld-*' 'llvm-*'
+native_stub="${WORK}/native-stub"
+mkdir -p "${native_stub}" "${WORK}/native-include/openssl"
+: > "${WORK}/native-include/openssl/ssl.h"
+: > "${WORK}/native-include/sodium.h"
+cat > "${native_stub}/clang" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "clang version 18.0.0 (native-stub)"; exit 0; fi
+exit 0
+EOF
+cat > "${native_stub}/ld.lld" <<'EOF'
+#!/bin/sh
+echo "LLD 18.0.0"
+EOF
+cat > "${native_stub}/git" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "git version 2.39.0"; exit 0; fi
+if [ "${1:-}" = "rev-parse" ]; then echo "true"; exit 0; fi
+if [ "${1:-}" = "status" ]; then exit 0; fi
+exit 0
+EOF
+cat > "${native_stub}/pkg-config" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--variable=includedir" ]; then echo "${WORK}/native-include"; exit 0; fi
+exit 1
+EOF
+chmod +x "${native_stub}/clang" "${native_stub}/ld.lld" "${native_stub}/git" \
+  "${native_stub}/pkg-config"
+tools_home="${WORK}/home-doctor-native-tools"
+make_home "${tools_home}"
+run_capture "${out_file}" base_env "${tools_home}" "${native_stub}:${native_base}" \
+  "${DEV}" --native --home "${tools_home}/devhome" --port "$(find_free_port)" doctor
+[[ "${RC}" -eq 1 ]] || fail "doctor without runtime and with native tools expected exit 1, got ${RC}"
+assert_mentions "[fail] runtime:" "[ok]   clang" "[ok]   lld" "[ok]   libssl-dev" "[ok]   libsodium-dev"
+runtime_fix_line="$(grep -A1 '^\[fail\] runtime:' "${out_file}" | sed -n '2p')"
+[[ "${runtime_fix_line}" == *"fix: run ./scripts/dev bootstrap"* ]] \
+  || fail "doctor runtime fix with tools present did not recommend bootstrap: '${runtime_fix_line}'"
+[[ "${runtime_fix_line}" != *"Distrobox"* ]] \
+  || fail "doctor runtime fix with tools present still lists Distrobox prerequisites: '${runtime_fix_line}'"
+
 dubious_git_dir="${WORK}/dubious-git"
 mkdir -p "${dubious_git_dir}"
 cat > "${dubious_git_dir}/git" <<'EOF'
@@ -693,6 +735,10 @@ touch -d '2021-01-01 00:00:00' "${cache_out}/index.js"
 find "${cache_root}" -exec touch -d '2020-01-01 00:00:00' {} +
 bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; write_frontend_manifest "$3"; stage_frontend_sources "$4"' \
   _ "${cache_root}" "${ROOT}" "${cache_out}" "${WORK}/frontend-cache-stage"
+[[ ! -e "${cache_out}/.zerodeck-frontend-inputs" ]] \
+  || fail "frontend manifest is still inside the served directory ${cache_out}"
+[[ -f "${cache_out}.inputs" ]] \
+  || fail "frontend manifest was not written outside the served directory"
 [[ -f "${WORK}/frontend-cache-stage/tools/blood/toolchain.env" ]] \
   || fail "staging did not copy every shared root input"
 [[ -f "${WORK}/frontend-cache-stage/tsconfig.web.json" ]] \
@@ -721,6 +767,169 @@ printf 'export const y = 2;\n' > "${cache_root}/frontend/src/added.ts"
 touch -d '2020-01-01 00:00:00' "${cache_root}/frontend/src/added.ts"
 if ! frontend_stale_check; then fail "added frontend input did not invalidate cache"; fi
 rm -f "${cache_root}/frontend/src/added.ts"
+
+# --- Nested excluded names are staged and tracked; hidden files and symlinks preserved ---------
+nested_root="${WORK}/nested-frontend-root"
+mkdir -p "${nested_root}/frontend/src" "${nested_root}/frontend/sub/dist" \
+  "${nested_root}/frontend/sub/node_modules/nested" \
+  "${nested_root}/frontend/dist/top" "${nested_root}/frontend/node_modules/top" \
+  "${nested_root}/tools/blood"
+printf '{"packageManager":"pnpm@12.29.0"}\n' > "${nested_root}/package.json"
+printf 'packages:\n  - frontend\n' > "${nested_root}/pnpm-workspace.yaml"
+printf "lockfileVersion: '9.0'\n" > "${nested_root}/pnpm-lock.yaml"
+printf '{}\n' > "${nested_root}/tsconfig.base.json"
+printf 'BLOOD_VERSION=0.0.26\n' > "${nested_root}/tools/blood/toolchain.env"
+printf 'NODE_VERSION=26.15.1\n' > "${nested_root}/tools/node-toolchain.env"
+printf 'export const main = 1;\n' > "${nested_root}/frontend/src/main.ts"
+printf 'VITE_SECRET=1\n' > "${nested_root}/frontend/.env.local"
+ln -s main.ts "${nested_root}/frontend/src/linked.ts"
+printf 'nested dist\n' > "${nested_root}/frontend/sub/dist/out.js"
+printf 'nested module\n' > "${nested_root}/frontend/sub/node_modules/nested/index.js"
+printf 'top dist\n' > "${nested_root}/frontend/dist/top/index.js"
+printf 'top module\n' > "${nested_root}/frontend/node_modules/top/index.js"
+find "${nested_root}" -exec touch -d '2020-01-01 00:00:00' {} +
+nested_out="${WORK}/nested-frontend-out"
+mkdir -p "${nested_out}"
+printf 'bundle\n' > "${nested_out}/index.js"
+touch -d '2021-01-01 00:00:00' "${nested_out}/index.js"
+nested_stage="${WORK}/nested-frontend-stage"
+nested_inputs="${WORK}/nested-frontend-inputs"
+bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; write_frontend_manifest "$3"; stage_frontend_sources "$4"; frontend_input_files > "$5"' \
+  _ "${nested_root}" "${ROOT}" "${nested_out}" "${nested_stage}" "${nested_inputs}"
+[[ -f "${nested_stage}/frontend/sub/dist/out.js" ]] \
+  || fail "staging dropped nested frontend/sub/dist/out.js"
+[[ -f "${nested_stage}/frontend/sub/node_modules/nested/index.js" ]] \
+  || fail "staging dropped nested frontend/sub/node_modules file"
+[[ -f "${nested_stage}/frontend/.env.local" ]] \
+  || fail "staging dropped hidden frontend/.env.local"
+[[ -L "${nested_stage}/frontend/src/linked.ts" ]] \
+  || fail "staging dropped symlink frontend/src/linked.ts"
+[[ ! -e "${nested_stage}/frontend/dist" && ! -e "${nested_stage}/frontend/node_modules" ]] \
+  || fail "staging copied a top-level excluded frontend directory"
+for tracked in "frontend/sub/dist/out.js" "frontend/sub/node_modules/nested/index.js" \
+  "frontend/.env.local" "frontend/src/linked.ts"; do
+  grep -qx "${tracked}" "${nested_inputs}" \
+    || fail "frontend input manifest omitted ${tracked}: $(cat "${nested_inputs}")"
+done
+if grep -Eq '^frontend/(dist|node_modules)/' "${nested_inputs}"; then
+  fail "frontend input manifest tracked a top-level excluded directory: $(cat "${nested_inputs}")"
+fi
+[[ ! -e "${nested_out}/.zerodeck-frontend-inputs" && -f "${nested_out}.inputs" ]] \
+  || fail "nested frontend manifest was written into the served directory"
+nested_stale_check() {
+  bash -c 'set -euo pipefail; ROOT="$1"; FORCE_REBUILD=0; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; frontend_stale "$3"' \
+    _ "${nested_root}" "${ROOT}" "${nested_out}"
+}
+if nested_stale_check; then fail "unchanged nested frontend tree was reported stale"; fi
+touch -d '2022-01-01 00:00:00' "${nested_root}/frontend/sub/dist/out.js"
+if ! nested_stale_check; then fail "nested frontend/sub/dist input did not invalidate cache"; fi
+touch -d '2020-01-01 00:00:00' "${nested_root}/frontend/sub/dist/out.js"
+if nested_stale_check; then fail "restored nested frontend input was reported stale"; fi
+
+# --- Docker frontend build ensures the frontend image (present or built on demand) -------------
+fe_node_version="$(sed -n 's/^NODE_VERSION=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+fe_node_amd64="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+fe_node_arm64="$(sed -n 's/^NODE_SHA256_ARM64=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+fe_pnpm_version="$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([^"]*\)".*/\1/p' "${ROOT}/package.json" | head -n 1)"
+fe_pnpm_sha="$(sed -n 's/^PNPM_SHA256=//p' "${ROOT}/tools/node-toolchain.env" | head -n 1)"
+docker_fe_root="${WORK}/docker-fe-root"
+mkdir -p "${docker_fe_root}/frontend/src"
+printf '{"packageManager":"pnpm@12.29.0"}\n' > "${docker_fe_root}/package.json"
+printf 'packages:\n  - frontend\n' > "${docker_fe_root}/pnpm-workspace.yaml"
+printf "lockfileVersion: '9.0'\n" > "${docker_fe_root}/pnpm-lock.yaml"
+printf 'export const app = 1;\n' > "${docker_fe_root}/frontend/src/main.ts"
+docker_fe_bin="${WORK}/docker-fe-bin"
+mkdir -p "${docker_fe_bin}"
+cat > "${docker_fe_bin}/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${DOCKER_FE_LOG}"
+case "${1:-}" in
+  info) exit 0 ;;
+  image)
+    [ "${2:-}" = "inspect" ] || exit 1
+    [ -f "${DOCKER_FE_STATE}/image-present" ] && exit 0
+    exit 1
+    ;;
+  build)
+    : > "${DOCKER_FE_STATE}/image-present"
+    exit 0
+    ;;
+  run)
+    stage=""
+    prev=""
+    for arg in "$@"; do
+      if [ "${prev}" = "-v" ]; then
+        case "${arg}" in
+          *:/app) stage="${arg%:/app}" ;;
+        esac
+      fi
+      prev="${arg}"
+    done
+    [ -n "${stage}" ] || exit 1
+    mkdir -p "${stage}/frontend/dist"
+    printf 'bundle\n' > "${stage}/frontend/dist/index.js"
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${docker_fe_bin}/docker"
+run_docker_frontend_case() {
+  local label="$1" image_present="$2"
+  local home="${WORK}/docker-fe-home-${label}"
+  local state="${WORK}/docker-fe-state-${label}"
+  local log="${WORK}/docker-fe-${label}.log"
+  local out="${WORK}/docker-fe-${label}.out"
+  mkdir -p "${home}" "${state}"
+  : > "${log}"
+  if [[ "${image_present}" -eq 1 ]]; then : > "${state}/image-present"; fi
+  run_capture "${out}" env \
+    -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+    -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+    -u ZERODECK_FRONTEND_IMAGE -u ZERODECK_NODE_TARBALL -u ZERODECK_PNPM_TARBALL -u GIT_CONFIG_GLOBAL \
+    HOME="${home}" XDG_CACHE_HOME="${home}/.cache" XDG_DATA_HOME="${home}/.local/share" \
+    XDG_STATE_HOME="${home}/.local/state" PATH="${docker_fe_bin}:${BASE_PATH}" \
+    DOCKER_FE_LOG="${log}" DOCKER_FE_STATE="${state}" \
+    NODE_VERSION="${fe_node_version}" NODE_SHA256_AMD64="${fe_node_amd64}" \
+    NODE_SHA256_ARM64="${fe_node_arm64}" PNPM_VERSION="${fe_pnpm_version}" \
+    PNPM_SHA256="${fe_pnpm_sha}" \
+    bash -c '
+set -euo pipefail
+ROOT="$1"; HOME_DIR="$2"
+RUNTIME=docker; FRONTEND_IMAGE=zerodeck-frontend-build:local
+BUILD_FRONTEND=1; FORCE_REBUILD=0; HOME_SET=1; REPO_WRITABLE=1
+HOST_NODE_PROBED=1; HOST_NODE_VERSION=""; HOST_PNPM_PROBED=1; HOST_PNPM_VERSION=""
+USER_NODE_DIR="${HOME_DIR}/no-user-node"; USER_PNPM_PREFIX="${HOME_DIR}/no-user-pnpm"
+die() { printf "die: %s\n" "$1" >&2; exit 1; }
+. "$3/scripts/lib/dev-runtime.sh"
+. "$3/scripts/lib/dev-build.sh"
+prepare_frontend
+' _ "${docker_fe_root}" "${home}" "${ROOT}"
+  [[ "${RC}" -eq 0 ]] || fail "docker frontend build (${label}) exited ${RC}: ${OUT}"
+  assert_mentions "dev: built frontend at ${home}/frontend-dist"
+  [[ -f "${home}/frontend-dist/index.js" ]] \
+    || fail "docker frontend build (${label}) did not produce index.js"
+  [[ ! -e "${home}/frontend-dist/.zerodeck-frontend-inputs" && -f "${home}/frontend-dist.inputs" ]] \
+    || fail "docker frontend build (${label}) placed the manifest inside the served directory"
+  [[ ! -e "${home}/frontend-src" ]] || fail "docker frontend build (${label}) left frontend-src staged"
+  grep -q '^image inspect zerodeck-frontend-build:local$' "${log}" \
+    || fail "docker frontend build (${label}) did not inspect the frontend image: $(cat "${log}")"
+  if grep -q '^run .*zerodeck-frontend-build:local /usr/local/bin/frontend-build$' "${log}"; then :; else
+    fail "docker frontend build (${label}) did not run frontend-build: $(cat "${log}")"
+  fi
+  if [[ "${image_present}" -eq 1 ]]; then
+    if grep -q '^build ' "${log}"; then
+      fail "docker frontend build (${label}) rebuilt an existing image: $(cat "${log}")"
+    fi
+    assert_not_mentions "building lightweight frontend image"
+  else
+    grep -q '^build .*--target frontend-build -t zerodeck-frontend-build:local ' "${log}" \
+      || fail "docker frontend build (${label}) did not build the frontend image: $(cat "${log}")"
+    assert_mentions "building lightweight frontend image zerodeck-frontend-build:local"
+  fi
+}
+run_docker_frontend_case missing 0
+run_docker_frontend_case present 1
 
 # --- Single binary build plan computes once and skips cached targets --------------------------
 plan_root="${WORK}/plan-root"
@@ -874,6 +1083,41 @@ grep -q "http://127.0.0.1:${good_port}" "${good_home}/devhome/dev.env" || fail "
 grep -q '^export ZERODECK_PYTHON_BIN=' "${good_home}/devhome/dev.env" || fail "bootstrap dev.env missing ZERODECK_PYTHON_BIN"
 if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootstrap dev.env still exports ZERODECK_DEV_PORT"; fi
 [[ ! -e "${good_home}/devhome/homebrew" ]] || fail "bootstrap created unused homebrew directory"
+
+# A later user_blood_ok probe in the same process sees Blood installed by bootstrap.
+memo_home="${WORK}/home-user-blood-memo"
+mkdir -p "${memo_home}"
+memo_out="${WORK}/out-user-blood-memo"
+set +e
+env -u BLOOD_STD_STORE \
+  HOME="${memo_home}" PATH="${stub_bin}:${BASE_PATH}" \
+  bash -c '
+set -euo pipefail
+ROOT="$1"; DEST="$2"; TARBALL="$3"; PIN="$4"
+die() { printf "die: %s\n" "$1" >&2; exit 1; }
+bootstrap_die() { printf "bootstrap: error: %s\n" "$1" >&2; exit 1; }
+track_temp_dir() { :; }
+untrack_temp_dir() { :; }
+. "${ROOT}/scripts/lib/dev-runtime.sh"
+. "${ROOT}/scripts/lib/dev-bootstrap.sh"
+. "${ROOT}/scripts/lib/dev-build.sh"
+BLOOD_VERSION=0.0.26
+BLOOD_SHA256_AMD64="${PIN}"
+BLOOD_SHA256_ARM64="${PIN}"
+DATA_ROOT="${DEST}"
+USER_BLOOD_BIN="${DATA_ROOT}/bin/blood"
+USER_BLOOD_STORE="${DATA_ROOT}/std-store"
+ZERODECK_BLOOD_TARBALL="${TARBALL}"
+if user_blood_ok; then printf "before_ok\n"; exit 1; fi
+bootstrap_install_user_blood >/dev/null
+if user_blood_ok; then printf "after_ok\n"; else printf "after_fail\n"; exit 1; fi
+' _ "${ROOT}" "${memo_home}/data" "${good_tarball}" "${pin_sha}" \
+  >"${memo_out}" 2>&1
+RC=$?
+set -e
+OUT="$(cat "${memo_out}")"
+[[ "${RC}" -eq 0 ]] || fail "user_blood_ok memo was not reset after bootstrap install: ${OUT}"
+assert_mentions "after_ok"
 
 # A successful bootstrap clears std-store.new from TEMP_DIRS so later paths are not deleted on exit.
 clear_root="${WORK}/clear-root"

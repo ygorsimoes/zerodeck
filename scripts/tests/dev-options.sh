@@ -39,7 +39,7 @@ run_expect() {
 }
 
 help_out="$("${DEV}" --help)"
-[[ "${help_out}" == *"Global options"* && "${help_out}" == *"--native"* ]] || fail "--help is missing options reference"
+[[ "${help_out}" == *"Global options"* && "${help_out}" == *"--native"* && "${help_out}" == *"--no-color"* ]] || fail "--help is missing options reference"
 
 # Global flags are accepted before the subcommand.
 empty_home="${WORK}/empty-home"

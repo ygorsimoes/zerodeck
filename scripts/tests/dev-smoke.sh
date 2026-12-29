@@ -48,6 +48,7 @@ cleanup() {
 trap cleanup EXIT
 
 bash "${ROOT}/scripts/tests/dev-options.sh"
+python3 "${ROOT}/scripts/tests/dev-terminal.py"
 bash "${ROOT}/scripts/tests/dev-bootstrap.sh"
 
 find_free_port() {

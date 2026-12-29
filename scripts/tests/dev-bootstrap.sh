@@ -349,7 +349,13 @@ if [[ "$(id -u)" -ne 0 ]]; then
   [[ "${OUT}" != *"[fail] blood cache"* ]] || fail "sticky /tmp cache parent was rejected"
 
   # A non-sticky root-owned parent fails and the fix hint omits the unsafe system chown.
-  bad_parent_cache="/zerodeck-direct-cache-$$"
+  if [[ -w / ]]; then
+    mkdir -p "${WORK}/readonly-parent"
+    chmod 0555 "${WORK}/readonly-parent"
+    bad_parent_cache="${WORK}/readonly-parent/cache"
+  else
+    bad_parent_cache="/zerodeck-direct-cache-$$"
+  fi
   run_capture "${out_file}" base_env "${sticky_home}" "${fake_blood_dir}:${BASE_PATH}" \
     ZERODECK_BLOOD_CACHE="${bad_parent_cache}" \
     "${DEV}" --native --home "${sticky_home}/devhome" --port "$(find_free_port)" doctor

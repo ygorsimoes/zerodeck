@@ -1,0 +1,274 @@
+/// Human-readable installer presentation using the shared `packages/terminal` theme.
+///
+/// Machine-readable JSON/report payloads are never passed through these helpers; monochrome
+/// themes return every string unchanged so non-TTY and `NO_COLOR` output stays plain.
+namespace installer
+
+/// Pure color-policy resolution for installer presentation (`--no-color` or Auto).
+pub fn resolve_theme(
+    no_color: bool,
+    stdout_tty: bool,
+    no_color_env: bool,
+    term_dumb: bool,
+) -> terminal.Theme {
+    let mode: terminal.ColorMode = if no_color { .Never } else { .Auto }
+    terminal.Theme.from_policy(mode, stdout_tty, no_color_env, term_dumb)
+}
+
+fn env_no_color() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(value) => value.len > 0u64,
+        .None => false,
+    }
+}
+
+fn env_term_dumb() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("TERM") {
+        .Some(value) => value == "dumb",
+        .None => false,
+    }
+}
+
+/// Resolves the installer theme from the current process environment and stdout TTY.
+pub fn process_theme(no_color: bool) -> terminal.Theme needs { std.sys.Env, std.sys.Stdio } {
+    resolve_theme(no_color, std.sys.Stdio.is_tty(1i32), env_no_color(), env_term_dumb())
+}
+
+/// Real stdout width in cells when `stdout_tty` is true; `0` for pipes/CI or unknown size.
+pub fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
+    if !stdout_tty {
+        return 0u64
+    }
+    let fd: std.os.Fd = std.os.from_raw(1i32)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    match size {
+        .Some(ws) => if ws.cols >= 20u16 { ws.cols.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// Current stdout descriptor width for interactive presentation (TTY only).
+pub fn process_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+    terminal_width(std.sys.Stdio.is_tty(1i32))
+}
+
+/// Wraps human explanations to `width` cells; JSON payloads and pipe/CI output stay unchanged.
+pub fn wrap_human(text: str, width: u64) -> str {
+    if width == 0u64 {
+        return text.clone()
+    }
+    let trimmed = text.trim_start()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        return text.clone()
+    }
+    terminal.wrap_plain(text, width)
+}
+
+/// True when argv carries `--no-color` before `--`.
+pub fn no_color_requested(args: [str]) -> bool {
+    let i = 0u64
+    while i < args.len {
+        let tok = args[i]
+        if tok == "--" {
+            return false
+        }
+        if tok == "--no-color" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// True when argv carries `--verbose` before `--`.
+pub fn verbose_requested(args: [str]) -> bool {
+    let i = 0u64
+    while i < args.len {
+        let tok = args[i]
+        if tok == "--" {
+            return false
+        }
+        if tok == "--verbose" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Unified final human summary for local and online install paths.
+pub fn install_summary(version: str, build_id: str, generation: str, changed: bool) -> str {
+    "Installed ${version} (${build_id}); generation ${generation} (changed=${changed})"
+}
+
+/// Selects the final stdout document for an operation.
+///
+/// Rules: JSON always returns exactly its single requested document (even with `--quiet`);
+/// `--check` keeps its requested plan text; `--quiet` suppresses progress and the human summary;
+/// an elevated child already emitted the real output so the parent adds nothing. Human summaries
+/// are therefore emitted only for non-quiet, non-JSON, non-elevated runs.
+pub fn final_stdout(
+    quiet: bool,
+    json: bool,
+    check: bool,
+    elevated: bool,
+    json_doc: Option<str>,
+    check_text: Option<str>,
+    human_summary: str,
+) -> Option<str> {
+    if elevated {
+        return .None
+    }
+    if json {
+        return json_doc.clone()
+    }
+    if check {
+        match check_text.clone() {
+            .Some(text) => return .Some(text),
+            .None => {}
+        }
+    }
+    if quiet {
+        return .None
+    }
+    .Some(human_summary.clone())
+}
+
+/// Verbose diagnostic lines: operation name and installation report path only, never secrets.
+pub fn verbose_metadata(operation: str, log_path: Option<str>) -> Vec<str> {
+    let lines = Vec.new<str>()
+    lines.push("operation: ${operation}")
+    match log_path {
+        .Some(path) => lines.push("log: ${path}"),
+        .None => {}
+    }
+    lines
+}
+
+/// Styles help text with the shared theme; monochrome output is byte-identical plain text.
+pub fn style_help(theme: terminal.Theme, text: str) -> str {
+    terminal.Theme.style_help(theme, text)
+}
+
+/// Styles a mapped installer error block; monochrome output is byte-identical plain text.
+pub fn style_error(theme: terminal.Theme, text: str) -> str {
+    terminal.Theme.style_error(theme, text)
+}
+
+/// Plain mapped-error block (`zerodeck-install: ...`, optional detail, `next:` line).
+pub fn compose_mapped_error(mapped: MappedError) -> str {
+    let code_display = if mapped.code.len() == 0u64 {
+        "INSTALL_FAILED".clone()
+    } else {
+        mapped.code.clone()
+    }
+    let out = "zerodeck-install: ${mapped.title} (${mapped.stage}, ${code_display})"
+    if mapped.detail.len() > 0u64 && mapped.detail != mapped.title {
+        out.push("\n  detail: ${mapped.detail}")
+    }
+    out.push("\n  next: ${mapped.next_step}")
+    out
+}
+
+fn first_colon(line: str) -> Option<u64> {
+    if line.len == 0u64 {
+        return .None
+    }
+    let at = std.text.find_byte_in(line.clone(), 0u64, line.len, 58u8)
+    if at < line.len {
+        .Some(at)
+    } else {
+        .None
+    }
+}
+
+fn style_colon_line(
+    theme: terminal.Theme,
+    line: str,
+    label_style: terminal.Style,
+    rest_style: terminal.Style,
+) -> str {
+    match first_colon(line.clone()) {
+        .Some(at) => {
+            let label = line[0u64..at + 1u64].clone()
+            let rest = line[at + 1u64..line.len].clone()
+            "${terminal.Theme.paint(theme, label_style, label)}${terminal.Theme.paint(theme, rest_style, rest)}"
+        }
+        .None => terminal.Theme.paint(theme, rest_style, line),
+    }
+}
+
+fn style_output_line(theme: terminal.Theme, line: str) -> str {
+    if line.len == 0u64 {
+        return "".clone()
+    }
+    let trimmed = std.text.trim_start(line.clone())
+    if trimmed.starts_with("plan:") {
+        return style_colon_line(theme, line, .Accent, .Info)
+    }
+    if trimmed.starts_with("manual:") || trimmed.starts_with("managed:") {
+        return style_colon_line(theme, line, .Info, .Muted)
+    }
+    if trimmed.starts_with("build ") {
+        let leading = line[0u64..line.len - trimmed.len].clone()
+        let head = terminal.Theme.paint(theme, .Accent, "build".clone())
+        let rest = terminal.Theme.paint(theme, .Muted, trimmed[5u64..trimmed.len].clone())
+        return "${leading}${head}${rest}"
+    }
+    if trimmed.starts_with("preview:") {
+        return style_colon_line(theme, line, .Accent, .Info)
+    }
+    if trimmed.starts_with("Installation report:") {
+        return style_colon_line(theme, line, .Info, .Muted)
+    }
+    if trimmed.starts_with("installed host transaction") || trimmed.starts_with("Installed ") {
+        return terminal.Theme.paint(theme, .Ok, line)
+    }
+    if trimmed.starts_with("verified ") {
+        let head = terminal.Theme.paint(theme, .Ok, "verified".clone())
+        let rest = terminal.Theme.paint(theme, .Muted, trimmed[8u64..trimmed.len].clone())
+        let leading = line[0u64..line.len - trimmed.len].clone()
+        return "${leading}${head}${rest}"
+    }
+    if trimmed.starts_with("Requesting elevation") {
+        let head = terminal.Theme.paint(theme, .Accent, "Requesting elevation".clone())
+        let rest = trimmed[20u64..trimmed.len].clone()
+        let leading = line[0u64..line.len - trimmed.len].clone()
+        return "${leading}${head}${rest}"
+    }
+    if trimmed.starts_with("Could not save installation report:")
+        || trimmed.starts_with("zerodeck-install: error:")
+    {
+        return terminal.Theme.paint(theme, .Danger, line)
+    }
+    if trimmed.starts_with("Install this verified") {
+        return terminal.Theme.paint(theme, .Info, line)
+    }
+    line.clone()
+}
+
+/// Styles a human-readable installer output block (steps, plan, success, report pointers).
+///
+/// JSON payloads are returned untouched even when color is enabled; monochrome themes return
+/// the original text byte-for-byte with no ANSI escapes.
+pub fn style_output(theme: terminal.Theme, text: str) -> str {
+    if !theme.is_colored() {
+        return text.clone()
+    }
+    let trimmed_all = text.trim_start()
+    if trimmed_all.starts_with("{") || trimmed_all.starts_with("[") {
+        return text.clone()
+    }
+    let parts = std.text.split(text, "\n")
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(style_output_line(theme, parts[i].clone()))
+        i = i + 1u64
+    }
+    out
+}

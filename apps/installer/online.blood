@@ -1594,11 +1594,25 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
                 .Ok(p) => p,
                 .Err(mapped) => return .Err(online_fail(cli.clone(), operation.clone(), mapped)),
             }
-            let text: str = if cli.json {
-                online_plan_json(plan.clone(), required_disk, current_gen.clone()).trim_end().clone()
+            let json_doc: Option<str> = if cli.json {
+                .Some(online_plan_json(plan.clone(), required_disk, current_gen.clone()).trim_end().clone())
             } else {
-                "${online_plan_text(plan.clone(), required_disk, current_gen.clone())}\npreview: ${online_preview_summary(preview.clone())}"
+                .None
             }
+            let check_text: Option<str> = if cli.json {
+                .None
+            } else {
+                .Some("${online_plan_text(plan.clone(), required_disk, current_gen.clone())}\npreview: ${online_preview_summary(preview.clone())}")
+            }
+            let selected = final_stdout(
+                cli.quiet,
+                cli.json,
+                true,
+                false,
+                json_doc,
+                check_text,
+                "".clone(),
+            )
             return .Ok(online_done(
                 cli.clone(),
                 operation.clone(),
@@ -1606,15 +1620,29 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
                 preview.build_id.clone(),
                 preview.digest.clone(),
                 false,
-                if cli.quiet { .None } else { .Some(text) },
+                selected,
                 false,
             ))
         }
-        let text: str = if cli.json {
-            online_plan_json(plan.clone(), required_disk, current_gen.clone()).trim_end().clone()
+        let json_doc: Option<str> = if cli.json {
+            .Some(online_plan_json(plan.clone(), required_disk, current_gen.clone()).trim_end().clone())
         } else {
-            online_plan_text(plan.clone(), required_disk, current_gen.clone())
+            .None
         }
+        let check_text: Option<str> = if cli.json {
+            .None
+        } else {
+            .Some(online_plan_text(plan.clone(), required_disk, current_gen.clone()))
+        }
+        let selected = final_stdout(
+            cli.quiet,
+            cli.json,
+            true,
+            false,
+            json_doc,
+            check_text,
+            "".clone(),
+        )
         return .Ok(online_done(
             cli.clone(),
             operation.clone(),
@@ -1622,7 +1650,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
             plan.build_id.clone(),
             plan.managed_digest.clone(),
             false,
-            if cli.quiet { .None } else { .Some(text) },
+            selected,
             false,
         ))
     }
@@ -1630,10 +1658,11 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
     // Present the verified plan and ask for confirmation before downloading assets or mutating.
     if cli.pr is .None {
         let plan_text: str = online_plan_text(plan.clone(), required_disk, current_gen.clone())
-        if !cli.quiet {
-            write_stdout(plan_text.clone())
+        let theme = process_theme(cli.no_color)
+        if !cli.quiet && !cli.json {
+            write_stdout(style_output(theme, plan_text.clone()))
         }
-        match install_confirm(cli.yes, "Install this verified plan? [y/N]".clone()) {
+        match install_confirm(cli.yes, "Install this verified plan? [y/N]".clone(), theme) {
             .Ok(()) => {}
             .Err(mapped) => return .Err(online_fail(cli.clone(), operation.clone(), mapped)),
         }
@@ -1697,11 +1726,21 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
     }
     match run_host_with_trust(host_cli.clone(), .Some(trust_update)) {
         .Ok(outcome) => {
-            let text: str = if cli.quiet {
-                "".clone()
-            } else {
-                "Installed ${outcome.version} (${outcome.build_id}); generation ${outcome.generation} (changed=${outcome.changed})".clone()
-            }
+            let summary = install_summary(
+                outcome.version.clone(),
+                outcome.build_id.clone(),
+                outcome.generation.clone(),
+                outcome.changed,
+            )
+            let selected = final_stdout(
+                cli.quiet,
+                cli.json,
+                false,
+                false,
+                .None,
+                .None,
+                summary,
+            )
             .Ok(online_done(
                 cli.clone(),
                 operation.clone(),
@@ -1709,7 +1748,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
                 outcome.build_id.clone(),
                 outcome.generation.clone(),
                 outcome.changed,
-                if cli.quiet { .None } else { .Some(text) },
+                selected,
                 !cli.report_to_stderr && current_euid() != 0u32,
             ))
         }
@@ -1813,6 +1852,8 @@ fn run_preview_switch(
         }
         .Err(err) => return .Err(online_fail(cli.clone(), operation.clone(), online_plan_error("cannot run controller preview switch: ${err.kind}"))),
     }
+    let summary = "Installed PR #${pr} ${preview.scope} preview ${preview.version} (${preview.build_id})".clone()
+    let selected = final_stdout(cli.quiet, cli.json, cli.check, false, .None, .None, summary)
     .Ok(online_done(
         cli.clone(),
         operation.clone(),
@@ -1820,7 +1861,7 @@ fn run_preview_switch(
         preview.build_id.clone(),
         preview.digest.clone(),
         true,
-        if cli.quiet { .None } else { .Some("Installed PR #${pr} ${preview.scope} preview ${preview.version} (${preview.build_id})".clone()) },
+        selected,
         !cli.report_to_stderr && current_euid() != 0u32,
     ))
 }

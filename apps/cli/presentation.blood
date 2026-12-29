@@ -41,12 +41,14 @@ pub fn theme_for_facts(
     stdout_tty: bool,
     no_color_env: bool,
     term_dumb: bool,
+    ci_env: bool,
 ) -> terminal.Theme {
     terminal.Theme.from_policy(
         color_mode_for_flags(flags),
         stdout_tty,
         no_color_env,
         term_dumb,
+        ci_env,
     )
 }
 
@@ -66,6 +68,14 @@ pub fn env_term_dumb() -> bool needs { std.sys.Env } {
     }
 }
 
+/// True when `CI` is set to a non-empty value.
+pub fn env_ci() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("CI") {
+        .Some(value) => value.len > 0u64,
+        .None => false,
+    }
+}
+
 /// Resolves a theme from `mode` and the current process environment/stdout TTY.
 pub fn theme_from_process(mode: terminal.ColorMode) -> terminal.Theme
     needs { std.sys.Env, std.sys.Stdio } {
@@ -74,6 +84,7 @@ pub fn theme_from_process(mode: terminal.ColorMode) -> terminal.Theme
         std.sys.Stdio.is_tty(1i32),
         env_no_color(),
         env_term_dumb(),
+        env_ci(),
     )
 }
 
@@ -92,7 +103,7 @@ pub fn theme_from_args(args: [str]) -> terminal.Theme
 /// Resolves a theme from parsed flags with a caller-supplied TTY fact (dashboard adapter).
 pub fn theme_for_tty(flags: GlobalFlags, stdout_tty: bool) -> terminal.Theme
     needs { std.sys.Env } {
-    theme_for_facts(flags, stdout_tty, env_no_color(), env_term_dumb())
+    theme_for_facts(flags, stdout_tty, env_no_color(), env_term_dumb(), env_ci())
 }
 
 /// Wraps plain output to `width` display cells; `0` (pipe/CI) keeps stable unwrapped text.

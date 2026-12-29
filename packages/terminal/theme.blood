@@ -29,7 +29,7 @@ pub struct Theme {
 
 /// Explicit color policy shared by CLI and installer presentation.
 ///
-/// `Auto` follows the terminal facts (stdout TTY, non-empty `NO_COLOR`, `TERM=dumb`);
+/// `Auto` follows the terminal facts (stdout TTY, non-empty `NO_COLOR`, `TERM=dumb`, non-empty `CI`);
 /// `Always` forces color for explicit `--color`; `Never` disables it for `--no-color` or
 /// non-interactive output. `std.sys.ColorMode.is_enabled` in Blood 0.0.26 requires
 /// `{ std.sys.Env, std.sys.Stdio, std.os.Libc }` caps, so this pure package keeps its own policy
@@ -70,18 +70,19 @@ pub fn Theme.is_colored(t: Theme) -> bool {
 
 /// Resolves the shared color policy from `mode` and the host-supplied terminal facts.
 ///
-/// `Auto` enables color only on a stdout TTY with `NO_COLOR` unset and `TERM` not `dumb`;
-/// `Always` overrides the environment; `Never` always disables.
+/// `Auto` enables color only on a stdout TTY with `NO_COLOR` unset, `TERM` not `dumb` and `CI`
+/// unset; `Always` overrides the environment; `Never` always disables.
 pub fn ColorMode.enabled(
     mode: ColorMode,
     stdout_tty: bool,
     no_color_env: bool,
     term_dumb: bool,
+    ci_env: bool,
 ) -> bool {
     match mode {
         .Never => false,
         .Always => true,
-        .Auto => stdout_tty && !no_color_env && !term_dumb,
+        .Auto => stdout_tty && !no_color_env && !term_dumb && !ci_env,
     }
 }
 
@@ -91,8 +92,9 @@ pub fn Theme.from_policy(
     stdout_tty: bool,
     no_color_env: bool,
     term_dumb: bool,
+    ci_env: bool,
 ) -> Theme {
-    Theme.resolve(mode.enabled(stdout_tty, no_color_env, term_dumb))
+    Theme.resolve(mode.enabled(stdout_tty, no_color_env, term_dumb, ci_env))
 }
 
 /// Wraps `text` in the theme's SGR prefix/suffix for `style`; monochrome themes return `text`
@@ -131,9 +133,12 @@ fn find_double_space(text: str) -> Option<u64> {
     .None
 }
 
-fn style_help_line(t: Theme, line: str) -> str {
+fn style_help_line(t: Theme, line: str, first: bool) -> str {
     if line.len == 0u64 {
         return "".clone()
+    }
+    if first {
+        return t.paint(.Accent, line)
     }
     if line.starts_with("ZeroDeck") {
         let head = t.paint(.Accent, "ZeroDeck".clone())
@@ -198,7 +203,7 @@ pub fn Theme.style_help(t: Theme, text: str) -> str {
         if i > 0u64 {
             out.push("\n")
         }
-        out.push(style_help_line(t, parts[i].clone()))
+        out.push(style_help_line(t, parts[i].clone(), i == 0u64))
         i = i + 1u64
     }
     out

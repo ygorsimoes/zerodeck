@@ -10,9 +10,10 @@ pub fn resolve_theme(
     stdout_tty: bool,
     no_color_env: bool,
     term_dumb: bool,
+    ci_env: bool,
 ) -> terminal.Theme {
     let mode: terminal.ColorMode = if no_color { .Never } else { .Auto }
-    terminal.Theme.from_policy(mode, stdout_tty, no_color_env, term_dumb)
+    terminal.Theme.from_policy(mode, stdout_tty, no_color_env, term_dumb, ci_env)
 }
 
 fn env_no_color() -> bool needs { std.sys.Env } {
@@ -29,9 +30,16 @@ fn env_term_dumb() -> bool needs { std.sys.Env } {
     }
 }
 
+fn env_ci() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("CI") {
+        .Some(value) => value.len > 0u64,
+        .None => false,
+    }
+}
+
 /// Resolves the installer theme from the current process environment and stdout TTY.
 pub fn process_theme(no_color: bool) -> terminal.Theme needs { std.sys.Env, std.sys.Stdio } {
-    resolve_theme(no_color, std.sys.Stdio.is_tty(1i32), env_no_color(), env_term_dumb())
+    resolve_theme(no_color, std.sys.Stdio.is_tty(1i32), env_no_color(), env_term_dumb(), env_ci())
 }
 
 /// Real stdout width in cells when `stdout_tty` is true; `0` for pipes/CI or unknown size.

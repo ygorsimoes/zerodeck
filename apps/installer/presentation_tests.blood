@@ -23,19 +23,36 @@ fn pres_strip_sgr(text: str) -> str {
     out
 }
 
-test "installer color policy honors no-color non-TTY NO_COLOR and TERM=dumb" {
-    assert resolve_theme(false, true, false, false).is_colored()
-    assert !resolve_theme(false, false, false, false).is_colored()
-    assert !resolve_theme(false, true, true, false).is_colored()
-    assert !resolve_theme(false, true, false, true).is_colored()
-    assert !resolve_theme(true, true, false, false).is_colored()
+test "installer color policy honors no-color non-TTY NO_COLOR CI and TERM=dumb" {
+    assert resolve_theme(false, true, false, false, false).is_colored()
+    assert !resolve_theme(false, false, false, false, false).is_colored()
+    assert !resolve_theme(false, true, true, false, false).is_colored()
+    assert !resolve_theme(false, true, false, true, false).is_colored()
+    assert !resolve_theme(false, true, false, false, true).is_colored()
+    assert !resolve_theme(true, true, false, false, false).is_colored()
+    assert !resolve_theme(true, true, false, false, true).is_colored()
     assert no_color_requested(["--no-color".clone(), "install".clone()])
     assert !no_color_requested(["install".clone()])
     assert !no_color_requested(["--".clone(), "--no-color".clone()])
 }
 
+test "installer env_ci detects only a non-empty CI variable" {
+    let set_map = std.sys.EnvMap.from([
+        ("CI", "1"),
+    ])?
+    provide { std.sys.Env.Fixed(move set_map) } {
+        assert env_ci()
+    }
+    let empty_map = std.sys.EnvMap.from([
+        ("CI", ""),
+    ])?
+    provide { std.sys.Env.Fixed(move empty_map) } {
+        assert !env_ci()
+    }
+}
+
 test "installer plain presentation is byte-identical and has no ANSI escapes" {
-    let mono = resolve_theme(true, true, false, false)
+    let mono = resolve_theme(true, true, false, false, false)
     let plan = "plan: stable 0.1.7 -> v0.1.7 (100 bytes download)\nmanual: manual.tar (abc)\nmanaged: managed.tar (def)\nbuild build-a sequence 5 expires 10".clone()
     let success = "installed host transaction for gen-1 (changed=true)".clone()
     let report = "Installation report: /tmp/report.json".clone()
@@ -67,7 +84,7 @@ test "installer plain presentation is byte-identical and has no ANSI escapes" {
 }
 
 test "installer colored presentation uses theme roles and strips back to plain" {
-    let color = resolve_theme(false, true, false, false)
+    let color = resolve_theme(false, true, false, false, false)
     let plan = "plan: stable 0.1.7 -> v0.1.7 (100 bytes download)\nmanual: manual.tar (abc)\nmanaged: managed.tar (def)\nbuild build-a sequence 5 expires 10".clone()
     let styled_plan = style_output(color, plan.clone())
     assert styled_plan.contains("\x1b[1;38;2;255;90;31m")
@@ -93,12 +110,14 @@ test "installer colored presentation uses theme roles and strips back to plain" 
     assert styled_error.contains("\x1b[38;2;88;166;255m")
     assert pres_strip_sgr(styled_error) == error
 
-    let help = "zerodeck-install install\n\nUsage: zerodeck-install install --keys <PATH> [OPTIONS]\n\nOptions:\n      --json  Print JSON\n\nNext:\n  next: run `zerodeck doctor`".clone()
+    let help = help_text()
     let styled_help = style_help(color, help.clone())
-    assert styled_help.contains("\x1b[1;38;2;255;90;31m")
+    let first_line = std.text.split(styled_help.clone(), "\n")[0u64].clone()
+    assert first_line.contains("\x1b[1;38;2;255;90;31m")
     assert styled_help.contains("\x1b[38;2;88;166;255m")
     assert pres_strip_sgr(styled_help) == help
-    assert style_help(resolve_theme(true, true, false, false), help.clone()) == help
+    assert style_help(resolve_theme(true, true, false, false, false), help.clone()) == help
+    assert !style_help(resolve_theme(true, true, false, false, false), help).contains("\x1b[")
 }
 
 test "final stdout helper suppresses summaries for quiet json and elevation while keeping data" {
@@ -153,7 +172,7 @@ test "wrap_human keeps JSON untouched and wraps only interactive explanations" {
 }
 
 test "installer colored output leaves machine-readable JSON payloads untouched" {
-    let color = resolve_theme(false, true, false, false)
+    let color = resolve_theme(false, true, false, false, false)
     let object = "{\n  \"generation\": \"gen-1\",\n  \"changed\": true\n}".clone()
     let array = "[{\"result\":\"success\"}]".clone()
     assert style_output(color, object.clone()) == object

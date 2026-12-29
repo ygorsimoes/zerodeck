@@ -495,40 +495,45 @@ priv fn require_assets_args(args: [str]) needs { std.sys.Stdio, std.sys.Process 
     }
 }
 
-priv fn main_run() needs {
-    std.sys.Stdio,
-    std.sys.Fs,
-    std.sys.Process,
-    std.sys.Env,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    gateway_fetch.HostResolver,
-    tls_native.TlsClient,
-    trust_crypto.SodiumHost,
-    std.sys.Random,
-} {
-    let raw = std.os.args()
-    let repo_default: str = env_first(["GITHUB_REPOSITORY".clone()], DEFAULT_REPO.clone())
-    let api_default: str = env_first(["ZERODECK_API_BASE".clone(), "GITHUB_API_URL".clone()], DEFAULT_API_BASE.clone())
-    let upload_default: Option<str> = match std.sys.Env.var("ZERODECK_UPLOAD_BASE") {
-        .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
-        .None => .None,
-    }
-    let gh_default: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], "gh".clone())
+/// Global option scan result: resolved globals plus command tokens left for flag validation.
+struct ReleaseGlobalArgs {
+    /// Parsed global options with their defaults applied.
+    pub globals: GlobalOpts,
+    /// Remaining tokens starting at the subcommand, preserving any `--` separator.
+    pub rest: Vec<str>,
+    /// Whether a `--help`/`-h` option appeared before `--`.
+    pub show_help: bool,
+    /// Whether `--version`/`-V` appeared before the subcommand.
+    pub show_version: bool,
+}
+
+/// Scans global options from `raw`, stopping at the first standalone `--` so tokens after it
+/// remain positional for the subcommand. Returns an error for a missing option value.
+fn parse_release_global_args(raw: [str], defaults: GlobalOpts) -> Result<ReleaseGlobalArgs, str> {
     let globals = GlobalOpts {
-        repo: repo_default,
-        root: ".".clone(),
-        api_base: api_default,
-        upload_base: upload_default,
-        gh_bin: gh_default,
+        repo: defaults.repo.clone(),
+        root: defaults.root.clone(),
+        api_base: defaults.api_base.clone(),
+        upload_base: match defaults.upload_base {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        gh_bin: defaults.gh_bin.clone(),
     }
-    let rest: Vec<str> = []
+    let rest: Vec<str> = Vec.new<str>()
     let show_help: bool = false
     let show_version: bool = false
     let i: u64 = 0u64
     while i < raw.len() {
         let arg: str = raw[i]
+        if arg == "--" {
+            let j: u64 = i
+            while j < raw.len() {
+                rest.push(raw[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
         if arg == "--help" || arg == "-h" {
             show_help = true
             i = i + 1u64
@@ -541,7 +546,7 @@ priv fn main_run() needs {
         }
         if arg == "--repo" || arg == "--root" || arg == "--api-base" || arg == "--upload-base" || arg == "--gh" {
             if i + 1u64 >= raw.len() {
-                usage_and_exit("a value is required for '${arg}'")
+                return .Err("a value is required for '${arg}'".clone())
             }
             let val: str = raw[i + 1u64].clone()
             if arg == "--repo" { globals.repo = val }
@@ -580,6 +585,53 @@ priv fn main_run() needs {
         rest.push(arg.clone())
         i = i + 1u64
     }
+    .Ok(ReleaseGlobalArgs {
+        globals: globals,
+        rest: rest,
+        show_help: show_help,
+        show_version: show_version,
+    })
+}
+
+priv fn main_run() needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    trust_crypto.SodiumHost,
+    std.sys.Random,
+} {
+    let raw = std.os.args()
+    let repo_default: str = env_first(["GITHUB_REPOSITORY".clone()], DEFAULT_REPO.clone())
+    let api_default: str = env_first(["ZERODECK_API_BASE".clone(), "GITHUB_API_URL".clone()], DEFAULT_API_BASE.clone())
+    let upload_default: Option<str> = match std.sys.Env.var("ZERODECK_UPLOAD_BASE") {
+        .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+    let gh_default: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], "gh".clone())
+    let defaults = GlobalOpts {
+        repo: repo_default,
+        root: ".".clone(),
+        api_base: api_default,
+        upload_base: upload_default,
+        gh_bin: gh_default,
+    }
+    let parsed: ReleaseGlobalArgs = match parse_release_global_args(raw, defaults) {
+        .Ok(value) => value,
+        .Err(msg) => {
+            usage_and_exit(msg)
+            return
+        }
+    }
+    let globals = parsed.globals
+    let rest = parsed.rest
+    let show_help = parsed.show_help
+    let show_version = parsed.show_version
     if show_help {
         match subcommand_help_text(rest.view_of()) {
             .Some(text) => write_stdout(text),

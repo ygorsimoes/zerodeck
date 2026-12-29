@@ -538,6 +538,44 @@ if [[ "$(id -u)" -ne 0 ]]; then
   [[ "${state_out}" != *"/.local/state"* ]] || fail "empty HOME resolved /.local/state: ${state_out}"
 fi
 
+# --- Frontend staging copies only inputs (excludes build outputs at copy time) ---------------
+stage_root="${WORK}/stage-root"
+mkdir -p "${stage_root}/frontend/src" "${stage_root}/frontend/node_modules/pkg" \
+  "${stage_root}/frontend/dist/assets" "${stage_root}/frontend/.astro" \
+  "${stage_root}/frontend/coverage" "${stage_root}/frontend/test-results" \
+  "${stage_root}/frontend/playwright-report" "${stage_root}/frontend/.vite"
+printf '{"packageManager":"pnpm@12.29.0"}\n' > "${stage_root}/package.json"
+printf 'packages:\n  - frontend\n' > "${stage_root}/pnpm-workspace.yaml"
+printf "lockfileVersion: '9.0'\n" > "${stage_root}/pnpm-lock.yaml"
+printf '{}\n' > "${stage_root}/tsconfig.base.json"
+printf 'export const a = 1;\n' > "${stage_root}/frontend/src/a.ts"
+printf 'export const b = 2;\n' > "${stage_root}/frontend/src/b.ts"
+printf 'VITE_X=1\n' > "${stage_root}/frontend/.env.example"
+ln -s a.ts "${stage_root}/frontend/src/linked.ts"
+printf 'build output\n' > "${stage_root}/frontend/tsconfig.tsbuildinfo"
+for i in $(seq 1 250); do
+  printf 'module.exports = %s;\n' "${i}" > "${stage_root}/frontend/node_modules/pkg/m${i}.js"
+done
+for dir in dist/assets .astro coverage test-results playwright-report .vite; do
+  printf 'output\n' > "${stage_root}/frontend/${dir}/artifact"
+done
+chmod -R a-w "${stage_root}"
+stage_out="${WORK}/stage-out"
+set +e
+bash -c 'set -euo pipefail; ROOT="$1"; die() { printf "die: %s\n" "$1" >&2; exit 1; }; . "$2/scripts/lib/dev-build.sh"; stage_frontend_sources "$3"' \
+  _ "${stage_root}" "${ROOT}" "${stage_out}" >/dev/null 2>&1
+stage_rc=$?
+set -e
+chmod -R u+w "${stage_root}"
+[[ "${stage_rc}" -eq 0 ]] || fail "staging from a read-only checkout failed (rc=${stage_rc})"
+stage_entries="$(find "${stage_out}" -mindepth 1 | wc -l | tr -d ' ')"
+[[ "${stage_entries}" -eq 10 ]] || fail "staged frontend entries expected 10, got ${stage_entries}"
+[[ -f "${stage_out}/frontend/.env.example" ]] || fail "staged frontend dropped a hidden file"
+[[ -L "${stage_out}/frontend/src/linked.ts" ]] || fail "staged frontend dropped a symlink"
+for gone in node_modules dist dist-e2e .astro .vite coverage test-results playwright-report tsconfig.tsbuildinfo; do
+  [[ ! -e "${stage_out}/frontend/${gone}" ]] || fail "staged frontend copied build output ${gone}"
+done
+
 # --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
 restricted_bin="${WORK}/restricted-bin"
 make_filtered_bin "${restricted_bin}" clang clang-\* ld.lld lld lld-\* llvm-\* docker blood

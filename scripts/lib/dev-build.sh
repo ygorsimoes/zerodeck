@@ -306,14 +306,32 @@ frontend_stale() {
   [[ -n "${newer}" ]]
 }
 
+# Build outputs that must never be copied into the frontend staging tree.
+FRONTEND_STAGE_EXCLUDES=(
+  node_modules
+  dist
+  dist-e2e
+  .astro
+  .vite
+  coverage
+  test-results
+  playwright-report
+)
+
 stage_frontend_sources() {
-  local stage="$1"
+  local stage="$1" exclude
+  local tar_args=(--exclude='*.tsbuildinfo')
+  for exclude in "${FRONTEND_STAGE_EXCLUDES[@]}"; do
+    tar_args+=("--exclude=frontend/${exclude}")
+  done
   rm -rf "${stage}"
   mkdir -p "${stage}"
   cp "${ROOT}/package.json" "${ROOT}/pnpm-workspace.yaml" "${ROOT}/pnpm-lock.yaml" \
     "${ROOT}/tsconfig.base.json" "${stage}/"
-  cp -R "${ROOT}/frontend" "${stage}/frontend"
-  rm -rf "${stage}/frontend/node_modules" "${stage}/frontend/dist"
+  # Copy only the frontend sources: tar filters build outputs before writing them while
+  # preserving hidden files, symlinks and read-only checkouts.
+  tar -C "${ROOT}" -cf - "${tar_args[@]}" frontend | tar -C "${stage}" -xf - \
+    || die "failed to stage frontend sources" "check read permissions on ${ROOT}/frontend"
 }
 
 build_frontend_with_host_pnpm() {

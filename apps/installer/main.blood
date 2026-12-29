@@ -416,7 +416,7 @@ fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> need
         operation: operation.clone(),
         stdout_text: final_stdout(cli.quiet, cli.json, cli.check, true, .None, .None, "".clone()),
         quiet: true,
-        exit_code: if code == 0u8 { EXIT_OK } else { if code == 0u8 { EXIT_OK } else { code } },
+        exit_code: code,
         elevated: true,
     })
 }

@@ -576,6 +576,54 @@ for gone in node_modules dist dist-e2e .astro .vite coverage test-results playwr
   [[ ! -e "${stage_out}/frontend/${gone}" ]] || fail "staged frontend copied build output ${gone}"
 done
 
+# --- Frontend cache manifest invalidates on touched, added and removed inputs ----------------
+cache_root="${WORK}/frontend-cache-root"
+mkdir -p "${cache_root}/frontend/src" "${cache_root}/tools/blood"
+printf '{"packageManager":"pnpm@12.29.0"}\n' > "${cache_root}/package.json"
+printf 'packages:\n  - frontend\n' > "${cache_root}/pnpm-workspace.yaml"
+printf "lockfileVersion: '9.0'\n" > "${cache_root}/pnpm-lock.yaml"
+printf '{}\n' > "${cache_root}/tsconfig.base.json"
+printf '{}\n' > "${cache_root}/tsconfig.web.json"
+printf 'BLOOD_VERSION=0.0.26\n' > "${cache_root}/tools/blood/toolchain.env"
+printf 'NODE_VERSION=26.15.1\n' > "${cache_root}/tools/node-toolchain.env"
+printf 'export const x = 1;\n' > "${cache_root}/frontend/src/main.ts"
+printf 'VITE_X=1\n' > "${cache_root}/frontend/.env.example"
+cache_out="${WORK}/frontend-cache-out"
+mkdir -p "${cache_out}"
+printf 'bundle\n' > "${cache_out}/index.js"
+touch -d '2021-01-01 00:00:00' "${cache_out}/index.js"
+find "${cache_root}" -exec touch -d '2020-01-01 00:00:00' {} +
+bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; write_frontend_manifest "$3"; stage_frontend_sources "$4"' \
+  _ "${cache_root}" "${ROOT}" "${cache_out}" "${WORK}/frontend-cache-stage"
+[[ -f "${WORK}/frontend-cache-stage/tools/blood/toolchain.env" ]] \
+  || fail "staging did not copy every shared root input"
+[[ -f "${WORK}/frontend-cache-stage/tsconfig.web.json" ]] \
+  || fail "staging did not copy root tsconfig inputs"
+frontend_stale_check() {
+  bash -c 'set -euo pipefail; ROOT="$1"; FORCE_REBUILD=0; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; frontend_stale "$3"' \
+    _ "${cache_root}" "${ROOT}" "${cache_out}"
+}
+if frontend_stale_check; then fail "unchanged frontend inputs were reported stale"; fi
+tracked_inputs=(
+  package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json tsconfig.web.json
+  tools/blood/toolchain.env tools/node-toolchain.env
+  frontend/src/main.ts frontend/.env.example
+)
+for input in "${tracked_inputs[@]}"; do
+  touch -d '2022-01-01 00:00:00' "${cache_root}/${input}"
+  if ! frontend_stale_check; then fail "touched input did not invalidate cache: ${input}"; fi
+  touch -d '2020-01-01 00:00:00' "${cache_root}/${input}"
+done
+if frontend_stale_check; then fail "restored frontend inputs were reported stale"; fi
+mv "${cache_root}/frontend/src/main.ts" "${WORK}/frontend-main.ts.bak"
+if ! frontend_stale_check; then fail "removed frontend input did not invalidate cache"; fi
+mv "${WORK}/frontend-main.ts.bak" "${cache_root}/frontend/src/main.ts"
+touch -d '2020-01-01 00:00:00' "${cache_root}/frontend/src/main.ts"
+printf 'export const y = 2;\n' > "${cache_root}/frontend/src/added.ts"
+touch -d '2020-01-01 00:00:00' "${cache_root}/frontend/src/added.ts"
+if ! frontend_stale_check; then fail "added frontend input did not invalidate cache"; fi
+rm -f "${cache_root}/frontend/src/added.ts"
+
 # --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
 restricted_bin="${WORK}/restricted-bin"
 make_filtered_bin "${restricted_bin}" clang clang-\* ld.lld lld lld-\* llvm-\* docker blood

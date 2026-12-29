@@ -294,19 +294,7 @@ prepare_binaries() {
   printf 'dev: built binaries in %s/bin\n' "${HOME_DIR}"
 }
 
-frontend_stale() {
-  local out="$1"
-  if [[ ! -f "${out}/index.js" ]]; then return 0; fi
-  if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
-  local newer
-  newer="$(find "${ROOT}/frontend/src" "${ROOT}/frontend/scripts" \
-    "${ROOT}/frontend/package.json" "${ROOT}/frontend/vite.config.ts" \
-    "${ROOT}/frontend/tsconfig.json" "${ROOT}/pnpm-lock.yaml" \
-    -type f -newer "${out}/index.js" -print -quit 2>/dev/null || true)"
-  [[ -n "${newer}" ]]
-}
-
-# Build outputs that must never be copied into the frontend staging tree.
+# Build outputs that must never be copied into the frontend staging tree or treated as inputs.
 FRONTEND_STAGE_EXCLUDES=(
   node_modules
   dist
@@ -318,16 +306,93 @@ FRONTEND_STAGE_EXCLUDES=(
   playwright-report
 )
 
+# Single source of truth for the root files staged alongside frontend/ and watched for
+# cache invalidation. Root tsconfig*.json files are appended dynamically by the helpers below.
+FRONTEND_ROOT_INPUTS=(
+  package.json
+  pnpm-workspace.yaml
+  pnpm-lock.yaml
+  tsconfig.base.json
+  tools/blood/toolchain.env
+  tools/node-toolchain.env
+)
+
+frontend_root_inputs() {
+  local rel path
+  for rel in "${FRONTEND_ROOT_INPUTS[@]}"; do
+    if [[ -f "${ROOT}/${rel}" ]]; then
+      printf '%s\n' "${rel}"
+    fi
+  done
+  for path in "${ROOT}"/tsconfig*.json; do
+    [[ -f "${path}" ]] || continue
+    rel="${path#"${ROOT}/"}"
+    if [[ "${rel}" == "tsconfig.base.json" ]]; then
+      continue
+    fi
+    printf '%s\n' "${rel}"
+  done
+  return 0
+}
+
+frontend_input_files() {
+  local path exclude
+  local prune=( -name '*.tsbuildinfo' )
+  for exclude in "${FRONTEND_STAGE_EXCLUDES[@]}"; do
+    prune+=( -o -name "${exclude}" )
+  done
+  {
+    frontend_root_inputs
+    while IFS= read -r path; do
+      [[ -n "${path}" ]] || continue
+      printf '%s\n' "${path#"${ROOT}/"}"
+    done < <(find "${ROOT}/frontend" -mindepth 1 \( "${prune[@]}" \) -prune \
+      -o \( -type f -o -type l \) -print 2>/dev/null)
+  } | LC_ALL=C sort -u
+}
+
+write_frontend_manifest() {
+  local out="$1" manifest="${1}/.zerodeck-frontend-inputs" tmp
+  mkdir -p "${out}" || return 1
+  tmp="${manifest}.tmp.$$"
+  if ! frontend_input_files > "${tmp}"; then
+    rm -f "${tmp}"
+    return 1
+  fi
+  mv -f "${tmp}" "${manifest}"
+}
+
+frontend_stale() {
+  local out="$1" manifest="${1}/.zerodeck-frontend-inputs" current rel
+  if [[ ! -f "${out}/index.js" ]]; then return 0; fi
+  if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
+  if [[ ! -f "${manifest}" ]]; then return 0; fi
+  current="$(frontend_input_files)" || return 0
+  if [[ "${current}" != "$(< "${manifest}")" ]]; then
+    return 0
+  fi
+  while IFS= read -r rel; do
+    [[ -n "${rel}" ]] || continue
+    if [[ "${ROOT}/${rel}" -nt "${out}/index.js" ]]; then
+      return 0
+    fi
+  done <<< "${current}"
+  return 1
+}
+
 stage_frontend_sources() {
-  local stage="$1" exclude
+  local stage="$1" exclude rel
   local tar_args=(--exclude='*.tsbuildinfo')
   for exclude in "${FRONTEND_STAGE_EXCLUDES[@]}"; do
     tar_args+=("--exclude=frontend/${exclude}")
   done
   rm -rf "${stage}"
   mkdir -p "${stage}"
-  cp "${ROOT}/package.json" "${ROOT}/pnpm-workspace.yaml" "${ROOT}/pnpm-lock.yaml" \
-    "${ROOT}/tsconfig.base.json" "${stage}/"
+  while IFS= read -r rel; do
+    [[ -n "${rel}" ]] || continue
+    mkdir -p "${stage}/$(dirname "${rel}")"
+    cp "${ROOT}/${rel}" "${stage}/${rel}"
+  done < <(frontend_root_inputs)
   # Copy only the frontend sources: tar filters build outputs before writing them while
   # preserving hidden files, symlinks and read-only checkouts.
   tar -C "${ROOT}" -cf - "${tar_args[@]}" frontend | tar -C "${stage}" -xf - \
@@ -407,6 +472,8 @@ prepare_frontend() {
     FRONTEND_DIR="${out_dir}"
   fi
   FRONTEND_EXPECTED=1
+  write_frontend_manifest "${out_dir}" \
+    || die "cannot write the frontend cache manifest in ${out_dir}" "check write permissions on ${out_dir}"
   printf 'dev: built frontend at %s\n' "${FRONTEND_DIR}"
 }
 

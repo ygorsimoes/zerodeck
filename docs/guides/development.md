@@ -98,7 +98,7 @@ from `BASH_SOURCE` so `./scripts/dev` works from any working directory.
 | `--no-frontend` | `run`, `setup`, `bootstrap` | Skip building `frontend/dist` |
 | `--no-demo-plugin` | `run`, `setup`, `bootstrap` | Do not install `ci-echo` into `<home>/plugins` |
 | `--no-cef-check` | `run`, `setup`, `bootstrap` | Skip the Steam/CEF preflight line before launch |
-| `--build-only` | `run`, `bootstrap` | Prepare everything and exit without launching `zerodeckd` |
+| `--build-only` | `run`, `bootstrap` | Prepare everything and exit without launching `zerodeckd`; does not require a free port |
 | `--force-rebuild`, `--rebuild` | `run`, `setup`, `bootstrap` | Rebuild binaries and frontend even when timestamps look up to date |
 | `--docker` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.26` even if host Blood exists |
 | `--native` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use host/user-space Blood `0.0.26` and never start Docker |
@@ -107,6 +107,9 @@ from `BASH_SOURCE` so `./scripts/dev` works from any working directory.
 | `--color` | all | Force developer terminal styling even when stdout is not a terminal |
 | `-f`, `--follow` | `logs` | Follow `<home>/logs/daemon.log` |
 | `-h`, `--help` | all | Show help |
+
+The loopback port is checked before builds only when `run` or `bootstrap` will launch
+`zerodeckd`; `--build-only` never binds or probes the port.
 
 ## Dev home layout
 

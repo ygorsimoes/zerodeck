@@ -64,6 +64,7 @@ Common flags and subcommands:
 ./scripts/dev --docker        # force pinned Docker containers (zero host compilers needed)
 ./scripts/dev --native        # use host/user-space toolchain only; never start Docker
 ./scripts/dev --no-frontend   # skip building frontend/dist (backend-only run)
+./scripts/dev --build-only    # prepare binaries/frontend without launching or probing the port
 ./scripts/dev logs -f         # follow ./.dev-home/logs/daemon.log
 ./scripts/dev clean --yes     # stop the dev daemon and remove ./.dev-home
 ```

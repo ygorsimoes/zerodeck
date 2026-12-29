@@ -196,7 +196,7 @@ preflight_all() {
   if [[ -n "${RUNTIME_WARNING}" ]]; then
     printf 'dev: warning: %s\n' "${RUNTIME_WARNING}" >&2
   fi
-  if [[ "${SUBCMD}" == "run" || ( "${SUBCMD}" == "bootstrap" && "${BUILD_ONLY}" -eq 0 ) ]]; then
+  if [[ "${BUILD_ONLY}" -eq 0 && ( "${SUBCMD}" == "run" || "${SUBCMD}" == "bootstrap" ) ]]; then
     preflight_port
   fi
   preflight_python

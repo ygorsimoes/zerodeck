@@ -296,9 +296,7 @@ run_capture "${out_file}" env \
   "${DEV}" --native --home "${native_home}/devhome" --port "${port}" doctor
 [[ ! -e "${marker3}" ]] || fail "--native doctor invoked docker"
 
-# --- Pre-flight port check happens before build and home creation -----------------------------
-port_home="${WORK}/home-port"
-make_home "${port_home}"
+# --- Build-only runs ignore a busy port; launching still checks it before build ---------------
 busy_port="$(find_free_port)"
 python3 - "${busy_port}" <<'PY' &
 import socket, sys, time
@@ -314,9 +312,24 @@ for _ in $(seq 1 50); do
   if (exec 3<>"/dev/tcp/127.0.0.1/${busy_port}") 2>/dev/null; then break; fi
   sleep 0.05
 done
+port_build_home="${WORK}/home-port-build-only"
+make_home "${port_build_home}"
+run_capture "${out_file}" base_env "${port_build_home}" "${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --home "${port_build_home}/devhome" --port "${busy_port}" --no-frontend --no-demo-plugin run --build-only
+[[ "${RC}" -eq 0 ]] || fail "run --build-only with busy port expected exit 0, got ${RC}"
+assert_not_mentions "already in use"
+[[ -x "${port_build_home}/devhome/bin/zerodeckd" ]] || fail "run --build-only with busy port did not build binaries"
+port_boot_home="${WORK}/home-port-bootstrap-build-only"
+make_home "${port_boot_home}"
+run_capture "${out_file}" base_env "${port_boot_home}" "${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --home "${port_boot_home}/devhome" --port "${busy_port}" --no-frontend --no-demo-plugin bootstrap --yes --build-only
+[[ "${RC}" -eq 0 ]] || fail "bootstrap --build-only with busy port expected exit 0, got ${RC}"
+assert_not_mentions "already in use"
+port_home="${WORK}/home-port"
+make_home "${port_home}"
 run_capture "${out_file}" base_env "${port_home}" "${fake_blood_dir}:${BASE_PATH}" \
-  "${DEV}" --native --home "${port_home}/devhome" --port "${busy_port}" --no-frontend --no-demo-plugin run --build-only
-[[ "${RC}" -eq 1 ]] || fail "busy port expected exit 1, got ${RC}"
+  "${DEV}" --native --home "${port_home}/devhome" --port "${busy_port}" --no-frontend --no-demo-plugin run
+[[ "${RC}" -eq 1 ]] || fail "busy port launch expected exit 1, got ${RC}"
 assert_mentions "already in use" "--port 1338" "doctor"
 assert_not_mentions "building zerodeckd"
 [[ ! -e "${port_home}/devhome" ]] || fail "port preflight created the dev home before failing"

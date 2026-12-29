@@ -782,7 +782,7 @@ preflight_runtime_libs() {
     fi
   done
   if [[ ${#missing[@]} -gt 0 ]]; then
-    die "missing runtime shared libraries: ${missing[*]}" "provide OpenSSL 3 and libsodium runtime libraries on this host (SteamOS ships libssl3 and libsodium23); run ./scripts/dev doctor for details"
+    die "missing runtime shared libraries: ${missing[*]}" "provide OpenSSL 3 (stock SteamOS ships libssl3) and libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run in the container image / a Distrobox; run ./scripts/dev doctor for details"
   fi
 }
 
@@ -2127,7 +2127,7 @@ doctor() {
       fi
     else
       if [[ "${lib}" == "libsodium.so.23" ]]; then
-        doc_fail "${lib}" "not found (zerodeckctl links against it)" "provide libsodium.so.23 in the loader path (SteamOS ships libsodium23) or use a container that has it"
+        doc_fail "${lib}" "not found (zerodeckctl links against it)" "provide libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run inside the container image / a Distrobox (stock SteamOS may not ship it)"
       else
         doc_fail "${lib}" "not found (zerodeckd and zerodeckctl link against it)" "provide the OpenSSL 3 runtime in the loader path (SteamOS ships libssl3) or use a container that has it"
       fi
@@ -2145,9 +2145,9 @@ doctor() {
     have_pnpm="$(pnpm --version 2>/dev/null || true)"
     local pin_hint="pinned Node.js ${NODE_VERSION:-26} and pnpm@${PNPM_VERSION}"
     if [[ -n "${have_node}" || -n "${have_pnpm}" ]]; then
-      doc_warn "host toolchain" "node ${have_node:-missing} / pnpm ${have_pnpm:-missing} (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, install Node >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox"
+      doc_warn "host toolchain" "node ${have_node:-missing} / pnpm ${have_pnpm:-missing} (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, pass --no-frontend, or use --docker / Distrobox"
     else
-      doc_warn "host toolchain" "node and pnpm not found (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, install Node >= 26 and pnpm@${PNPM_VERSION}, pass --no-frontend, or use --docker / Distrobox"
+      doc_warn "host toolchain" "node and pnpm not found (need Node >= 26 and pnpm ${PNPM_VERSION})" "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, pass --no-frontend, or use --docker / Distrobox"
     fi
   fi
   if [[ "${MODE}" != "native" ]] && command -v docker >/dev/null 2>&1 && [[ "${docker_ok}" -eq 1 ]]; then

@@ -61,10 +61,8 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
   - Public `zerodeck` commands that read or mutate root-owned state (`qam`, `update`, `upgrade`,
     `switch`, `rollback`, `restore`, `uninstall`) invoke `sudo` when `euid != 0`.
   - `zerodeckctl`, `zerodeck-install`, `zerodeck-release`, and `zerodeck-signer` dynamically link
-    `libsodium.so.23` (the pinned Debian bookworm ABI target; rolling Arch-based SteamOS may ship a
-    newer SONAME, so host execution of `zerodeckctl` outside a container still awaits physical
-    Steam Deck verification). `zerodeckd`, `zerodeck`, and `zerodeck-recover` do not link
-    `libsodium.so.23`.
+    `libsodium.so.23` (the pinned Debian bookworm ABI target). `zerodeckd`, `zerodeck`, and
+    `zerodeck-recover` do not link `libsodium.so.23`.
 - **Fix:**
   - Always use the generated wrapper `./.dev-home/bin/zd <command>` (it sources `dev.env`), or run
     `source ./.dev-home/dev.env` in your shell first.
@@ -72,9 +70,10 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
     directly to avoid `sudo`.
   - If `libsodium.so.23` is missing (exit `127`: `error while loading shared libraries:
     libsodium.so.23: cannot open shared object file: No such file or directory`), run
-    `./scripts/dev doctor` to confirm. Use `--docker` (which provides the pinned bookworm
-    runtime) or run the container image if your host does not ship `libsodium.so.23`; do **not**
-    disable `steamos-readonly` on SteamOS to install system packages.
+    `./scripts/dev doctor` to confirm. Provide `libsodium.so.23` (Debian bookworm ABI) via
+    `LD_LIBRARY_PATH` or a user-space copy, or run inside the container image / a Distrobox
+    (stock SteamOS may not ship it); do **not** disable `steamos-readonly` on SteamOS to install
+    system packages.
 
 ## Missing `libsodium.so.23` (exit `127`)
 
@@ -82,14 +81,13 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
   fails with exit code `127`:
   `error while loading shared libraries: libsodium.so.23: cannot open shared object file: No such file or directory`.
 - **Cause:** those binaries dynamically link Debian bookworm's `libsodium.so.23` ABI target
-  (`zerodeckd`, `zerodeck`, and `zerodeck-recover` do not link it). Rolling Arch-based SteamOS may
-  ship a newer SONAME, so host execution of `zerodeckctl` outside a container awaits physical Deck
-  verification.
+  (`zerodeckd`, `zerodeck`, and `zerodeck-recover` do not link it). Stock SteamOS may not ship
+  `libsodium.so.23`.
 - **Fix:**
   - Run `./scripts/dev doctor` to inspect loader path visibility.
-  - Run via `./scripts/dev --docker` or the container runtime, or supply a user-space
-    `libsodium.so.23` via `LD_LIBRARY_PATH` — do **not** run `steamos-readonly disable` or
-    `pacman -S` on SteamOS.
+  - Provide `libsodium.so.23` (Debian bookworm ABI) via `LD_LIBRARY_PATH` or a user-space copy,
+    or run inside the container image / a Distrobox (for example `./scripts/dev --docker`) — do
+    **not** run `steamos-readonly disable` or `pacman -S` on SteamOS.
 
 ## Frontend toolchain absent (`pnpm 12.29.0` / `Node >= 26`)
 

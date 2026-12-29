@@ -39,8 +39,8 @@ Be realistic about what `./scripts/dev` can do on a freshly formatted Deck with 
   `~/.steam/steam/.cef-enable-remote-debugging` enabled.
 - **`libsodium.so.23` caveat:** `zerodeckctl`, `zerodeck-install`, `zerodeck-release`, and
   `zerodeck-signer` dynamically link `libsodium.so.23` (the pinned Debian bookworm ABI target).
-  `zerodeckd` and `zerodeck` do not link it. Rolling Arch-based SteamOS may ship a newer SONAME, so
-  host execution of `zerodeckctl` outside a container still awaits physical Steam Deck verification.
+  `zerodeckd` and `zerodeck` do not link it. Stock SteamOS may not ship `libsodium.so.23`; provide it
+  via `LD_LIBRARY_PATH` or a user-space copy, or run inside the container image / a Distrobox.
 
 ### Stop Decky Loader or pick another port
 
@@ -156,11 +156,11 @@ Runtime libraries
        fix: provide the OpenSSL 3 runtime in the loader path (SteamOS ships libssl3) or use a container that has it
 ...
 [fail] libsodium.so.23: not found (zerodeckctl links against it)
-       fix: provide libsodium.so.23 in the loader path (SteamOS ships libsodium23) or use a container that has it
+       fix: provide libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run inside the container image / a Distrobox (stock SteamOS may not ship it)
 
 Frontend
 [warn] host toolchain: node and pnpm not found (need Node >= 26 and pnpm 12.29.0)
-       fix: run ./scripts/dev bootstrap --native --yes to install pinned Node.js 26.15.1 and pnpm@12.29.0 in user space, install Node >= 26 and pnpm@12.29.0, pass --no-frontend, or use --docker / Distrobox
+       fix: run ./scripts/dev bootstrap --native --yes to install pinned Node.js 26.15.1 and pnpm@12.29.0 in user space, pass --no-frontend, or use --docker / Distrobox
 
 Ports
 [ok]   port: 1337 is free on 127.0.0.1

@@ -390,6 +390,11 @@ expect_contains "fix:" "doctor prints fix commands for failures"
 expect_ci_contains 'doctor: [0-9]+ ok' "doctor prints the summary line"
 expect_ci_contains 'warn' "doctor summary lists warn count"
 expect_ci_contains 'fail' "doctor summary lists fail count"
+expect_contains "[fail] libsodium.so.23:" "doctor reports missing libsodium.so.23"
+expect_contains "provide libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run inside the container image / a Distrobox (stock SteamOS may not ship it)" "doctor libsodium fix is honest and actionable"
+expect_absent "SteamOS ships libsodium23" "doctor does not claim stock SteamOS ships libsodium23"
+expect_contains "[warn] host toolchain:" "doctor reports missing host frontend toolchain"
+expect_absent "install Node >= 26 and pnpm@" "doctor does not duplicate the bootstrap-installed toolchain clause"
 
 # 6. Header detection also probes multiarch/pkg-config include directories.
 mkdir -p "${WORK}/stub-include/openssl" "${WORK}/pkgconfig-bin"

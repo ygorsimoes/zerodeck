@@ -232,9 +232,31 @@ test "logs read the dev daemon log by path with bounded lines and JSON" {
             op_logs(false, 2u16, true)
         }
         assert js.exit_code == 0u8
-        assert std.text.contains(js.stdout.clone(), "\"line-3\"")
-        assert std.text.contains(js.stdout.clone(), "\"line-4\"")
-        assert !std.text.contains(js.stdout.clone(), "\"line-2\"")
+        let js_parsed = match (try std.json.Value.parse(js.stdout.clone())) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("non-follow JSON was malformed: ${js.stdout}")
+                return
+            }
+        }
+        let js_lines_value = match js_parsed.get_view("lines") {
+            .Some(v) => v,
+            .None => {
+                std.test.fail_msg("non-follow JSON lacks a lines array: ${js.stdout}")
+                return
+            }
+        }
+        let js_lines = match js_lines_value {
+            .List(items) => items,
+            _ => {
+                std.test.fail_msg("non-follow JSON lines is not a list: ${js.stdout}")
+                return
+            }
+        }
+        assert js_lines.len() == 2u64
+        assert (js_lines[0u64].as_str() ?? "") == "line-3"
+        assert (js_lines[1u64].as_str() ?? "") == "line-4"
+        assert !std.text.contains(js.stdout.clone(), "\"line\":")
 
         let missing_home = host.path_join(base.clone(), "missing-home")
         let env_missing = std.sys.EnvMap.from([
@@ -391,7 +413,7 @@ test "logs --follow streams dev daemon lines before tail exits" {
     }
 }
 
-test "logs --follow --json streams a valid lines object" {
+test "logs --follow --json emits one complete NDJSON object per line" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dx-follow-json")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -412,38 +434,138 @@ test "logs --follow --json streams a valid lines object" {
         }
         assert out.exit_code == 0u8
         let captured: str = std.sys.Stdio.Capture.stdout_text()?
-        let parsed = match (try std.json.Value.parse(captured.clone())) {
-            .Ok(v) => v,
-            .Err(_) => {
-                std.test.fail_msg("follow JSON was malformed: ${captured}")
-                return
+        assert !captured.contains("\"lines\"")
+        let raw_lines: Vec<str> = captured.split("\n")
+        let raw_count: u64 = raw_lines.len()
+        let count: u64 = if raw_count > 0u64 && raw_lines[raw_count - 1u64].len == 0u64 {
+            raw_count - 1u64
+        } else {
+            raw_count
+        }
+        assert count == 2u64
+        let expected: [str; 2] = ["json-one".clone(), "json-\"two".clone()]
+        let idx: u64 = 0u64
+        while idx < count {
+            let parsed = match (try std.json.Value.parse(raw_lines[idx].clone())) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    std.test.fail_msg("follow NDJSON line was malformed: ${raw_lines[idx]}")
+                    return
+                }
+            }
+            let value = match parsed.get_view("line") {
+                .Some(v) => v.as_str() ?? "",
+                .None => {
+                    std.test.fail_msg("follow NDJSON object lacks line: ${raw_lines[idx]}")
+                    return
+                }
+            }
+            assert value == expected[idx]
+            idx = idx + 1u64
+        }
+    }
+}
+
+test "logs --follow --json flushes a parseable line before an interrupted child exits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dx-follow-json-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let logs = host.path_join(base.clone(), "logs")
+        ot_mkdir(logs.clone())
+        ot_write(host.path_join(logs, "daemon.log"), "seed\n", 0o644u32)
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let pidfile = host.path_join(base.clone(), "tail.pid")
+        let body = "printf 'json-one token=supersecret\\n'\nprintf 'json-\"two\\n'\nprintf '%s\\n' \"$$$$\" > '${pidfile}'\ntrap 'exit 130' INT TERM\nwhile true; do sleep 0.02; done\n"
+        let _ = ot_script(bin.clone(), "tail".clone(), body)
+        let env_map = std.sys.EnvMap.from([
+            ("ZERODECK_DEV_HOME".clone(), base.clone()),
+            ("PATH".clone(), "${bin}:/usr/bin:/bin".clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            scope {
+                let task = fork { op_logs(true, 5u16, true) }
+                let pid: u64 = 0u64
+                let saw_first: bool = false
+                let polls: u64 = 0u64
+                while polls < 400u64 {
+                    let captured = match (try std.sys.Stdio.Capture.stdout_text()) {
+                        .Ok(t) => t,
+                        .Err(_) => "".clone(),
+                    }
+                    if captured.contains("{\"line\":\"json-one token=<redacted>\"}\n") {
+                        saw_first = true
+                    }
+                    if pid == 0u64 {
+                        let exists = match (try std.sys.Fs.exists(pidfile.clone())) {
+                            .Ok(v) => v,
+                            .Err(_) => false,
+                        }
+                        if exists {
+                            let text: str = try {
+                                std.sys.Fs.read_text(pidfile.clone())?
+                            } catch {
+                                _ => "".clone(),
+                            }
+                            let trimmed = text.trim().clone()
+                            let parsed: i64 = try {
+                                std.num.parse_i64(trimmed)?
+                            } catch {
+                                _ => -1i64,
+                            }
+                            if parsed > 0i64 {
+                                pid = parsed.to_u64()
+                            }
+                        }
+                    }
+                    if saw_first && pid > 0u64 {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                    polls = polls + 1u64
+                }
+                assert saw_first
+                assert pid > 0u64
+                let killed: bool = match (try std.sys.Process.kill(pid, 2i32)) {
+                    .Ok(()) => true,
+                    .Err(_) => false,
+                }
+                assert killed
+                let outcome: OpOutcome = std.tasks.Task.join_ok<OpOutcome>(move task)
+                assert outcome.exit_code == 1u8
             }
         }
-        let lines_value = match parsed.get_view("lines") {
-            .Some(v) => v,
-            .None => {
-                std.test.fail_msg("follow JSON lacks lines: ${captured}")
-                return
+        let captured: str = std.sys.Stdio.Capture.stdout_text()?
+        assert !captured.contains("\"lines\"")
+        let raw_lines: Vec<str> = captured.split("\n")
+        let raw_count: u64 = raw_lines.len()
+        let count: u64 = if raw_count > 0u64 && raw_lines[raw_count - 1u64].len == 0u64 {
+            raw_count - 1u64
+        } else {
+            raw_count
+        }
+        assert count == 2u64
+        let expected: [str; 2] = ["json-one token=<redacted>".clone(), "json-\"two".clone()]
+        let idx: u64 = 0u64
+        while idx < count {
+            let parsed = match (try std.json.Value.parse(raw_lines[idx].clone())) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    std.test.fail_msg("interrupted NDJSON line was malformed: ${raw_lines[idx]}")
+                    return
+                }
             }
-        }
-        let lines = match lines_value {
-            .List(items) => items,
-            _ => {
-                std.test.fail_msg("follow JSON lines is not a list: ${captured}")
-                return
+            let value = match parsed.get_view("line") {
+                .Some(v) => v.as_str() ?? "",
+                .None => {
+                    std.test.fail_msg("interrupted NDJSON object lacks line: ${raw_lines[idx]}")
+                    return
+                }
             }
+            assert value == expected[idx]
+            idx = idx + 1u64
         }
-        assert lines.len() == 2u64
-        let first = match lines[0u64].as_str() {
-            .Some(v) => v,
-            .None => "",
-        }
-        let second = match lines[1u64].as_str() {
-            .Some(v) => v,
-            .None => "",
-        }
-        assert first == "json-one"
-        assert second == "json-\"two"
     }
 }
 

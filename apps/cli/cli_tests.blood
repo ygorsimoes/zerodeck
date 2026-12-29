@@ -567,6 +567,7 @@ test "help text snapshots for root and all subcommands" {
     assert help_text(.Switch).contains("--full")
     assert help_text(.Logs).contains("--install")
     assert help_text(.Logs).contains("--follow")
+    assert help_text(.Logs).contains("{\"line\":...} object per line")
     assert help_text(.Logs).contains("--lines <LINES>")
     assert help_text(.Logs).contains("[default: 100]")
     assert help_text(.Restore).contains("--archive <ARCHIVE>")

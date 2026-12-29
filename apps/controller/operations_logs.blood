@@ -316,26 +316,25 @@ fn ops_json_quote(s: str) -> str {
     w.finish()
 }
 
-/// Redacts one line and appends it to `out`; returns the updated JSON first-entry flag.
-fn ops_stream_emit_line(line: str, json: bool, first_json: bool, mut out: std.bytes.Bytes) -> bool {
+/// Redacts one line and appends it to `out`. JSON follow output is newline-delimited so every
+/// emitted line is a complete JSON object even when the stream is interrupted.
+fn ops_stream_emit_line(line: str, json: bool, mut out: std.bytes.Bytes) {
     let redacted = ops_redact_log_line(line)
     if json {
-        if !first_json {
-            out.push_byte(44u8)
-        }
+        out.push_str("{\"line\":")
         out.push_str(ops_json_quote(redacted))
-        false
+        out.push_str("}\n")
     } else {
         if redacted.len > 0u64 {
             out.push_str(redacted)
             out.push_byte(10u8)
         }
-        first_json
     }
 }
 
 /// Streams a follow-mode child's stdout line by line, redacting each line and writing it
-/// immediately so `logs --follow` never buffers until the child exits.
+/// immediately so `logs --follow` never buffers until the child exits. With `json`, emits one
+/// complete `{"line":"<redacted>"}` object per line (NDJSON).
 fn ops_follow_stream(
     cmd: std.sys.Command,
     json: bool,
@@ -361,20 +360,8 @@ fn ops_follow_stream(
         .Err(err) => return .Err(op_fail("${spawn_prefix}${err.kind}${spawn_suffix}")),
     }
     let out_buf = std.bytes.Bytes.with_capacity(8192u64)
-    if json {
-        out_buf.push_str("{\"lines\":[")
-    }
-    match ops_write_stdout_checked(out_buf.view_of()) {
-        .Ok(()) => {}
-        .Err(err) => {
-            std.sys.IoChild.abort(move child)
-            return .Err(err)
-        }
-    }
-    out_buf.clear()
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
     let line_buf = std.bytes.Bytes.new()
-    let first_json = true
     loop {
         scratch.clear()
         let got_res: Result<u64, std.sys.IoError> = try {
@@ -400,13 +387,7 @@ fn ops_follow_stream(
                 break
             }
             let line = std.text.from_utf8_lossy(line_buf.view_range(start, nl))
-            first_json = ops_stream_emit_line(line, json, first_json, mut out_buf)
-            start = nl + 1u64
-        }
-        if start > 0u64 {
-            line_buf.consume(start)
-        }
-        if out_buf.len() > 0u64 {
+            ops_stream_emit_line(line, json, mut out_buf)
             match ops_write_stdout_checked(out_buf.view_of()) {
                 .Ok(()) => {}
                 .Err(err) => {
@@ -415,6 +396,10 @@ fn ops_follow_stream(
                 }
             }
             out_buf.clear()
+            start = nl + 1u64
+        }
+        if start > 0u64 {
+            line_buf.consume(start)
         }
     }
     let close_res: Result<std.sys.Output, std.sys.IoError> = try {
@@ -436,10 +421,7 @@ fn ops_follow_stream(
     }
     if line_buf.len() > 0u64 {
         let line = std.text.from_utf8_lossy(line_buf.view_of())
-        first_json = ops_stream_emit_line(line, json, first_json, mut out_buf)
-    }
-    if json {
-        out_buf.push_str("]}\n")
+        ops_stream_emit_line(line, json, mut out_buf)
     }
     if out_buf.len() > 0u64 {
         match ops_write_stdout_checked(out_buf.view_of()) {
@@ -502,8 +484,8 @@ fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Res
 }
 
 /// Streams bounded `journalctl` output for the ZeroDeck units with sensitive lines redacted;
-/// renders a JSON `lines` object or newline-delimited text. Fails with guidance when journalctl
-/// cannot be run or access is denied.
+/// renders a JSON `lines` object, NDJSON objects for `--follow --json`, or plain text. Fails with
+/// guidance when journalctl cannot be run or access is denied.
 pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
 } {

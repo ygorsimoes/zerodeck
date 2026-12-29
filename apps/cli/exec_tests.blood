@@ -668,6 +668,29 @@ test "logs --follow streams controller stdout before it exits" {
     }
 }
 
+test "logs --follow --json passes controller NDJSON through verbatim" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-follow-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let controller = std.path.join(dir, "zerodeckctl")
+        let release = std.path.join(dir, "release")
+        let flag = std.path.join(dir, "streamed.flag")
+        let body = "printf '{\"line\":\"follow-one\"}\\n'\nn=0\nwhile [ ! -f '${release}' ]; do\n  n=$$((n+1))\n  if [ \"$$n\" -ge 100 ]; then : > '${release}'; break; fi\n  sleep 0.02\ndone\nprintf '{\"line\":\"follow-two\"}\\n'\nexit 0\n"
+        write_exec_file(controller.clone(), "#!/bin/sh\n${body}")?
+        provide { FollowProbeStdio(release.clone(), flag.clone()) } {
+            let cmd = cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "logs", "--follow", "--json"])
+            let outcome: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
+            assert outcome.exit_code == 0u8
+            assert outcome.error_message is .None
+            let captured: str = std.sys.Stdio.Capture.stdout_text()?
+            assert captured == "{\"line\":\"follow-one\"}\n{\"line\":\"follow-two\"}\n"
+            assert !captured.contains("\"lines\"")
+            assert std.sys.Fs.exists(flag.clone())?
+        }
+    }
+}
+
 test "execute_command skips sudo for qam status on readable dev root and deduplicates spawn errors" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-devroot")?

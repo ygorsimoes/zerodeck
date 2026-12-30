@@ -1,0 +1,319 @@
+/// Live plugin inventory and health JSON serializers with cached worker RSS samples.
+namespace daemon
+
+/// Normalizes internal worker state spellings to the frozen wire enum (`Starting`, `Running`,
+/// `BackingOff`, `Failed`, `Stopping`, `Stopped`); unknown states map to `Stopped`.
+pub fn wire_plugin_state(raw: str) -> str {
+    if raw == "starting" || raw == "Starting" {
+        "Starting".clone()
+    } else if raw == "running" || raw == "Running" {
+        "Running".clone()
+    } else if raw == "backing_off" || raw == "BackingOff" {
+        "BackingOff".clone()
+    } else if raw == "failed" || raw == "Failed" {
+        "Failed".clone()
+    } else if raw == "stopping" || raw == "Stopping" {
+        "Stopping".clone()
+    } else {
+        "Stopped".clone()
+    }
+}
+
+/// Records or replaces the failure reason for plugin `name` in the coordinator's failure map.
+pub fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
+    let next = Vec.new<(str, str)>()
+    for i in 0u64..coord.plugin_failures.len() {
+        let pair = coord.plugin_failures[i].clone()
+        if pair.0 != name {
+            next.push(pair)
+        }
+    }
+    next.push((name.clone(), reason.clone()))
+    coord.plugin_failures = next
+}
+
+/// Removes the recorded failure reason for plugin `name`, if any.
+pub fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
+    let next = Vec.new<(str, str)>()
+    for i in 0u64..coord.plugin_failures.len() {
+        let pair = coord.plugin_failures[i].clone()
+        if pair.0 != name {
+            next.push(pair)
+        }
+    }
+    coord.plugin_failures = next
+}
+
+/// Returns the latest recorded failure reason for plugin `name`.
+pub fn plugin_failure_reason(coord: CallCoordinator, name: str) -> Option<str> {
+    for i in 0u64..coord.plugin_failures.len() {
+        if coord.plugin_failures[i].0 == name {
+            return .Some(coord.plugin_failures[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn worker_wire_label(state: plugins.PluginState) -> str {
+    match state {
+        plugins.PluginState.Running => "Running",
+        plugins.PluginState.Starting => "Starting",
+        plugins.PluginState.BackingOff => "BackingOff",
+        plugins.PluginState.Failed => "Failed",
+        plugins.PluginState.Stopping => "Stopping",
+        plugins.PluginState.Stopped => "Stopped",
+    }
+}
+
+priv const HEALTH_RSS_CACHE_TTL_NS: u64 = 1_000_000_000u64
+
+/// Precomputes catalog indexes sorted by directory then configured `pluginOrder` without cloning
+/// any `DiscoveredPlugin` entries.
+priv fn ordered_plugin_indices(coord: CallCoordinator) -> Vec<u64> {
+    let n = coord.plugins.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        std.text.cmp(coord.plugins[a].directory, coord.plugins[b].directory)
+    })
+    if coord.plugin_order.len() == 0u64 {
+        return order
+    }
+    let used = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n {
+        used.push(false)
+    }
+    let result = Vec.with_capacity<u64>(n)
+    for oi in 0u64..coord.plugin_order.len() {
+        let want = coord.plugin_order[oi]
+        for pos in 0u64..order.len() {
+            if !used[pos] && coord.plugins[order[pos]].name == want {
+                used[pos] = true
+                result.push(order[pos])
+                break
+            }
+        }
+    }
+    for pos in 0u64..order.len() {
+        if !used[pos] {
+            result.push(order[pos])
+        }
+    }
+    result
+}
+
+priv fn disabled_name_set(coord: CallCoordinator) -> std.Set<str> {
+    let set = std.Set.with_capacity<str>(coord.disabled_plugins.len())
+    for i in 0u64..coord.disabled_plugins.len() {
+        let _ = set.insert_str_view(coord.disabled_plugins[i])
+    }
+    set
+}
+
+priv fn worker_name_index(workers: Vec<PluginWorker>) -> std.Map<str, u64> {
+    let n = workers.len_linear()
+    let by_name = std.Map.with_capacity<str, u64>(n)
+    for i in 0u64..n {
+        let name = workers.items[i].info.name
+        if !by_name.contains_str(name) {
+            by_name.insert_str_view(name, i)
+        }
+    }
+    by_name
+}
+
+priv fn plugin_failure_index(coord: CallCoordinator) -> std.Map<str, u64> {
+    let by_name = std.Map.with_capacity<str, u64>(coord.plugin_failures.len())
+    for i in 0u64..coord.plugin_failures.len() {
+        let name = coord.plugin_failures[i].0
+        if !by_name.contains_str(name) {
+            by_name.insert_str_view(name, i)
+        }
+    }
+    by_name
+}
+
+priv fn plugin_restart_sets(coord: CallCoordinator) -> (std.Set<str>, std.Set<str>) {
+    let tripped = std.Set.new<str>()
+    let backing_off = std.Set.new<str>()
+    for i in 0u64..coord.plugin_restarts.len() {
+        let name = coord.plugin_restarts[i].plugin_name
+        if tripped.contains_str(name) || backing_off.contains_str(name) {
+            continue
+        }
+        if coord.plugin_restarts[i].tripped {
+            let _ = tripped.insert_str_view(name)
+        } else if coord.plugin_restarts[i].next_retry_at_ns > 0u64 {
+            let _ = backing_off.insert_str_view(name)
+        }
+    }
+    (tripped, backing_off)
+}
+
+/// Builds the live `loader/get_plugins` summary array from the catalog, persisted settings and
+/// worker table. Matches the Rust order (pluginOrder then directory) and wire state casing.
+/// Precomputes the disabled set, restart breaker sets, failure index and worker-by-name index once
+/// per call and serializes every row into one capacity-sized JSON buffer.
+pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str {
+    let order = ordered_plugin_indices(coord)
+    let disabled = disabled_name_set(coord)
+    let failures = plugin_failure_index(coord)
+    let worker_by_name = worker_name_index(workers)
+    let (tripped, backing_off) = plugin_restart_sets(coord)
+    let cap = order.len() * 176u64 + 2u64
+    let w = std.json.Writer.with_capacity(cap)
+    w.begin_array()
+    let n = order.len()
+    for pos in 0u64..n {
+        let idx = order[pos]
+        let pname = coord.plugins[idx].name
+        let is_disabled = disabled.contains_str(pname)
+        let failure_idx = failures.lookup(pname)
+        let has_failure = failure_idx is .Some(_)
+        let is_tripped = tripped.contains_str(pname)
+        let is_backing_off = backing_off.contains_str(pname)
+        let base_state = match worker_by_name.lookup(pname) {
+            .Some(wi) => {
+                if workers.items[wi].dead {
+                    "Stopped"
+                } else {
+                    worker_wire_label(workers.items[wi].state)
+                }
+            }
+            .None => "Stopped",
+        }
+        let state = if base_state == "Stopped" {
+            if is_tripped {
+                "Failed"
+            } else if is_backing_off {
+                "BackingOff"
+            } else if has_failure {
+                "Failed"
+            } else {
+                "Stopped"
+            }
+        } else {
+            base_state
+        }
+        w.begin_object()
+        w.field_str("name", pname)
+        match coord.plugins[idx].version {
+            .Some(v) => w.field_str("version", v),
+            .None => w.field_null("version"),
+        }
+        let load_type: u64 = if coord.plugins[idx].load_type == 1u8 { 1u64 } else { 0u64 }
+        w.field_u64("load_type", load_type)
+        w.field_bool("disabled", is_disabled)
+        w.field_bool("loadable", !is_disabled && !coord.safe_mode)
+        w.field_bool("passive", coord.plugins[idx].passive)
+        w.field_str("state", state)
+        match failure_idx {
+            .Some(fi) => w.field_str("failure_reason", coord.plugin_failures[fi].1),
+            .None => w.field_null("failure_reason"),
+        }
+        match coord.plugins[idx].revision {
+            .Some(r) => w.field_str("revision", r),
+            .None => w.field_null("revision"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Caches a worker PID's `/proc/<pid>/statm` RSS sample for a short TTL in the worker's
+/// interior-mutable cells, using the reactor timestamp captured by `update_worker_degradation`.
+priv fn worker_rss_cached(w: PluginWorker, pid: i32, now_ns: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid <= 0i32 {
+        return .None
+    }
+    let cached_pid = w.rss_sample_pid.get()
+    let cached_ns = w.rss_sample_ns.get()
+    let cached_bytes = w.rss_sample_bytes.get()
+    if now_ns > 0u64
+        && cached_pid == pid.to_i64()
+        && cached_ns > 0u64
+        && now_ns >= cached_ns
+        && now_ns - cached_ns < HEALTH_RSS_CACHE_TTL_NS
+    {
+        if cached_bytes >= 0i64 {
+            return .Some(cached_bytes.to_u64())
+        }
+        return .None
+    }
+    let sample = sample_rss_bytes(pid)
+    w.rss_sample_pid.set(pid.to_i64())
+    w.rss_sample_ns.set(now_ns)
+    match sample {
+        .Some(bytes) => w.rss_sample_bytes.set(bytes.to_i64()),
+        .None => w.rss_sample_bytes.set(-1i64),
+    }
+    sample
+}
+
+/// Builds `zerodeck/health` entries for every installed plugin, including stopped ones. Uses the
+/// precomputed disabled/worker/failure indexes, one capacity-sized JSON buffer and a short-TTL
+/// `/proc/<pid>/statm` RSS cache.
+pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+    let order = ordered_plugin_indices(coord)
+    let failures = plugin_failure_index(coord)
+    let worker_by_name = worker_name_index(workers)
+    let (tripped, backing_off) = plugin_restart_sets(coord)
+    let now_ns = coord.last_reactor_now_ns
+    let w = std.json.Writer.with_capacity(order.len() * 128u64 + 2u64)
+    w.begin_array()
+    let n = order.len()
+    for pos in 0u64..n {
+        let idx = order[pos]
+        let pname = coord.plugins[idx].name
+        let worker_idx = worker_by_name.lookup(pname)
+        let mut_i = 0u64
+        let has_live_worker = false
+        if worker_idx is .Some(wi) {
+            if !workers.items[wi].dead {
+                has_live_worker = true
+                mut_i = wi
+            }
+        }
+        if has_live_worker {
+            let wk_pid = workers.items[mut_i].pid
+            let wk_state = worker_wire_label(workers.items[mut_i].state)
+            w.begin_object()
+            w.field_str("name", pname)
+            w.field_str("state", wk_state)
+            if wk_pid > 0i32 {
+                w.field_u64("pid", wk_pid.to_u32().to_u64())
+            } else {
+                w.field_null("pid")
+            }
+            match worker_rss_cached(workers.items[mut_i], wk_pid, now_ns) {
+                .Some(rss) => w.field_u64("rss_bytes", rss),
+                .None => w.field_null("rss_bytes"),
+            }
+            w.field_null("cpu_seconds")
+            w.end_object()
+        } else {
+            let failure_idx = failures.lookup(pname)
+            let state = if tripped.contains_str(pname) {
+                "Failed"
+            } else if backing_off.contains_str(pname) {
+                "BackingOff"
+            } else if failure_idx is .Some(_) {
+                "Failed"
+            } else {
+                "Stopped"
+            }
+            w.begin_object()
+            w.field_str("name", pname)
+            w.field_str("state", state)
+            w.field_null("pid")
+            w.field_null("rss_bytes")
+            w.field_null("cpu_seconds")
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.finish()
+}

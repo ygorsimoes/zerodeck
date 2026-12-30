@@ -1,0 +1,156 @@
+/// Plugin install reservations, journal serialization and install error mapping.
+namespace daemon
+
+priv fn install_reservation_conflict(plugin_name: str) -> (str, str) {
+    ("OperationConflictError", "plugin `${plugin_name}` has an operation in progress".clone())
+}
+
+/// True when an in-flight install has reserved `name_or_directory` (canonical plugin name or
+/// target directory). Admin operations touching that identity must fail closed.
+pub fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) -> bool {
+    if name_or_directory.len() == 0u64 {
+        return false
+    }
+    for r in coord.plugin_install_reservations.clone() {
+        if r.plugin_name == name_or_directory || (r.directory.len() > 0u64 && r.directory == name_or_directory) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn reserve_plugin_install_name(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    owner_ipc_id: str,
+) -> Result<(), (str, str)> {
+    if plugin_name.len() == 0u64 {
+        return .Ok(())
+    }
+    let owned = false
+    for r in coord.plugin_install_reservations.clone() {
+        if r.plugin_name == plugin_name {
+            if r.owner_ipc_id != owner_ipc_id {
+                return .Err(install_reservation_conflict(plugin_name.clone()))
+            }
+            owned = true
+        }
+    }
+    if owned {
+        return .Ok(())
+    }
+    coord.plugin_install_reservations.push(PluginInstallReservation {
+        plugin_name: plugin_name.clone(),
+        directory: "".clone(),
+        owner_ipc_id: owner_ipc_id.clone(),
+    })
+    .Ok(())
+}
+
+pub fn reserve_plugin_install_directory(
+    mut coord: CallCoordinator,
+    owner_ipc_id: str,
+    directory: str,
+) -> Result<(), (str, str)> {
+    let owned_count = 0u64
+    let n = coord.plugin_install_reservations.len()
+    for i in 0u64..n {
+        let r = coord.plugin_install_reservations[i].clone()
+        if r.directory.len() > 0u64 && r.directory == directory && r.owner_ipc_id != owner_ipc_id {
+            return .Err(install_reservation_conflict(directory.clone()))
+        }
+        if r.owner_ipc_id == owner_ipc_id {
+            owned_count = owned_count + 1u64
+        }
+    }
+    if owned_count > 0u64 {
+        // A single job can hold multiple name reservations (for example a rename upgrade); every
+        // reservation owned by that job must carry the directory so `install_reservation_blocks`
+        // and other scans see the target directory consistently.
+        for i in 0u64..n {
+            if coord.plugin_install_reservations[i].owner_ipc_id == owner_ipc_id {
+                coord.plugin_install_reservations[i].directory = directory.clone()
+            }
+        }
+    } else {
+        coord.plugin_install_reservations.push(PluginInstallReservation {
+            plugin_name: "".clone(),
+            directory: directory.clone(),
+            owner_ipc_id: owner_ipc_id.clone(),
+        })
+    }
+    .Ok(())
+}
+
+pub fn release_plugin_install_reservation(mut coord: CallCoordinator, owner_ipc_id: str) {
+    let kept = Vec.new<PluginInstallReservation>()
+    let old = std.mem.replace<Vec<PluginInstallReservation>>(
+        mut coord.plugin_install_reservations,
+        Vec.new<PluginInstallReservation>(),
+    )
+    for r in move old {
+        if r.owner_ipc_id != owner_ipc_id {
+            kept.push(r)
+        }
+    }
+    coord.plugin_install_reservations = kept
+}
+
+priv fn occupied_directories(coord: CallCoordinator) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for p in coord.plugins.clone() {
+        out.push(p.directory.clone())
+    }
+    if coord.plugins_dir.len() > 0u64 {
+        if (try std.sys.Fs.list(coord.plugins_dir.clone())) is .Ok(entries) {
+            for i in 0u64..entries.len() {
+                let name = entries[i].clone().name
+                let exists = false
+                for existing in out.clone() {
+                    if existing == name {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    out.push(name)
+                }
+            }
+        }
+    }
+    for r in coord.plugin_install_reservations.clone() {
+        if r.directory.len() == 0u64 {
+            continue
+        }
+        let exists = false
+        for existing in out.clone() {
+            if existing == r.directory {
+                exists = true
+            }
+        }
+        if !exists {
+            out.push(r.directory.clone())
+        }
+    }
+    out
+}
+
+priv fn write_journal(path: str, journal: plugins.InstallJournal) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let bytes = plugins.journal_to_bytes(journal)
+    match storage.write_durable_mode(path, bytes.view_of(), 0o600u32, .Stable) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(("BackendError", "cannot write installation journal: ${storage.platform_error_message(err)}")),
+    }
+}
+
+priv fn install_error_code(err: plugins.InstallError) -> (str, str) {
+    match err {
+        .MissingSha256 => ("MissingSha256Error", "missing required SHA-256 digest for remote installation".clone()),
+        .ConfirmationRequired => ("ConfirmationRequiredError", "local archive without SHA-256 requires explicit user confirmation".clone()),
+        .ManifestMismatch { field, expected, actual } => (
+            "ArchiveError",
+            "plugin manifest ${field} mismatch: expected `${expected}`, got `${actual}`".clone(),
+        ),
+        .InvalidDirectoryHint { hint } => ("ValueError", "invalid directory_hint `${hint}`".clone()),
+        other => ("BackendError", "invalid plugin install request: ${plugins.InstallError.code(other)}".clone()),
+    }
+}

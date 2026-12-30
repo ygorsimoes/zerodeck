@@ -93,7 +93,7 @@ pub enum WsWriteStatus {
 }
 
 /// Writes `data` to `d` and flushes it, handling partial non-blocking writes.
-pub fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net } {
+pub fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net, tls.Tls } {
     let cur = move d
     let off: u64 = 0u64
     while off < data.len() {
@@ -121,7 +121,7 @@ pub fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWrit
 }
 
 /// Writes a batch of encoded RFC 6455 frames sequentially to `d`.
-pub fn write_frames_duplex(move d: http.Duplex, frames: Vec<Vec<u8>>) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net } {
+pub fn write_frames_duplex(move d: http.Duplex, frames: Vec<Vec<u8>>) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net, tls.Tls } {
     let cur = move d
     for frame in frames {
         let (next, status) = write_all_duplex(move cur, frame.view_of())
@@ -155,7 +155,7 @@ pub fn pump_ws_step(
     now_ns: u64,
     mut rx_buf: std.bytes.Bytes,
     max_read: u64,
-) -> (http.Duplex, WsPumpResult) needs { std.sys.Net } {
+) -> (http.Duplex, WsPumpResult) needs { std.sys.Net, tls.Tls } {
     rx_buf.clear()
     let (cur, rflow) = http.Duplex.read(move d, mut rx_buf, max_read)
     let events = Vec.new<ws_session.Event>()
@@ -290,7 +290,7 @@ pub fn handle_stream_request(
 ///
 /// The `/ws` route validates auth (`X-Decky-Auth` or `?auth=`) and RFC 6455 headers before
 /// returning `StreamAction.UpgradeDetach` with a `101 Switching Protocols` response.
-pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.Net, std.sys.Clock } {
+pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_stream_routes(mut b)?
     }

@@ -41,7 +41,7 @@ priv fn gt_contracts_manifest(test_caps: str, verify_caps: str) -> str {
 
 priv fn gt_workspace(members: str, extra_grant: str) -> str {
     let tls_io: str = std.text.concat("tls", ".io")
-    "Workspace {\n    toolchain: \"0.0.24\"\n    members: ${members}\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n${extra_grant}    ]\n}\n"
+    "Workspace {\n    toolchain: \"0.0.24\"\n    members: ${members}\n    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n${extra_grant}    ]\n}\n"
 }
 
 priv fn gt_notify_source(extra_fn: str) -> str {
@@ -51,7 +51,7 @@ priv fn gt_notify_source(extra_fn: str) -> str {
 
 priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
     gt_write_file(root, "workspace.blood".clone(), gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]".clone(), "".clone()))
-    gt_write_file(root, "package.lock".clone(), "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n  ]\n}\n")
+    gt_write_file(root, "package.lock".clone(), "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n    LockedDep {\n      name: \"tls\"\n      caps: [.Fs]\n    }\n  ]\n}\n")
     gt_write_file(root, "apps/cli/package.blood".clone(), gt_app_manifest("cli".clone()))
     gt_write_file(root, "apps/controller/package.blood".clone(), gt_app_manifest("controller".clone()))
     gt_write_file(root, "apps/daemon/package.blood".clone(), gt_app_manifest("daemon".clone()))
@@ -191,7 +191,7 @@ test "graph rejects unauthorized workspace grant" {
         gt_write_file(
             root.clone(),
             "workspace.blood".clone(),
-            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]".clone(), "        Grant { via: [\"evil\", \"pkg\"], caps: [.Process] }\n".clone()),
+            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]".clone(), "        Grant { source: .Blood, via: [\"evil\", \"pkg\"], caps: [.Process] }\n".clone()),
         )
         let report: GraphReport = check_graph_files(root)
         assert !report.is_ok()
@@ -233,13 +233,13 @@ test "graph rejects matrix, workspace divergence, grant ceiling and cycles" {
         gt_write_file(
             root.clone(),
             "workspace.blood".clone(),
-            gt_workspace("[\"apps/*\"]".clone(), "        Grant { via: [\"http\", \"tls\"], caps: [.Net] }\n".clone()),
+            gt_workspace("[\"apps/*\"]".clone(), "        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Net] }\n".clone()),
         )
         let report: GraphReport = check_graph_files(root)
         assert !report.is_ok()
         assert gt_errors_contain(report.errors.view_of(), "AGENTS.md §2/§4 permissions matrix".clone())
         assert gt_errors_contain(report.errors.view_of(), "members ['apps/*'] diverge from expected".clone())
-        assert gt_errors_contain(report.errors.view_of(), "above the audited ['Fs']".clone())
+        assert gt_errors_contain(report.errors.view_of(), "above the audited ['Clock']".clone())
         assert gt_errors_contain(report.errors.view_of(), "Blood dependency cycle: loop -> loop".clone())
     }
 }
@@ -443,6 +443,151 @@ test "graph does not admit unlisted sibling directories of bench" {
         let report: GraphReport = check_graph_files(root)
         assert report.is_ok()
         assert report.packages == 13u64
+    }
+}
+
+test "graph permits tls capability dep only in gateway_http/daemon with Fs caps" {
+    provide { std.sys.SystemFs } {
+        let td_ok = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-tls-ok")?
+        defer std.r#test.TempDir.close_quiet(move td_ok)
+        let ok_root: str = td_ok.path().clone()
+        gt_setup(ok_root.clone())
+        gt_write_file(
+            ok_root.clone(),
+            "apps/daemon/package.blood".clone(),
+            "Package {\n    name: \"daemon\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Fs] }]\n}\n".clone(),
+        )
+        gt_write_file(
+            ok_root.clone(),
+            "apps/daemon/main.blood".clone(),
+            "fn allowed() needs { tls.Tls } {\n    provide { tls.Disabled } {\n        assert true\n    }\n}\n".clone(),
+        )
+        let ok_report: GraphReport = check_graph_files(ok_root)
+        assert ok_report.is_ok()
+
+        let td_bad = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-tls-bad")?
+        defer std.r#test.TempDir.close_quiet(move td_bad)
+        let bad_root: str = td_bad.path().clone()
+        gt_setup(bad_root.clone())
+        gt_write_file(
+            bad_root.clone(),
+            "apps/daemon/package.blood".clone(),
+            "Package {\n    name: \"daemon\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Net] }]\n}\n".clone(),
+        )
+        let bad_report: GraphReport = check_graph_files(bad_root)
+        assert !bad_report.is_ok()
+        assert gt_errors_contain(bad_report.errors.view_of(), "only [.Fs] is allowed".clone())
+
+        let td_sibling = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-tls-sibling")?
+        defer std.r#test.TempDir.close_quiet(move td_sibling)
+        let sibling_root: str = td_sibling.path().clone()
+        gt_setup(sibling_root.clone())
+        gt_write_file(
+            sibling_root.clone(),
+            "packages/contracts/package.blood".clone(),
+            "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Fs] }]\n}\n".clone(),
+        )
+        let sibling_report: GraphReport = check_graph_files(sibling_root)
+        assert !sibling_report.is_ok()
+        assert gt_errors_contain(sibling_report.errors.view_of(), "tls capability outside gateway_http/daemon".clone())
+    }
+}
+
+test "graph validates Grant and Dep source grammar" {
+    provide { std.sys.SystemFs } {
+        let td_missing = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-src-missing")?
+        defer std.r#test.TempDir.close_quiet(move td_missing)
+        let missing_root: str = td_missing.path().clone()
+        gt_setup(missing_root.clone())
+        gt_write_file(
+            missing_root.clone(),
+            "workspace.blood".clone(),
+            "Workspace {\n    toolchain: \"0.0.24\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]\n}\n".clone(),
+        )
+        let missing_report: GraphReport = check_graph_files(missing_root)
+        assert !missing_report.is_ok()
+        assert gt_errors_contain(missing_report.errors.view_of(), "required field 'source' is missing".clone())
+
+        let td_bad = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-src-bad")?
+        defer std.r#test.TempDir.close_quiet(move td_bad)
+        let bad_root: str = td_bad.path().clone()
+        gt_setup(bad_root.clone())
+        gt_write_file(
+            bad_root.clone(),
+            "bench/package.blood".clone(),
+            gt_bench_manifest(
+                "[.Stdio, .Process, .Env, .Fs, .Clock]".clone(),
+                "[.Env, .Fs, .Process, .Clock]".clone(),
+                "[Dep { name: \"contracts\", source: .Bogus, caps: [] }]".clone(),
+            ),
+        )
+        let bad_report: GraphReport = check_graph_files(bad_root)
+        assert !bad_report.is_ok()
+        assert gt_errors_contain(bad_report.errors.view_of(), "field 'source' must be .Blood".clone())
+
+        let td_git_bad = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-src-gitbad")?
+        defer std.r#test.TempDir.close_quiet(move td_git_bad)
+        let git_bad_root: str = td_git_bad.path().clone()
+        gt_setup(git_bad_root.clone())
+        gt_write_file(
+            git_bad_root.clone(),
+            "packages/contracts/package.blood".clone(),
+            "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    test_deps: [Dep { name: \"verify\", source: .Git { path: \"pkg/verify\" } }]\n}\n".clone(),
+        )
+        let git_bad_report: GraphReport = check_graph_files(git_bad_root)
+        assert !git_bad_report.is_ok()
+        assert gt_errors_contain(git_bad_report.errors.view_of(), "required field 'url' is missing".clone())
+
+        let td_git_ok = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-src-gitok")?
+        defer std.r#test.TempDir.close_quiet(move td_git_ok)
+        let git_ok_root: str = td_git_ok.path().clone()
+        gt_setup(git_ok_root.clone())
+        gt_write_file(
+            git_ok_root.clone(),
+            "packages/contracts/package.blood".clone(),
+            "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    test_deps: [Dep { name: \"verify\", source: .Git { url: \"https://example.invalid/blood.git\", path: \"pkg/verify\" } }]\n}\n".clone(),
+        )
+        let tls_io: str = std.text.concat("tls", ".io")
+        gt_write_file(
+            git_ok_root.clone(),
+            "workspace.blood".clone(),
+            "Workspace {\n    toolchain: \"0.0.24\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]\n    grants: [\n        Grant { source: .Git { url: \"https://example.invalid/blood.git\" }, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n    ]\n}\n".clone(),
+        )
+        let git_ok_report: GraphReport = check_graph_files(git_ok_root)
+        assert git_ok_report.is_ok()
+    }
+}
+
+test "graph permits tls.Tls and tls.Disabled tokens but rejects other tls references" {
+    provide { std.sys.SystemFs } {
+        let td_ok = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-tls-token-ok")?
+        defer std.r#test.TempDir.close_quiet(move td_ok)
+        let ok_root: str = td_ok.path().clone()
+        gt_setup(ok_root.clone())
+        gt_write_file(
+            ok_root.clone(),
+            "packages/contracts/allowed.blood".clone(),
+            "fn allowed() needs { tls.Tls } {\n    provide { tls.Disabled } {\n        assert true\n    }\n}\n".clone(),
+        )
+        let ok_report: GraphReport = check_graph_files(ok_root)
+        assert ok_report.is_ok()
+
+        let td_bad = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-tls-token-bad")?
+        defer std.r#test.TempDir.close_quiet(move td_bad)
+        let bad_root: str = td_bad.path().clone()
+        gt_setup(bad_root.clone())
+        let tls_dot: str = std.text.concat("tls", ".")
+        gt_write_file(
+            bad_root.clone(),
+            "packages/contracts/bad_tls.blood".clone(),
+            "fn bad() {\n    let a = ${tls_dot}UnauditedStore.new()\n    let b = ${tls_dot}io.Stream.close()\n    let c = ${tls_dot}openssl.Live\n    let d = ${tls_dot}awslc.Live\n}\n".clone(),
+        )
+        let bad_report: GraphReport = check_graph_files(bad_root)
+        assert !bad_report.is_ok()
+        assert gt_errors_contain(bad_report.errors.view_of(), "packages/contracts/bad_tls.blood:2".clone())
+        assert gt_errors_contain(bad_report.errors.view_of(), "packages/contracts/bad_tls.blood:3".clone())
+        assert gt_errors_contain(bad_report.errors.view_of(), "packages/contracts/bad_tls.blood:4".clone())
+        assert gt_errors_contain(bad_report.errors.view_of(), "packages/contracts/bad_tls.blood:5".clone())
     }
 }
 

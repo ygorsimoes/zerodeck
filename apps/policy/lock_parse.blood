@@ -34,6 +34,8 @@ pub struct ParsedField {
     pub key: str,
     pub kind: FieldKind,
     pub value: str,
+    /// Leading block type token (for example `.Git` in `source: .Git { ... }`), or `""`.
+    pub type_name: str,
 }
 
 /// True if `lic` is one of the reviewed SPDX licenses permitted by the repository policy.
@@ -404,10 +406,10 @@ priv fn parse_fields(body: str, context: str, mut errors: Vec<str>) -> Vec<Parse
         match find_field_index(fields.view_of(), key.clone()) {
             .Some(existing_idx) => {
                 errors.push("${context}: duplicate field '${key}'")
-                fields[existing_idx] = ParsedField { key, kind, value }
+                fields[existing_idx] = ParsedField { key, kind, value, type_name: "".clone() }
             }
             .None => {
-                fields.push(ParsedField { key, kind, value })
+                fields.push(ParsedField { key, kind, value, type_name: "".clone() })
             }
         }
     }

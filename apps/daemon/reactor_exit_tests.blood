@@ -136,6 +136,7 @@ priv fn rx_run_with_ending_poll(fail_at: u64, root: str) -> (i32, u64) needs {
     notify.NotifyHost,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let handle = ReactorPollHandle.new(fail_at)
     let layer_handle = handle.share()
@@ -165,6 +166,7 @@ priv fn rx_run_case(fail_at: u64, label: str) needs {
     notify.NotifyHost,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let td = std.r#test.TempDir.new_in("/var/tmp", "zc-reactor-exit")?
     defer std.r#test.TempDir.close_quiet(move td)
@@ -198,6 +200,7 @@ test "F08 fatal HTTP reactor step error logs reactor.fatal and exits non-zero" {
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         rx_run_case(1u64, "http")?
     }
@@ -223,6 +226,7 @@ test "F08 fatal WS loop step error logs reactor.fatal and exits non-zero" {
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         rx_run_case(2u64, "ws")?
     }

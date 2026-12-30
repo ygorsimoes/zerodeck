@@ -304,6 +304,7 @@ priv fn pump_daemon(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let t = 0u64
     while t < turns {
@@ -367,6 +368,7 @@ priv fn roundtrip_ws(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let _ = client.send_ws_text(text)
     let received = Vec.new<str>()
@@ -424,6 +426,7 @@ priv fn upgrade_ws(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let req = make_upgrade_request(path_and_query, extra_headers)
     let _ = client.send_nb(req.view_of())
@@ -471,7 +474,7 @@ priv fn open_test_server(
 }
 
 test "daemon HTTP routes, auth token, readiness and plugin asset with real loopback client" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -599,7 +602,7 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
 }
 
 test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo worker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-ws")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -734,7 +737,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
 }
 
 test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC indeterminate" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-id41")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -901,7 +904,7 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
 }
 
 test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -945,7 +948,7 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
 }
 
 test "busy port fails before plugin discovery spawns workers" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-portbusy")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1009,6 +1012,7 @@ priv fn http_once_test(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let client = match (try open_client(port)) {
         .Ok(c) => c,
@@ -1070,7 +1074,7 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
 }
 
 test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods and rejects traversal" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1408,7 +1412,7 @@ test "HTTPS fetch pins approved IP with original SNI and fails closed on bad cer
 }
 
 test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResolver over HTTPS" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, std.tasks.PoolTasks, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, std.tasks.PoolTasks, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-sysdns-tls")?
         defer std.r#test.TempDir.close_quiet(move td)
         let cert = "${td.path()}/cert.pem"
@@ -1517,7 +1521,7 @@ test "non-root plugin worker drops privileges away from root (reads /proc/self/s
         vs_test_skip("requires root privileges")
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-privdrop")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1587,7 +1591,7 @@ test "non-root plugin worker drops privileges away from root (reads /proc/self/s
 }
 
 test "HTTP GET /plugins/<n>/dist/passwd returns 403/404 when dist symlinks to /etc" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-distlink")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

@@ -87,6 +87,7 @@ test "check-config failure prints a next line and no startup summary" {
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-daemon-checkcfg")?
         defer std.r#test.TempDir.close_quiet(move td)

@@ -285,6 +285,7 @@ pub fn gp_parse_fields(
         }
         let kind: FieldKind = FieldKind.Scalar
         let value: str = "".clone()
+        let type_name: str = "".clone()
         let lead: u8 = body.byte(i)
         if lead == 91u8 {
             let end: u64 = gp_find_matching(body, i, 91u8, 93u8)
@@ -334,6 +335,7 @@ pub fn gp_parse_fields(
                     break
                 }
                 kind = FieldKind.Block
+                type_name = token.clone()
                 value = body[probe + 1u64..end].clone()
                 i = end + 1u64
             } else if probe < n && body.byte(probe) == 91u8 {
@@ -353,10 +355,10 @@ pub fn gp_parse_fields(
         match gp_field_index(fields.view_of(), key.clone()) {
             .Some(idx) => {
                 errors.push("${context}: duplicate field '${key}'")
-                fields[idx] = ParsedField { key, kind, value }
+                fields[idx] = ParsedField { key, kind, value, type_name }
             }
             .None => {
-                fields.push(ParsedField { key, kind, value })
+                fields.push(ParsedField { key, kind, value, type_name })
             }
         }
     }
@@ -460,6 +462,97 @@ pub fn gp_parse_bool_field(
     }
 }
 
+/// Validates a 0.0.27 `source:` field (`.Blood` or `.Git { url, path? }`, plus `.Path { path }`
+/// for workspace-relative `Dep` sources) and returns the normalized source kind or `""` after
+/// recording a diagnostic. When `allow_path` is false `.Path` is rejected.
+pub fn gp_parse_source(
+    fields: [ParsedField],
+    context: str,
+    allow_path: bool,
+    mut errors: Vec<str>,
+) -> str {
+    match gp_field_index(fields, "source".clone()) {
+        .None => {
+            errors.push("${context}: required field 'source' is missing")
+            "".clone()
+        }
+        .Some(idx) => {
+            let field: ParsedField = fields[idx].clone()
+            if field.kind is .Scalar {
+                if field.value == ".Blood" {
+                    ".Blood".clone()
+                } else {
+                    errors.push("${context}: field 'source' must be .Blood or .Git { url, path? }")
+                    "".clone()
+                }
+            } else if field.kind is .Block {
+                if field.type_name == ".Git" {
+                    let git_ctx: str = "${context}.source.Git"
+                    let git_fields: Vec<ParsedField> = gp_parse_fields(
+                        field.value.clone(),
+                        git_ctx.clone(),
+                        mut errors,
+                    )
+                    for gf in git_fields.clone() {
+                        if gf.key != "url" && gf.key != "path" {
+                            errors.push("${git_ctx}: unexpected field '${gf.key}'")
+                        }
+                    }
+                    let url: str = gp_as_string(
+                        git_fields.view_of(),
+                        "url".clone(),
+                        git_ctx.clone(),
+                        mut errors,
+                    )
+                    if gp_field_index(git_fields.view_of(), "url".clone()) is .Some(_) && url.len() == 0u64 {
+                        errors.push("${git_ctx}: field 'url' must not be empty")
+                    }
+                    if gp_field_index(git_fields.view_of(), "path".clone()) is .Some(_) {
+                        let path: str = gp_as_string(
+                            git_fields.view_of(),
+                            "path".clone(),
+                            git_ctx.clone(),
+                            mut errors,
+                        )
+                        if path.len() == 0u64 {
+                            errors.push("${git_ctx}: field 'path' must not be empty")
+                        }
+                    }
+                    ".Git".clone()
+                } else if allow_path && field.type_name == ".Path" {
+                    let path_ctx: str = "${context}.source.Path"
+                    let path_fields: Vec<ParsedField> = gp_parse_fields(
+                        field.value.clone(),
+                        path_ctx.clone(),
+                        mut errors,
+                    )
+                    for pf in path_fields.clone() {
+                        if pf.key != "path" {
+                            errors.push("${path_ctx}: unexpected field '${pf.key}'")
+                        }
+                    }
+                    let path: str = gp_as_string(
+                        path_fields.view_of(),
+                        "path".clone(),
+                        path_ctx.clone(),
+                        mut errors,
+                    )
+                    if gp_field_index(path_fields.view_of(), "path".clone()) is .Some(_) && path.len() == 0u64 {
+                        errors.push("${path_ctx}: field 'path' must not be empty")
+                    }
+                    ".Path".clone()
+                } else {
+                    errors.push("${context}: field 'source' must be .Blood or .Git { url, path? }")
+                    "".clone()
+                }
+            } else {
+                errors.push("${context}: field 'source' must be .Blood or .Git { url, path? }")
+                "".clone()
+            }
+        }
+    }
+}
+
 /// Parses a `deps`/`test_deps` list of `Dep { ... }` blocks into `GraphDep` entries, stopping
 /// at the first malformed item and recording a diagnostic.
 pub fn gp_parse_dep_blocks(
@@ -500,6 +593,9 @@ pub fn gp_parse_dep_blocks(
         let dep_fields: Vec<ParsedField> = gp_parse_fields(dep_body, "${context}.Dep", mut errors)
         let dep_name: str = gp_as_string(dep_fields.view_of(), "name", "${context}.Dep", mut errors)
         let dep_context: str = "${context}.Dep(${dep_name})"
+        if gp_field_index(dep_fields.view_of(), "source".clone()) is .Some(_) {
+            let _ = gp_parse_source(dep_fields.view_of(), dep_context.clone(), true, mut errors)
+        }
         let dep_caps: Vec<str> = match gp_field_index(dep_fields.view_of(), "caps".clone()) {
             .None => [],
             .Some(cidx) => {
@@ -804,7 +900,16 @@ pub fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
     .None
 }
 
-/// True if `code` references any blocked TLS/crypto API (`http.Tls`, `TlsTransport`, `tls.*`).
+priv fn gp_tls_token_boundary_after(text: str, end: u64) -> bool {
+    if end >= text.len {
+        return true
+    }
+    let b: u8 = text.byte(end)
+    !is_ident_char(b) && b != 46u8
+}
+
+/// True if `code` references any blocked TLS/crypto API (`http.Tls`, `TlsTransport`, or a
+/// `tls.*` token other than the `tls.Tls` capability and `tls.Disabled` provider).
 pub fn gp_has_tls_reference(code: str) -> bool {
     let http_tls: str = std.text.concat("http.", "Tls")
     if std.text.contains(code.clone(), http_tls) {
@@ -815,9 +920,21 @@ pub fn gp_has_tls_reference(code: str) -> bool {
         return true
     }
     let tls_dot: str = std.text.concat("tls", ".")
+    let tls_tls: str = std.text.concat("tls", std.text.concat(".", "Tls"))
+    let tls_disabled: str = std.text.concat("tls", std.text.concat(".", "Disabled"))
     let i: u64 = 0u64
     while i < code.len {
         if gp_word_boundary_before(code, i) && gp_matches_at(code, i, tls_dot.clone()) {
+            if gp_matches_at(code, i, tls_tls.clone())
+                && gp_tls_token_boundary_after(code.clone(), i + tls_tls.len) {
+                i = i + tls_tls.len
+                continue
+            }
+            if gp_matches_at(code, i, tls_disabled.clone())
+                && gp_tls_token_boundary_after(code.clone(), i + tls_disabled.len) {
+                i = i + tls_disabled.len
+                continue
+            }
             return true
         }
         i = i + 1u64

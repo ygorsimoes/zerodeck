@@ -811,6 +811,7 @@ priv fn w4_run_p104_daemon(
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -853,6 +854,7 @@ test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-104")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -1042,6 +1044,7 @@ priv fn w4_run_p105_daemon(
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -1082,6 +1085,7 @@ test "P1-05 slow worker startup blocks reconciliation of healthy worker and /hea
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-105")?
         defer std.r#test.TempDir.close_quiet(move td)

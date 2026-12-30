@@ -34,6 +34,8 @@ pub struct GraphRuleSet {
     priv allowed_workspace_grants: Vec<GraphViaGrant>,
     priv known_caps: Vec<str>,
     priv crypto_packages: Vec<str>,
+    /// Packages permitted to declare the plaintext-safe `tls.Tls` capability dependency.
+    priv tls_capability_packages: Vec<str>,
     priv allowed_c_shims: Vec<str>,
     priv c_shims_display: Vec<str>,
     priv expected_apps: Vec<str>,
@@ -244,7 +246,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("apps/daemon", gp_str_list([
             "contracts", "dns_native", "gateway_http", "gateway_fetch", "hash", "replay",
             "ws_session", "inventory", "plugins", "steam", "steam_bundle", "cef_cdp",
-            "storage", "notify", "processes", "tls_native", "admin", "archives",
+            "storage", "notify", "processes", "tls", "tls_native", "admin", "archives",
             "network_policy", "storage_pure",
         ])),
         g_set("apps/cli", gp_str_list(["contracts", "terminal"])),
@@ -308,7 +310,7 @@ priv fn g_rules() -> GraphRuleSet {
         ])),
         g_set("packages/runtime/gateway_http", gp_str_list([
             "http", "gateway_fetch", "network_policy", "http_policy", "ws_session",
-            "contracts", "replay",
+            "contracts", "replay", "tls",
         ])),
         g_set("packages/runtime/http_policy", []),
         g_set("packages/runtime/inventory", gp_str_list(["contracts"])),
@@ -374,10 +376,6 @@ priv fn g_rules() -> GraphRuleSet {
             caps: gp_sorted_unique(gp_str_list(["Clock"])),
         },
         GraphViaGrant {
-            via: gp_str_list(["http", "tls"]),
-            caps: gp_sorted_unique(gp_str_list(["Fs"])),
-        },
-        GraphViaGrant {
             via: gp_str_list(["http", tls_io_name.clone()]),
             caps: gp_sorted_unique(gp_str_list(["Fs", "Net"])),
         },
@@ -396,8 +394,11 @@ priv fn g_rules() -> GraphRuleSet {
             "Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty", "Db",
         ])),
         crypto_packages: gp_sorted_unique(gp_str_list([
-            "tls", tls_io_name, "jwt", "bls", "secp256k1",
+            tls_io_name, "jwt", "bls", "secp256k1",
         ])),
+        tls_capability_packages: gp_str_list([
+            "packages/runtime/gateway_http", "apps/daemon",
+        ]),
         allowed_c_shims,
         c_shims_display,
         expected_apps: gp_str_list([
@@ -511,6 +512,7 @@ priv fn g_check_dep(
     external: [GraphExternal],
     known_caps: [str],
     crypto_packages: [str],
+    tls_capability_packages: [str],
     mut errors: Vec<str>,
 ) {
     if dep.name.len == 0u64 {
@@ -549,6 +551,15 @@ priv fn g_check_dep(
     }
     if gp_contains(crypto_packages, dep.name.clone()) {
         errors.push("${display} depends on unaudited crypto '${dep.name}'")
+    }
+    if dep.name == "tls" {
+        if !gp_contains(tls_capability_packages, rel.clone()) {
+            errors.push("${display} depends on tls capability outside gateway_http/daemon")
+        }
+        let tls_fs_caps: Vec<str> = gp_str_list(["Fs"])
+        if !gp_same_strings(dep.caps.view_of(), tls_fs_caps.view_of()) {
+            errors.push("${display} grants caps ${gp_list_repr(dep.caps.view_of())} to 'tls' (only [.Fs] is allowed)")
+        }
     }
     let unknown_dep_caps: Vec<str> = gp_difference(dep.caps.view_of(), known_caps)
     if unknown_dep_caps.len() > 0u64 {
@@ -721,6 +732,7 @@ priv fn g_check_packages(
                 external,
                 rules.known_caps.view_of(),
                 rules.crypto_packages.view_of(),
+                rules.tls_capability_packages.view_of(),
                 mut errors,
             )
         }
@@ -738,6 +750,7 @@ priv fn g_check_packages(
                 external,
                 rules.known_caps.view_of(),
                 rules.crypto_packages.view_of(),
+                rules.tls_capability_packages.view_of(),
                 mut errors,
             )
         }
@@ -1177,6 +1190,12 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
                             let via: Vec<str> = gp_quoted_strings(gfields[vidx].value.clone())
                             let via_display: str = gp_list_repr(via.view_of())
                             let via_tuple: str = gp_tuple_repr(via.view_of())
+                            let _ = gp_parse_source(
+                                gfields.view_of(),
+                                "workspace.blood.Grant(${via_tuple})".clone(),
+                                false,
+                                mut errors,
+                            )
                             let gcaps: Vec<str> = gp_parse_caps_field(
                                 gfields.view_of(),
                                 "caps".clone(),

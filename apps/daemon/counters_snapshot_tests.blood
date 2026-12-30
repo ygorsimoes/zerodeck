@@ -162,6 +162,7 @@ test "F37 counters record fatal reactor ExitReason and daemon shutdown snapshot 
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-counters-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)

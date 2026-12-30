@@ -360,6 +360,7 @@ priv fn gv_run_daemon_case(
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -424,7 +425,7 @@ priv fn gv_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std
 }
 
 test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-cef")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -454,7 +455,7 @@ test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" 
 }
 
 test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-legacy")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -478,7 +479,7 @@ test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does
 }
 
 test "update_status reflects a controller snapshot written after daemon startup" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-update")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -500,7 +501,7 @@ test "update_status reflects a controller snapshot written after daemon startup"
 }
 
 test "debug plugin hot reload is watched and emits reload events" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-watch")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()

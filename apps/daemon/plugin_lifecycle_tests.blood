@@ -404,7 +404,7 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
 
 // W3-2.6 — an in-flight plugin call with no response must expire and release execution resources.
 test "W3-2.6 in-flight plugin call times out and releases pending execution resources after 60s" {
-    provide { std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, tls.Disabled } {
         let t0: u64 = 1_000_000_000_000u64
         let deadline_ns: u64 = 60_000_000_000u64
         let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
@@ -558,7 +558,7 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
 
 // W3-2.9 — repeated crashes must back off and trip a crash-loop breaker instead of respawning forever.
 test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-29b")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

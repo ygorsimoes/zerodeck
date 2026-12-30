@@ -85,7 +85,7 @@ priv fn flush_tx_buf(
     move d: http.Duplex,
     mut tx_buf: std.bytes.Bytes,
     mut tx_off: u64,
-) -> (http.Duplex, u64, u64, bool, bool) needs { std.sys.Net } {
+) -> (http.Duplex, u64, u64, bool, bool) needs { std.sys.Net, tls.Tls } {
     let cur = move d
     let written: u64 = 0u64
     let ended = false
@@ -146,7 +146,7 @@ priv fn drive_conn_turn(
     mut rx_buf: std.bytes.Bytes,
     max_read: u64,
     mut report: WsStepReport,
-) -> ConnTurnOutcome needs { std.sys.Net } {
+) -> ConnTurnOutcome needs { std.sys.Net, tls.Tls } {
     let WsConn {
         token,
         conn_id,

@@ -284,6 +284,7 @@ priv fn w_pump(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let settings_persist_retry = SettingsPersistRetry.new()
     let t = 0u64
@@ -345,6 +346,7 @@ priv fn w_upgrade(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let req = "GET /ws?auth=${W_AUTH}&session=wiring-session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     let data = std.bytes.of_str(req)
@@ -393,6 +395,7 @@ priv fn w_roundtrip(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let _ = w_send_ws_text(mut client, text)
     let received = Vec.new<str>()
@@ -507,6 +510,7 @@ priv fn w_ws_call(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let text = "{\"type\":0,\"id\":${id},\"route\":${std.json.encode(route)},\"args\":${args_json}}"
     let replies = w_roundtrip(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, mut client, text)
@@ -517,7 +521,7 @@ priv fn w_ws_call(
 }
 
 test "live daemon WS plugin install/list/disable/enable/uninstall with fixture zip and tar" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-plugins")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -647,7 +651,7 @@ priv fn w_python_ok(python_bin: str, script: str, arg: str) -> bool needs { std.
 }
 
 test "live daemon WS admin routes plan-window authorize apply-env operation and lease projection" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-admin")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -832,7 +836,7 @@ priv fn w_wait_port_file(path: str, attempts: u64) -> Option<u16> needs { std.sy
 }
 
 test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fake CDP server" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-cef")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -989,7 +993,7 @@ test "startup reconciliation restores parked previous tree and removes unconfirm
 }
 
 test "live daemon WS remote plugin install enforces SHA-256 policy and downloads over loopback HTTP" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-remote-plugin")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1073,7 +1077,7 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
 }
 
 test "live daemon WS remote plugin install resolves DNS hostname via SystemResolver" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-remote-dns")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

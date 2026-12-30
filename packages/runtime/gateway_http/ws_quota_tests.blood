@@ -92,9 +92,8 @@ priv fn wq_server_config() -> GatewayServerConfig {
 }
 
 test "WS connection ceiling counts refusals, keeps healthy session and healthz responsive, restores FDs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
-        // Blood 0.0.26 lazily creates a process-wide loopback-connect wake eventfd on the first
-        // `std.sys.Net.connect`; warm it before taking the baseline so this test measures only the
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        // Warm the loopback-connect path before taking the baseline so this test measures only the
         // server, WebSocket loop and connection resources under test.
         scope {
             let warm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
@@ -266,7 +265,7 @@ test "WS connection ceiling counts refusals, keeps healthy session and healthz r
 }
 
 test "WS detach queue refuses pipelined frame flood and bounds queued items and bytes" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+    provide { std.sys.Host, tls.Disabled, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
         let queue = WsDetachQueue.new()
         defer queue.release()
         let ws_loop = WsLoop.open(ws_session.Config.default(), DEFAULT_WS_READ_BYTES)?
@@ -392,7 +391,7 @@ test "WS detach queue refuses pipelined frame flood and bounds queued items and 
 }
 
 test "WsLoop counts rejected protocol frames and returns to zero retained bytes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let ws_loop = WsLoop.open(ws_session.Config.default(), DEFAULT_WS_READ_BYTES)?
         defer ws_loop.close()
         let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?

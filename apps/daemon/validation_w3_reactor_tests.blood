@@ -215,6 +215,7 @@ test "W3-3.x: daemon SIGTERM drops detached WS call still pending in coord.pendi
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)

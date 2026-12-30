@@ -509,7 +509,7 @@ pub fn WsDetachQueue.total_retained_bytes(q: WsDetachQueue) -> u64 {
 /// Drains all queued detached connections into `ws_loop`, registering them on its poller.
 ///
 /// Returns how many connections were adopted. Failed registrations are closed cleanly.
-pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if !ws_loop_has_bound_quota(ws_loop) {
         ws_loop_bind_quota(mut ws_loop, move ws_quota_from_queue(q))
     }

@@ -90,14 +90,14 @@ priv fn scope_from_session(move raw: Option<str>) -> replay.SyncScope {
     }
 }
 
-priv fn enqueue_to_token(mut ws_loop: gateway_http.WsLoop, token_raw: u64, text: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn enqueue_to_token(mut ws_loop: gateway_http.WsLoop, token_raw: u64, text: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let _ = ws_loop.enqueue_text(std.sys.Token { raw: token_raw }, text)
 }
 
 priv fn flush_deferred_ws_outputs(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let outs = coord.take_deferred_ws_outputs()
     for item in outs {
         enqueue_to_token(mut ws_loop, item.token_raw, item.text)
@@ -166,7 +166,7 @@ priv fn process_ws_message_impl(
     token: std.sys.Token,
     text: str,
     async_install: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     let scope = scope_from_session(ws_loop.session_of(token))
     match parse_ws_inbound(text) {
         .Invalid { id, code: _, message } => {
@@ -279,7 +279,7 @@ priv fn process_ws_message(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     let jobs = Vec.new_linear<PluginInstallJob>()
     process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, false)
     dispose_plugin_install_jobs(move jobs)
@@ -293,7 +293,7 @@ priv fn process_ws_message_with_jobs(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, true)
 }
 
@@ -302,7 +302,7 @@ priv fn dispatch_promoted(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process, tls.Tls } {
     let invs = coord.take_invocations()
     for inv in invs {
         let errs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, inv.ipc_id, inv.plugin_name, inv.method_name, inv.args_json, inv.legacy)
@@ -325,7 +325,7 @@ priv fn poll_workers(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, tls.Tls } {
     let n = workers.len_linear()
     for i in 0u64..n {
         if workers.items[i].state == "starting" {
@@ -397,7 +397,7 @@ priv fn poll_workers_with_jobs(
     mut jobs: Vec<PluginInstallJob>,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
     let outs = step_plugin_install_jobs(mut jobs, mut coord, mut workers, now_ns)
     for item in outs {
@@ -815,6 +815,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     run_daemon_with_ready(cfg, -1i32)
 }
@@ -838,6 +839,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let ready_raw = ready_raw_in
     defer {
@@ -1355,7 +1357,7 @@ pub fn main() needs {
         std.sys.Process.exit(code.to_u8())
         return
     }
-    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         run_daemon(cfg)
     }
     if exit_code != 0i32 {

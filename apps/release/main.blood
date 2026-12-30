@@ -102,7 +102,9 @@ priv fn main_run() needs {
     let args = dispatch_args
     let token: str = env_token()
 
-    if cmd == "versions" || cmd == "archive" || cmd == "assets" || cmd == "manifest"
+    if cmd == "pin" {
+        run_pin_command(globals, args.view_of())
+    } else if cmd == "versions" || cmd == "archive" || cmd == "assets" || cmd == "manifest"
         || cmd == "candidate" || cmd == "body" {
         run_versions_command(cmd, globals, token, args.view_of())
     } else if cmd == "package" || cmd == "doctor" {

@@ -1,6 +1,31 @@
 /// CLI handlers for version, archive, manifest, candidate and release-body commands.
 namespace release
 
+priv fn run_pin_command(
+    globals: GlobalOpts,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} {
+    let result: PinCommandResult = pin_command(args, globals.root.clone())
+    for line in result.stdout {
+        write_stdout(line)
+    }
+    for line in result.stderr {
+        std.sys.Stdio.eprintln(line)
+    }
+    if result.exit_code != 0u8 {
+        std.sys.Process.exit(result.exit_code)
+    }
+}
+
 priv fn run_versions_command(
     cmd: str,
     globals: GlobalOpts,

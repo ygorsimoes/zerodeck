@@ -39,7 +39,7 @@ pub struct ArchiveScan {
 
 const MAX_ARCHIVE_SCAN_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
 
-fn free_bytes_for_path(path: str) -> Result<u64, MappedError> needs { std.sys.Fs, storage.SafeFs } {
+priv fn free_bytes_for_path(path: str) -> Result<u64, MappedError> needs { std.sys.Fs, storage.SafeFs } {
     let probe = path.clone()
     loop {
         if is_dir(probe.clone()) || is_file(probe.clone()) {
@@ -61,7 +61,7 @@ fn free_bytes_for_path(path: str) -> Result<u64, MappedError> needs { std.sys.Fs
     }
 }
 
-fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
+priv fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
     let res = try {
         std.Uuid.v4()?
     } catch {
@@ -75,7 +75,7 @@ pub fn sha256_hex(bytes: [u8]) -> str {
     hash.sha256_hex(bytes)
 }
 
-fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> needs { std.sys.Fs } {
     let observed = host_fs.lstat_optional(link.clone())
     let is_same: bool = match move observed {
         .Ok(.Some(st)) => {
@@ -107,13 +107,21 @@ fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str> need
 /// Runs the offline `host` transaction with no monotonic trust update, delegating to
 /// `run_host_with_trust`.
 pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    storage.SafeFs
 } {
     run_host_with_trust(cli, .None)
 }
 
-fn host_acquire_lock(root: str) -> Result<std.os.Fd, MappedError> needs { std.sys.Fs } {
+priv fn host_acquire_lock(root: str) -> Result<std.os.Fd, MappedError> needs { std.sys.Fs } {
     let lock_path = host.path_join(root.clone(), "maintenance.lock".clone())
     let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path.clone()), .ReadWriteCreateNoFollow, 0o600u32)) {
         .Ok(f) => move f,
@@ -139,17 +147,17 @@ fn host_acquire_lock(root: str) -> Result<std.os.Fd, MappedError> needs { std.sy
     }
 }
 
-fn host_commit_optional_trust(
+priv fn host_commit_optional_trust(
     root: str,
     trust_update: Option<HostTrustUpdate>,
-) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<(), MappedError> needs { std.sys.Fs } {
     match trust_update {
         .Some(update) => online_commit_trust(root, update.candidate, update.now_ns),
         .None => .Ok(()),
     }
 }
 
-fn host_commit_trust_idempotent(root: str, update: HostTrustUpdate) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn host_commit_trust_idempotent(root: str, update: HostTrustUpdate) -> Result<(), MappedError> needs { std.sys.Fs } {
     match host_fs.create_dir_mode(root.clone(), 0o755u32) {
         .Ok(()) => {}
         .Err(err) => return .Err(map_fs_error(err)),
@@ -163,7 +171,7 @@ fn host_commit_trust_idempotent(root: str, update: HostTrustUpdate) -> Result<()
     res
 }
 
-fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> Result<HostOutcome, MappedError> needs {
+priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> Result<HostOutcome, MappedError> needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -250,12 +258,12 @@ fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> R
 
     // Managed archive must contain the generation layout markers.
     for required in ["bin/zerodeckd", "release.json"] {
-        if !is_file(host.path_join(managed_layout.root.clone(), required.clone())) {
+        if !is_file(host.path_join(managed_layout.root, required.clone())) {
             return .Err(map_fs_error(.OriginMissing { path: host.path_join(managed_layout.root.clone(), required.clone()) }))
         }
     }
     for required_dir in ["python", "frontend"] {
-        if !is_dir(host.path_join(managed_layout.root.clone(), required_dir.clone())) {
+        if !is_dir(host.path_join(managed_layout.root, required_dir.clone())) {
             return .Err(map_fs_error(.OriginMissing { path: host.path_join(managed_layout.root.clone(), required_dir.clone()) }))
         }
     }
@@ -295,18 +303,18 @@ fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> R
         free_bytes: work_free_bytes,
     }
     let disk = match disk_state(
-        cli.clone(),
-        managed_identity.clone(),
+        cli,
+        managed_identity,
         manual_layout.wrapper.clone(),
         managed_layout.root.clone(),
         destination.clone(),
-        journal_paths.clone(),
+        journal_paths,
     ) {
         .Ok(d) => d,
         .Err(err) => return .Err(err),
     }
-    let manual_fact = archive_fact(manual_layout.clone(), cli.sha256.clone(), manual_actual, true)
-    let managed_fact = archive_fact(managed_layout.clone(), cli.generation_sha256.clone(), managed_actual, false)
+    let manual_fact = archive_fact(manual_layout, cli.sha256.clone(), manual_actual, true)
+    let managed_fact = archive_fact(managed_layout, cli.generation_sha256.clone(), managed_actual, false)
     let now_ns = host_fs.now_ns()
 
     let service_before = if cli.check {
@@ -321,33 +329,33 @@ fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> R
     // Pair/digest/expectation checks run before the idempotent shortcut so a changed manual
     // archive or a drifted expected identity can never be hidden by an existing install.
     match host.verify_identities(
-        manual_identity.clone(),
-        managed_identity.clone(),
-        cli.expected_version.clone(),
-        cli.expected_build_id.clone(),
+        manual_identity,
+        managed_identity,
+        cli.expected_version,
+        cli.expected_build_id,
     ) {
         .Ok(_) => {}
         .Err(refusal) => return .Err(map_refusal(refusal)),
     }
     // Validate the archive facts (wrapper/trusted-root/bins/units/limits) before any shortcut.
-    match host.validate_archive("manual".clone(), manual_fact.clone(), true) {
+    match host.validate_archive("manual".clone(), manual_fact, true) {
         .Ok(_) => {}
         .Err(refusal) => return .Err(map_refusal(refusal)),
     }
-    match host.validate_archive("managed".clone(), managed_fact.clone(), false) {
+    match host.validate_archive("managed".clone(), managed_fact, false) {
         .Ok(_) => {}
         .Err(refusal) => return .Err(map_refusal(refusal)),
     }
 
     // Idempotent repeat: exact same generation already current and confirmed.
     if !cli.check && idempotent_same(
-        cli.clone(),
-        managed_identity.clone(),
+        cli,
+        managed_identity,
         generation_id.clone(),
         disk.destination_exists,
         disk.destination_integrity_ok,
-        disk.current_generation.clone(),
-        disk.confirmed_generation.clone(),
+        disk.current_generation,
+        disk.confirmed_generation,
     ) {
         match trust_update.clone() {
             .Some(update) => match host_commit_trust_idempotent(cli.root.clone(), update) {
@@ -426,7 +434,7 @@ fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> R
         },
     }
     let plan = match build_plan(
-        cli.clone(),
+        cli,
         manual_layout.wrapper.clone(),
         managed_layout.root.clone(),
         generation_id.clone(),
@@ -450,7 +458,7 @@ fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> R
     // 2. Reload systemd, enable units, and optionally start/verify the service. The journal stays
     // uncommitted until readiness succeeds; any failure restores the previous installation.
     let post_result: Result<(), MappedError> = match post_apply_activate(
-        cli.clone(),
+        cli,
         service_before.clone(),
         managed_identity.version.clone(),
         managed_identity.build_id.clone(),

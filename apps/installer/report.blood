@@ -78,7 +78,7 @@ pub fn Report.with_stage(r: Report, stage: str, code: Option<str>) -> Report {
     }
 }
 
-fn cap400(raw: str) -> str {
+priv fn cap400(raw: str) -> str {
     if raw.len() <= 400u64 {
         raw.clone()
     } else {
@@ -86,7 +86,7 @@ fn cap400(raw: str) -> str {
     }
 }
 
-fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
+priv fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
     w.key(key)
     match value {
         .Some(v) => w.str(cap400(v)),
@@ -94,7 +94,7 @@ fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
     }
 }
 
-fn write_opt_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
+priv fn write_opt_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
     w.key(key)
     match value {
         .Some(v) => w.bool(v),
@@ -146,7 +146,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     (ns / 1_000_000i64).to_u64()
 }
 
-fn now_secs() -> u64 needs { std.sys.Clock } {
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {
         return 0u64
@@ -154,7 +154,7 @@ fn now_secs() -> u64 needs { std.sys.Clock } {
     (ns / 1_000_000_000i64).to_u64()
 }
 
-fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
+priv fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
     let home = match std.sys.Env.var("HOME") {
         .Some(v) => {
             if v.len() > 0u64 && std.text.starts_with(v, "/") {
@@ -178,7 +178,7 @@ fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
     .Ok(host.path_join(base, "zerodeck/logs"))
 }
 
-fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id: str) -> str {
+pub fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -309,7 +309,7 @@ pub fn record_report(
     if logs.len() > MAX_REPORT_ENTRIES {
         let excess = logs.len() - MAX_REPORT_ENTRIES
         for index in 0u64..excess {
-            let stale = host.path_join(dir.clone(), logs[index])
+            let stale = host.path_join(dir, logs[index])
             let _ = try {
                 std.sys.Fs.remove_tree(stale)?
                 0u64

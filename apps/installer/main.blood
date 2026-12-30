@@ -1,7 +1,7 @@
 /// `zerodeck-install` entry point: parse, validate, delegate to `host`/`host_fs`, report.
 namespace installer
 
-fn write_stdout(text: str) needs { std.sys.Stdio } {
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     b.push_str(text.clone())
     b.push_str("\n")
@@ -12,11 +12,11 @@ fn write_stdout(text: str) needs { std.sys.Stdio } {
     }
 }
 
-fn write_stderr(text: str) needs { std.sys.Stdio } {
+priv fn write_stderr(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
-fn print_mapped_error(
+priv fn print_mapped_error(
     theme: terminal.Theme,
     mapped: MappedError,
     width: u64,
@@ -25,7 +25,7 @@ fn print_mapped_error(
     write_stderr(style_error(theme, wrap_human(plain, width)))
 }
 
-struct Done {
+pub struct Done {
     pub report: Report,
     pub report_to_stderr: bool,
     pub record_file: bool,
@@ -37,7 +37,7 @@ struct Done {
     pub elevated: bool = false,
 }
 
-struct Failed {
+pub struct Failed {
     pub mapped: MappedError,
     pub report: Report,
     pub report_to_stderr: bool,
@@ -45,7 +45,7 @@ struct Failed {
     pub operation: str,
 }
 
-fn reject(detail: str) -> MappedError {
+pub fn reject(detail: str) -> MappedError {
     let lower = lower_case_copy(detail.clone())
     if std.text.contains(lower.clone(), "cancelled") {
         return MappedError {
@@ -86,7 +86,7 @@ fn reject(detail: str) -> MappedError {
     }
 }
 
-fn lower_case_copy(raw: str) -> str {
+priv fn lower_case_copy(raw: str) -> str {
     let b = std.bytes.Bytes.with_capacity(raw.len())
     for i in 0u64..raw.len() {
         let c = raw.byte(i)
@@ -105,11 +105,11 @@ fn lower_case_copy(raw: str) -> str {
 
 // Keep the ASCII-only helper above explicit: `std.text.lower` (available in Blood 0.0.28) applies
 // Unicode case mapping, which is unnecessary for digest and label comparisons here.
-fn reject_normalized(detail: str) -> MappedError {
+priv fn reject_normalized(detail: str) -> MappedError {
     reject(detail)
 }
 
-fn valid_url(url: str, allow_http: bool) -> bool {
+priv fn valid_url(url: str, allow_http: bool) -> bool {
     if url.len() == 0u64 {
         return false
     }
@@ -141,7 +141,7 @@ fn valid_url(url: str, allow_http: bool) -> bool {
     true
 }
 
-fn canonical_channel(raw: str) -> Option<str> {
+priv fn canonical_channel(raw: str) -> Option<str> {
     match raw {
         "stable" | "beta" | "testing" => .Some(raw.clone()),
         _ => .None,
@@ -158,7 +158,7 @@ pub fn should_elevate(euid: u32, no_sudo: bool, check: bool, root_exists: bool) 
     !check || root_exists
 }
 
-fn command_failure(
+priv fn command_failure(
     mapped: MappedError,
     report: Report,
     report_to_stderr: bool,
@@ -174,14 +174,14 @@ fn command_failure(
     }
 }
 
-fn install_fail(cli: InstallCli, operation: str, mapped: MappedError) -> Failed {
+priv fn install_fail(cli: InstallCli, operation: str, mapped: MappedError) -> Failed {
     let r = Report.empty(.Failure)
     r = r.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
     r.version = cli.version.clone()
     command_failure(mapped, r, cli.report_to_stderr, !cli.check && current_euid() != 0u32, operation)
 }
 
-fn strip_v_prefix(raw: str) -> str {
+priv fn strip_v_prefix(raw: str) -> str {
     let t = raw.trim().clone()
     if std.text.starts_with(t.clone(), "v") {
         t[1u64..t.len()].clone()
@@ -190,14 +190,14 @@ fn strip_v_prefix(raw: str) -> str {
     }
 }
 
-fn install_is_local(cli: InstallCli) -> bool {
+priv fn install_is_local(cli: InstallCli) -> bool {
     cli.package is .Some || cli.sha256 is .Some || cli.generation is .Some
         || cli.generation_sha256 is .Some || cli.manifest is .Some || cli.signature is .Some
         || cli.expected_version is .Some || cli.expected_build_id is .Some
         || cli.start || cli.convert_existing_zerodeck
 }
 
-fn install_confirm(yes: bool, prompt_text: str, theme: terminal.Theme) -> Result<(), MappedError> needs { std.sys.Stdio } {
+priv fn install_confirm(yes: bool, prompt_text: str, theme: terminal.Theme) -> Result<(), MappedError> needs { std.sys.Stdio } {
     if yes {
         return .Ok(())
     }
@@ -221,7 +221,7 @@ fn install_confirm(yes: bool, prompt_text: str, theme: terminal.Theme) -> Result
     .Ok(())
 }
 
-fn noninteractive_install_done(cli: InstallCli, operation: str) -> Done {
+priv fn noninteractive_install_done(cli: InstallCli, operation: str) -> Done {
     let mapped = reject_normalized("confirmation requires an interactive terminal; rerun with --yes in a noninteractive environment")
     let text = "zerodeck-install: ${mapped.title} (${mapped.stage}, ${mapped.code})\n  detail: ${mapped.detail}\n  next: ${mapped.next_step}\n"
     let report = Report.empty(.Failure)
@@ -238,12 +238,12 @@ fn noninteractive_install_done(cli: InstallCli, operation: str) -> Done {
     }
 }
 
-fn push_flag(mut out: Vec<str>, flag: str, value: str) {
+priv fn push_flag(mut out: Vec<str>, flag: str, value: str) {
     out.push(flag.clone())
     out.push(value.clone())
 }
 
-fn child_install_args(cli: InstallCli) -> Vec<str> {
+priv fn child_install_args(cli: InstallCli) -> Vec<str> {
     let out = Vec.new<str>()
     out.push("install".clone())
     push_flag(mut out, "--keys".clone(), cli.keys.clone())
@@ -290,7 +290,7 @@ fn child_install_args(cli: InstallCli) -> Vec<str> {
     out
 }
 
-fn self_executable_digest() -> Result<str, str> needs { std.sys.Fs } {
+priv fn self_executable_digest() -> Result<str, str> needs { std.sys.Fs } {
     let fd = match (try std.sys.Fs.open("/proc/self/exe".clone(), .Read)) {
         .Ok(f) => move f,
         .Err(err) => return .Err("cannot open /proc/self/exe: ${host_fs.io_detail(err)}"),
@@ -339,7 +339,7 @@ fn self_executable_digest() -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
-fn raw_command_of(words: Vec<str>) -> std.sys.RawCommand {
+priv fn raw_command_of(words: Vec<str>) -> std.sys.RawCommand {
     let argv: Vec<std.bytes.Bytes> = Vec.new()
     for word in words {
         let one = std.bytes.Bytes.with_capacity(word.len)
@@ -349,7 +349,7 @@ fn raw_command_of(words: Vec<str>) -> std.sys.RawCommand {
     std.sys.RawCommand.new(move argv)
 }
 
-fn elevation_failure(cli: InstallCli, operation: str, detail: str) -> Failed {
+priv fn elevation_failure(cli: InstallCli, operation: str, detail: str) -> Failed {
     let mapped = MappedError {
         stage: "authorization".clone(),
         code: "AUTHORIZATION_FAILED".clone(),
@@ -360,17 +360,17 @@ fn elevation_failure(cli: InstallCli, operation: str, detail: str) -> Failed {
     install_fail(cli, operation, mapped)
 }
 
-fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
+priv fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
     std.sys.Fs,
     std.sys.Process
 } {
     let helper_digest = match self_executable_digest() {
         .Ok(d) => d,
-        .Err(detail) => return .Err(elevation_failure(cli.clone(), operation.clone(), "cannot verify the running installer before elevation: ${detail}")),
+        .Err(detail) => return .Err(elevation_failure(cli, operation.clone(), "cannot verify the running installer before elevation: ${detail}")),
     };
     let keys_bytes = match host_fs.read_regular_bounded(cli.keys.clone(), MAX_TRUSTED_KEYS_BYTES, false) {
         .Ok(b) => b,
-        .Err(err) => return .Err(elevation_failure(cli.clone(), operation.clone(), "cannot read trusted keys before elevation: ${host_fs.HostFsError.message(err)}")),
+        .Err(err) => return .Err(elevation_failure(cli, operation.clone(), "cannot read trusted keys before elevation: ${host_fs.HostFsError.message(err)}")),
     };
     let keys_digest: str = sha256_hex(keys_bytes.view_of())
     let script = "set -eu\ndir=$$(mktemp -d /run/zerodeck-install.XXXXXX)\ntrap 'rm -rf \"$$dir\"' EXIT\ncp -- \"$$1\" \"$$dir/helper\"\nchmod 700 \"$$dir/helper\"\necho \"$$2  $$dir/helper\" | sha256sum -c - >/dev/null\ncp -- \"$$3\" \"$$dir/keys\"\nchmod 600 \"$$dir/keys\"\necho \"$$4  $$dir/keys\" | sha256sum -c - >/dev/null\nexport ZERODECK_PROTECTED_INSTALL_KEYS=\"$$dir/keys\"\nshift 4\n\"$$dir/helper\" \"$$@\"\n"
@@ -386,7 +386,7 @@ fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> need
     words.push(helper_digest.clone())
     words.push(cli.keys.clone())
     words.push(keys_digest.clone())
-    for arg in child_install_args(cli.clone()) {
+    for arg in child_install_args(cli) {
         words.push(arg.clone())
     }
     let cmd = raw_command_of(words)
@@ -399,7 +399,7 @@ fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> need
     }
     let exit = match (try std.sys.run_raw_inherit(cmd, opts)) {
         .Ok(e) => e,
-        .Err(err) => return .Err(elevation_failure(cli.clone(), operation.clone(), "cannot request elevation via sudo: ${host_fs.io_detail(err)}; rerun as root or pass --no-sudo")),
+        .Err(err) => return .Err(elevation_failure(cli, operation.clone(), "cannot request elevation via sudo: ${host_fs.io_detail(err)}; rerun as root or pass --no-sudo")),
     };
     let code: u8 = match exit {
         .Code { code } => code,
@@ -423,7 +423,7 @@ fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> need
     })
 }
 
-fn verified_manifest_from_install(
+priv fn verified_manifest_from_install(
     cli: InstallCli,
     now_secs: u64,
 ) -> Result<Option<VerifiedManifest>, MappedError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
@@ -472,7 +472,7 @@ fn verified_manifest_from_install(
     }
 }
 
-fn run_install_local(
+priv fn run_install_local(
     cli: InstallCli,
     operation: str,
     now_secs: u64,
@@ -481,31 +481,31 @@ fn run_install_local(
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs,
     trust_crypto.SodiumHost
 } {
-    let manifest_opt = match verified_manifest_from_install(cli.clone(), now_secs) {
+    let manifest_opt = match verified_manifest_from_install(cli, now_secs) {
         .Ok(v) => v,
         .Err(mapped) => return .Err(install_fail(cli, operation, mapped)),
     };
     let .Some(package_path) = cli.package.clone() else {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--package is required for local installation")))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("--package is required for local installation")))
     }
     let .Some(generation_path) = cli.generation.clone() else {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--generation is required for local installation")))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("--generation is required for local installation")))
     }
     let package_sha = match (cli.sha256.clone(), manifest_opt.clone()) {
         (.Some(v), _) => v,
         (.None, .Some(m)) => m.manual_digest.clone(),
-        (.None, .None) => return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--sha256 is required without a signed manifest"))),
+        (.None, .None) => return .Err(install_fail(cli, operation.clone(), reject_normalized("--sha256 is required without a signed manifest"))),
     };
     let generation_sha = match (cli.generation_sha256.clone(), manifest_opt.clone()) {
         (.Some(v), _) => v,
         (.None, .Some(m)) => m.managed_digest.clone(),
-        (.None, .None) => return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--generation-sha256 is required without a signed manifest"))),
+        (.None, .None) => return .Err(install_fail(cli, operation.clone(), reject_normalized("--generation-sha256 is required without a signed manifest"))),
     };
     if !host.is_valid_sha256_any_case(package_sha.clone()) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid --sha256 value")))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("invalid --sha256 value")))
     }
     if !host.is_valid_sha256_any_case(generation_sha.clone()) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid --generation-sha256 value")))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("invalid --generation-sha256 value")))
     }
     let expected_version: Option<str> = match (cli.expected_version.clone(), manifest_opt.clone(), cli.version.clone()) {
         (.Some(v), _, _) => Option.Some(v),
@@ -564,7 +564,7 @@ fn run_install_local(
             report.generation = .Some(outcome.generation.clone())
             report.warnings = outcome.warnings.clone()
             let json_doc: Option<str> = if cli.json {
-                .Some(json_host_outcome(outcome.clone()))
+                .Some(json_host_outcome(outcome))
             } else {
                 .None
             }
@@ -623,7 +623,7 @@ fn run_install_local(
     }
 }
 
-fn run_install(cli_in: InstallCli) -> Result<Done, Failed> needs {
+pub fn run_install(cli_in: InstallCli) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
     tls_native.TlsClient, storage.SafeFs, trust_crypto.SodiumHost
@@ -645,29 +645,29 @@ fn run_install(cli_in: InstallCli) -> Result<Done, Failed> needs {
         "install".clone()
     };
     if cli.version is .Some(_) && cli.pr is .Some(_) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("choose --version or --pr, not both".clone())))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("choose --version or --pr, not both".clone())))
     }
     if cli.full && cli.pr is .None {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--full requires --pr".clone())))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("--full requires --pr".clone())))
     }
     if canonical_channel(cli.channel.clone()) is .None {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid channel: ${cli.channel}".clone())))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("invalid channel: ${cli.channel}".clone())))
     }
-    let local = install_is_local(cli.clone())
+    let local = install_is_local(cli)
     if local && cli.pr is .Some(_) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("preview installation is not supported with local archives")))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("preview installation is not supported with local archives")))
     }
     if local && cli.full {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("--full is not supported with local archives")))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("--full is not supported with local archives")))
     }
     if cli.pr is .Some(0u64) || (cli.pr is .Some(_) && cli.force_reinstall) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid preview request".clone())))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("invalid preview request".clone())))
     }
     if !valid_url(cli.metadata_url.clone(), cli.allow_http) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid repository URL or HTTPS is required unless --allow-http is passed for a local test".clone())))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("invalid repository URL or HTTPS is required unless --allow-http is passed for a local test".clone())))
     }
     if !valid_url(cli.targets_url.clone(), cli.allow_http) {
-        return .Err(install_fail(cli.clone(), operation.clone(), reject_normalized("invalid repository URL or HTTPS required for assets".clone())))
+        return .Err(install_fail(cli, operation.clone(), reject_normalized("invalid repository URL or HTTPS required for assets".clone())))
     }
 
     let euid = current_euid();
@@ -695,18 +695,26 @@ fn run_install(cli_in: InstallCli) -> Result<Done, Failed> needs {
     run_install_online(cli, operation)
 }
 
-fn current_euid() -> u32 {
+pub fn current_euid() -> u32 {
     match std.os.current_euid() {
         .Some(uid) => uid,
         .None => 0u32,
     }
 }
 
-fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+priv fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    storage.SafeFs
 } {
-    match run_host(cli.clone()) {
+    match run_host(cli) {
         .Ok(outcome) => {
             let report = Report.empty(if outcome.changed { .Success } else { .Noop })
             report = report.with_stage("complete", .None)
@@ -715,7 +723,7 @@ fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
             report.generation = .Some(outcome.generation.clone())
             report.warnings = outcome.warnings.clone()
             let json_doc: Option<str> = if cli.json {
-                .Some(json_host_outcome(outcome.clone()))
+                .Some(json_host_outcome(outcome))
             } else {
                 .None
             }
@@ -763,7 +771,7 @@ fn run_host_done(cli: HostCli) -> Result<Done, Failed> needs {
     }
 }
 
-fn json_host_outcome(outcome: HostOutcome) -> str {
+priv fn json_host_outcome(outcome: HostOutcome) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("generation")
@@ -784,7 +792,7 @@ fn json_host_outcome(outcome: HostOutcome) -> str {
     w.finish().clone()
 }
 
-fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) -> Result<Done, Failed> {
+priv fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) -> Result<Done, Failed> {
     let mapped = MappedError {
         stage: "plan".clone(),
         code: "PLAN_REJECTED".clone(),
@@ -803,38 +811,38 @@ fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) 
     ))
 }
 
-fn manifest_identity_json(m: VerifiedManifest) -> str {
+priv fn manifest_identity_json(m: VerifiedManifest) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
     w.u64(m.schema)
     w.key("channel")
-    w.str(m.channel.clone())
+    w.str(m.channel)
     w.key("sequence")
     w.u64(m.sequence)
     w.key("expires")
     w.u64(m.expires)
     w.key("version")
-    w.str(m.version.clone())
+    w.str(m.version)
     w.key("build_id")
-    w.str(m.build_id.clone())
+    w.str(m.build_id)
     w.key("tag")
-    w.str(m.tag.clone())
+    w.str(m.tag)
     w.key("manual")
     w.begin_object()
     w.key("name")
-    w.str(m.manual_name.clone())
+    w.str(m.manual_name)
     w.key("digest")
-    w.str(m.manual_digest.clone())
+    w.str(m.manual_digest)
     w.key("size")
     w.u64(m.manual_size)
     w.end_object()
     w.key("managed")
     w.begin_object()
     w.key("name")
-    w.str(m.managed_name.clone())
+    w.str(m.managed_name)
     w.key("digest")
-    w.str(m.managed_digest.clone())
+    w.str(m.managed_digest)
     w.key("size")
     w.u64(m.managed_size)
     w.end_object()
@@ -842,9 +850,9 @@ fn manifest_identity_json(m: VerifiedManifest) -> str {
     ops_pretty_json(w.finish())
 }
 
-fn ops_pretty_json(compact: str) -> str {
+priv fn ops_pretty_json(compact: str) -> str {
     let formatted: Result<str, std.json.Bad> = try {
-        .Ok(std.json.format_pretty(compact.clone())?)
+        .Ok(std.json.format_pretty(compact)?)
     } catch {
         err => .Err(err),
     }
@@ -855,7 +863,7 @@ fn ops_pretty_json(compact: str) -> str {
     "${text}\n"
 }
 
-fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost } {
+priv fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost } {
     let now = host_fs.now_secs()
     match verify_manifest_files(
         cli.manifest.clone(),
@@ -867,7 +875,7 @@ fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clo
     ) {
         .Ok(m) => {
             let text = if cli.json {
-                manifest_identity_json(m.clone())
+                manifest_identity_json(m)
             } else {
                 "verified ${m.channel} install manifest for ${m.version} (${m.build_id}) sequence ${m.sequence}\n"
             }
@@ -893,7 +901,7 @@ fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clo
     }
 }
 
-fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost } {
+priv fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost } {
     let now = host_fs.now_secs()
     match verify_manifest_files(
         cli.manifest.clone(),
@@ -1016,9 +1024,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                     let elapsed_ms = elapsed_ms_since(start_ns)
                     let report_path: Option<str> = .None
                     if done.report_to_stderr {
-                        emit_child_report(done.report.clone())
+                        emit_child_report(done.report)
                     } else if done.record_file {
-                        match record_report(done.operation.clone(), done.report.clone(), elapsed_ms) {
+                        match record_report(done.operation.clone(), done.report, elapsed_ms) {
                             .Ok(path) => {
                                 report_path = .Some(path.clone())
                                 if !done.quiet {
@@ -1029,7 +1037,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                         }
                     }
                     if verbose && !done.elevated {
-                        for line in verbose_metadata(done.operation.clone(), report_path.clone()) {
+                        for line in verbose_metadata(done.operation.clone(), report_path) {
                             write_stderr(style_output(theme, wrap_human(line, width)))
                         }
                     }
@@ -1054,9 +1062,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                     let elapsed_ms = elapsed_ms_since(start_ns)
                     let report_path: Option<str> = .None
                     if failed.report_to_stderr {
-                        emit_child_report(failed.report.clone())
+                        emit_child_report(failed.report)
                     } else if failed.record_file {
-                        match record_report(failed.operation.clone(), failed.report.clone(), elapsed_ms) {
+                        match record_report(failed.operation.clone(), failed.report, elapsed_ms) {
                             .Ok(path) => {
                                 report_path = .Some(path.clone())
                             }
@@ -1064,7 +1072,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                         }
                     }
                     if verbose {
-                        for line in verbose_metadata(failed.operation.clone(), report_path.clone()) {
+                        for line in verbose_metadata(failed.operation.clone(), report_path) {
                             write_stderr(style_output(theme, wrap_human(line, width)))
                         }
                     }
@@ -1077,7 +1085,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
     }
     }
 
-fn elapsed_ms_since(start_ns: i64) -> u64 needs { std.sys.Clock } {
+priv fn elapsed_ms_since(start_ns: i64) -> u64 needs { std.sys.Clock } {
     let now = std.time.wall_ns()
     if now <= start_ns || start_ns < 0i64 {
         return 0u64

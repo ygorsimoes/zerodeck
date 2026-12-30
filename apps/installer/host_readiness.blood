@@ -18,7 +18,7 @@ priv fn retryable_ready_error(err: gateway_fetch.ReadyFetchError) -> bool {
 }
 
 /// Polls systemd state and authenticated `/readyz` until the expected release is ready.
-fn verify_host_ready(
+priv fn verify_host_ready(
     cli: HostCli,
     expected_version: str,
     expected_build_id: str,
@@ -31,7 +31,7 @@ fn verify_host_ready(
     let attempt = 0u64
     let last_error = "daemon did not report readiness".clone()
     loop {
-        let state = match host_fs.query_state(cli.systemctl.clone(), "zerodeck.service".clone()) {
+        let state = match host_fs.query_state(cli.systemctl, "zerodeck.service".clone()) {
             .Ok(s) => s,
             .Err(err) => return .Err(map_fs_error(err)),
         }
@@ -41,17 +41,17 @@ fn verify_host_ready(
             } else {
                 Option.None
             }
-            match gateway_fetch.fetch_ready_identity(cli.ready_url.clone()) {
+            match gateway_fetch.fetch_ready_identity(cli.ready_url) {
                 .Ok(observed) => match gateway_fetch.verify_ready_identity(
-                    expected_version.clone(),
-                    expected_build_id.clone(),
+                    expected_version,
+                    expected_build_id,
                     state.invocation_id.clone(),
-                    baseline.clone(),
+                    baseline,
                     observed,
                 ) {
                     .Ok(()) => return .Ok(()),
                     .Err(err) => {
-                        let msg = gateway_fetch.ReadyFetchError.message(err.clone())
+                        let msg = gateway_fetch.ReadyFetchError.message(err)
                         // An identity mismatch is a wrong daemon, not a transient startup race.
                         if retryable_ready_error(err) {
                             last_error = msg
@@ -61,7 +61,7 @@ fn verify_host_ready(
                     }
                 },
                 .Err(err) => {
-                    let msg = gateway_fetch.ReadyFetchError.message(err.clone())
+                    let msg = gateway_fetch.ReadyFetchError.message(err)
                     if retryable_ready_error(err) {
                         last_error = msg
                     } else {
@@ -84,7 +84,7 @@ fn verify_host_ready(
 
 /// Reloads units, enables the managed services, and (when requested) stops the old daemon,
 /// starts the candidate and verifies its authenticated readiness.
-fn post_apply_activate(
+priv fn post_apply_activate(
     cli: HostCli,
     service_before: host.ServiceState,
     expected_version: str,
@@ -120,7 +120,7 @@ fn post_apply_activate(
             .Err(err) => return .Err(map_fs_error(err)),
         }
         match verify_host_ready(
-            cli.clone(),
+            cli,
             expected_version,
             expected_build_id,
             baseline,

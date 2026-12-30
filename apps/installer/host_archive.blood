@@ -1,7 +1,7 @@
 /// Verified archive extraction and manual/managed layout inspection for the host installer.
 namespace installer
 
-fn safe_relative(path: str) -> Option<str> {
+priv fn safe_relative(path: str) -> Option<str> {
     let trimmed = host.trim_trailing_slashes(path)
     if trimmed.len() == 0u64 || std.text.starts_with(trimmed.clone(), "/") {
         return .None
@@ -20,7 +20,7 @@ fn safe_relative(path: str) -> Option<str> {
     .Some(trimmed)
 }
 
-fn path_depth(path: str) -> u64 {
+priv fn path_depth(path: str) -> u64 {
     let trimmed = host.trim_trailing_slashes(path)
     let depth = 1u64
     for i in 0u64..trimmed.len() {
@@ -108,7 +108,7 @@ pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, ho
         let .Some(rel) = safe_relative(entry.path.clone()) else {
             return .Err(.InvalidSource { path: entry.path.clone(), detail: "unsafe archive path" })
         }
-        let dest_path = host.path_join(destination.clone(), rel.clone())
+        let dest_path = host.path_join(destination, rel.clone())
         let depth = path_depth(rel.clone())
         scan.entry_count = scan.entry_count + 1u64
         if depth > scan.max_depth {
@@ -167,7 +167,7 @@ pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, ho
     .Ok(scan)
 }
 
-fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     let observed = host_fs.lstat_optional(path)
     match move observed {
         .Ok(.Some(st)) => st.kind is .Dir,
@@ -175,7 +175,7 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn is_file(path: str) -> bool needs { std.sys.Fs } {
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     let observed = host_fs.lstat_optional(path)
     match move observed {
         .Ok(.Some(st)) => st.kind is .File,
@@ -183,7 +183,7 @@ fn is_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn read_release_identity(directory: str) -> Result<host.ReleaseIdentity, host_fs.HostFsError> needs { std.sys.Fs } {
+priv fn read_release_identity(directory: str) -> Result<host.ReleaseIdentity, host_fs.HostFsError> needs { std.sys.Fs } {
     let path = host.path_join(directory.clone(), "release.json")
     let bytes_res = host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, true)
     let bytes = match move bytes_res {
@@ -218,7 +218,7 @@ fn read_release_identity(directory: str) -> Result<host.ReleaseIdentity, host_fs
     .Ok(host.ReleaseIdentity { version, build_id })
 }
 
-fn units_list() -> Vec<str> {
+priv fn units_list() -> Vec<str> {
     let out = Vec.with_capacity<str>(6u64)
     out.push("zerodeck.service")
     out.push("zerodeck-apply.service")
@@ -229,7 +229,7 @@ fn units_list() -> Vec<str> {
     out
 }
 
-struct VerifiedCopy {
+priv struct VerifiedCopy {
     path: str,
     bytes: u64,
     sha256: str,
@@ -238,7 +238,7 @@ struct VerifiedCopy {
 /// Opens `source` once without following symlinks, copies it into a new private `0600` file at
 /// `destination` while hashing the copied bytes in streaming chunks, and syncs the copy before
 /// returning. The caller verifies the digest before extracting the private copy.
-fn copy_verified(source: str, destination: str) -> Result<VerifiedCopy, host_fs.HostFsError> needs { std.sys.Fs } {
+priv fn copy_verified(source: str, destination: str) -> Result<VerifiedCopy, host_fs.HostFsError> needs { std.sys.Fs } {
     let src_fd = match (try std.sys.Fs.open(source.clone(), .ReadNonBlockNoFollow)) {
         .Ok(f) => move f,
         .Err(err) => {
@@ -351,7 +351,7 @@ fn copy_verified(source: str, destination: str) -> Result<VerifiedCopy, host_fs.
     .Ok(VerifiedCopy { path: destination.clone(), bytes: off, sha256: hasher.hex() })
 }
 
-struct ArchiveLayout {
+priv struct ArchiveLayout {
     root: str,
     wrapper: str,
     single_wrapper: bool,
@@ -363,13 +363,13 @@ struct ArchiveLayout {
     flags: ArchiveFlags,
 }
 
-struct ArchiveFlags {
+priv struct ArchiveFlags {
     has_trusted_root: bool,
     has_required_bins: bool,
     has_units: bool,
 }
 
-fn inspect_manual(
+priv fn inspect_manual(
     work: str,
     archive: str,
     source_path: str,
@@ -414,7 +414,7 @@ fn inspect_manual(
     })
 }
 
-fn inspect_managed(
+priv fn inspect_managed(
     work: str,
     archive: str,
     source_path: str,
@@ -442,7 +442,7 @@ fn inspect_managed(
     })
 }
 
-fn archive_fact(layout: ArchiveLayout, expected_sha: str, actual: str, is_manual: bool) -> host.ArchiveFact {
+priv fn archive_fact(layout: ArchiveLayout, expected_sha: str, actual: str, is_manual: bool) -> host.ArchiveFact {
     host.ArchiveFact {
         path: layout.archive_path.clone(),
         is_symlink: false,

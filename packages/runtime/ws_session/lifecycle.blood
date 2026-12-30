@@ -1,4 +1,4 @@
-/// Session construction, retained-byte accounting, call queues, and close handshake.
+/// Session construction, retained-byte accounting, O(1) call queues, and close handshake.
 namespace ws_session
 
 /// Creates a new open session with the given configuration.
@@ -13,10 +13,20 @@ pub fn Session.new(config: Config) -> Session {
         next_ping_at_ns: 0u64,
         awaiting_pong: false,
         pong_deadline_ns: 0u64,
-        executing: Vec.new<CallEntry>(),
-        awaiting: Vec.new<CallEntry>(),
-        join_waiters: Vec.new<CallEntry>(),
-        retained_outputs: Vec.new<OutputEntry>(),
+        executing: std.Map.new<u64, u64>(),
+        awaiting_slots: Vec.new<WaitSlot>(),
+        awaiting_free: Vec.new<u64>(),
+        awaiting_index: std.Map.new<u64, u64>(),
+        awaiting_head: WAIT_SLOT_NONE,
+        awaiting_tail: WAIT_SLOT_NONE,
+        awaiting_len: 0u64,
+        awaiting_earliest_dl: .None,
+        awaiting_monotone: true,
+        join_by_id: std.Map.new<u64, Vec<JoinEntry>>(),
+        join_len: 0u64,
+        join_earliest_dl: .None,
+        outputs: std.Map.new<u64, u64>(),
+        outputs_extra: std.Map.new<u64, Vec<u64>>(),
         executing_bytes: 0u64,
         awaiting_bytes: 0u64,
         joining_bytes: 0u64,
@@ -36,12 +46,12 @@ pub fn Session.executing_count(s: Session) -> u64 {
 
 /// Number of waiting callers: queued calls in `awaiting` plus duplicate-id join waiters.
 pub fn Session.awaiting_count(s: Session) -> u64 {
-    s.awaiting.len() + s.join_waiters.len()
+    s.awaiting_len + s.join_len
 }
 
 /// Number of duplicate-id join waiters currently accounted for.
 pub fn Session.join_count(s: Session) -> u64 {
-    s.join_waiters.len()
+    s.join_len
 }
 
 /// Total bytes currently retained by this session (decoder + reassembly + queued/executing
@@ -71,6 +81,21 @@ fn sat_add(a: u64, b: u64) -> u64 {
     if b > max - a { max } else { a + b }
 }
 
+fn min_deadline(cur: Option<u64>, candidate: u64) -> Option<u64> {
+    match cur {
+        .None => .Some(candidate),
+        .Some(existing) => .Some(if candidate < existing { candidate } else { existing }),
+    }
+}
+
+fn min_opt_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.None, x) => x,
+        (x, .None) => x,
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+    }
+}
+
 /// Ensures the keepalive schedule is anchored to the first observed `now_ns`.
 fn Session.ensure_clock(mut s: Session, now_ns: u64) {
     if !s.clock_started {
@@ -92,52 +117,180 @@ fn Session.clear_all_retained(mut s: Session) {
     s.clear_buffers()
     s.executing.clear()
     s.executing_bytes = 0u64
-    s.awaiting.clear()
+    s.awaiting_slots.clear()
+    s.awaiting_free.clear()
+    s.awaiting_index.clear()
+    s.awaiting_head = WAIT_SLOT_NONE
+    s.awaiting_tail = WAIT_SLOT_NONE
+    s.awaiting_len = 0u64
+    s.awaiting_earliest_dl = .None
+    s.awaiting_monotone = true
     s.awaiting_bytes = 0u64
-    s.join_waiters.clear()
+    s.join_by_id.clear()
+    s.join_len = 0u64
+    s.join_earliest_dl = .None
     s.joining_bytes = 0u64
-    s.retained_outputs.clear()
+    s.outputs.clear()
+    s.outputs_extra.clear()
     s.output_bytes = 0u64
 }
 
-/// Releases all duplicate-id join waiters for `id` and returns how many were removed.
-fn Session.release_join_waiters(mut s: Session, id: u64) -> u64 {
-    let kept = Vec.with_capacity<CallEntry>(s.join_waiters.len())
-    let released = 0u64
-    for entry in move std.mem.take(mut s.join_waiters) {
-        if entry.id == id {
-            s.joining_bytes = s.joining_bytes - entry.args_bytes
-            released = released + 1u64
-        } else {
-            kept.push(move entry)
+priv fn Session.recompute_awaiting_earliest_dl(mut s: Session) {
+    let earliest: Option<u64> = .None
+    let cur = s.awaiting_head
+    while cur != WAIT_SLOT_NONE {
+        let slot = s.awaiting_slots[cur]
+        earliest = min_deadline(earliest, slot.deadline_ns)
+        cur = slot.next
+    }
+    s.awaiting_earliest_dl = earliest
+}
+
+priv fn Session.recompute_join_earliest_dl(mut s: Session) {
+    let earliest: Option<u64> = .None
+    s.join_by_id.for_each(|_id: u64, waiters: Vec<JoinEntry>| {
+        for w in waiters {
+            earliest = min_deadline(earliest, w.deadline_ns)
+        }
+    })
+    s.join_earliest_dl = earliest
+}
+
+/// Appends an awaiting call at the FIFO tail in O(1).
+priv fn Session.awaiting_push(mut s: Session, id: u64, args_bytes: u64, deadline_ns: u64) {
+    if s.awaiting_tail != WAIT_SLOT_NONE && deadline_ns < s.awaiting_slots[s.awaiting_tail].deadline_ns {
+        s.awaiting_monotone = false
+    }
+    let prev = s.awaiting_tail
+    let slot = WaitSlot {
+        alive: true,
+        id,
+        args_bytes,
+        deadline_ns,
+        prev,
+        next: WAIT_SLOT_NONE,
+    }
+    let idx = match (try s.awaiting_free.pop()) {
+        .Ok(free_idx) => {
+            s.awaiting_slots[free_idx] = slot
+            free_idx
+        }
+        .Err(_) => {
+            let next_idx = s.awaiting_slots.len()
+            s.awaiting_slots.push(slot)
+            next_idx
         }
     }
-    s.join_waiters = move kept
+    if prev == WAIT_SLOT_NONE {
+        s.awaiting_head = idx
+    } else {
+        s.awaiting_slots[prev].next = idx
+    }
+    s.awaiting_tail = idx
+    s.awaiting_index.insert(id, idx)
+    s.awaiting_len = s.awaiting_len + 1u64
+    s.awaiting_bytes = s.awaiting_bytes + args_bytes
+    s.awaiting_earliest_dl = min_deadline(s.awaiting_earliest_dl, deadline_ns)
+}
+
+/// Unlinks `idx` from the awaiting FIFO in O(1) (only refreshes earliest deadline if the
+/// removed entry held the minimum).
+fn Session.awaiting_unlink(mut s: Session, idx: u64, refresh_deadline: bool) -> WaitSlot {
+    let slot = s.awaiting_slots[idx]
+    s.awaiting_slots[idx].alive = false
+    if slot.prev == WAIT_SLOT_NONE {
+        s.awaiting_head = slot.next
+    } else {
+        s.awaiting_slots[slot.prev].next = slot.next
+    }
+    if slot.next == WAIT_SLOT_NONE {
+        s.awaiting_tail = slot.prev
+    } else {
+        s.awaiting_slots[slot.next].prev = slot.prev
+    }
+    let _ = s.awaiting_index.remove(slot.id)
+    s.awaiting_free.push(idx)
+    s.awaiting_len = s.awaiting_len - 1u64
+    s.awaiting_bytes = s.awaiting_bytes - slot.args_bytes
+    if s.awaiting_len == 0u64 {
+        s.awaiting_earliest_dl = .None
+        s.awaiting_monotone = true
+    } else if refresh_deadline && s.awaiting_earliest_dl == .Some(slot.deadline_ns) {
+        if s.awaiting_monotone {
+            s.awaiting_earliest_dl = .Some(s.awaiting_slots[s.awaiting_head].deadline_ns)
+        } else {
+            s.recompute_awaiting_earliest_dl()
+        }
+    }
+    slot
+}
+
+/// Releases all duplicate-id join waiters for `id` in O(waiters for `id`).
+fn Session.release_join_waiters(mut s: Session, id: u64) -> u64 {
+    let .Some(waiters) = s.join_by_id.remove(id) else {
+        return 0u64
+    }
+    let released = waiters.len()
+    let hit_min = false
+    for w in waiters {
+        s.joining_bytes = s.joining_bytes - w.args_bytes
+        if s.join_earliest_dl == .Some(w.deadline_ns) {
+            hit_min = true
+        }
+    }
+    s.join_len = s.join_len - released
+    if s.join_len == 0u64 {
+        s.join_earliest_dl = .None
+    } else if hit_min {
+        s.recompute_join_earliest_dl()
+    }
     released
 }
 
 /// Drops all retained output bytes (for example when closing a dead connection).
 pub fn Session.discard_all_outputs(mut s: Session) {
-    s.retained_outputs.clear()
+    s.outputs.clear()
+    s.outputs_extra.clear()
     s.output_bytes = 0u64
 }
 
-/// Releases the retained output bytes for a single call after delivery or discard.
+/// Records retained output bytes for `id` in O(1) without allocating on the common single-output path.
+priv fn Session.record_output(mut s: Session, id: u64, bytes: u64) {
+    if !s.outputs.contains(id) {
+        s.outputs.insert(id, bytes)
+    } else {
+        s.outputs_extra.push_entry(id, bytes)
+    }
+    s.output_bytes = s.output_bytes + bytes
+}
+
+/// Releases the oldest retained output bytes for a single call in O(1).
 pub fn Session.release_output(mut s: Session, id: u64) -> bool {
-    let kept = Vec.with_capacity<OutputEntry>(s.retained_outputs.len())
-    let found = false
-    for entry in s.retained_outputs {
-        if entry.id == id && !found {
-            found = true
-            s.output_bytes = s.output_bytes - entry.bytes
-        } else {
-            kept.push(entry)
+    let .Some(bytes) = s.outputs.remove(id) else {
+        return false
+    }
+    s.output_bytes = s.output_bytes - bytes
+    if s.outputs_extra.index_of_opt(id) is .Some(extra_idx) {
+        let next_bytes: Option<u64> = .None
+        let became_empty = false
+        s.outputs_extra.with_value_mut(extra_idx, |mut q: Vec<u64>| {
+            if !q.is_empty() {
+                if (try q.remove(0u64)) is .Ok(first) {
+                    next_bytes = .Some(first)
+                }
+            }
+            if q.is_empty() {
+                became_empty = true
+            }
+        })
+        if became_empty {
+            let _ = s.outputs_extra.remove(id)
+        }
+        if next_bytes is .Some(b) {
+            s.outputs.insert(id, b)
         }
     }
-    if found {
-        s.retained_outputs = move kept
-    }
-    found
+    true
 }
 
 /// Marks a completed call's output as delivered/discarded (alias of `release_output`).
@@ -145,42 +298,15 @@ pub fn Session.mark_delivered(mut s: Session, id: u64) -> bool {
     s.release_output(id)
 }
 
-/// Cancels a single call sitting in `awaiting` without touching any other awaiting call, and
-/// releases any duplicate-id join waiters waiting on it.
+/// Cancels a single call sitting in `awaiting` in O(1) without touching any other awaiting call,
+/// and releases any duplicate-id join waiters waiting on it.
 pub fn Session.cancel_awaiting(mut s: Session, id: u64) -> bool {
-    let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
-    let found = false
-    for entry in move std.mem.take(mut s.awaiting) {
-        if entry.id == id && !found {
-            found = true
-            s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
-        } else {
-            kept.push(move entry)
-        }
+    let .Some(idx) = s.awaiting_index.get_cloned(id) else {
+        return false
     }
-    s.awaiting = move kept
-    if found {
-        let _ = s.release_join_waiters(id)
-    }
-    found
-}
-
-fn has_call_id(entries: [CallEntry], id: u64) -> bool {
-    for entry in entries {
-        if entry.id == id {
-            return true
-        }
-    }
-    false
-}
-
-fn has_expired_id(ids: [u64], id: u64) -> bool {
-    for existing in ids {
-        if existing == id {
-            return true
-        }
-    }
-    false
+    let _ = s.awaiting_unlink(idx, true)
+    let _ = s.release_join_waiters(id)
+    true
 }
 
 /// Admits a call into `executing` (up to `max_executing`) or `awaiting` (up to `max_awaiting`).
@@ -190,7 +316,7 @@ pub fn Session.begin_call(
     mut s: Session,
     now_ns: u64,
     id: u64,
-    route: str,
+    _route: str,
     args_bytes: u64,
 ) -> BeginResult {
     s.ensure_clock(now_ns)
@@ -206,37 +332,23 @@ pub fn Session.begin_call(
         return .Reject { reason: .TooManyQueued }
     }
     let deadline_ns = sat_add(now_ns, s.config.awaiting_timeout_ns)
-    if has_call_id(s.executing.view_of(), id) || has_call_id(s.awaiting.view_of(), id) {
-        if s.awaiting.len() + s.join_waiters.len() >= s.config.max_awaiting {
+    if s.executing.contains(id) || s.awaiting_index.contains(id) {
+        if s.awaiting_len + s.join_len >= s.config.max_awaiting {
             return .Reject { reason: .TooManyPendingCalls }
         }
-        s.join_waiters.push(CallEntry {
-            id,
-            route: route.clone(),
-            args_bytes,
-            deadline_ns,
-        })
+        s.join_by_id.push_entry(id, JoinEntry { args_bytes, deadline_ns })
+        s.join_len = s.join_len + 1u64
         s.joining_bytes = s.joining_bytes + args_bytes
+        s.join_earliest_dl = min_deadline(s.join_earliest_dl, deadline_ns)
         return .Join
     }
     if s.executing.len() < s.config.max_executing {
-        s.executing.push(CallEntry {
-            id,
-            route: route.clone(),
-            args_bytes,
-            deadline_ns,
-        })
+        s.executing.insert(id, args_bytes)
         s.executing_bytes = s.executing_bytes + args_bytes
         return .Admit { leader: true }
     }
-    if s.awaiting.len() + s.join_waiters.len() < s.config.max_awaiting {
-        s.awaiting.push(CallEntry {
-            id,
-            route: route.clone(),
-            args_bytes,
-            deadline_ns,
-        })
-        s.awaiting_bytes = s.awaiting_bytes + args_bytes
+    if s.awaiting_len + s.join_len < s.config.max_awaiting {
+        s.awaiting_push(id, args_bytes, deadline_ns)
         return .Admit { leader: false }
     }
     .Reject { reason: .TooManyPendingCalls }
@@ -246,20 +358,10 @@ pub fn Session.begin_call(
 /// fits under the global retained-byte ceiling, and promotes the oldest awaiting call (FIFO).
 pub fn Session.finish(mut s: Session, now_ns: u64, id: u64, out_bytes: u64) -> FinishResult {
     s.ensure_clock(now_ns)
-    let kept_exec = Vec.with_capacity<CallEntry>(s.executing.len())
-    let found = false
-    for entry in move std.mem.take(mut s.executing) {
-        if entry.id == id && !found {
-            found = true
-            s.executing_bytes = s.executing_bytes - entry.args_bytes
-        } else {
-            kept_exec.push(move entry)
-        }
-    }
-    s.executing = move kept_exec
-    if !found {
+    let .Some(exec_bytes) = s.executing.remove(id) else {
         return FinishResult { found: false, promoted: .None, retained_output: false, joined_released: 0u64 }
     }
+    s.executing_bytes = s.executing_bytes - exec_bytes
     let joined_released = s.release_join_waiters(id)
     let retained_output = false
     if out_bytes > 0u64 {
@@ -267,29 +369,16 @@ pub fn Session.finish(mut s: Session, now_ns: u64, id: u64, out_bytes: u64) -> F
         if used <= s.config.max_queued_bytes
             && out_bytes <= s.config.max_queued_bytes - used
         {
-            s.retained_outputs.push(OutputEntry { id, bytes: out_bytes })
-            s.output_bytes = s.output_bytes + out_bytes
+            s.record_output(id, out_bytes)
             retained_output = true
         }
     }
     let promoted: Option<u64> = .None
-    if s.state == .Open && s.executing.len() < s.config.max_executing && !s.awaiting.is_empty() {
-        let kept_wait = Vec.with_capacity<CallEntry>(s.awaiting.len())
-        let did_promote = false
-        for entry in move std.mem.take(mut s.awaiting) {
-            if !did_promote {
-                did_promote = true
-                let next_id = entry.id
-                let next_bytes = entry.args_bytes
-                s.awaiting_bytes = s.awaiting_bytes - next_bytes
-                s.executing_bytes = s.executing_bytes + next_bytes
-                s.executing.push(move entry)
-                promoted = .Some(next_id)
-            } else {
-                kept_wait.push(move entry)
-            }
-        }
-        s.awaiting = move kept_wait
+    if s.state == .Open && s.executing.len() < s.config.max_executing && s.awaiting_head != WAIT_SLOT_NONE {
+        let entry = s.awaiting_unlink(s.awaiting_head, true)
+        s.executing.insert(entry.id, entry.args_bytes)
+        s.executing_bytes = s.executing_bytes + entry.args_bytes
+        promoted = .Some(entry.id)
     }
     FinishResult { found: true, promoted, retained_output, joined_released }
 }

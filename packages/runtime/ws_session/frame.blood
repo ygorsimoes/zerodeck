@@ -506,15 +506,16 @@ pub fn encode_masked_frame(
     .Ok(write_frame_raw(opcode, fin, true, mask_key, payload))
 }
 
-priv fn write_frame_raw(
+priv fn write_frame_raw_into(
+    mut out: std.bytes.Bytes,
     opcode: Opcode,
     fin: bool,
     masked: bool,
     mask_key: [u8; 4],
     payload: [u8],
-) -> Vec<u8> {
+) {
     let extra: u64 = if masked { 14u64 } else { 10u64 }
-    let out = std.bytes.Bytes.with_capacity(payload.len() + extra)
+    out.reserve(payload.len() + extra)
     let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | opcode.to_u8()
     out.push_byte(b0)
 
@@ -541,7 +542,24 @@ priv fn write_frame_raw(
     } else {
         out.push_bytes(payload)
     }
+}
+
+priv fn write_frame_raw(
+    opcode: Opcode,
+    fin: bool,
+    masked: bool,
+    mask_key: [u8; 4],
+    payload: [u8],
+) -> Vec<u8> {
+    let extra: u64 = if masked { 14u64 } else { 10u64 }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + extra)
+    write_frame_raw_into(mut out, opcode, fin, masked, mask_key, payload)
     out.into_vec()
+}
+
+/// Encodes an unmasked final text frame (server → client) directly into `out`.
+pub fn encode_text_into(mut out: std.bytes.Bytes, text: str) {
+    write_frame_raw_into(mut out, .Text, true, false, [0u8, 0u8, 0u8, 0u8], text)
 }
 
 /// Encodes an unmasked final text frame (server → client).

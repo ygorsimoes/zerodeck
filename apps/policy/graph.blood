@@ -98,7 +98,7 @@ pub fn format_graph_json(report: GraphReport) -> str {
         w.str(err)
     }
     if report.no_manifests && report.errors.len() == 0u64 {
-        w.str("no package.blood found".clone())
+        w.str("no package.blood found")
     }
     w.end_array()
     w.end_object()
@@ -179,14 +179,14 @@ priv fn g_collect_files(
         e => return .Err("cannot list ${base}: ${e.kind}"),
     }
     for entry in entries {
-        let rel: str = g_join_rel(base_rel.clone(), entry.name.clone())
+        let rel: str = g_join_rel(base_rel, entry.name.clone())
         if entry.kind is .Dir {
-            g_collect_files(root.clone(), rel, suffix.clone(), exact, mut out)?
+            g_collect_files(root, rel, suffix, exact, mut out)?
         } else if entry.kind is .File {
             let matched: bool = if exact {
                 entry.name == suffix
             } else {
-                entry.name.ends_with(suffix.clone())
+                entry.name.ends_with(suffix)
             }
             if matched {
                 out.push(rel)
@@ -706,7 +706,7 @@ priv fn g_check_packages(
             match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "c_sources".clone()) {
                 .None => {}
                 .Some(shims) => {
-                    declared_c_shims = gp_sorted_unique(shims.clone())
+                    declared_c_shims = gp_sorted_unique(shims)
                     for shim in shims {
                         if !gp_contains(rules.allowed_c_shims.view_of(), shim.clone()) {
                             errors.push("${display} declares disallowed C shim '${shim}' (only ${gp_list_repr(rules.c_shims_display.view_of())})")
@@ -722,8 +722,8 @@ priv fn g_check_packages(
         let empty_extra: Vec<str> = []
         for dep in deps {
             g_check_dep(
-                display.clone(),
-                rel.clone(),
+                display,
+                rel,
                 "deps".clone(),
                 dep,
                 allowed.view_of(),
@@ -740,8 +740,8 @@ priv fn g_check_packages(
         let test_deps: Vec<GraphDep> = packages[idx].test_deps.clone()
         for dep in test_deps {
             g_check_dep(
-                display.clone(),
-                rel.clone(),
+                display,
+                rel,
                 "test_deps".clone(),
                 dep,
                 allowed.view_of(),
@@ -876,7 +876,7 @@ priv fn g_reachable_crypto(
                         for dep in deps {
                             let next_exception: bool = item.used_exception
                             if dep == "http" {
-                                match g_package_dir_by_name(packages, node_name.clone()) {
+                                match g_package_dir_by_name(packages, node_name) {
                                     .Some(dir) => {
                                         if dir.starts_with("packages/runtime/gateway") || dir == "bench" {
                                             next_exception = true
@@ -981,7 +981,7 @@ priv fn g_check_sources(
     let crypto_token: str = std.text.concat("std.", "crypto")
     let tls_desc: str = "${std.text.concat("http", std.text.concat(".", "Tls"))}, ${std.text.concat("tls", ".")}, or ${std.text.concat("Tls", "Transport")}"
     for rel in source_rels {
-        let full: str = g_join(root.clone(), rel.clone())
+        let full: str = g_join(root, rel.clone())
         let text: str = match g_read_source(rel.clone(), full) {
             .Ok(t) => t,
             .Err(e) => {
@@ -994,7 +994,7 @@ priv fn g_check_sources(
         for line in lines {
             lineno = lineno + 1u64
             let code: str = strip_comment(line)
-            if std.text.contains(code.clone(), crypto_token.clone()) {
+            if std.text.contains(code.clone(), crypto_token) {
                 errors.push("${rel}:${lineno} references ${crypto_token} (banned across the graph; use packages/lifecycle/trust_crypto with libsodium)")
             }
             if gp_has_tls_reference(code.clone()) {
@@ -1164,7 +1164,7 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
                         errors.push("workspace.blood: Grant without a '{' block")
                         break
                     }
-                    let gend: u64 = gp_find_matching(graw.clone(), gj, 123u8, 125u8)
+                    let gend: u64 = gp_find_matching(graw, gj, 123u8, 125u8)
                     if gend >= gn {
                         errors.push("workspace.blood: unclosed Grant")
                         break
@@ -1304,7 +1304,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     let packages: Vec<GraphPackage> = []
     let by_dir: Vec<GraphDirBinding> = []
     for rel in manifest_rels {
-        let full: str = g_join(root_abs.clone(), rel.clone())
+        let full: str = g_join(root_abs, rel.clone())
         match g_read_text(full) {
             .Err(e) => errors.push("${rel}: ${e}"),
             .Ok(text) => {
@@ -1366,7 +1366,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     g_check_packages(
         packages.view_of(),
         external.view_of(),
-        rules.clone(),
+        rules,
         mut declared_symbols,
         mut declared_shims,
         mut errors,
@@ -1474,10 +1474,10 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
         by_dir.view_of(),
         declared_symbols.view_of(),
         declared_shims.view_of(),
-        rules.clone(),
+        rules,
         mut errors,
     )
-    g_check_workspace(root_abs.clone(), rules.clone(), mut errors)
+    g_check_workspace(root_abs.clone(), rules, mut errors)
 
     GraphReport {
         packages: packages.len(),

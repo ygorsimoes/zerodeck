@@ -55,7 +55,7 @@ pub fn extract_stage(text: str, stage: str) -> Vec<str> {
     let found: bool = false
     for line in split_lines(text.clone()) {
         if !found {
-            if is_from_as(line.clone(), stage.clone()) {
+            if is_from_as(line.clone(), stage) {
                 found = true
                 out.push(line.clone())
             }
@@ -122,7 +122,7 @@ pub fn normalize_main_sysroot_block(lines: [str]) -> Vec<str> {
     out
 }
 
-fn same_lines(a: [str], b: [str]) -> bool {
+priv fn same_lines(a: [str], b: [str]) -> bool {
     if a.len() != b.len() {
         return false
     }

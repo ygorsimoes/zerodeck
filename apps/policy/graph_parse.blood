@@ -144,7 +144,7 @@ pub fn gp_tuple_repr(items: [str]) -> str {
     "(${std.text.join(parts, ", ")})"
 }
 
-fn gp_word(b: u8) -> bool {
+priv fn gp_word(b: u8) -> bool {
     is_ident_char(b)
 }
 
@@ -690,7 +690,7 @@ priv fn gp_find_keyword_brace_from(
 ) -> Option<(u64, u64)> {
     let i: u64 = start
     while i < text.len {
-        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword.clone()) {
+        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword) {
             let j: u64 = i + keyword.len
             while j < text.len && is_ascii_ws(text.byte(j)) {
                 j = j + 1u64
@@ -717,7 +717,7 @@ pub fn gp_find_all_keyword_braces(text: str, keyword: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let pos: u64 = 0u64
     while pos < text.len {
-        match gp_find_keyword_brace_from(text, keyword.clone(), pos) {
+        match gp_find_keyword_brace_from(text, keyword, pos) {
             .Some((_start, open)) => {
                 out.push(open)
                 pos = open + 1u64
@@ -831,14 +831,14 @@ pub fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str
     let symbols: Vec<str> = []
     let opens: Vec<u64> = gp_find_extern_service_braces(stripped.clone())
     for open_idx in opens {
-        let close_idx: u64 = gp_find_matching(stripped.clone(), open_idx, 123u8, 125u8)
+        let close_idx: u64 = gp_find_matching(stripped, open_idx, 123u8, 125u8)
         if close_idx >= stripped.len {
             errors.push("unclosed extern service block")
             continue
         }
         let body: str = stripped[open_idx + 1u64..close_idx].clone()
         for (fn_name, after_paren) in gp_find_fn_matches(body.clone()) {
-            let semi: u64 = gp_find_byte(body.clone(), after_paren, 59u8)
+            let semi: u64 = gp_find_byte(body, after_paren, 59u8)
             let stmt: str = body[after_paren..semi].clone()
             match gp_find_alias(stmt) {
                 .Some(alias) => symbols.push(alias),
@@ -876,7 +876,7 @@ pub fn gp_quoted_strings(text: str) -> Vec<str> {
 pub fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
     let i: u64 = 0u64
     while i < text.len {
-        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword.clone()) {
+        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword) {
             let j: u64 = i + keyword.len
             while j < text.len && is_ascii_ws(text.byte(j)) {
                 j = j + 1u64
@@ -924,14 +924,14 @@ pub fn gp_has_tls_reference(code: str) -> bool {
     let tls_disabled: str = std.text.concat("tls", std.text.concat(".", "Disabled"))
     let i: u64 = 0u64
     while i < code.len {
-        if gp_word_boundary_before(code, i) && gp_matches_at(code, i, tls_dot.clone()) {
-            if gp_matches_at(code, i, tls_tls.clone())
-                && gp_tls_token_boundary_after(code.clone(), i + tls_tls.len) {
+        if gp_word_boundary_before(code, i) && gp_matches_at(code, i, tls_dot) {
+            if gp_matches_at(code, i, tls_tls)
+                && gp_tls_token_boundary_after(code, i + tls_tls.len) {
                 i = i + tls_tls.len
                 continue
             }
-            if gp_matches_at(code, i, tls_disabled.clone())
-                && gp_tls_token_boundary_after(code.clone(), i + tls_disabled.len) {
+            if gp_matches_at(code, i, tls_disabled)
+                && gp_tls_token_boundary_after(code, i + tls_disabled.len) {
                 i = i + tls_disabled.len
                 continue
             }
@@ -1037,7 +1037,7 @@ pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> 
     let external: Vec<GraphExternal> = []
     let opens: Vec<u64> = gp_find_all_keyword_braces(text.clone(), "LockedDep".clone())
     for open_index in opens {
-        let close_index: u64 = gp_find_matching(text.clone(), open_index, 123u8, 125u8)
+        let close_index: u64 = gp_find_matching(text, open_index, 123u8, 125u8)
         if close_index >= text.len {
             errors.push("package.lock: unclosed LockedDep")
             continue

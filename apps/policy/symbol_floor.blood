@@ -91,7 +91,7 @@ pub fn evaluate_symbol_names(
             let rest: str = name[6..name.len()].clone()
             if rest == "ABI_DT_RELR" {
                 saw_dt_relr = true
-                if version_greater("2.36".clone(), floors.max_glibc.clone()) {
+                if version_greater("2.36".clone(), floors.max_glibc) {
                     errors.push("check-symbol-floor: ${label} requires GLIBC_ABI_DT_RELR (needs glibc >= 2.36, floor is ${floors.max_glibc})")
                 }
             } else if rest.starts_with("ABI_") {
@@ -100,7 +100,7 @@ pub fn evaluate_symbol_names(
                 if hi_glibc == "" || version_greater(rest.clone(), hi_glibc.clone()) {
                     hi_glibc = rest.clone()
                 }
-                if version_greater(rest.clone(), floors.max_glibc.clone()) {
+                if version_greater(rest.clone(), floors.max_glibc) {
                     errors.push("check-symbol-floor: ${label} requires GLIBC_${rest} (exceeds floor ${floors.max_glibc})")
                 }
             }
@@ -110,7 +110,7 @@ pub fn evaluate_symbol_names(
                 if hi_openssl == "" || version_greater(ver.clone(), hi_openssl.clone()) {
                     hi_openssl = ver.clone()
                 }
-                if version_greater(ver.clone(), floors.max_openssl.clone()) {
+                if version_greater(ver.clone(), floors.max_openssl) {
                     errors.push("check-symbol-floor: ${label} requires OPENSSL_${ver} (exceeds floor ${floors.max_openssl})")
                 }
             }
@@ -122,7 +122,7 @@ pub fn evaluate_symbol_names(
                 }
                 if floors.max_glibcxx == "none" {
                     errors.push("check-symbol-floor: ${label} requires GLIBCXX_${ver} (disallowed: libstdc++ is not in runtime)")
-                } else if version_greater(ver.clone(), floors.max_glibcxx.clone()) {
+                } else if version_greater(ver.clone(), floors.max_glibcxx) {
                     errors.push("check-symbol-floor: ${label} requires GLIBCXX_${ver} (exceeds floor ${floors.max_glibcxx})")
                 }
             }

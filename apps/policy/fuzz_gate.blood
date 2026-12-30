@@ -156,8 +156,8 @@ pub fn find_seed_only_skips(text: str) -> Vec<str> {
         while pos < clean.len() {
             if clean.byte(pos) == 58u8 && pos > name_start {
                 let after_colon: u64 = pos + 1u64
-                let (after_ws, saw_ws) = skip_ws(clean.clone(), after_colon)
-                if saw_ws && gg_lit_at(clean.clone(), after_ws, suffix.clone()) {
+                let (after_ws, saw_ws) = skip_ws(clean, after_colon)
+                if saw_ws && gg_lit_at(clean, after_ws, suffix) {
                     let end: u64 = after_ws + suffix.len()
                     if end == clean.len() || !gg_is_word(clean.byte(end)) {
                         names.push(clean[name_start..pos].clone())

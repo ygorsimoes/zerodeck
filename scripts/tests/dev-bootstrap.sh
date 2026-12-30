@@ -970,6 +970,8 @@ for b in zerodeckd zerodeck zerodeckctl; do
   chmod +x "${plan_home}/bin/${b}"
 done
 touch -d '2021-01-01 00:00:00' "${plan_home}/bin/"*
+printf 'apps/daemon/main.blood\npackage.lock\npackages/runtime/lib.blood\nworkspace.blood\n' \
+  > "${plan_home}/bin/blood-build.inputs"
 real_find="$(command -v find)"
 cat > "${plan_bin}/find" <<EOF
 #!/bin/sh
@@ -1027,6 +1029,23 @@ if grep -q 'daemon.main\|zerodeck_cli.main' "${plan_blood_log}"; then
   fail "partial build rebuilt cached targets: $(cat "${plan_blood_log}")"
 fi
 [[ -x "${plan_home}/bin/zerodeckctl" ]] || fail "partial build plan did not create zerodeckctl"
+
+rm -f "${plan_root}/packages/runtime/lib.blood"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}"
+[[ "$(wc -l < "${plan_find_log}" | tr -d ' ')" -eq 1 ]] \
+  || fail "rebuild after source removal ran dependency discovery more than once"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "removed source input did not mark all targets rebuild"
+grep -q 'daemon.main' "${plan_blood_log}" || fail "rebuild after source removal did not build daemon.main"
+if grep -qx 'packages/runtime/lib.blood' "${plan_home}/bin/blood-build.inputs"; then
+  fail "Blood build manifest retained the removed source input"
+fi
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}"
+[[ "$(wc -l < "${plan_find_log}" | tr -d ' ')" -eq 1 ]] \
+  || fail "warm plan after rebuild ran dependency discovery more than once"
+[[ ! -s "${plan_blood_log}" ]] || fail "warm plan after rebuild still invoked blood: $(cat "${plan_blood_log}")"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
+  || fail "warm plan after rebuild did not report all targets cached"
 
 # --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
 restricted_bin="${WORK}/restricted-bin"
@@ -1615,6 +1634,8 @@ for b in zerodeck zerodeckctl; do
 done
 chmod +x "${run_home}/devhome/bin/zerodeckd" "${run_home}/devhome/bin/zerodeck" "${run_home}/devhome/bin/zerodeckctl"
 touch -d "+1 hour" "${run_home}/devhome/bin/zerodeckd" "${run_home}/devhome/bin/zerodeck" "${run_home}/devhome/bin/zerodeckctl"
+bash -c 'set -euo pipefail; ROOT="$1"; HOME_DIR="$2"; die() { exit 1; }; . "$3/scripts/lib/dev-build.sh"; BLOOD_BUILD_INPUTS="$(blood_input_files)"; write_blood_build_manifest' \
+  _ "${ROOT}" "${run_home}/devhome" "${ROOT}"
 run_port="$(find_free_port)"
 run_out="${WORK}/run-out.log"
 env \

@@ -275,31 +275,53 @@ BLOOD_BUILD_TARGETS=(zerodeckd zerodeck zerodeckctl)
 BLOOD_BUILD_MAINS=(daemon.main zerodeck_cli.main controller.main)
 BLOOD_BUILD_PLAN=()
 BLOOD_BUILD_NEEDED=()
+BLOOD_BUILD_INPUTS=""
+BLOOD_BUILD_MANIFEST=""
 
-blood_build_depends_on() {
-  local latest="" path
+blood_input_files() {
+  local path
   while IFS= read -r -d '' path; do
-    if [[ -z "${latest}" || "${path}" -nt "${latest}" ]]; then
-      latest="${path}"
-    fi
+    [[ -n "${path}" ]] || continue
+    printf '%s\n' "${path#"${ROOT}/"}"
   done < <(find "${ROOT}/apps" "${ROOT}/packages" \
     "${ROOT}/workspace.blood" "${ROOT}/package.lock" \
     ! -path '*/__pycache__/*' ! -name '*.pyc' \
-    -type f -print0 2>/dev/null || true)
-  printf '%s' "${latest}"
+    -type f -print0 2>/dev/null || true) | LC_ALL=C sort -u
+}
+
+# Cache manifest lives beside the binaries in the dev home, outside any served path.
+blood_build_manifest_path() {
+  printf '%s/blood-build.inputs' "${HOME_DIR}/bin"
 }
 
 compute_blood_build_plan() {
-  local latest="" target out state i
+  local latest="" target out state i rel path manifest stored="" manifest_changed=0
+  manifest="$(blood_build_manifest_path)"
+  BLOOD_BUILD_MANIFEST="${manifest}"
+  BLOOD_BUILD_INPUTS="$(blood_input_files)"
   if [[ "${FORCE_REBUILD}" -ne 1 ]]; then
-    latest="$(blood_build_depends_on)"
+    if [[ ! -f "${manifest}" ]]; then
+      manifest_changed=1
+    else
+      stored="$(< "${manifest}")"
+      if [[ "${BLOOD_BUILD_INPUTS}" != "${stored}" ]]; then
+        manifest_changed=1
+      fi
+    fi
+    while IFS= read -r rel; do
+      [[ -n "${rel}" ]] || continue
+      path="${ROOT}/${rel}"
+      if [[ -z "${latest}" || "${path}" -nt "${latest}" ]]; then
+        latest="${path}"
+      fi
+    done <<< "${BLOOD_BUILD_INPUTS}"
   fi
   BLOOD_BUILD_PLAN=()
   BLOOD_BUILD_NEEDED=()
   for i in "${!BLOOD_BUILD_TARGETS[@]}"; do
     target="${BLOOD_BUILD_TARGETS[$i]}"
     out="${HOME_DIR}/bin/${target}"
-    if [[ "${FORCE_REBUILD}" -eq 1 || ! -f "${out}" || ( -n "${latest}" && "${latest}" -nt "${out}" ) ]]; then
+    if [[ "${FORCE_REBUILD}" -eq 1 || ! -f "${out}" || "${manifest_changed}" -eq 1 || ( -n "${latest}" && "${latest}" -nt "${out}" ) ]]; then
       state="rebuild"
       BLOOD_BUILD_NEEDED+=("${target}")
     else
@@ -307,6 +329,21 @@ compute_blood_build_plan() {
     fi
     BLOOD_BUILD_PLAN+=("${target}=${state}")
   done
+}
+
+write_blood_build_manifest() {
+  local manifest="${BLOOD_BUILD_MANIFEST:-}" tmp
+  if [[ -z "${manifest}" ]]; then
+    manifest="$(blood_build_manifest_path)"
+  fi
+  mkdir -p "${HOME_DIR}/bin" || return 1
+  tmp="${manifest}.tmp.$$"
+  if [[ -n "${BLOOD_BUILD_INPUTS}" ]]; then
+    printf '%s\n' "${BLOOD_BUILD_INPUTS}" > "${tmp}" || { rm -f "${tmp}"; return 1; }
+  else
+    : > "${tmp}" || return 1
+  fi
+  mv -f "${tmp}" "${manifest}"
 }
 
 prepare_home() {
@@ -345,6 +382,8 @@ prepare_binaries() {
     run_blood build "${main}" -o "${target_prefix}/${target}" \
       || die "failed to build ${main}" "run ./scripts/dev check"
   done
+  write_blood_build_manifest \
+    || die "cannot write the Blood build input manifest at ${BLOOD_BUILD_MANIFEST}" "check write permissions on ${HOME_DIR}/bin"
   printf 'dev: built binaries in %s/bin\n' "${HOME_DIR}"
 }
 

@@ -157,6 +157,7 @@ test "F37 counters record fatal reactor ExitReason and daemon shutdown snapshot 
         std.sys.Stdio.Capture,
         std.sys.Random.Live,
         std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
         processes.SpawnHost,
         notify.NotifyHost,
         gateway_fetch.LiteralResolver,

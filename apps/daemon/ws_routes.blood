@@ -377,12 +377,7 @@ pub fn dispatch_route(
             .Ok(next_json) => {
                 coord.settings_json = next_json
                 coord.settings_dirty = true
-                if coord.plugin_manager_ready {
-                    match persist_loader_settings(mut coord) {
-                        .Ok(()) => {}
-                        .Err(err) => return .Err(err),
-                    }
-                }
+                // Coalesce onto the background settings writer; durable fsync runs off the reactor.
                 return .Ok("true")
             }
             .Err(msg) => return .Err(("ValueError", msg)),

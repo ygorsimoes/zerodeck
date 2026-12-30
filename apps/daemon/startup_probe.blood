@@ -1,0 +1,265 @@
+/// Non-blocking Python-host import probe driven by the daemon reactor loop.
+///
+/// Mirrors `probe_python_host_core`'s trust checks, privilege drop and isolated interpreter flags
+/// (`-I -s`, cwd `/`, `pdeathsig(SIGTERM)`), while returning immediately after spawn so `/healthz`
+/// serves liveness before the Python interpreter finishes importing `zerodeck_py_host`.
+namespace daemon
+
+/// Result of the non-blocking Python-host probe once settled.
+pub struct PythonProbeOutcome {
+    pub ready: bool,
+    pub description: str,
+    pub elapsed_ms: u64,
+}
+
+/// Linear handle to an in-flight Python-host import probe child process.
+pub linear struct PendingPythonProbe {
+    priv pid: i32,
+    priv out_fd: std.os.Fd,
+    priv err_fd: std.os.Fd,
+    priv err_buf: std.bytes.Bytes,
+    priv scratch: std.bytes.Bytes,
+    priv start_ns: u64,
+    priv deadline_ns: u64,
+    priv timeout_ms: u64,
+}
+
+/// Outcome of starting the non-blocking Python-host probe.
+pub linear enum PythonProbeStart {
+    Done { outcome: PythonProbeOutcome },
+    Pending { probe: PendingPythonProbe },
+}
+
+/// Outcome of one non-blocking poll step for an in-flight Python-host probe.
+pub linear enum PythonProbeStep {
+    Pending { probe: PendingPythonProbe },
+    Done { outcome: PythonProbeOutcome },
+}
+
+priv fn probe_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / 1_000_000u64 }
+}
+
+priv fn drain_probe_stderr(mut probe: PendingPythonProbe) needs { std.sys.Net } {
+    if probe.err_buf.len() >= PYTHON_PROBE_STDERR_MAX {
+        return
+    }
+    let rem = PYTHON_PROBE_STDERR_MAX - probe.err_buf.len()
+    probe.scratch.clear()
+    match (try std.sys.Net.recv_upto(probe.err_fd, mut probe.scratch, rem)) {
+        .Ok(n) => if n > 0u64 {
+            probe.err_buf.push_bytes(probe.scratch.view_of())
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn finish_probe_outcome(
+    move probe: PendingPythonProbe,
+    wait_res: Result<i32, std.sys.IoError>,
+    timed_out: bool,
+    now_ns: u64,
+) -> PythonProbeOutcome needs { std.sys.Net } {
+    drain_probe_stderr(mut probe)
+    let PendingPythonProbe {
+        pid: _,
+        out_fd,
+        err_fd,
+        err_buf,
+        scratch: _,
+        start_ns,
+        deadline_ns: _,
+        timeout_ms: _,
+    } = move probe
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    let elapsed_ms = probe_elapsed_ms(start_ns, now_ns)
+    if timed_out {
+        return PythonProbeOutcome {
+            ready: false,
+            description: PythonHostProbe.TimedOut.describe(),
+            elapsed_ms,
+        }
+    }
+    let err_text = std.text.from_utf8_lossy(err_buf.view_of()).trim().clone()
+    let detail: PythonHostProbe = match wait_res {
+        .Ok(0i32) => .Ready,
+        .Ok(code) => .ImportFailed { exit_code: code, stderr: err_text },
+        .Err(err) => .SpawnFailed { detail: storage.io_error_detail(err) },
+    }
+    PythonProbeOutcome {
+        ready: detail.is_ready(),
+        description: detail.describe(),
+        elapsed_ms,
+    }
+}
+
+/// Validates trust rules and spawns the isolated Python-host import probe without waiting.
+pub fn start_python_host_probe(
+    python_bin: str,
+    python_host_dir: str,
+    timeout_ms: u64,
+    drop_uid: Option<u32>,
+    drop_gid: Option<u32>,
+    drop_groups: Vec<u32>,
+    now_ns: u64,
+) -> PythonProbeStart needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    if !((try std.sys.Fs.exists(python_bin)) is .Ok(true)) {
+        return .Done {
+            outcome: PythonProbeOutcome {
+                ready: false,
+                description: PythonHostProbe.MissingBinary.describe(),
+                elapsed_ms: 0u64,
+            },
+        }
+    }
+    let init_path = "${python_host_dir}/zerodeck_py_host/__init__.py"
+    if !((try std.sys.Fs.exists(init_path)) is .Ok(true)) {
+        return .Done {
+            outcome: PythonProbeOutcome {
+                ready: false,
+                description: PythonHostProbe.MissingPackage.describe(),
+                elapsed_ms: 0u64,
+            },
+        }
+    }
+    let is_root = match std.os.current_euid() {
+        .Some(0u32) => true,
+        _ => false,
+    }
+    let eff_drop_uid: Option<u32> = drop_uid
+    let eff_drop_gid: Option<u32> = drop_gid
+    let eff_drop_groups: Vec<u32> = drop_groups.clone()
+    let probe_from_root: str = "0".clone()
+    let expected_owner_arg: str = "".clone()
+    if is_root {
+        match classify_python_host_dir(python_host_dir.clone()) {
+            .Unsafe { reason } => {
+                return .Done {
+                    outcome: PythonProbeOutcome {
+                        ready: false,
+                        description: PythonHostProbe.ImportFailed { exit_code: 126i32, stderr: reason }.describe(),
+                        elapsed_ms: 0u64,
+                    },
+                }
+            }
+            .OwnerOnly { uid, gid } => {
+                let (resolved_gid, resolved_groups) = resolve_drop_identity_for_uid(uid, gid)
+                eff_drop_uid = .Some(uid)
+                eff_drop_gid = .Some(resolved_gid)
+                eff_drop_groups = resolved_groups
+                probe_from_root = "0".clone()
+                expected_owner_arg = "${uid}"
+            }
+            .RootSafe => {
+                expected_owner_arg = "0".clone()
+                let will_drop = match (eff_drop_uid, eff_drop_gid) {
+                    (.Some(u), .Some(_)) => u != 0u32,
+                    _ => false,
+                }
+                probe_from_root = if will_drop { "0".clone() } else { "1".clone() }
+            }
+        }
+    }
+
+    let req = processes.SpawnRequest.new(python_bin)
+    req.arg("-I")
+    req.arg("-s")
+    req.arg("-c")
+    req.arg(probe_script())
+    req.arg(python_host_dir.clone())
+    req.arg(probe_from_root)
+    req.arg(expected_owner_arg)
+    req.env("PYTHONDONTWRITEBYTECODE", "1")
+    req.env("PYTHONNOUSERSITE", "1")
+    req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", "/")
+    req.cwd("/")
+    req.new_pgroup()
+    req.pdeathsig(SIGTERM)
+    match (eff_drop_uid, eff_drop_gid) {
+        (.Some(uid), .Some(gid)) => {
+            if uid != 0u32 {
+                req.drop_privs(uid, gid, eff_drop_groups.view_of())
+            }
+        }
+        _ => {}
+    }
+
+    let spawned = match (try req.spawn()) {
+        .Ok(s) => s,
+        .Err(err) => {
+            return .Done {
+                outcome: PythonProbeOutcome {
+                    ready: false,
+                    description: PythonHostProbe.SpawnFailed { detail: storage.io_error_detail(err) }.describe(),
+                    elapsed_ms: 0u64,
+                },
+            }
+        }
+    }
+    let out_fd = std.os.from_raw(spawned.out_fd)
+    let err_fd = std.os.from_raw(spawned.err_fd)
+    let _ = try std.sys.Net.set_nonblocking(out_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(err_fd, true)
+    let eff_timeout = if timeout_ms == 0u64 { PYTHON_PROBE_TIMEOUT_MS } else { timeout_ms }
+    let budget_ns = eff_timeout * 1_000_000u64
+    let deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
+    .Pending {
+        probe: PendingPythonProbe {
+            pid: spawned.pid,
+            out_fd,
+            err_fd,
+            err_buf: std.bytes.Bytes.with_capacity(PYTHON_PROBE_STDERR_MAX),
+            scratch: std.bytes.Bytes.with_capacity(PYTHON_PROBE_STDERR_MAX),
+            start_ns: now_ns,
+            deadline_ns,
+            timeout_ms: eff_timeout,
+        },
+    }
+}
+
+/// Polls an in-flight Python-host probe once without blocking the reactor thread.
+pub fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> PythonProbeStep needs { processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    drain_probe_stderr(mut probe)
+    let wait_res = try processes.wait_try(probe.pid)
+    match move wait_res {
+        .Ok(.Some(code)) => .Done {
+            outcome: finish_probe_outcome(move probe, .Ok(code), false, now_ns),
+        },
+        .Ok(.None) => {
+            if now_ns >= probe.deadline_ns {
+                let _ = processes.signal_group(probe.pid, 9i32)
+                let _ = try processes.wait_kill_timeout(probe.pid, 9i32, 200u64)
+                .Done {
+                    outcome: finish_probe_outcome(move probe, .Ok(137i32), true, now_ns),
+                }
+            } else {
+                .Pending { probe: move probe }
+            }
+        }
+        .Err(err) => .Done {
+            outcome: finish_probe_outcome(move probe, .Err(err.clone()), false, now_ns),
+        },
+    }
+}
+
+/// Terminates and reaps an in-flight Python-host probe when the daemon exits early.
+pub fn abort_python_host_probe(move probe: PendingPythonProbe) needs { processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+    let PendingPythonProbe {
+        pid,
+        out_fd,
+        err_fd,
+        err_buf: _,
+        scratch: _,
+        start_ns: _,
+        deadline_ns: _,
+        timeout_ms: _,
+    } = move probe
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    if pid > 0i32 {
+        let _ = processes.signal_group(pid, 9i32)
+        let _ = try processes.wait_kill_timeout(pid, 9i32, 200u64)
+    }
+}

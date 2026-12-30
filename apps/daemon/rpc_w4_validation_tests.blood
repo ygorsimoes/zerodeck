@@ -581,6 +581,7 @@ priv fn w4_run_daemon_case(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
@@ -706,7 +707,7 @@ priv fn w4_frame_has(frames: std.json.Value, wanted: str) -> bool {
 }
 
 test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin responds" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p101")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -741,7 +742,7 @@ test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin resp
 }
 
 test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p102")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -796,7 +797,7 @@ test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
 }
 
 test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and rejects the 17th call" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p103")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -950,7 +951,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
 }
 
 test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-up")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -994,7 +995,7 @@ test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
 }
 
 test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without DISCARD" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-lc")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()

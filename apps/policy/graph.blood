@@ -292,7 +292,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("packages/lifecycle/state", gp_str_list(["contracts"])),
         g_set("packages/lifecycle/trust", gp_str_list(["contracts", "trust_crypto"])),
         g_set("packages/lifecycle/trust_crypto", []),
-        g_set("packages/platform/archives", gp_str_list(["hash", "storage_pure"])),
+        g_set("packages/platform/archives", gp_str_list(["hash", "storage_pure", "tar"])),
         g_set("packages/platform/dns_native", gp_str_list(["network_policy"])),
         g_set("packages/platform/hash", []),
         g_set("packages/platform/network/policy", []),

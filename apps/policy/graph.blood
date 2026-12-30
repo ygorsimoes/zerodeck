@@ -262,7 +262,7 @@ priv fn g_rules() -> GraphRuleSet {
             "journal_fs", "boot_fs", "storage", "hash", "gateway_fetch",
             "network_policy", "selection", "terminal", "tls_native", "trust", "trust_crypto",
         ])),
-        g_set("apps/policy", gp_str_list(["contracts"])),
+        g_set("apps/policy", gp_str_list(["binfmt", "contracts"])),
         g_set("apps/recover", gp_str_list(["recover_reader"])),
         g_set("apps/release", gp_str_list([
             "archives", "contracts", "dns_native", "hash", "gateway_fetch", "host",

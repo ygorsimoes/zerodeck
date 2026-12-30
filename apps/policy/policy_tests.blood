@@ -60,11 +60,11 @@ test "cli parses help, version, license flags and rejects invalid usage" {
     }
 
     match parse_cli([]) {
-        .Err(err) => assert err.message == "missing subcommand (expected 'graph' or 'license')",
+        .Err(err) => assert err.message == "missing subcommand (expected 'graph', 'license', 'symbol-floor', 'sysroot-sync', 'test-gate' or 'fuzz-gate')",
         .Ok(_) => std.test.fail_msg("expected missing-subcommand usage error"),
     }
     match parse_cli(["unknown"]) {
-        .Err(err) => assert err.message == "unknown subcommand 'unknown' (expected 'graph' or 'license')",
+        .Err(err) => assert err.message == "unknown subcommand 'unknown' (expected 'graph', 'license', 'symbol-floor', 'sysroot-sync', 'test-gate' or 'fuzz-gate')",
         .Ok(_) => std.test.fail_msg("expected unknown-subcommand usage error"),
     }
     assert parse_cli(["--unknown"]) is .Err(_)
@@ -73,6 +73,60 @@ test "cli parses help, version, license flags and rejects invalid usage" {
     assert parse_cli(["license", "--root", "a", "--root", "b"]) is .Err(_)
     assert parse_cli(["license", "--lock="]) is .Err(_)
     assert parse_cli(["license", "extra"]) is .Err(_)
+}
+
+test "cli parses symbol-floor, sysroot-sync, test-gate and fuzz-gate subcommands" {
+    match parse_cli(["symbol-floor", "--max-glibc", "2.34", "--max-openssl=3.0.10", "--max-glibcxx", "none", "a", "--", "-b"]) {
+        .Ok(.SymbolFloor { opts }) => {
+            assert opts.max_glibc is .Some(v) && v == "2.34"
+            assert opts.max_openssl is .Some(v) && v == "3.0.10"
+            assert opts.max_glibcxx is .Some(v) && v == "none"
+            assert opts.targets.len() == 2u64
+            assert opts.targets[0u64] == "a"
+            assert opts.targets[1u64] == "-b"
+        }
+        _ => std.test.fail_msg("expected parsed symbol-floor opts"),
+    }
+    assert parse_cli(["symbol-floor", "--help"]) is .Ok(.SubcommandHelp { command: "symbol-floor" })
+    assert parse_cli(["symbol-floor", "--max-glibc"]) is .Err(_)
+    assert parse_cli(["symbol-floor", "--nope"]) is .Err(_)
+
+    match parse_cli(["sysroot-sync", "/ws"]) {
+        .Ok(.SysrootSync { opts }) => assert opts.root == "/ws",
+        _ => std.test.fail_msg("expected positional sysroot-sync root"),
+    }
+    match parse_cli(["sysroot-sync", "--root=/ws"]) {
+        .Ok(.SysrootSync { opts }) => assert opts.root == "/ws",
+        _ => std.test.fail_msg("expected --root sysroot-sync root"),
+    }
+    assert parse_cli(["sysroot-sync", "a", "b"]) is .Err(_)
+
+    match parse_cli(["test-gate", "--engine", "native", "--", "--help"]) {
+        .Ok(.TestGate { opts }) => {
+            assert opts.args.len() == 4u64
+            assert opts.args[0u64] == "--engine"
+            assert opts.args[1u64] == "native"
+            assert opts.args[2u64] == "--"
+            assert opts.args[3u64] == "--help"
+        }
+        _ => std.test.fail_msg("expected parsed test-gate args"),
+    }
+    assert parse_cli(["test-gate", "--help"]) is .Ok(.SubcommandHelp { command: "test-gate" })
+
+    match parse_cli(["fuzz-gate", "--label", "x", "--", "blood", "test"]) {
+        .Ok(.FuzzGate { opts }) => {
+            assert opts.args.len() == 5u64
+            assert opts.args[0u64] == "--label"
+            assert opts.args[1u64] == "x"
+            assert opts.args[2u64] == "--"
+            assert opts.args[3u64] == "blood"
+            assert opts.args[4u64] == "test"
+        }
+        _ => std.test.fail_msg("expected parsed fuzz-gate args"),
+    }
+    assert parse_cli(["fuzz-gate", "--help"]) is .Ok(.SubcommandHelp { command: "fuzz-gate" })
+    assert std.text.contains(help_text(), "symbol-floor")
+    assert std.text.contains(help_text(), "fuzz-gate")
 }
 
 test "valid lock and metadata pass with exact success line and json" {
@@ -217,8 +271,8 @@ test "real repository package.lock and package-licenses.json pass" {
     provide { std.sys.SystemFs } {
         let report: LicenseReport = check_license_files("package.lock", "package-licenses.json")
         assert report.is_ok()
-        assert report.checked == 9u64
-        assert format_license_human_ok(report.checked) == "check-license: ok (9 locked dependencies, licenses and origins verified)"
+        assert report.checked == 10u64
+        assert format_license_human_ok(report.checked) == "check-license: ok (10 locked dependencies, licenses and origins verified)"
     }
 }
 

@@ -11,7 +11,7 @@
 #
 # Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 but linked
 # through a pinned Debian bookworm sysroot (glibc 2.36, OpenSSL 3.0.22, libsodium 1.0.18) and gated
-# by `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
+# by `zerodeck-policy symbol-floor` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
 # matching `debian:bookworm-slim` and SteamOS. The pinned Blood std-store pulls
 # cfgetispeed/cfgetospeed, which the host glibc 2.43 would version at GLIBC_2.42.
 
@@ -324,7 +324,8 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     && blood build --release recover.main -o /app/out/zerodeck-recover \
     && blood build --release release.main -o /app/out/zerodeck-release \
     && blood build --release signer.main -o /app/out/zerodeck-signer \
-    && ./tools/check-symbol-floor.sh \
+    && blood build --release policy.main -o /app/out/zerodeck-policy \
+    && /app/out/zerodeck-policy symbol-floor \
         /app/out/zerodeckd \
         /app/out/zerodeck \
         /app/out/zerodeckctl \

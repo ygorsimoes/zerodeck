@@ -369,8 +369,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
 
 # Lint the infrastructure: version pins, tool unit tests, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('ci')]
-lint-infra: _toolchain-sync _tools-tests
-    bash tools/check-sysroot-sync.sh
+lint-infra: _toolchain-sync _tools-tests _check-sysroot-sync
     docker compose config --quiet
     # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ actionlint_image }} -color \
@@ -500,7 +499,7 @@ dist-managed tag image="zerodeck:runtime":
 
 # Smoke the packaged runtime image and validate the release archives built from that same image
 [group('release')]
-check-runtime tag image="zerodeck:runtime":
+check-runtime tag image="zerodeck:runtime": _blood-build-policy
     just _check-runtime "{{ tag }}" "{{ image }}"
 
 # Export the browser test harness built with the runtime image's pinned frontend dependencies
@@ -787,9 +786,10 @@ _check-runtime tag image:
             "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-recover"
     else
         docker run --rm \
-            -v "${PWD}/tools/check-symbol-floor.sh:/check-symbol-floor.sh:ro" \
+            -v "${PWD}/.blood/bin/zerodeck-policy:/zerodeck-policy:ro" \
             -v "${work}/symbol-bins:/symbol-bins:ro" \
-            --entrypoint /check-symbol-floor.sh "{{ blood_image }}" \
+            --entrypoint /zerodeck-policy "{{ blood_image }}" \
+            symbol-floor \
             /symbol-bins/usr/local/bin/zerodeckd \
             /symbol-bins/usr/local/bin/zerodeck \
             /symbol-bins/usr/local/lib/zerodeck/bin/zerodeckctl \
@@ -831,13 +831,18 @@ _blood-lint: _policy-check
     {{ blood }} blood check
 
 [private]
-_blood-test:
+_blood-build-policy:
     {{ blood }} blood pkg fetch
-    {{ blood }} python3 tools/test-harness.py --engine native
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
+
+[private]
+_blood-test: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy test-gate --engine native
     # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
     # 4 tests that hit Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
     # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
-    {{ blood }} env BLOOD_TEST_VM=1 python3 tools/test-harness.py
+    {{ blood }} env BLOOD_TEST_VM=1 ./.blood/bin/zerodeck-policy test-gate
 
 [private]
 _blood-build-release:
@@ -1009,13 +1014,11 @@ _py-lint:
     fi
 
 [private]
-_policy-check: _blood-build-release
-    {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
+_policy-check: _blood-build-release _blood-build-policy
     {{ blood }} ./.blood/bin/zerodeck-policy graph
     {{ blood }} ./.blood/bin/zerodeck-policy license
+    {{ blood }} ./.blood/bin/zerodeck-policy symbol-floor ./.blood/bin/zerodeck-policy ./.blood/bin/zerodeck-release
     {{ blood }} ./.blood/bin/zerodeck-release versions check
-    {{ blood }} python3 tools/test-check-symbol-floor.py
 
 [private]
 _check-policy: _policy-check
@@ -1023,8 +1026,12 @@ _check-policy: _policy-check
 
 [private]
 [positional-arguments]
-_check-symbol-floor *args:
-    {{ blood }} ./tools/check-symbol-floor.sh "$@"
+_check-symbol-floor *args: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy symbol-floor "$@"
+
+[private]
+_check-sysroot-sync: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy sysroot-sync
 
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).
 [private]
@@ -1122,12 +1129,10 @@ _toolchain-sync:
     [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, ${ubuntu_main})"
     exit "${fail}"
 
-# Unit tests for the stdlib-only repository tools (pin, fuzz gate, test harness)
+# Unit tests for the stdlib-only repository tools (pin)
 [private]
 _tools-tests:
     PYTHONDONTWRITEBYTECODE=1 python3 tools/test-blood-pin.py
-    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-fuzz-check.py
-    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-test-harness.py
 
 [private]
 _deps:
@@ -1184,15 +1189,13 @@ _qam-probe *args:
     pnpm --dir frontend exec node scripts/qam-probe.ts {{args}}
 
 [private]
-_fuzz target seconds:
-    {{ blood }} blood pkg fetch
-    {{ blood }} python3 tools/fuzz-check.py --label "{{ target }} (fuzz)" -- blood test --no-color --fuzz {{ seconds }}s "{{ target }}"
+_fuzz target seconds: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy fuzz-gate --label "{{ target }} (fuzz)" -- blood test --no-color --fuzz {{ seconds }}s "{{ target }}"
 
 [private]
-_fuzz-all seconds:
+_fuzz-all seconds: _blood-build-policy
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ blood }} blood pkg fetch
     # The pinned Blood release does not combine --seeds and --fuzz; targets with seed-only tests get a
     # --seeds START:COUNT lane alongside the VM --fuzz lane. Every lane runs independently so
     # a refusal or failure in one lane never hides the others.
@@ -1212,7 +1215,7 @@ _fuzz-all seconds:
         fi
         label="${package} (${mode})"
         echo "::group::fuzz ${label}"
-        if {{ blood }} python3 tools/fuzz-check.py --label "${label}" -- blood test --no-color "${flag}" "${arg}" "${package}"; then
+        if {{ blood }} ./.blood/bin/zerodeck-policy fuzz-gate --label "${label}" -- blood test --no-color "${flag}" "${arg}" "${package}"; then
             passed+=("${label}")
         else
             echo "error: fuzz lane failed: ${label}" >&2

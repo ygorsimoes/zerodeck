@@ -1,0 +1,882 @@
+/// Native test-gate runner (`zerodeck-policy test-gate`).
+///
+/// Ports `tools/test-harness.py`: runs `blood test`, surfaces `BLOOD_TEST_SKIP_V1` markers even
+/// without user `--show-output`, classifies and rewrites runtime skips, updates the summary
+/// counters, and fails closed on skip reasons outside the exact allowlist.
+namespace policy
+
+priv const MARKER: str = "BLOOD_TEST_SKIP_V1 "
+
+/// One runtime-skipped test with its raw reason and derived category.
+@derive(Eq)
+pub struct SkipRecord {
+    pub test_name: str,
+    pub category: str,
+    pub reason: str,
+}
+
+/// Per-category counts of unique skipped tests.
+@derive(Eq)
+pub struct SkipCounts {
+    pub feature: u64,
+    pub other: u64,
+    pub platform: u64,
+    pub root: u64,
+}
+
+/// Parsed test-gate CLI options and the `blood test` arguments to forward.
+pub struct HarnessOptions {
+    pub blood_args: Vec<str>,
+    pub allowed_reasons: Vec<str>,
+    pub fail_on_unexpected: bool,
+    pub stdin_mode: bool,
+    pub stdin_rc: i32,
+    pub user_show: bool,
+}
+
+/// Rewritten output plus skip records and exit status for one test-gate run.
+pub struct ProcessResult {
+    pub lines: Vec<str>,
+    pub skipped: Vec<SkipRecord>,
+    pub unexpected: Vec<SkipRecord>,
+    pub category_counts: SkipCounts,
+    pub exit_code: i32,
+}
+
+struct HarnessSummary {
+    status: str,
+    g2: str,
+    executed: u64,
+    g4: str,
+    passed: u64,
+    g6: str,
+    skipped: u64,
+    g8: str,
+}
+
+struct BlockState {
+    active: bool,
+    name: str,
+    lines: Vec<str>,
+    skips: Vec<str>,
+    pass: bool,
+    skipped_blocks: u64,
+    passed_skipped_blocks: u64,
+    skipped: Vec<SkipRecord>,
+}
+
+/// Exact approved skip reasons present in this repository.
+pub fn default_allowed_skip_reasons() -> Vec<str> {
+    let reasons: Vec<str> = []
+    reasons.push("requires root privileges".clone())
+    reasons.push("requires non-root privileges".clone())
+    reasons.push("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED".clone())
+    reasons.push("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id".clone())
+    reasons
+}
+
+priv fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > s.len() || from > s.len() {
+        return .None
+    }
+    let n: u64 = s.len() - needle.len()
+    let i: u64 = from
+    while i <= s.len() && i <= n {
+        if gg_lit_at(s.clone(), i, needle.clone()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn matches_at_word(lower: str, at: u64, word: str) -> bool {
+    if !gg_lit_at(lower.clone(), at, word.clone()) {
+        return false
+    }
+    let end: u64 = at + word.len()
+    if at > 0u64 && gg_is_word(lower.byte(at - 1u64)) {
+        return false
+    }
+    if end < lower.len() && gg_is_word(lower.byte(end)) {
+        return false
+    }
+    true
+}
+
+priv fn has_root_privileges(reason_lower: str) -> bool {
+    let candidates: Vec<str> = []
+    candidates.push("non-root".clone())
+    candidates.push("nonroot".clone())
+    candidates.push("root".clone())
+    for word in candidates {
+        let from: u64 = 0u64
+        let searching: bool = true
+        while searching {
+            match find_sub(reason_lower.clone(), word.clone(), from) {
+                .Some(pos) => {
+                    let after: u64 = pos + word.len()
+                    let boundary_ok: bool = pos == 0u64 || !gg_is_word(reason_lower.byte(pos - 1u64))
+                    if boundary_ok && after < reason_lower.len() && gg_is_ws_byte(reason_lower.byte(after)) {
+                        let j: u64 = after
+                        while j < reason_lower.len() && gg_is_ws_byte(reason_lower.byte(j)) {
+                            j = j + 1u64
+                        }
+                        if gg_lit_at(reason_lower.clone(), j, "privilege".clone()) {
+                            let end: u64 = j + 9u64
+                            if end < reason_lower.len() && reason_lower.byte(end) == 115u8 {
+                                let after_s: u64 = end + 1u64
+                                if after_s == reason_lower.len() || !gg_is_word(reason_lower.byte(after_s)) {
+                                    return true
+                                }
+                            } else if end == reason_lower.len() || !gg_is_word(reason_lower.byte(end)) {
+                                return true
+                            }
+                        }
+                    }
+                    from = pos + 1u64
+                }
+                .None => searching = false,
+            }
+        }
+    }
+    false
+}
+
+priv fn has_platform_token(reason_lower: str) -> bool {
+    if std.text.contains(reason_lower.clone(), "/proc/".clone()) {
+        return true
+    }
+    let words: Vec<str> = []
+    words.push("linux".clone())
+    words.push("kernel".clone())
+    words.push("macos".clone())
+    words.push("darwin".clone())
+    words.push("windows".clone())
+    words.push("freebsd".clone())
+    words.push("procfs".clone())
+    words.push("boot_id".clone())
+    for word in words {
+        let from: u64 = 0u64
+        let searching: bool = true
+        while searching {
+            match find_sub(reason_lower.clone(), word.clone(), from) {
+                .Some(pos) => {
+                    if matches_at_word(reason_lower.clone(), pos, word.clone()) {
+                        return true
+                    }
+                    from = pos + 1u64
+                }
+                .None => searching = false,
+            }
+        }
+    }
+    false
+}
+
+priv fn token_has_feature_shape(token: str) -> bool {
+    if token.len() < 3u64 {
+        return false
+    }
+    let first: u8 = token.byte(0u64)
+    if first < 65u8 || first > 90u8 {
+        return false
+    }
+    let us: u64 = match find_sub(token.clone(), "_".clone(), 0u64) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if us + 1u64 >= token.len() {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < us {
+        let b: u8 = token.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let j: u64 = us + 1u64
+    while j < token.len() {
+        let b: u8 = token.byte(j)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn has_feature_token(reason: str) -> bool {
+    let i: u64 = 0u64
+    while i < reason.len() {
+        if !gg_is_word(reason.byte(i)) {
+            i = i + 1u64
+            continue
+        }
+        let start: u64 = i
+        while i < reason.len() && gg_is_word(reason.byte(i)) {
+            i = i + 1u64
+        }
+        let token: str = reason[start..i].clone()
+        if token == "feature" || token_has_feature_shape(token) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies a `BLOOD_TEST_SKIP_V1` reason into root/platform/feature/other.
+pub fn classify_skip(reason: str) -> str {
+    let normalized: str = std.text.trim(reason.clone())
+    let lower: str = std.text.ascii_lower_str(normalized.clone())
+    if has_root_privileges(lower.clone()) {
+        return "root".clone()
+    }
+    if has_platform_token(lower) {
+        return "platform".clone()
+    }
+    if has_feature_token(normalized) {
+        return "feature".clone()
+    }
+    "other".clone()
+}
+
+/// Splits harness-specific flags from arguments forwarded to `blood test`.
+pub fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
+    let blood_args: Vec<str> = []
+    let extra_allowed: Vec<str> = []
+    let use_default_allowlist: bool = true
+    let fail_on_unexpected: bool = true
+    let stdin_mode: bool = false
+    let stdin_rc: i32 = 0i32
+    let idx: u64 = 0u64
+    while idx < argv.len() {
+        let arg: str = argv[idx].clone()
+        if arg == "--" {
+            let j: u64 = idx + 1u64
+            while j < argv.len() {
+                blood_args.push(argv[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
+        if arg == "--allow-skip-reason" {
+            if idx + 1u64 >= argv.len() {
+                return .Err("--allow-skip-reason requires a value".clone())
+            }
+            extra_allowed.push(std.text.trim(argv[idx + 1u64].clone()))
+            idx = idx + 2u64
+            continue
+        }
+        if arg.starts_with("--allow-skip-reason=") {
+            let value: str = arg[20..arg.len()].clone()
+            extra_allowed.push(std.text.trim(value))
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--no-default-allowlist" {
+            use_default_allowlist = false
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--forbid-unexpected-skips" {
+            fail_on_unexpected = true
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--allow-unexpected-skips" {
+            fail_on_unexpected = false
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--stdin" {
+            stdin_mode = true
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--rc" {
+            if idx + 1u64 >= argv.len() {
+                return .Err("--rc requires an integer value".clone())
+            }
+            match gg_parse_int_arg(argv[idx + 1u64].clone(), "--rc".clone()) {
+                .Ok(v) => {
+                    stdin_rc = v
+                    idx = idx + 2u64
+                    continue
+                }
+                .Err(e) => return .Err(e),
+            }
+        }
+        if arg.starts_with("--rc=") {
+            let raw: str = arg[5..arg.len()].clone()
+            match gg_parse_int_arg(raw, "--rc".clone()) {
+                .Ok(v) => {
+                    stdin_rc = v
+                    idx = idx + 1u64
+                    continue
+                }
+                .Err(e) => return .Err(e),
+            }
+        }
+        blood_args.push(arg)
+        idx = idx + 1u64
+    }
+    let allowed: Vec<str> = []
+    if use_default_allowlist {
+        for reason in default_allowed_skip_reasons() {
+            allowed.push(reason.clone())
+        }
+    }
+    for reason in extra_allowed {
+        if reason.len() > 0u64 {
+            allowed.push(reason.clone())
+        }
+    }
+    let user_show: bool = false
+    for a in blood_args {
+        if a == "--show-output" {
+            user_show = true
+        }
+    }
+    .Ok(HarnessOptions {
+        blood_args,
+        allowed_reasons: allowed,
+        fail_on_unexpected,
+        stdin_mode,
+        stdin_rc,
+        user_show,
+    })
+}
+
+/// Counts unique skipped tests per category, ignoring duplicate markers in the same test.
+pub fn count_skip_categories(skipped: [SkipRecord]) -> SkipCounts {
+    let counts: SkipCounts = SkipCounts { feature: 0u64, other: 0u64, platform: 0u64, root: 0u64 }
+    let seen: Vec<str> = []
+    for record in skipped {
+        if record.test_name != "<unknown>" {
+            let dup: bool = false
+            for s in seen {
+                if s == record.test_name {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            seen.push(record.test_name.clone())
+        }
+        if record.category == "root" {
+            counts.root = counts.root + 1u64
+        } else if record.category == "platform" {
+            counts.platform = counts.platform + 1u64
+        } else if record.category == "feature" {
+            counts.feature = counts.feature + 1u64
+        } else {
+            counts.other = counts.other + 1u64
+        }
+    }
+    counts
+}
+
+priv fn format_counts(counts: SkipCounts) -> str {
+    let parts: Vec<str> = []
+    if counts.feature > 0u64 { parts.push("feature=${counts.feature}") }
+    if counts.other > 0u64 { parts.push("other=${counts.other}") }
+    if counts.platform > 0u64 { parts.push("platform=${counts.platform}") }
+    if counts.root > 0u64 { parts.push("root=${counts.root}") }
+    std.text.join(parts, " ")
+}
+
+priv fn match_header(clean: str) -> Option<str> {
+    let needle: str = " (depth "
+    let from: u64 = 0u64
+    let searching: bool = true
+    while searching {
+        match find_sub(clean.clone(), needle.clone(), from) {
+            .Some(pos) => {
+                let prefix: str = clean[0u64..pos].clone()
+                let i0: u64 = pos + needle.len()
+                let mut_ok: bool = true
+                let i: u64 = i0
+                if i0 >= clean.len() || clean.byte(i0) < 48u8 || clean.byte(i0) > 57u8 {
+                    mut_ok = false
+                }
+                let mut_i: u64 = i0
+                if mut_ok {
+                    while mut_i < clean.len() {
+                        let b: u8 = clean.byte(mut_i)
+                        if b >= 48u8 && b <= 57u8 {
+                            mut_i = mut_i + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if !gg_lit_at(clean.clone(), mut_i, ", ".clone()) {
+                        mut_ok = false
+                    } else {
+                        mut_i = mut_i + 2u64
+                        let content_start: u64 = mut_i
+                        let close: u64 = mut_i
+                        let found_close: bool = false
+                        while close < clean.len() {
+                            if clean.byte(close) == 41u8 {
+                                break
+                            }
+                            close = close + 1u64
+                        }
+                        if close >= clean.len() || close == content_start {
+                            mut_ok = false
+                        } else if close + 2u64 > clean.len() || clean.byte(close + 1u64) != 32u8 {
+                            mut_ok = false
+                        } else {
+                            let mode_at: u64 = close + 2u64
+                            let modes: Vec<str> = []
+                            modes.push("native".clone())
+                            modes.push("vm".clone())
+                            modes.push("release".clone())
+                            modes.push("guarded".clone())
+                            modes.push("auto".clone())
+                            let matched_mode: bool = false
+                            for mode in modes {
+                                if gg_lit_at(clean.clone(), mode_at, mode.clone()) {
+                                    let tail_at: u64 = mode_at + mode.len()
+                                    if tail_at == clean.len() {
+                                        matched_mode = true
+                                    } else {
+                                        let j: u64 = tail_at
+                                        let tail_ws: bool = true
+                                        while j < clean.len() {
+                                            if !gg_is_ws_byte(clean.byte(j)) {
+                                                tail_ws = false
+                                            }
+                                            j = j + 1u64
+                                        }
+                                        if tail_ws {
+                                            matched_mode = true
+                                        }
+                                    }
+                                }
+                                if matched_mode {
+                                    break
+                                }
+                            }
+                            if matched_mode {
+                                return .Some(std.text.trim(prefix))
+                            }
+                        }
+                    }
+                }
+                from = pos + 1u64
+            }
+            .None => searching = false,
+        }
+    }
+    .None
+}
+
+priv fn parse_digits_at(s: str, start: u64) -> Option<(u64, u64)> {
+    if start >= s.len() {
+        return .None
+    }
+    let first: u8 = s.byte(start)
+    if first < 48u8 || first > 57u8 {
+        return .None
+    }
+    let mut_value: u64 = 0u64
+    let i: u64 = start
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if mut_value > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        mut_value = mut_value * 10u64 + digit
+        i = i + 1u64
+    }
+    .Some((mut_value, i))
+}
+
+priv fn match_summary(clean: str) -> Option<HarnessSummary> {
+    let status: str = ""
+    let at: u64 = 0u64
+    if clean.starts_with("ok ") {
+        status = "ok".clone()
+        at = 3u64
+    } else if clean.starts_with("fail ") {
+        status = "fail".clone()
+        at = 5u64
+    }
+    let body_start: u64 = at
+    if !gg_lit_at(clean.clone(), at, "listed=".clone()) { return .None }
+    at = at + 7u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => at = pair.1,
+        .None => return .None,
+    }
+    if !gg_lit_at(clean.clone(), at, " picked=".clone()) { return .None }
+    at = at + 8u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => at = pair.1,
+        .None => return .None,
+    }
+    if !gg_lit_at(clean.clone(), at, " executed=".clone()) { return .None }
+    at = at + 10u64
+    let g2_end: u64 = at
+    let g2: str = clean[body_start..g2_end].clone()
+    let executed: u64 = 0u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => {
+            executed = pair.0
+            at = pair.1
+        }
+        .None => return .None,
+    }
+    if !gg_lit_at(clean.clone(), at, " passed=".clone()) { return .None }
+    let g4: str = " passed=".clone()
+    at = at + 8u64
+    let passed: u64 = 0u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => {
+            passed = pair.0
+            at = pair.1
+        }
+        .None => return .None,
+    }
+    let g6_start: u64 = at
+    if !gg_lit_at(clean.clone(), at, " failed=".clone()) { return .None }
+    at = at + 8u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => at = pair.1,
+        .None => return .None,
+    }
+    if !gg_lit_at(clean.clone(), at, " skipped=".clone()) { return .None }
+    at = at + 9u64
+    let g6_end: u64 = at
+    let g6: str = clean[g6_start..g6_end].clone()
+    let skipped: u64 = 0u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => {
+            skipped = pair.0
+            at = pair.1
+        }
+        .None => return .None,
+    }
+    let g8_start: u64 = at
+    if !gg_lit_at(clean.clone(), at, " refused=".clone()) { return .None }
+    at = at + 9u64
+    match parse_digits_at(clean.clone(), at) {
+        .Some(pair) => at = pair.1,
+        .None => return .None,
+    }
+    let g8: str = clean[g8_start..clean.len()].clone()
+    .Some(HarnessSummary { status, g2, executed, g4, passed, g6, skipped, g8 })
+}
+
+priv fn rstrip_newlines(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 10u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn matches_pass_row(clean: str) -> bool {
+    let i: u64 = 0u64
+    let lead: bool = false
+    while i < clean.len() && gg_is_ws_byte(clean.byte(i)) {
+        lead = true
+        i = i + 1u64
+    }
+    if !lead || !gg_lit_at(clean.clone(), i, "pass cases=".clone()) {
+        return false
+    }
+    i = i + 11u64
+    match parse_digits_at(clean.clone(), i) {
+        .Some(pair) => {
+            let at: u64 = pair.1
+            at == clean.len() || gg_is_ws_byte(clean.byte(at))
+        }
+        .None => false,
+    }
+}
+
+priv fn flush_block(mut st: BlockState, user_show: bool, mut outputs: Vec<str>) {
+    if !st.active {
+        return
+    }
+    if st.skips.len() > 0u64 {
+        st.skipped_blocks = st.skipped_blocks + 1u64
+        if st.pass {
+            st.passed_skipped_blocks = st.passed_skipped_blocks + 1u64
+        }
+        for reason in st.skips {
+            st.skipped.push(SkipRecord {
+                test_name: st.name.clone(),
+                category: classify_skip(reason.clone()),
+                reason: reason.clone(),
+            })
+        }
+        if !st.pass {
+            for line in st.lines {
+                outputs.push(line.clone())
+            }
+        }
+    } else if user_show || !st.pass {
+        for line in st.lines {
+            outputs.push(line.clone())
+        }
+    }
+    st.active = false
+    st.name = "".clone()
+    st.lines.clear()
+    st.skips.clear()
+    st.pass = false
+}
+
+/// Parses `blood test` output, classifies skips, rewrites counters and enforces the allowlist.
+pub fn process_output(
+    raw_lines: [str],
+    rc: i32,
+    user_show: bool,
+    allowed_reasons: [str],
+    fail_on_unexpected: bool,
+) -> ProcessResult {
+    let outputs: Vec<str> = []
+    let st: BlockState = BlockState {
+        active: false,
+        name: "".clone(),
+        lines: [],
+        skips: [],
+        pass: false,
+        skipped_blocks: 0u64,
+        passed_skipped_blocks: 0u64,
+        skipped: [],
+    }
+    for raw in raw_lines {
+        let line: str = rstrip_newlines(raw.clone())
+        let clean: str = strip_ansi(line.clone())
+        match match_header(clean.clone()) {
+            .Some(name) => {
+                flush_block(mut st, user_show, mut outputs)
+                st.active = true
+                st.name = name
+                st.lines.clear()
+                st.skips.clear()
+                st.pass = false
+                st.lines.push(line)
+                continue
+            }
+            .None => {}
+        }
+        match match_summary(clean.clone()) {
+            .Some(sm) => {
+                flush_block(mut st, user_show, mut outputs)
+                for rec in st.skipped {
+                    outputs.push("skipped [${rec.category}] ${rec.test_name}: ${rec.reason}")
+                }
+                let executed: u64 = if sm.executed > st.skipped_blocks { sm.executed - st.skipped_blocks } else { 0u64 }
+                let passed: u64 = if sm.passed > st.passed_skipped_blocks { sm.passed - st.passed_skipped_blocks } else { 0u64 }
+                let skipped: u64 = sm.skipped + st.skipped_blocks
+                let prefix: str = if sm.status.len() > 0u64 { "${sm.status} " } else { "" }
+                let rewritten: str = "${prefix}${sm.g2}${executed}${sm.g4}${passed}${sm.g6}${skipped}${sm.g8}"
+                outputs.push(rewritten)
+                if st.skipped.len() > 0u64 {
+                    let counts: SkipCounts = count_skip_categories(st.skipped.view_of())
+                    outputs.push("skip categories: ${format_counts(counts)}")
+                }
+                continue
+            }
+            .None => {}
+        }
+        let marker_at: Option<u64> = find_sub(clean.clone(), MARKER.clone(), 0u64)
+        if st.active {
+            st.lines.push(line)
+            if matches_pass_row(clean.clone()) {
+                st.pass = true
+            }
+            if marker_at is .Some(pos) {
+                let reason: str = std.text.trim(clean[pos + MARKER.len()..clean.len()].clone())
+                st.skips.push(reason)
+            }
+            continue
+        }
+        if marker_at is .Some(pos) {
+            let reason: str = std.text.trim(clean[pos + MARKER.len()..clean.len()].clone())
+            st.skipped.push(SkipRecord {
+                test_name: "<unknown>".clone(),
+                category: classify_skip(reason.clone()),
+                reason,
+            })
+            st.skipped_blocks = st.skipped_blocks + 1u64
+            continue
+        }
+        outputs.push(line)
+    }
+    flush_block(mut st, user_show, mut outputs)
+    let unexpected: Vec<SkipRecord> = []
+    for rec in st.skipped {
+        let allowed: bool = false
+        for reason in allowed_reasons {
+            if rec.reason == reason {
+                allowed = true
+            }
+        }
+        if !allowed {
+            unexpected.push(rec.clone())
+        }
+    }
+    let exit_code: i32 = rc
+    if exit_code == 0i32 && fail_on_unexpected && unexpected.len() > 0u64 {
+        exit_code = 1i32
+    }
+    ProcessResult {
+        lines: outputs,
+        skipped: st.skipped,
+        unexpected,
+        category_counts: count_skip_categories(st.skipped.view_of()),
+        exit_code,
+    }
+}
+
+priv fn code_to_u8(code: i32) -> u8 {
+    if code < 0i32 {
+        let positive: i32 = -code
+        if positive <= 128i32 {
+            return (128i32 + positive).to_u8()
+        }
+        return 1u8
+    }
+    if code > 255i32 {
+        return 1u8
+    }
+    code.to_u8()
+}
+
+priv fn child_env_default_no_color() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let found: bool = false
+    for pair in std.sys.Env.vars() {
+        let key: str = pair.0.clone()
+        let value: str = pair.1.clone()
+        if key == "NO_COLOR" {
+            found = true
+        }
+        entries.push("${key}=${value}")
+    }
+    if !found {
+        entries.push("NO_COLOR=1".clone())
+    }
+    entries
+}
+
+priv fn exact_contains(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the test-gate with already parsed options, using `stdin_text` only in `--stdin` mode.
+pub fn run_test_gate_options(
+    opts: HarnessOptions,
+    stdin_text: str,
+) -> GateRun needs { std.sys.Process, std.sys.Env } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw_lines: Vec<str> = []
+    let rc: i32 = 0i32
+    let spawn_failed: bool = false
+
+    if opts.stdin_mode {
+        raw_lines = split_output_lines(stdin_text.clone())
+        rc = opts.stdin_rc
+    } else {
+        let run_args: Vec<str> = []
+        for a in opts.blood_args {
+            run_args.push(a.clone())
+        }
+        if !opts.user_show {
+            run_args.push("--show-output".clone())
+        }
+        if !exact_contains(run_args.view_of(), "--no-color".clone()) {
+            run_args.push("--no-color".clone())
+        }
+        let cmd = std.sys.command("blood".clone())
+        std.sys.arg(mut cmd, "test".clone())
+        for a in run_args {
+            std.sys.arg(mut cmd, a.clone())
+        }
+        cmd.stdout = .Capture
+        cmd.stderr = .MergeStdout
+        cmd.env = std.Option.Some(child_env_default_no_color())
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(proc_out) => {
+                raw_lines = split_output_lines(proc_out.stdout.clone())
+                rc = gg_exit_to_i32(proc_out.status)
+            }
+            .Err(e) => {
+                push_line(mut err, "test-harness: cannot run blood: ${e.kind.message()}")
+                spawn_failed = true
+            }
+        }
+    }
+    if spawn_failed {
+        return finish_run(127u8, out, err)
+    }
+    let result: ProcessResult = process_output(
+        raw_lines.view_of(),
+        rc,
+        opts.user_show,
+        opts.allowed_reasons.view_of(),
+        opts.fail_on_unexpected,
+    )
+    for line in result.lines {
+        push_line(mut out, line)
+    }
+    if opts.fail_on_unexpected && result.unexpected.len() > 0u64 {
+        push_line(mut err, "test-harness: FAIL (unexpected skip(s): ${result.unexpected.len()})")
+        for rec in result.unexpected {
+            push_line(mut err, "  unexpected skipped [${rec.category}] ${rec.test_name}: ${rec.reason}")
+        }
+    }
+    finish_run(code_to_u8(result.exit_code), out, err)
+}
+
+/// Parses CLI args and runs the test-gate using an explicit stdin payload.
+pub fn execute_test_gate_with_input(
+    args: [str],
+    stdin_text: str,
+) -> GateRun needs { std.sys.Process, std.sys.Env } {
+    let opts: HarnessOptions = match parse_harness_args(args) {
+        .Ok(v) => v,
+        .Err(message) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let err: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_line(mut err, "test-harness: invalid arguments: ${message}")
+            return finish_run(2u8, out, err)
+        }
+    }
+    run_test_gate_options(opts, stdin_text)
+}
+
+/// Parses CLI args and runs the test-gate, reading stdin only in `--stdin` mode.
+pub fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let opts: HarnessOptions = match parse_harness_args(args) {
+        .Ok(v) => v,
+        .Err(message) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let err: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_line(mut err, "test-harness: invalid arguments: ${message}")
+            return finish_run(2u8, out, err)
+        }
+    }
+    let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "".clone() }
+    run_test_gate_options(opts, stdin_text)
+}

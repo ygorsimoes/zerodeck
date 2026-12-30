@@ -2,6 +2,14 @@
   "schema": 1,
   "license_source": "Upstream package metadata from the pinned Blood repository (https://github.com/anomalyco/blood.git, MIT) at commit c3b7430d145ebedb7248e0b92a86780d14c8c211; package.blood carries no license field, so this sidecar records the reviewed SPDX license for each package.lock entry.",
   "packages": {
+    "binfmt": {
+      "version": "0.1.0",
+      "url": "https://github.com/anomalyco/blood.git",
+      "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211",
+      "hash": "blake3:834fe1b6e8cd42ef968871dc719f51249f20042660ae975f1c6d809efd31c1b3",
+      "path": "pkg/binfmt",
+      "license": "MIT"
+    },
     "html": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",

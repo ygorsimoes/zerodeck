@@ -35,24 +35,14 @@ priv struct TokenFlags {
     priv error: bool,
 }
 
-priv fn collect_token_flags(events: [std.sys.PollEvent], token: std.sys.Token) -> TokenFlags {
-    let flags = TokenFlags {
+priv fn empty_token_flags() -> TokenFlags {
+    TokenFlags {
         matched: false,
         readable: false,
         writable: false,
         hangup: false,
         error: false,
     }
-    for ev in events {
-        if ev.token.raw == token.raw {
-            flags.matched = true
-            if ev.readable { flags.readable = true }
-            if ev.writable { flags.writable = true }
-            if ev.hangup { flags.hangup = true }
-            if ev.error { flags.error = true }
-        }
-    }
-    flags
 }
 
 priv fn tx_pending_len(tx_buf: std.bytes.Bytes, tx_off: u64) -> u64 {
@@ -162,6 +152,7 @@ priv fn drive_conn_turn(
         close_after_flush,
         dead,
         close_reason,
+        plugin_event_skipped,
     } = move conn
 
     let cur = move duplex
@@ -232,23 +223,30 @@ priv fn drive_conn_turn(
         }
     }
 
-    // 2. Timer deadline path (`Session.poll(now_ns)`).
+    // 2. Timer deadline path: call `Session.poll(now_ns)` only when a deadline is due
+    // (or once on an unanchored open session to initialize its keepalive schedule).
     if !dead {
-        let actions = session.poll(now_ns)
-        for act in move actions {
-            match move act {
-                .SendPing { frame } => {
-                    tx_buf.push_bytes(frame.view_of())
-                    report.pings_sent = report.pings_sent + 1u64
-                }
-                .CloseIdle { frame, .. } => {
-                    tx_buf.push_bytes(frame.view_of())
-                    report.close_idle = report.close_idle + 1u64
-                    close_after_flush = true
-                    close_reason = .IdleTimeout
-                }
-                .ExpireAwaiting { ids } => {
-                    report.expired_awaiting = report.expired_awaiting + ids.len()
+        let should_poll = match session.next_deadline_ns() {
+            .Some(dl) => now_ns >= dl,
+            .None => session.state() == .Open,
+        }
+        if should_poll {
+            let actions = session.poll(now_ns)
+            for act in move actions {
+                match move act {
+                    .SendPing { frame } => {
+                        tx_buf.push_bytes(frame.view_of())
+                        report.pings_sent = report.pings_sent + 1u64
+                    }
+                    .CloseIdle { frame, .. } => {
+                        tx_buf.push_bytes(frame.view_of())
+                        report.close_idle = report.close_idle + 1u64
+                        close_after_flush = true
+                        close_reason = .IdleTimeout
+                    }
+                    .ExpireAwaiting { ids } => {
+                        report.expired_awaiting = report.expired_awaiting + ids.len()
+                    }
                 }
             }
         }
@@ -293,6 +291,7 @@ priv fn drive_conn_turn(
         close_after_flush,
         dead,
         close_reason,
+        plugin_event_skipped,
     }
     if should_close {
         ConnTurnOutcome.Close { conn: move rebuilt }

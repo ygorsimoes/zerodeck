@@ -266,7 +266,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("apps/recover", gp_str_list(["recover_reader"])),
         g_set("apps/release", gp_str_list([
             "archives", "contracts", "dns_native", "hash", "gateway_fetch", "host",
-            "network_policy", "tls_native", "trust_crypto",
+            "network_policy", "semver", "tar", "tls_native", "toml", "trust_crypto",
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
         g_set("tools/dto-gen", []),

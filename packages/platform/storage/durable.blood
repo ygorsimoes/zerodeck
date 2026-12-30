@@ -55,7 +55,7 @@ namespace storage
 
 const MAX_TEMP_ATTEMPTS: u64 = 16u64
 
-fn parent_dir(path: str) -> str {
+priv fn parent_dir(path: str) -> str {
     try {
         let p = std.path.parent_in(.Posix, path)?
         if p.len() == 0u64 { "." } else { p }
@@ -64,7 +64,7 @@ fn parent_dir(path: str) -> str {
     }
 }
 
-fn leaf_name(path: str) -> str {
+priv fn leaf_name(path: str) -> str {
     try {
         let n = std.path.file_name_in(.Posix, path)?
         if n.len() == 0u64 { "zerodeck" } else { n }
@@ -73,7 +73,7 @@ fn leaf_name(path: str) -> str {
     }
 }
 
-fn ensure_parent_dir(parent: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
+priv fn ensure_parent_dir(parent: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
     if parent == "." {
         return .Ok(())
     }
@@ -87,7 +87,7 @@ fn ensure_parent_dir(parent: str) -> Result<(), PlatformError> needs { std.sys.F
 
 /// Applies `mode` to a native descriptor without depending on process `umask`. Virtual layers
 /// (`MemFs`, `SimFs`) do not track POSIX permission bits and return `None` from `native_fd`.
-fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
+priv fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
     if std.sys.Fs.native_fd(fd) is .None {
         return .Ok(())
     }
@@ -101,7 +101,7 @@ fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), PlatformEr
 
 /// Mode of an existing target regular file, or `None` when absent/non-regular/virtual.
 /// On native filesystems, mode `0000` is a real permission word and is preserved.
-fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
+priv fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
     let res: Result<std.sys.Stat, std.sys.IoError> = try {
         Result.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
     } catch {
@@ -170,7 +170,7 @@ pub fn write_durable(
 /// Opens an exclusive sibling temp file for `leaf` in `parent`, retrying up to
 /// `MAX_TEMP_ATTEMPTS` names with `O_EXCL` and initial `file_mode` (still filtered by `umask`;
 /// callers apply the exact mode via `apply_file_mode` before writing).
-fn open_unique_temp(
+priv fn open_unique_temp(
     parent: str,
     leaf: str,
     file_mode: u32,
@@ -204,7 +204,7 @@ fn open_unique_temp(
     .Err(.Io { path: std.path.join_in(.Posix, parent, leaf), detail: "could not allocate exclusive temp file" })
 }
 
-fn write_sync_close_fd(
+priv fn write_sync_close_fd(
     move fd: std.os.Fd,
     path: str,
     bytes: [u8],
@@ -268,10 +268,17 @@ pub fn write_durable_mode(
         .Err(err) => return .Err(err),
     }
     let tmp_os = std.path.OsPath.from_str(tmp_path)
+    // Use `defer` with a flag rather than `errdefer`: Blood `errdefer` only runs on `fail`, not
+    // on `return .Err(...)`, and this function returns `Result`.
+    let published = false
+    defer {
+        if !published {
+            let _ = try std.sys.Fs.remove_os(tmp_os)
+        }
+    }
 
     let write_res = write_sync_close_fd(move fd, tmp_path, bytes, file_mode, sync_mode)
     if write_res is .Err(err) {
-        let _ = try std.sys.Fs.remove_os(tmp_os)
         return .Err(err)
     }
 
@@ -279,12 +286,12 @@ pub fn write_durable_mode(
         std.sys.Fs.rename_os(tmp_os, target_os)?
         .Ok(())
     } catch {
-        e => .Err(io_error(path.clone(), e)),
+        e => .Err(io_error(path, e)),
     }
     if rename_res is .Err(err) {
-        let _ = try std.sys.Fs.remove_os(tmp_os)
         return .Err(err)
     }
+    published = true
 
     sync_dir(parent)
 }
@@ -319,11 +326,19 @@ pub fn write_new_exclusive(
         e => return .Err(io_error(path, e)),
     }
 
+    // Use `defer` with a flag rather than `errdefer` (which only runs on `fail`, not `return .Err`).
+    let written = false
+    defer {
+        if !written {
+            let _ = try std.sys.Fs.remove_os(path_os)
+        }
+    }
+
     let write_res = write_sync_close_fd(move fd, path, bytes, file_mode, sync_mode)
     if write_res is .Err(err) {
-        let _ = try std.sys.Fs.remove_os(path_os)
         return .Err(err)
     }
+    written = true
 
     sync_dir(parent)
 }
@@ -345,7 +360,7 @@ pub fn write_atomic_no_sync(path: str, bytes: [u8]) -> Result<(), PlatformError>
 }
 
 /// Applies the exact mode to a newly created directory through its descriptor (native layers).
-fn apply_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs { std.sys.Fs } {
+priv fn apply_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs { std.sys.Fs } {
     let fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, mode)?
     } catch {

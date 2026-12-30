@@ -17,9 +17,9 @@ pub const FIXTURE_TEMPLATE_VERSION: str = "0.1.0"
 /// Number of echo fixture copies installed for v1 runs.
 pub const FIXTURE_COUNT_V1: u64 = 1u64
 /// Identifier of the Python stdlib WebSocket/HTTP transport adapter.
-pub const TRANSPORT_BACKEND_NAME: str = "python-stdlib-websocket"
+pub const TRANSPORT_BACKEND_NAME: str = "native-pkg-http"
 /// Human-readable description of the transport adapter and where RTT is measured.
-pub const TRANSPORT_DESCRIPTION: str = "stdlib-only Python adapter; JSONL over stdio; loopback HTTP/WS with no TLS; RTT measured inside the adapter at the socket with time.monotonic_ns"
+pub const TRANSPORT_DESCRIPTION: str = "native Blood HTTP/WebSocket client on pkg/http over loopback TCP; no TLS; RTT measured in-process at the socket with std.perf.now_ns"
 /// Environment mode label: headless loopback with CEF disabled.
 pub const BENCH_MODE_HEADLESS: str = "headless-loopback"
 /// Environment scope label: each target runs in an isolated per-run scratch tree.
@@ -27,7 +27,7 @@ pub const BENCH_SCOPE_ISOLATED: str = "single-target-isolated"
 /// Deterministic execution-order note recorded in reports.
 pub const BENCH_EXECUTION_ORDER: str = "targets in CLI order; scenarios startup -> idle -> rpc (deterministic)"
 /// Measurement notes recorded in `environment.json` and `report.md`.
-pub const BENCH_NOTES: str = "headless loopback; CEF disabled; startup measurement includes daemon readiness probe and transport adapter spawn/setup"
+pub const BENCH_NOTES: str = "headless loopback; CEF disabled; startup measurement includes daemon readiness probe in-process (no external transport adapter)"
 /// Algorithm label recorded alongside the fixture fingerprint.
 pub const FIXTURE_FINGERPRINT_ALGORITHM: str = "fnv1a32 (non-cryptographic)"
 
@@ -1193,10 +1193,9 @@ pub fn collect_environment(
     let toolchain: ToolchainInfo = collect_toolchain_info()
     let host: HostInfo = collect_host_info()
     let uid: u64 = (std.os.current_euid() ?? 0u32).to_u64()
-    let transport_file: str = transport_path()
     let transport = TransportInfo {
         backend: TRANSPORT_BACKEND_NAME.clone(),
-        file: transport_file,
+        file: "in-process (bench/rpc.blood)".clone(),
         description: TRANSPORT_DESCRIPTION.clone(),
     }
     let cgroup: CgroupEnvInfo = collect_cgroup_info()

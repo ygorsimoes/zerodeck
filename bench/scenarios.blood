@@ -459,7 +459,7 @@ priv fn run_startup_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let first_err_class: Option<str> = .None
     let first_err_detail: Option<str> = .None
@@ -576,7 +576,7 @@ priv fn run_idle_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let target_name: str = TargetId.as_str(target)
     let home: str = "${scratch_root}/idle/${target_name}/0"
@@ -870,7 +870,7 @@ priv fn run_rpc_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let target_name: str = TargetId.as_str(target)
     let home: str = "${scratch_root}/rpc/${target_name}/0"
@@ -1175,6 +1175,9 @@ pub fn execute(
     std.sys.Process,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
 } {
     let checked: Config = preflight(config)?
     let daemon_bin: str = resolve_daemon_bin()

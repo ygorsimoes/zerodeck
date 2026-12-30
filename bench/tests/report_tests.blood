@@ -81,7 +81,7 @@ priv fn rt_env(run_id: str) -> EnvironmentInfo {
         transport_backend: TRANSPORT_BACKEND_NAME.clone(),
         transport: TransportInfo {
             backend: TRANSPORT_BACKEND_NAME.clone(),
-            file: "bench/transport.py".clone(),
+            file: "in-process (bench/rpc.blood)".clone(),
             description: TRANSPORT_DESCRIPTION.clone(),
         },
         cgroup: CgroupEnvInfo {
@@ -313,7 +313,7 @@ test "environment JSON carries schema_version 1 fields and null plus reason for 
     assert rt_str(doc.clone(), "run_id") == "20261227T100000Z-smoke-zerodeck-all"
     assert rt_str(doc.clone(), "created_at") == "2026-12-27T10:00:00Z"
     assert rt_str(doc.clone(), "profile") == "smoke"
-    assert rt_str(doc.clone(), "transport_backend") == "python-stdlib-websocket"
+    assert rt_str(doc.clone(), "transport_backend") == "native-pkg-http"
     assert rt_str(doc.clone(), "mode") == "headless-loopback"
     assert rt_str(doc.clone(), "scope") == "single-target-isolated"
     assert rt_str(doc.clone(), "notes").contains("CEF disabled")
@@ -350,7 +350,7 @@ test "environment JSON carries schema_version 1 fields and null plus reason for 
     assert rt_str(fixture, "fingerprint_algorithm").contains("non-cryptographic")
 
     let transport = rt_field(doc, "transport")
-    assert rt_str(transport.clone(), "backend") == "python-stdlib-websocket"
+    assert rt_str(transport.clone(), "backend") == "native-pkg-http"
     assert rt_str(transport, "description").len() > 0u64
 }
 

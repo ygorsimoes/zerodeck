@@ -301,8 +301,31 @@ test "graph cli parses flags, help and rejects invalid usage" {
     assert std.text.contains(help_text(), "graph")
 }
 
-test "graph rejects bench dep, caps and test_caps outside bench ceilings" {
+test "graph permits pkg/http for non-shipped bench and rejects sibling deps" {
     provide { std.sys.SystemFs } {
+        let td_ok = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-http")?
+        defer std.r#test.TempDir.close_quiet(move td_ok)
+        let ok_root: str = td_ok.path().clone()
+        gt_setup(ok_root.clone())
+        let tls_io: str = std.text.concat("tls", ".io")
+        gt_write_file(
+            ok_root.clone(),
+            "package.lock".clone(),
+            "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n    LockedDep {\n      name: \"tls\"\n      caps: [.Fs]\n    }\n    LockedDep {\n      name: \"http\"\n      deps: [\"tls\", \"${tls_io}\"]\n      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]\n    }\n  ]\n}\n".clone(),
+        )
+        gt_write_file(
+            ok_root.clone(),
+            "bench/package.blood".clone(),
+            gt_bench_manifest(
+                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[Dep { name: \"contracts\", caps: [] }, Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: false }]".clone(),
+            ),
+        )
+        let ok_report: GraphReport = check_graph_files(ok_root)
+        assert ok_report.is_ok()
+        assert ok_report.packages == 13u64
+
         let td_dep = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-dep")?
         defer std.r#test.TempDir.close_quiet(move td_dep)
         let dep_root: str = td_dep.path().clone()
@@ -311,15 +334,41 @@ test "graph rejects bench dep, caps and test_caps outside bench ceilings" {
             dep_root.clone(),
             "bench/package.blood".clone(),
             gt_bench_manifest(
-                "[.Stdio, .Process, .Env, .Fs, .Clock]".clone(),
-                "[.Env, .Fs, .Process, .Clock]".clone(),
-                "[Dep { name: \"contracts\", caps: [] }, Dep { name: \"http\", caps: [] }]".clone(),
+                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[Dep { name: \"contracts\", caps: [] }, Dep { name: \"tls\", caps: [.Fs] }]".clone(),
             ),
         )
         let dep_report: GraphReport = check_graph_files(dep_root)
         assert !dep_report.is_ok()
-        assert gt_errors_contain(dep_report.errors.view_of(), "bench (bench) depends on 'http' outside the AGENTS.md §2/§4 allowed dependencies".clone())
+        assert gt_errors_contain(dep_report.errors.view_of(), "bench (bench) depends on 'tls' outside the AGENTS.md §2/§4 allowed dependencies".clone())
 
+        let td_ffi = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-http-ffi")?
+        defer std.r#test.TempDir.close_quiet(move td_ffi)
+        let ffi_root: str = td_ffi.path().clone()
+        gt_setup(ffi_root.clone())
+        gt_write_file(
+            ffi_root.clone(),
+            "package.lock".clone(),
+            "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n    LockedDep {\n      name: \"tls\"\n      caps: [.Fs]\n    }\n    LockedDep {\n      name: \"http\"\n      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]\n    }\n  ]\n}\n".clone(),
+        )
+        gt_write_file(
+            ffi_root.clone(),
+            "bench/package.blood".clone(),
+            gt_bench_manifest(
+                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[Dep { name: \"contracts\", caps: [] }, Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }]".clone(),
+            ),
+        )
+        let ffi_report: GraphReport = check_graph_files(ffi_root)
+        assert !ffi_report.is_ok()
+        assert gt_errors_contain(ffi_report.errors.view_of(), "bench (bench) uses allow_ffi on pkg/http".clone())
+    }
+}
+
+test "graph rejects bench caps and test_caps outside bench ceilings" {
+    provide { std.sys.SystemFs } {
         let td_caps = std.r#test.TempDir.new_in("/tmp", "zd-policy-graph-bench-caps")?
         defer std.r#test.TempDir.close_quiet(move td_caps)
         let caps_root: str = td_caps.path().clone()
@@ -328,8 +377,8 @@ test "graph rejects bench dep, caps and test_caps outside bench ceilings" {
             caps_root.clone(),
             "bench/package.blood".clone(),
             gt_bench_manifest(
-                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net]".clone(),
-                "[.Env, .Fs, .Process, .Clock]".clone(),
+                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net, .Random, .Scheduler, .Tty]".clone(),
+                "[.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler]".clone(),
                 "[Dep { name: \"contracts\", caps: [] }]".clone(),
             ),
         )
@@ -346,8 +395,8 @@ test "graph rejects bench dep, caps and test_caps outside bench ceilings" {
             test_root.clone(),
             "bench/package.blood".clone(),
             gt_bench_manifest(
-                "[.Stdio, .Process, .Env, .Fs, .Clock]".clone(),
-                "[.Env, .Fs, .Process, .Clock, .Net]".clone(),
+                "[.Stdio, .Process, .Env, .Fs, .Clock, .Net, .Random, .Scheduler]".clone(),
+                "[.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler, .Tty]".clone(),
                 "[Dep { name: \"contracts\", caps: [] }]".clone(),
             ),
         )

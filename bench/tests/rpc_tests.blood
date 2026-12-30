@@ -1,36 +1,12 @@
-/// Pure tests for `bench/rpc.blood` JSON request encoding, response parsing, error mapping,
-/// readiness payload checks, plugin set verification, echo payload verification, and token
-/// redaction. No subprocesses, no network, no capabilities (`test_caps: []`).
+/// Pure tests for `bench/rpc.blood` WebSocket envelope encoding/parsing, readiness payload
+/// checks, plugin set verification, echo payload verification, token redaction and timeout
+/// bounds. No subprocesses, no network, no capabilities.
 namespace bench
 
-test "encode_http_get_req and encode_http_get_auth_req produce valid adapter JSON" {
-    let plain = encode_http_get_req(1337u16, "/healthz", 2000u64)
-    let v = try std.json.Value.parse(plain)
-    match v {
-        .Ok(obj) => {
-            assert obj.get_view("op").get()?.as_str() == .Some("http_get")
-            assert obj.get_view("port").get()?.as_u64() == .Some(1337u64)
-            assert obj.get_view("path").get()?.as_str() == .Some("/healthz")
-            assert obj.get_view("timeout_ms").get()?.as_u64() == .Some(2000u64)
-        }
-        .Err(_) => assert false,
-    }
-
-    let authed = encode_http_get_auth_req(1337u16, "/readyz", "tok-123", 3000u64)
-    let va = try std.json.Value.parse(authed)
-    match va {
-        .Ok(obj) => {
-            let hdrs = obj.get_view("headers").get()?
-            assert hdrs.get_view("X-Decky-Auth").get()?.as_str() == .Some("tok-123")
-        }
-        .Err(_) => assert false,
-    }
-}
-
-test "encode_call_req validates JSON array args and rejects invalid inputs" {
-    match encode_call_req(7u64, "utilities/ping", "[]", 5000u64) {
+test "encode_ws_call validates JSON array args and rejects invalid inputs" {
+    match encode_ws_call(7u64, "utilities/ping", "[]") {
         .Ok(line) => {
-            assert line.contains("\"op\":\"call\"")
+            assert line.contains("\"type\":0")
             assert line.contains("\"id\":7")
             assert line.contains("\"route\":\"utilities/ping\"")
             assert line.contains("\"args\":[]")
@@ -38,103 +14,90 @@ test "encode_call_req validates JSON array args and rejects invalid inputs" {
         .Err(_) => assert false,
     }
 
-    assert encode_call_req(1u64, "", "[]", 5000u64) is .Err { .. }
-    assert encode_call_req(1u64, "utilities/ping", "{}", 5000u64) is .Err { .. }
-    assert encode_call_req(1u64, "utilities/ping", "not-json", 5000u64) is .Err { .. }
+    assert encode_ws_call(1u64, "", "[]") is .Err { .. }
+    assert encode_ws_call(1u64, "utilities/ping", "{}") is .Err { .. }
+    assert encode_ws_call(1u64, "utilities/ping", "not-json") is .Err { .. }
 }
 
-test "encode_pipeline_req assigns sequential ids and rejects zero max_in_flight" {
-    let reqs: Vec<CallRequest> = [
-        CallRequest { route: "utilities/ping", args_json: "[]" },
-        CallRequest { route: "loader/get_plugins", args_json: "[]" },
-    ]
-    match encode_pipeline_req(10u64, reqs.clone(), 4u64, 5000u64) {
-        .Ok(line) => {
-            assert line.contains("\"op\":\"pipeline\"")
-            assert line.contains("\"id\":10")
-            assert line.contains("\"id\":11")
-            assert line.contains("\"max_in_flight\":4")
+test "encode_ws_ack encodes compact ack frame and parses as type 3 envelope" {
+    let ack = encode_ws_ack(42u64)
+    assert ack.contains("\"type\":3")
+    assert ack.contains("\"id\":42")
+    match parse_ws_envelope(ack) {
+        .Ok(env) => {
+            assert env.msg_type == 3i64
+            assert env.id == .Some(42u64)
         }
         .Err(_) => assert false,
     }
-    assert encode_pipeline_req(10u64, reqs, 0u64, 5000u64) is .Err { .. }
 }
 
-test "parse_http_get_resp and parse_open_resp handle success and error envelopes" {
-    match parse_http_get_resp("{\"ok\":true,\"status\":200,\"body\":\"ok\",\"elapsed_ns\":42}") {
-        .Ok(resp) => {
-            assert resp.status == 200u16
-            assert resp.body == "ok"
-            assert resp.elapsed_ns == 42u64
+test "parse_ws_envelope maps reply, error, discard, event and malformed frames" {
+    match parse_ws_envelope("{\"type\":1,\"id\":3,\"result\":\"pong\"}") {
+        .Ok(env) => {
+            assert env.msg_type == 1i64
+            assert env.id == .Some(3u64)
+            assert env.has_result
+            assert env.result_json == .Some("\"pong\"")
+            assert !env.has_error
         }
         .Err(_) => assert false,
     }
-    match parse_http_get_resp("{\"ok\":false,\"error_class\":\"timeout\",\"message\":\"boom\"}") {
-        .Ok(_) => assert false,
-        .Err(err) => {
-            assert err.class == "timeout"
-            assert err.message == "boom"
-        }
-    }
-    assert parse_http_get_resp("{\"ok\":true,\"status\":999,\"body\":\"\",\"elapsed_ns\":1}") is .Err { .. }
-    assert parse_http_get_resp("{bad json") is .Err { .. }
 
-    match parse_open_resp("{\"ok\":true,\"elapsed_ns\":1234}") {
-        .Ok(ns) => assert ns == 1234u64,
+    match parse_ws_envelope("{\"type\":-1,\"id\":4,\"error\":{\"name\":\"E\",\"message\":\"bad\"}}") {
+        .Ok(env) => {
+            assert env.msg_type == -1i64
+            assert env.id == .Some(4u64)
+            assert env.has_error
+            assert !env.has_result
+            let .Some(ej) = env.error_json else {
+                assert false
+                return
+            }
+            assert ej.contains("\"name\":\"E\"")
+        }
         .Err(_) => assert false,
     }
-    match parse_open_resp("{\"ok\":false,\"error_class\":\"protocol\",\"message\":\"bad accept\"}") {
-        .Ok(_) => assert false,
-        .Err(err) => {
-            assert err.class == "protocol"
-            assert err.message.contains("bad accept")
+
+    match parse_ws_envelope("{\"type\":2,\"id\":9}") {
+        .Ok(env) => {
+            assert env.msg_type == 2i64
+            assert env.id == .Some(9u64)
+            assert !env.has_result
         }
+        .Err(_) => assert false,
     }
+    match parse_ws_envelope("{\"type\":5,\"event\":\"x\"}") {
+        .Ok(env) => {
+            assert env.msg_type == 5i64
+            assert env.id is .None
+        }
+        .Err(_) => assert false,
+    }
+
+    assert parse_ws_envelope("not json") is .Err { .. }
+    assert parse_ws_envelope("[]") is .Err { .. }
+    assert parse_ws_envelope("{\"id\":1}") is .Err { .. }
+    assert parse_ws_envelope("{\"type\":true,\"id\":1}") is .Err { .. }
+    assert parse_ws_envelope("{\"type\":\"1\",\"id\":1}") is .Err { .. }
 }
 
-test "parse_call_sample maps replies, error frames, id mismatches and malformed payloads" {
-    let ok = parse_call_sample("{\"ok\":true,\"id\":3,\"elapsed_ns\":99,\"value\":\"pong\"}", 3u64)
-    assert ok.ok
-    assert ok.elapsed_ns == .Some(99u64)
-    assert ok.error_class is .None
-    assert ok.value_json == .Some("\"pong\"")
-
-    let err_frame = parse_call_sample(
-        "{\"ok\":false,\"id\":4,\"elapsed_ns\":50,\"error_class\":\"error_frame\",\"error\":{\"name\":\"E\",\"message\":\"bad\"}}",
-        4u64,
-    )
-    assert !err_frame.ok
-    assert err_frame.elapsed_ns == .Some(50u64)
-    assert err_frame.error_class == .Some("error_frame")
-    let .Some(ej) = err_frame.error_json else {
-        assert false
-        return
+test "parse_ws_envelope rejects missing, bool and string ids via id=None" {
+    let missing = parse_ws_envelope("{\"type\":1,\"result\":\"pong\"}")
+    match missing {
+        .Ok(env) => assert env.id is .None,
+        .Err(_) => assert false,
     }
-    assert ej.contains("\"name\":\"E\"")
-
-    let mismatch = parse_call_sample("{\"ok\":true,\"id\":9,\"elapsed_ns\":10,\"value\":\"pong\"}", 4u64)
-    assert !mismatch.ok
-    assert mismatch.error_class == .Some("protocol")
-
-    let broken = parse_call_sample("not json", 1u64)
-    assert !broken.ok
-    assert broken.error_class == .Some("protocol")
-}
-
-test "parse_pipeline_resp preserves order and fails closed on wrong length" {
-    let line = "{\"ok\":true,\"window_ns\":4242,\"results\":[{\"ok\":true,\"id\":20,\"elapsed_ns\":11,\"value\":1},{\"ok\":false,\"id\":21,\"error_class\":\"timeout\",\"message\":\"late\"}]}"
-    let samples = parse_pipeline_resp(line, 20u64, 2u64)
-    assert samples.window_ns == 4242u64
-    assert samples.samples.len() == 2u64
-    assert samples.samples[0u64].ok
-    assert samples.samples[0u64].elapsed_ns == .Some(11u64)
-    assert !samples.samples[1u64].ok
-    assert samples.samples[1u64].error_class == .Some("timeout")
-
-    let bad_len = parse_pipeline_resp(line, 20u64, 3u64)
-    assert bad_len.samples.len() == 3u64
-    assert !bad_len.samples[0u64].ok
-    assert bad_len.samples[0u64].error_class == .Some("protocol")
+    let bad_bool = parse_ws_envelope("{\"type\":1,\"id\":true,\"result\":\"pong\"}")
+    match bad_bool {
+        .Ok(env) => assert env.id is .None,
+        .Err(_) => assert false,
+    }
+    let bad_string = parse_ws_envelope("{\"type\":1,\"id\":\"7\",\"result\":\"pong\"}")
+    match bad_string {
+        .Ok(env) => assert env.id is .None,
+        .Err(_) => assert false,
+    }
 }
 
 test "parse_readyz_payload handles optional frontend_ready" {
@@ -216,45 +179,6 @@ test "redact_token scrubs exact token occurrences" {
     assert !scrubbed.contains("tok-secret-999")
     assert scrubbed.contains("[REDACTED]")
     assert redact_token("clean message", "") == "clean message"
-}
-
-test "parse_call_sample rejects missing/bool/string id and mismatched id (F3)" {
-    let missing = "{\"ok\":true,\"elapsed_ns\":1,\"value\":\"pong\"}"
-    let r_missing = parse_call_sample(missing, 7u64)
-    assert !r_missing.ok
-    assert r_missing.error_class == .Some("protocol".clone())
-
-    let bad_bool = "{\"ok\":true,\"id\":true,\"elapsed_ns\":1,\"value\":\"pong\"}"
-    let r_bool = parse_call_sample(bad_bool, 7u64)
-    assert !r_bool.ok
-    assert r_bool.error_class == .Some("protocol".clone())
-
-    let bad_string = "{\"ok\":true,\"id\":\"7\",\"elapsed_ns\":1,\"value\":\"pong\"}"
-    let r_string = parse_call_sample(bad_string, 7u64)
-    assert !r_string.ok
-    assert r_string.error_class == .Some("protocol".clone())
-
-    let mismatch = "{\"ok\":true,\"id\":8,\"elapsed_ns\":1,\"value\":\"pong\"}"
-    let r_mismatch = parse_call_sample(mismatch, 7u64)
-    assert !r_mismatch.ok
-    assert r_mismatch.error_class == .Some("protocol".clone())
-}
-
-test "parse_pipeline_resp requires window_ns and fails closed (F2)" {
-    let missing_window = "{\"ok\":true,\"results\":[{\"ok\":true,\"id\":1,\"elapsed_ns\":5,\"value\":\"pong\"}]}"
-    let pr = parse_pipeline_resp(missing_window, 1u64, 1u64)
-    assert pr.samples.len() == 1u64
-    assert !pr.samples[0].ok
-    assert pr.samples[0].error_class == .Some("protocol".clone())
-
-    let bad_window = "{\"ok\":true,\"window_ns\":\"fast\",\"results\":[{\"ok\":true,\"id\":1,\"elapsed_ns\":5,\"value\":\"pong\"}]}"
-    let pr2 = parse_pipeline_resp(bad_window, 1u64, 1u64)
-    assert pr2.samples[0].error_class == .Some("protocol".clone())
-
-    let ok = "{\"ok\":true,\"window_ns\":12345,\"results\":[{\"ok\":true,\"id\":1,\"elapsed_ns\":5,\"value\":\"pong\"}]}"
-    let pr3 = parse_pipeline_resp(ok, 1u64, 1u64)
-    assert pr3.window_ns == 12345u64
-    assert pr3.samples[0].ok
 }
 
 test "probe_step_timeout bounds each step by the remaining deadline (S2)" {

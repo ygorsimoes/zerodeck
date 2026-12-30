@@ -111,7 +111,10 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   the same recipe on each respective checkout/toolchain image on the same host/cgroup with the
   same `profile`, `ZERODECK_BENCH_IDLE_PLUGINS` and `ZERODECK_BENCH_CGROUP`; set
   `ZERODECK_BENCH_LABEL=0.0.26` / `0.0.28` and pass `ZERODECK_BENCH_COMMIT` if `.git` is not
-  mounted in the build container. Do not copy numbers across hosts or plugin counts.
+  mounted in the build container. To measure a previously built 0.0.26 daemon with the current
+  bench binary, place it under the workspace and set `ZERODECK_BENCH_DAEMON` plus the matching
+  `ZERODECK_BENCH_LABEL`/`ZERODECK_BENCH_COMMIT`. Do not copy numbers across hosts or plugin
+  counts.
 - Budget breaches are reviewed manually from the report; the benchmark suite has no threshold
   gate, no warning/strict environment switch, no composite score and no historical mixing. The
   `ZERODECK_PERF_STRICT` switch belonged to the retired script and is no longer read.

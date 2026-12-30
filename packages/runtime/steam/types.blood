@@ -42,7 +42,7 @@ pub fn CefClientStatus.default() -> CefClientStatus {
     }
 }
 
-fn client_incompatible(report: BootstrapReport) -> CefClientStatus {
+priv fn client_incompatible(report: BootstrapReport) -> CefClientStatus {
     CefClientStatus {
         runtime: "incompatible",
         strategy: bound_opt_str(report.strategy, MAX_DIAGNOSTIC_CHARS),
@@ -50,7 +50,7 @@ fn client_incompatible(report: BootstrapReport) -> CefClientStatus {
     }
 }
 
-fn client_ready(report: BootstrapReport) -> CefClientStatus {
+priv fn client_ready(report: BootstrapReport) -> CefClientStatus {
     CefClientStatus {
         runtime: "ready",
         strategy: bound_opt_str(report.strategy, MAX_DIAGNOSTIC_CHARS),

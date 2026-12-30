@@ -283,13 +283,36 @@ priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
     }
 }
 
-priv fn remaining_ms(deadline_ns: u64, phase: str) -> u64 needs { std.sys.Clock } fails { FetchError } {
+@derive(Copy, Eq)
+priv enum FetchPhase {
+    Resolve,
+    Connect,
+    Handshake,
+    RequestSend,
+    RequestBodySend,
+    ResponseHeaders,
+    BodyRead,
+}
+
+priv fn FetchPhase.as_str(phase: FetchPhase) -> str {
+    match phase {
+        .Resolve => "resolve",
+        .Connect => "connect",
+        .Handshake => "handshake",
+        .RequestSend => "request send",
+        .RequestBodySend => "request body send",
+        .ResponseHeaders => "response headers",
+        .BodyRead => "body read",
+    }
+}
+
+priv fn remaining_ms(deadline_ns: u64, phase: FetchPhase) -> u64 needs { std.sys.Clock } fails { FetchError } {
     if deadline_ns == 0u64 {
         return 0u64
     }
     let now = std.sys.Clock.now()
     if now >= deadline_ns {
-        fail FetchError.Timeout { phase: phase.clone() }
+        fail FetchError.Timeout { phase: phase.as_str() }
     }
     ((deadline_ns - now) + 999_999u64) / 1_000_000u64
 }
@@ -305,7 +328,7 @@ priv fn write_tls_all_with_deadline(
     tls: tls_native.TlsStream,
     data: [u8],
     deadline_ns: u64,
-    phase: str,
+    phase: FetchPhase,
 ) needs { FetchTls, std.sys.Clock } fails { FetchError } {
     let tmo_ms = remaining_ms(deadline_ns, phase)?
     let _ = try {
@@ -320,7 +343,7 @@ priv fn read_tls_some_with_deadline(
     mut out: std.bytes.Bytes,
     max_bytes: u64,
     deadline_ns: u64,
-    phase: str,
+    phase: FetchPhase,
 ) -> u64 needs { FetchTls, std.sys.Clock } fails { FetchError } {
     if max_bytes == 0u64 {
         return 0u64
@@ -362,11 +385,11 @@ priv fn wait_fd_ready(
     mut events: Vec<std.sys.PollEvent>,
     flag: std.sys.InterestFlag,
     deadline_ns: u64,
-    phase: str,
+    phase: FetchPhase,
 ) needs { std.sys.Poll, std.sys.Clock } fails { FetchError } {
     let rem = remaining_ns(deadline_ns)
     if rem is .Some(0u64) {
-        fail FetchError.Timeout { phase: phase.clone() }
+        fail FetchError.Timeout { phase: phase.as_str() }
     }
     let interest = std.sys.Interest.of(flag)
     let raw_fd = fd.borrow().raw_fd()
@@ -386,7 +409,7 @@ priv fn wait_fd_ready(
         }
     }
     if n == 0u64 {
-        fail FetchError.Timeout { phase: phase.clone() }
+        fail FetchError.Timeout { phase: phase.as_str() }
     }
 }
 
@@ -396,7 +419,7 @@ priv fn write_all_with_deadline(
     mut events: Vec<std.sys.PollEvent>,
     data: [u8],
     deadline_ns: u64,
-    phase: str,
+    phase: FetchPhase,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
     let off: u64 = 0u64
     while off < data.len() {
@@ -428,7 +451,7 @@ priv fn read_some_with_deadline(
     mut out: std.bytes.Bytes,
     max_bytes: u64,
     deadline_ns: u64,
-    phase: str,
+    phase: FetchPhase,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
     if max_bytes == 0u64 {
         return 0u64
@@ -559,7 +582,7 @@ priv fn read_stream_some(
     mut out: std.bytes.Bytes,
     max_bytes: u64,
     deadline_ns: u64,
-    phase: str,
+    phase: FetchPhase,
 ) -> u64 needs { FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
     if s.tls is .Some(t) {
         return read_tls_some_with_deadline(t, mut out, max_bytes, deadline_ns, phase)?
@@ -616,7 +639,7 @@ priv fn check_idle_timeout(last_activity_ns: u64, idle_timeout_ms: u64, now_ns: 
         return
     }
     if now_ns >= last_activity_ns && now_ns - last_activity_ns >= idle_timeout_ms * 1_000_000u64 {
-        fail FetchError.Timeout { phase: "body read" }
+        fail FetchError.Timeout { phase: FetchPhase.BodyRead.as_str() }
     }
 }
 
@@ -785,7 +808,7 @@ pub fn UpstreamStream.read_chunk(mut s: UpstreamStream) -> Option<Vec<u8>>
             let got = take_leftover_upto(mut s, want, mut out)
             if got == 0u64 {
                 let dl = deadline_from_ms(s.idle_timeout_ms)
-                got = read_stream_some(mut s, mut out, want, dl, "body read")?
+                got = read_stream_some(mut s, mut out, want, dl, .BodyRead)?
                 if got == 0u64 {
                     fail FetchError.Upstream { detail: "upstream truncated Content-Length body" }
                 }
@@ -801,7 +824,7 @@ pub fn UpstreamStream.read_chunk(mut s: UpstreamStream) -> Option<Vec<u8>>
             let got = take_leftover_upto(mut s, chunk_cap, mut out)
             if got == 0u64 {
                 let dl = deadline_from_ms(s.idle_timeout_ms)
-                got = read_stream_some(mut s, mut out, chunk_cap, dl, "body read")?
+                got = read_stream_some(mut s, mut out, chunk_cap, dl, .BodyRead)?
                 if got == 0u64 {
                     s.finished = true
                     return .None
@@ -841,7 +864,7 @@ pub fn UpstreamStream.read_chunk(mut s: UpstreamStream) -> Option<Vec<u8>>
                 }
                 let dl = deadline_from_ms(s.idle_timeout_ms)
                 let tmp = std.bytes.Bytes.with_capacity(chunk_cap)
-                let got = read_stream_some(mut s, mut tmp, chunk_cap, dl, "body read")?
+                let got = read_stream_some(mut s, mut tmp, chunk_cap, dl, .BodyRead)?
                 if got > 0u64 {
                     s.wire_buf.push_bytes(tmp.view_of())
                 }
@@ -891,9 +914,9 @@ priv fn exchange_tls(
     needs { FetchTls, std.sys.Clock }
 {
     let w_err: Option<FetchError> = try {
-        write_tls_all_with_deadline(tls_stream, req_head, hdr_deadline, "request send")?
+        write_tls_all_with_deadline(tls_stream, req_head, hdr_deadline, .RequestSend)?
         if body.len() > 0u64 {
-            write_tls_all_with_deadline(tls_stream, body, hdr_deadline, "request body send")?
+            write_tls_all_with_deadline(tls_stream, body, hdr_deadline, .RequestBodySend)?
         }
         .None
     } catch {
@@ -928,7 +951,7 @@ priv fn exchange_tls(
             }
             let want = DEFAULT_MAX_REPLY_HEAD_BYTES - rx.len()
             let read_cap = if want < 8192u64 { want } else { 8192u64 }
-            let got = read_tls_some_with_deadline(tls_stream, mut rx, read_cap, hdr_deadline, "response headers")?
+            let got = read_tls_some_with_deadline(tls_stream, mut rx, read_cap, hdr_deadline, .ResponseHeaders)?
             if got == 0u64 {
                 fail FetchError.Upstream { detail: "upstream closed connection before response headers" }
             }
@@ -952,9 +975,9 @@ priv fn exchange_plain(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let w_err: Option<FetchError> = try {
-        write_all_with_deadline(fd, mut poller, mut events, req_head, hdr_deadline, "request send")?
+        write_all_with_deadline(fd, mut poller, mut events, req_head, hdr_deadline, .RequestSend)?
         if body.len() > 0u64 {
-            write_all_with_deadline(fd, mut poller, mut events, body, hdr_deadline, "request body send")?
+            write_all_with_deadline(fd, mut poller, mut events, body, hdr_deadline, .RequestBodySend)?
         }
         .None
     } catch {
@@ -989,7 +1012,7 @@ priv fn exchange_plain(
             }
             let want = DEFAULT_MAX_REPLY_HEAD_BYTES - rx.len()
             let read_cap = if want < 8192u64 { want } else { 8192u64 }
-            let got = read_some_with_deadline(fd, mut poller, mut events, mut rx, read_cap, hdr_deadline, "response headers")?
+            let got = read_some_with_deadline(fd, mut poller, mut events, mut rx, read_cap, hdr_deadline, .ResponseHeaders)?
             if got == 0u64 {
                 fail FetchError.Upstream { detail: "upstream closed connection before response headers" }
             }
@@ -1183,7 +1206,7 @@ pub fn open_upstream_pinned(
             current.scheme,
             pin,
             cfg.connect_timeout_ms,
-            cfg.tls_ca_file.clone(),
+            cfg.tls_ca_file,
             req_head,
             body.view_of(),
             head_only,
@@ -1440,7 +1463,7 @@ priv fn abort_open_resources(mut o: UpstreamOpen) needs { HostResolver, FetchTls
 priv fn upstream_open_pin_hop(
     mut o: UpstreamOpen,
     resolved_addrs: Vec<network_policy.IpAddr>,
-) -> () needs { FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+) -> () needs { FetchTls } fails { FetchError } {
     let policy = o.policy.clone()
     let pin = match network_policy.validate_and_pin(
         policy.clone(),
@@ -1478,7 +1501,7 @@ priv fn upstream_open_pin_hop(
     o.phase = .Connect
 }
 
-priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls } fails { FetchError } {
     let policy = o.policy.clone()
     if network_policy.validate_parsed_url(policy.clone(), o.current.clone()) is .Err(error) {
         fail FetchError.Policy { error }
@@ -1494,14 +1517,14 @@ priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, now_ns: u64) -> () needs 
     }
 }
 
-priv fn upstream_open_poll_resolve(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_poll_resolve(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls } fails { FetchError } {
     let job = match std.mem.replace<Option<ResolveJob>>(mut o.resolve_job, .None) {
         .Some(j) => j,
         .None => fail FetchError.Upstream { detail: "missing pending DNS resolution" },
     }
     if now_ns >= o.resolve_deadline_ns {
         HostResolver.resolve_cancel(job)
-        fail FetchError.Timeout { phase: "resolve".clone() }
+        fail FetchError.Timeout { phase: FetchPhase.Resolve.as_str() }
     }
     match HostResolver.resolve_poll(job.clone()) {
         .Pending => {
@@ -1512,7 +1535,7 @@ priv fn upstream_open_poll_resolve(mut o: UpstreamOpen, now_ns: u64) -> () needs
     }
 }
 
-priv fn upstream_open_after_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_after_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { FetchTls } fails { FetchError } {
     let pin = match o.pin {
         .Some(p) => p.clone(),
         .None => fail FetchError.Upstream { detail: "missing pinned target" },
@@ -1551,18 +1574,18 @@ priv fn upstream_open_after_connect(mut o: UpstreamOpen, now_ns: u64) -> () need
     }
 }
 
-priv fn upstream_open_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { FetchTls, std.sys.Net } fails { FetchError } {
     let pin = match o.pin {
         .Some(p) => p.clone(),
         .None => fail FetchError.Upstream { detail: "missing pinned target" },
     }
     while o.addr_index < pin.addrs.len() {
-        let addr = pin.addrs[o.addr_index].clone()
+        let addr = pin.addrs[o.addr_index]
         o.addr_index = o.addr_index + 1u64
-        if !network_policy.is_addr_pinned(pin.clone(), addr.clone(), pin.port) {
+        if !network_policy.is_addr_pinned(pin, addr, pin.port) {
             continue
         }
-        let sock_addr = to_socket_addr(addr.clone(), pin.port)
+        let sock_addr = to_socket_addr(addr, pin.port)
         match (try std.sys.Net.connect_start(sock_addr)) {
             .Ok(.Connected { fd }) => {
                 let old_fd = std.mem.replace<Option<std.os.Fd>>(mut o.fd, .Some(move fd))
@@ -1588,7 +1611,7 @@ priv fn upstream_open_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { Ho
     fail FetchError.Upstream { detail: o.last_detail.clone() }
 }
 
-priv fn upstream_open_wait_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_wait_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll } fails { FetchError } {
     if now_ns >= o.connect_deadline_ns {
         abort_open_resources(mut o)
         fail FetchError.Timeout { phase: "connect" }
@@ -1651,10 +1674,10 @@ priv fn upstream_open_wait_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs
     }
 }
 
-priv fn upstream_open_send(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_send(mut o: UpstreamOpen, now_ns: u64) -> () needs { FetchTls, std.sys.Net } fails { FetchError } {
     if now_ns >= o.hdr_deadline_ns {
-        let phase_name = if o.tx_off < o.head_len { "request send".clone() } else { "request body send".clone() }
-        fail FetchError.Timeout { phase: phase_name }
+        let phase = if o.tx_off < o.head_len { FetchPhase.RequestSend } else { FetchPhase.RequestBodySend }
+        fail FetchError.Timeout { phase: phase.as_str() }
     }
     let rounds = 0u64
     while o.tx_off < o.tx_buf.len() && rounds < 8u64 {
@@ -1694,9 +1717,9 @@ priv fn upstream_open_send(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostR
     }
 }
 
-priv fn upstream_open_read_head(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_read_head(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls, std.sys.Net } fails { FetchError } {
     if now_ns >= o.hdr_deadline_ns {
-        fail FetchError.Timeout { phase: "response headers".clone() }
+        fail FetchError.Timeout { phase: FetchPhase.ResponseHeaders.as_str() }
     }
     let eof = false
     let scratch = std.bytes.Bytes.with_capacity(8192u64)
@@ -1799,7 +1822,7 @@ priv fn upstream_open_read_head(mut o: UpstreamOpen, now_ns: u64) -> () needs { 
     }
 }
 
-priv fn upstream_open_drive(mut o: UpstreamOpen, now_ns: u64) needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+priv fn upstream_open_drive(mut o: UpstreamOpen, now_ns: u64) needs { HostResolver, FetchTls, std.sys.Net, std.sys.Poll } fails { FetchError } {
     if o.phase == .Start {
         upstream_open_prepare_hop(mut o, now_ns)?
         return
@@ -1818,7 +1841,7 @@ priv fn upstream_open_drive(mut o: UpstreamOpen, now_ns: u64) needs { HostResolv
     }
     if o.phase == .TlsHandshake {
         if now_ns >= o.tls_deadline_ns {
-            fail FetchError.Timeout { phase: "handshake".clone() }
+            fail FetchError.Timeout { phase: FetchPhase.Handshake.as_str() }
         }
         if o.tls is .Some(stream) {
             match (try tls_native.TlsClient.handshake_step(stream)) {
@@ -1848,7 +1871,6 @@ pub fn UpstreamOpen.step(mut o: UpstreamOpen, now_ns: u64) -> UpstreamOpenStep n
     FetchTls,
     std.sys.Net,
     std.sys.Poll,
-    std.sys.Clock,
 } {
     if o.phase == .Done {
         return .Ready

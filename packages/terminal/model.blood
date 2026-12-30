@@ -333,7 +333,7 @@ pub fn qam_status_invocation(ctx: CommandContext) -> str {
     invocation_display(ctx, true, args)
 }
 
-fn invocation_display(ctx: CommandContext, privileged: bool, args: Vec<str>) -> str {
+priv fn invocation_display(ctx: CommandContext, privileged: bool, args: Vec<str>) -> str {
     let use_sudo: bool = privileged && ctx.euid != 0u32
     let b = std.bytes.Bytes.new()
     if use_sudo {

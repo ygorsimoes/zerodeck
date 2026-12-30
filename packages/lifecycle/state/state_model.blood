@@ -56,21 +56,9 @@ pub struct GenerationId {
     pub value: str,
 }
 
-fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
-}
-
 /// True when `value` is a 64-character lowercase hexadecimal SHA-256 digest.
 pub fn valid_generation_id(value: str) -> bool {
-    if value.len() != 64u64 {
-        return false
-    }
-    for i in 0u64..64u64 {
-        if !is_lower_hex_byte(value.byte(i)) {
-            return false
-        }
-    }
-    true
+    value.len() == 64u64 && std.enc.is_lower_hex(value)
 }
 
 /// Parses a validated lowercase SHA-256 generation digest, failing closed to `.None`.
@@ -307,7 +295,7 @@ pub fn runtime_pending(
     phase: TransactionPhase,
 ) -> PendingTransaction {
     PendingTransaction {
-        id: id.clone(),
+        id,
         operation: .Runtime { previous: previous.clone(), candidate: candidate.clone() },
         phase,
         was_running: false,
@@ -356,7 +344,7 @@ pub fn UpdateState.quarantine(state: UpdateState, generation: GenerationId) -> U
     next
 }
 
-fn contains_generation(items: Vec<GenerationId>, needle: GenerationId) -> bool {
+priv fn contains_generation(items: Vec<GenerationId>, needle: GenerationId) -> bool {
     for item in items {
         if item == needle {
             return true

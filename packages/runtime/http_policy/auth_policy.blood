@@ -15,19 +15,7 @@ pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
 
 /// Returns `true` when `a` and `b` match ASCII case-insensitively.
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0u64..a.len() {
-        if to_ascii_lower(a.byte(i)) != to_ascii_lower(b.byte(i)) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn to_ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    std.text.eq_ignore_ascii_case(a, b)
 }
 
 /// Constant-time token comparison (no early exit on byte mismatches).
@@ -49,7 +37,7 @@ priv fn is_parent_segment(raw: [u8]) -> bool {
     let norm = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0u64
     while i < raw.len() {
-        if raw[i] == 37u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 50u8 && to_ascii_lower(raw[i + 2u64]) == 101u8 {
+        if raw[i] == 37u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 50u8 && std.text.ascii_lower(raw[i + 2u64]) == 101u8 {
             norm.push_byte(46u8)
             i = i + 3u64
         } else {
@@ -71,8 +59,8 @@ pub fn has_unsafe_path_tokens(path: [u8]) -> bool {
             return true
         }
         if b == 37u8 && i + 2u64 < n {
-            let h1 = to_ascii_lower(path[i + 1u64])
-            let h2 = to_ascii_lower(path[i + 2u64])
+            let h1 = std.text.ascii_lower(path[i + 1u64])
+            let h2 = std.text.ascii_lower(path[i + 2u64])
             if (h1 == 53u8 && h2 == 99u8) || (h1 == 48u8 && h2 == 48u8) {
                 return true
             }

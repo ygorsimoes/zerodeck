@@ -33,21 +33,17 @@ pub fn sat_mul(a: u64, b: u64) -> u64 {
 
 /// Lowercases one ASCII byte, leaving all other bytes unchanged.
 pub fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 {
-        b + 32u8
-    } else {
-        b
-    }
+    std.text.ascii_lower(b)
 }
 
 /// True for ASCII lowercase hexadecimal digits (`0-9`, `a-f`).
 pub fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+    std.enc.is_lower_hex_byte(b)
 }
 
 /// True for ASCII hexadecimal digits in either case.
 pub fn is_ascii_hex_byte(b: u8) -> bool {
-    is_lower_hex_byte(ascii_lower_byte(b))
+    std.enc.is_lower_hex_byte(std.text.ascii_lower(b))
 }
 
 priv fn is_ascii_alnum(b: u8) -> bool {

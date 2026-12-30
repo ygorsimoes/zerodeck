@@ -164,7 +164,7 @@ pub fn Machine.selected_action(m: Machine) -> Option<Action> {
     }
 }
 
-fn sub_floor(a: u64, b: u64) -> u64 {
+priv fn sub_floor(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0u64 }
 }
 
@@ -261,7 +261,7 @@ pub fn Machine.clear_error(mut m: Machine) {
     m.error = .None
 }
 
-fn ensure_logs_tab_loaded(mut m: Machine, mut fx: Effect) {
+priv fn ensure_logs_tab_loaded(mut m: Machine, mut fx: Effect) {
     if m.tab == .Logs && !m.logs_requested {
         m.logs_requested = true
         m.logs_generation = m.logs_generation + 1u64
@@ -384,7 +384,7 @@ pub fn Machine.handle_key(mut m: Machine, key: Key) -> Effect {
     }
 }
 
-fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
+priv fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     match key {
         .Up | .Char(107u8) => {
             if m.action_selected > 0u64 { m.action_selected = m.action_selected - 1u64 }
@@ -413,7 +413,7 @@ fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     fx
 }
 
-fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
+priv fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     if key == .Enter && !m.qam.is_loading() {
         m.clear_notice()
         m.qam = .Loading
@@ -422,7 +422,7 @@ fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     fx
 }
 
-fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
+priv fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
     let max = m.max_logs_scroll()
     if m.logs_scroll > max { m.logs_scroll = max }
     match key {
@@ -437,7 +437,7 @@ fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
     fx
 }
 
-fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
+priv fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
     if m.logs_scroll > amount {
         m.logs_scroll = m.logs_scroll - amount
     } else {
@@ -445,7 +445,7 @@ fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
     }
 }
 
-fn Machine.scroll_logs_down(mut m: Machine, amount: u64, max: u64) {
+priv fn Machine.scroll_logs_down(mut m: Machine, amount: u64, max: u64) {
     let next = m.logs_scroll + amount
     m.logs_scroll = if next > max { max } else { next }
 }

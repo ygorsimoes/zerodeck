@@ -11,7 +11,7 @@ pub fn CefMachine.on_discovery_timeout(mut m: CefMachine, error: str, now_ns: u6
     m.on_discovery_failure(error, .DebuggerTimeout, now_ns)
 }
 
-fn CefMachine.on_discovery_failure(
+priv fn CefMachine.on_discovery_failure(
     mut m: CefMachine,
     error: str,
     code: CefReasonCode,

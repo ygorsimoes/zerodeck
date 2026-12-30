@@ -23,10 +23,6 @@ pub struct LoopbackEndpoint {
     pub path: str,
 }
 
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
-}
-
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= 0x30u8 && b <= 0x39u8
 }
@@ -37,7 +33,7 @@ priv fn eq_ascii_ci_bytes(a: [u8], b: [u8]) -> bool {
     }
     let i: u64 = 0u64
     while i < a.len() {
-        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
             return false
         }
         i = i + 1u64

@@ -33,10 +33,10 @@ priv fn parse_ipv6_groups(part: str, mut out: Vec<u16>) -> bool {
             }
             let val: u16 = 0u16
             for j in 0u64..tok.len() {
-                let .Some(d) = hex_digit(tok.byte(j)) else {
+                let .Some(d) = std.enc.hex_nibble(tok.byte(j)) else {
                     return false
                 }
-                val = (val << 4u16) | d
+                val = (val << 4u16) | d.to_u16()
             }
             out.push(val)
             start = i + 1u64

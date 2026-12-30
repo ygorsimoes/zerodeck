@@ -10,7 +10,6 @@ namespace processes
 /// extern call below unpacks the buffers as slices (`[u8]` crosses as pointer+length) because
 /// Blood application code cannot take a slice's raw address into a `u64` field; `spawn.c`
 /// rebuilds this exact struct from those pairs before `fork`.
-@derive(Copy)
 @repr(C)
 priv struct SpawnReq {
     path: u64,

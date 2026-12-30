@@ -674,13 +674,13 @@ priv fn inst_vec_contains(items: Vec<str>, needle: str) -> bool {
 
 /// Picks `base`, or `base-2`, `base-3`, ... when already occupied.
 pub fn disambiguate_directory(base: str, occupied: Vec<str>) -> str {
-    if !inst_vec_contains(occupied.clone(), base) {
+    if !inst_vec_contains(occupied, base) {
         return base.clone()
     }
     let suffix: u64 = 2u64
     loop {
         let candidate = "$base-$suffix"
-        if !inst_vec_contains(occupied.clone(), candidate) {
+        if !inst_vec_contains(occupied, candidate) {
             return candidate
         }
         suffix = suffix + 1u64

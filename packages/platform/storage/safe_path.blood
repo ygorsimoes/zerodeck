@@ -39,7 +39,7 @@ pub fn platform_error_message(err: PlatformError) -> str {
     }
 }
 
-fn fmt_roots(roots: Vec<str>) -> str {
+priv fn fmt_roots(roots: Vec<str>) -> str {
     let quoted = Vec.new<str>()
     for r in roots {
         quoted.push("\"${r}\"")
@@ -73,11 +73,11 @@ pub fn io_error(path: str, err: std.sys.IoError) -> PlatformError {
     .Io { path: target, detail: io_error_detail(err) }
 }
 
-fn has_nul(s: str) -> bool {
+priv fn has_nul(s: str) -> bool {
     std.text.find_byte_in(s, 0u64, std.text.len(s), 0u8) < std.text.len(s)
 }
 
-fn is_only_dot_or_slash(rel: str) -> bool {
+priv fn is_only_dot_or_slash(rel: str) -> bool {
     if rel.len() == 0u64 || has_nul(rel) {
         return false
     }
@@ -97,11 +97,11 @@ fn is_only_dot_or_slash(rel: str) -> bool {
     true
 }
 
-fn join_posix(base: str, child: str) -> str {
+priv fn join_posix(base: str, child: str) -> str {
     std.path.join_in(.Posix, base, child)
 }
 
-fn same_file_id(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+priv fn same_file_id(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
 }
 
@@ -245,7 +245,7 @@ pub fn SafePath.resolve(j: SafePath, relative: str) -> Result<str, PlatformError
 
 /// True when the active `std.sys.Fs` layer exposes real kernel descriptors for `root`.
 /// The probe never serves bytes; virtual layers fall back to the `lstat` walk below.
-fn root_layer_is_native(root: str) -> Result<bool, PlatformError> needs { std.sys.Fs } {
+priv fn root_layer_is_native(root: str) -> Result<bool, PlatformError> needs { std.sys.Fs } {
     let fd = try {
         std.sys.Fs.open(root, .Read)?
     } catch {
@@ -258,7 +258,7 @@ fn root_layer_is_native(root: str) -> Result<bool, PlatformError> needs { std.sy
 
 /// Classifies an `openat` failure: a broken symlink is `Io` (`NotFound`), while a live
 /// symlink or non-directory component is `PathEscape`.
-fn open_component_error(code: i32, path: str, root: str) -> PlatformError needs { std.sys.Fs } {
+priv fn open_component_error(code: i32, path: str, root: str) -> PlatformError needs { std.sys.Fs } {
     if code == std.os.ELOOP {
         let broken: bool = try {
             let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
@@ -278,7 +278,7 @@ fn open_component_error(code: i32, path: str, root: str) -> PlatformError needs 
 }
 
 /// Race-free descriptor-relative walk for native layers.
-fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError>
+priv fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError>
     needs { std.sys.Fs, SafeFs }
 {
     let root_raw: i32 = open_root_raw(j.canonical_root.clone())
@@ -370,7 +370,7 @@ pub fn SafePath.open(j: SafePath, relative: str) -> Result<OpenedPath, PlatformE
 }
 
 /// Path walk used only by virtual layers (`MemFs`) that have no kernel descriptor to `openat`.
-fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError> needs { std.sys.Fs } {
+priv fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError> needs { std.sys.Fs } {
     // Verify the jail root itself was not replaced or turned into a symlink.
     let root_st = try {
         std.sys.Fs.lstat(j.canonical_root)?

@@ -11,7 +11,7 @@ pub fn KeyDecoder.new() -> KeyDecoder {
     KeyDecoder { pending: Vec.new<u8>() }
 }
 
-fn ascii_key(b: u8) -> Key {
+priv fn ascii_key(b: u8) -> Key {
     match b {
         9u8 => .Tab,
         10u8 | 13u8 => .Enter,
@@ -26,7 +26,7 @@ fn ascii_key(b: u8) -> Key {
     }
 }
 
-fn decode_csi(seq: Vec<u8>) -> Key {
+priv fn decode_csi(seq: Vec<u8>) -> Key {
     // `seq` includes ESC [ (or ESC O) and the final byte.
     if seq.len() < 3u64 {
         return .Unknown
@@ -58,7 +58,7 @@ fn decode_csi(seq: Vec<u8>) -> Key {
     }
 }
 
-fn seq_to_ascii(seq: Vec<u8>) -> str {
+priv fn seq_to_ascii(seq: Vec<u8>) -> str {
     let out: str = ""
     for b in seq {
         let x: u8 = if b < 128u8 { b } else { 63u8 }

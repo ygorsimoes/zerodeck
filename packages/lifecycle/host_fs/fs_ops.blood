@@ -95,7 +95,7 @@ pub fn path_exists(path: str) -> Result<bool, HostFsError> needs { std.sys.Fs } 
     }
 }
 
-fn sync_dir(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn sync_dir(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let target = if path.len() == 0u64 { "." } else { path }
     try {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
@@ -107,7 +107,7 @@ fn sync_dir(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
 
 /// Applies `mode` directly to a native descriptor so it survives process `umask`.
 /// Virtual layers (`MemFs`, `SimFs`) have no POSIX mode bits and return `None` from `native_fd`.
-fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     if std.sys.Fs.native_fd(fd) is .None {
         return .Ok(())
     }
@@ -119,7 +119,7 @@ fn apply_file_mode(fd: std.os.Fd, mode: u32, path: str) -> Result<(), HostFsErro
     }
 }
 
-fn apply_dir_mode(path: str, mode: u32) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn apply_dir_mode(path: str, mode: u32) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let safe_mode = mode & 0o777u32
     let fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .Read, safe_mode)?
@@ -204,7 +204,7 @@ pub fn create_dir_mode(path: str, mode: u32) -> Result<(), HostFsError> needs { 
     sync_dir(host.path_parent(path))
 }
 
-fn write_sync_close_fd(
+priv fn write_sync_close_fd(
     move fd: std.os.Fd,
     path: str,
     bytes: [u8],
@@ -238,14 +238,14 @@ fn write_sync_close_fd(
 }
 
 /// Opens a unique exclusive sibling temp file with explicit `file_mode`.
-fn open_unique_temp(
+priv fn open_unique_temp(
     parent: str,
     leaf: str,
     file_mode: u32,
 ) -> Result<(str, std.os.Fd), HostFsError> needs { std.sys.Fs } {
     let (pid, seed) = std.sys.Fs.temp_seed(leaf.clone())
     for attempt in 0u64..MAX_DURABLE_TEMP_ATTEMPTS {
-        let candidate = host.path_join(parent.clone(), ".${leaf}.tmp.${pid}.${seed + attempt}")
+        let candidate = host.path_join(parent, ".${leaf}.tmp.${pid}.${seed + attempt}")
         let opened: Result<Option<std.os.Fd>, HostFsError> = try {
             let fd = std.sys.Fs.open_mode_os(
                 std.path.OsPath.from_str(candidate.clone()),
@@ -549,7 +549,7 @@ pub fn tree_bytes(path: str) -> Result<u64, HostFsError> needs { std.sys.Fs } {
         e => return .Err(io_error(path.clone(), e)),
     }
     for entry in entries {
-        let child = host.path_join(path.clone(), entry.name)
+        let child = host.path_join(path, entry.name)
         match tree_bytes(child) {
             .Ok(n) => total = total + n,
             .Err(err) => return .Err(err.clone()),
@@ -592,8 +592,8 @@ pub fn copy_tree(
     }
     let total = 0u64
     for entry in entries {
-        let from = host.path_join(source.clone(), entry.name)
-        let to = host.path_join(destination.clone(), entry.name)
+        let from = host.path_join(source, entry.name)
+        let to = host.path_join(destination, entry.name)
         match copy_tree(from, to, dir_mode, file_mode, secret_files) {
             .Ok(n) => total = total + n,
             .Err(err) => return .Err(err.clone()),

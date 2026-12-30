@@ -5,18 +5,6 @@ namespace network_policy
 // IPv4 / IPv6 parsing, formatting, and classification
 // ---------------------------------------------------------------------------
 
-priv fn hex_digit(b: u8) -> Option<u16> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some((b - 48u8).to_u16())
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some((b - 55u8).to_u16())
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some((b - 87u8).to_u16())
-    } else {
-        .None
-    }
-}
-
 priv fn parse_ipv4(raw: str) -> Option<IpAddr> {
     let n = raw.len()
     if n < 7u64 || n > 15u64 {
@@ -70,7 +58,7 @@ priv fn looks_like_noncanonical_ipv4(norm: str) -> bool {
     if norm.starts_with("0x") {
         let ok = norm.len() > 2u64
         for i in 2u64..norm.len() {
-            if hex_digit(norm.byte(i)) is .None {
+            if std.enc.hex_nibble(norm.byte(i)) is .None {
                 ok = false
             }
         }
@@ -78,13 +66,13 @@ priv fn looks_like_noncanonical_ipv4(norm: str) -> bool {
             return true
         }
     }
-    let all_digits_or_dot = true
-    for i in 0u64..norm.len() {
+    let all_digits_or_dot = for i in 0u64..norm.len() {
         let b = norm.byte(i)
         if !((b >= 48u8 && b <= 57u8) || b == 46u8) {
-            all_digits_or_dot = false
-            break
+            break false
         }
+    } else {
+        true
     }
     if all_digits_or_dot {
         return parse_ip(norm) is .None

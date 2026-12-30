@@ -264,7 +264,7 @@ priv fn require_id(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
     c.field("id")?.as_u64()?
 }
 
-fn decode_args_field(c: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.Bad } {
+priv fn decode_args_field(c: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.Bad } {
     let .Some(ac) = c.get_field("args")? else { return Vec<std.json.Value>.new() }
     if ac.kind()? is .Null {
         fail std.json.Bad {
@@ -772,7 +772,7 @@ pub fn WsMessage.from_json_str(text: str) -> Result<WsMessage, contracts.error.P
     .Ok(.Event { event, args })
 }
 
-fn parse_call_payload_value(value: std.json.Value) -> Result<WsCallPayload, contracts.error.ProtocolError> {
+priv fn parse_call_payload_value(value: std.json.Value) -> Result<WsCallPayload, contracts.error.ProtocolError> {
     if !value.is_object() {
         return .Err(.InvalidJson("call payload must be a JSON object"))
     }
@@ -799,7 +799,7 @@ fn parse_call_payload_value(value: std.json.Value) -> Result<WsCallPayload, cont
     .Ok(WsCallPayload { id, route, args })
 }
 
-fn parse_call_payload_list(root: std.json.Value) -> Result<Vec<WsCallPayload>, contracts.error.ProtocolError> {
+priv fn parse_call_payload_list(root: std.json.Value) -> Result<Vec<WsCallPayload>, contracts.error.ProtocolError> {
     let .List(items) = root.clone() else {
         return .Err(.InvalidJson("messages must be an array"))
     }
@@ -812,7 +812,7 @@ fn parse_call_payload_list(root: std.json.Value) -> Result<Vec<WsCallPayload>, c
     .Ok(out)
 }
 
-fn require_u64_field(value: std.json.Value, field: str) -> Result<u64, contracts.error.ProtocolError> {
+priv fn require_u64_field(value: std.json.Value, field: str) -> Result<u64, contracts.error.ProtocolError> {
     let .Some(fv) = value.get_view(field) else {
         return .Err(.MissingField(field.clone()))
     }
@@ -822,7 +822,7 @@ fn require_u64_field(value: std.json.Value, field: str) -> Result<u64, contracts
     }
 }
 
-fn require_string_field(value: std.json.Value, field: str) -> Result<str, contracts.error.ProtocolError> {
+priv fn require_string_field(value: std.json.Value, field: str) -> Result<str, contracts.error.ProtocolError> {
     let .Some(fv) = value.get_view(field) else {
         return .Err(.MissingField(field.clone()))
     }
@@ -832,7 +832,7 @@ fn require_string_field(value: std.json.Value, field: str) -> Result<str, contra
     }
 }
 
-fn optional_string_field(
+priv fn optional_string_field(
     value: std.json.Value,
     field: str,
 ) -> Result<Option<str>, contracts.error.ProtocolError> {
@@ -850,7 +850,7 @@ fn optional_string_field(
     }
 }
 
-fn parse_optional_args_value(
+priv fn parse_optional_args_value(
     value: std.json.Value,
 ) -> Result<Vec<std.json.Value>, contracts.error.ProtocolError> {
     match value.get_view("args") {

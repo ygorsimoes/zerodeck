@@ -309,7 +309,7 @@ pub fn Sha256.new() -> Sha256 {
     }
 }
 
-fn sha256_absorb(mut s: Sha256) -> Sha256 {
+priv fn sha256_absorb(mut s: Sha256) -> Sha256 {
     if s.buf_len == 64u64 {
         s.state = sha256_block(s.buf, s.state)
         s.buf_len = 0u64

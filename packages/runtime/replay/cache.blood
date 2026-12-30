@@ -271,12 +271,12 @@ priv fn ReplayCache.index_completed_id(mut cache: ReplayCache, key: DedupKey) {
     let sid = ScopeIdKey { scope: key.scope.clone(), id: key.id }
     match cache.completed_by_id.remove(sid.clone()) {
         .Some(list) => {
-            let exists = false
-            for existing in list {
+            let exists = for existing in list {
                 if existing == key {
-                    exists = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !exists {
                 list.push(key.clone())

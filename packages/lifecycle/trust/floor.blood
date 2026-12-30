@@ -102,19 +102,32 @@ priv fn check_clock_and_expiry(
     .Ok(now_s)
 }
 
+@derive(Copy, Eq)
+priv enum RootKind {
+    TrustedRoot,
+    PreviewRoot,
+}
+
+priv fn RootKind.as_str(kind: RootKind) -> str {
+    match kind {
+        .TrustedRoot => "trusted_root",
+        .PreviewRoot => "preview_root",
+    }
+}
+
 priv fn check_pinned_root(
     existing_root: Option<str>,
     candidate_root: str,
-    kind: str,
+    kind: RootKind,
 ) -> Result<str, RejectReason> {
     if !is_valid_sha256(candidate_root) {
-        return .Err(.InvalidDigest { field: kind.clone(), value: candidate_root.clone() })
+        return .Err(.InvalidDigest { field: kind.as_str(), value: candidate_root.clone() })
     }
     match existing_root {
         .Some(accepted) => {
             if accepted != candidate_root {
                 return .Err(.RootChanged {
-                    kind: kind.clone(),
+                    kind: kind.as_str(),
                     expected: accepted.clone(),
                     actual: candidate_root.clone(),
                 })
@@ -171,7 +184,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.trusted_root, trusted_root, "trusted_root") {
+            let root = match check_pinned_root(existing.trusted_root, trusted_root, .TrustedRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
@@ -236,7 +249,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.trusted_root, trusted_root, "trusted_root") {
+            let root = match check_pinned_root(existing.trusted_root, trusted_root, .TrustedRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
@@ -278,7 +291,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.preview_root, preview_root, "preview_root") {
+            let root = match check_pinned_root(existing.preview_root, preview_root, .PreviewRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
@@ -341,7 +354,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.preview_root, preview_root, "preview_root") {
+            let root = match check_pinned_root(existing.preview_root, preview_root, .PreviewRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }

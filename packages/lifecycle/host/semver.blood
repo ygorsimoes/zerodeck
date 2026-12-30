@@ -39,16 +39,14 @@ pub fn parse_semver(raw: str) -> Option<SemVer> {
     }
     // Strip optional `+build` metadata (ignored for precedence).
     let no_build = raw.clone()
-    let plus_pos = 0u64
-    let has_plus = false
-    for i in 0u64..raw.len() {
+    let plus_opt: Option<u64> = for i in 0u64..raw.len() {
         if raw.byte(i) == 43u8 {
-            plus_pos = i
-            has_plus = true
-            break
+            break .Some(i)
         }
+    } else {
+        .None
     }
-    if has_plus {
+    if plus_opt is .Some(plus_pos) {
         if plus_pos + 1u64 >= raw.len() {
             return .None
         }
@@ -56,16 +54,14 @@ pub fn parse_semver(raw: str) -> Option<SemVer> {
     }
     let core = no_build.clone()
     let pre = ""
-    let dash_pos = 0u64
-    let has_dash = false
-    for i in 0u64..no_build.len() {
+    let dash_opt: Option<u64> = for i in 0u64..no_build.len() {
         if no_build.byte(i) == 45u8 {
-            dash_pos = i
-            has_dash = true
-            break
+            break .Some(i)
         }
+    } else {
+        .None
     }
-    if has_dash {
+    if dash_opt is .Some(dash_pos) {
         if dash_pos + 1u64 >= no_build.len() {
             return .None
         }

@@ -311,7 +311,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
         if !valid_path(path) {
             return .Err(.InvalidPath { path })
         }
-        if forbidden_trust_path_in_root(path, canonical_root.clone()) {
+        if forbidden_trust_path_in_root(path, canonical_root) {
             return .Err(.ForbiddenPath { path })
         }
         if seen.contains_str(path) {

@@ -164,7 +164,7 @@ pub fn mismatch_message(reason: OwnershipMismatch) -> str {
     }
 }
 
-fn fmt_octal_mode(mode: u32) -> str {
+priv fn fmt_octal_mode(mode: u32) -> str {
     let digits = std.text.with_capacity(8u64)
     std.text.push(mut digits, "0o")
     let n = mode
@@ -275,7 +275,7 @@ pub fn check_root_only_tree(root: str, facts: Vec<TreeFact>) -> Result<(), Owner
     .Ok(())
 }
 
-fn path_fact_violation(prefix: str, facts: Vec<PathFact>) -> Option<OwnershipViolation> {
+priv fn path_fact_violation(prefix: str, facts: Vec<PathFact>) -> Option<OwnershipViolation> {
     for fact in facts {
         match fact {
             .Unreadable { path, detail } => {

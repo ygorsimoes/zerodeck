@@ -73,23 +73,6 @@ pub enum FilePickerError {
     FilterTooLong { actual: u64, max: u64 },
 }
 
-priv fn fp_ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn fp_to_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        out.push_byte(fp_ascii_lower_byte(s.byte(i)))
-    }
-    let lower = try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => return s.clone(),
-    }
-    lower
-}
-
 priv fn fp_utf8_scalar_len(s: str) -> u64 {
     let count = 0u64
     for i in 0u64..s.len() {
@@ -111,7 +94,7 @@ pub fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
         if start >= ext.len() {
             continue
         }
-        let lowered = fp_to_ascii_lower(ext[start..ext.len()].clone())
+        let lowered = std.text.ascii_lower_str(ext[start..ext.len()].clone())
         if !lowered.is_empty() {
             out.push(lowered)
         }
@@ -136,14 +119,14 @@ pub fn compile_filter(filter: Option<str>) -> Result<Option<CompiledFilter>, Fil
     if chars > MAX_FILTER_CHARS {
         return .Err(.FilterTooLong { actual: chars, max: MAX_FILTER_CHARS })
     }
-    let lowered = fp_to_ascii_lower(raw)
-    let has_glob = false
-    for i in 0u64..lowered.len() {
+    let lowered = std.text.ascii_lower_str(raw)
+    let has_glob = for i in 0u64..lowered.len() {
         let b = lowered.byte(i)
         if b == 42u8 || b == 63u8 { // '*' or '?'
-            has_glob = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !has_glob {
         return .Ok(.Some(.Substring { text: lowered }))
@@ -267,7 +250,7 @@ pub fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
     if normalized_extensions.is_empty() {
         return true
     }
-    let lowered = fp_to_ascii_lower(name)
+    let lowered = std.text.ascii_lower_str(name)
     for ext in normalized_extensions {
         if lowered.len() > ext.len() + 1u64 && lowered.ends_with(ext) {
             let dot_idx = lowered.len() - ext.len() - 1u64
@@ -281,7 +264,7 @@ pub fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
 
 /// Evaluates a compiled filter against an entry name.
 pub fn filter_matches(filter: CompiledFilter, name: str) -> bool {
-    let lowered = fp_to_ascii_lower(name)
+    let lowered = std.text.ascii_lower_str(name)
     match filter {
         .Substring { text } => fp_contains_bytes(lowered, text),
         .Glob { pattern } => glob_matches(pattern, lowered),
@@ -336,7 +319,7 @@ pub fn select_and_sort_entries(
     let kept = Vec.with_capacity<SortableEntry>(candidates.len())
     for c in candidates {
         if accepts_entry(query, c) {
-            kept.push(SortableEntry { entry: c.clone(), lower: fp_to_ascii_lower(c.name) })
+            kept.push(SortableEntry { entry: c.clone(), lower: std.text.ascii_lower_str(c.name) })
         }
     }
     kept.sort_by(|a: SortableEntry, b: SortableEntry| -> std.Ordering {

@@ -1,6 +1,7 @@
 # Frontend / pnpm
 node_modules/
 frontend/dist/
+frontend/dist.inputs
 frontend/dist-e2e/
 frontend/test-results/
 frontend/playwright-report/

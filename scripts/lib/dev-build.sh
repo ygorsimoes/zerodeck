@@ -407,7 +407,7 @@ frontend_input_files() {
 
 # Cache manifest lives beside the built directory so it is never served by the daemon.
 frontend_manifest_path() {
-  printf '%s.inputs' "$1"
+  printf '%s.inputs' "${1%/}"
 }
 
 write_frontend_manifest() {
@@ -491,7 +491,7 @@ prepare_frontend() {
     printf 'dev: frontend build skipped (--no-frontend)\n'
     return 0
   fi
-  local out_dir use_repo_out=0
+  local out_dir use_repo_out=0 manifest=""
   if [[ "${HOME_SET}" -eq 1 || "${REPO_WRITABLE}" -eq 0 ]]; then
     out_dir="${HOME_DIR}/frontend-dist"
   else
@@ -534,8 +534,9 @@ prepare_frontend() {
     FRONTEND_DIR="${out_dir}"
   fi
   FRONTEND_EXPECTED=1
+  manifest="$(frontend_manifest_path "${out_dir}")"
   write_frontend_manifest "${out_dir}" \
-    || die "cannot write the frontend cache manifest in ${out_dir}" "check write permissions on ${out_dir}"
+    || die "cannot write the frontend cache manifest at ${manifest}" "check write permissions on $(dirname "${manifest}")"
   printf 'dev: built frontend at %s\n' "${FRONTEND_DIR}"
 }
 

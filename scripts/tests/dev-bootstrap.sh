@@ -743,6 +743,12 @@ bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-
   || fail "staging did not copy every shared root input"
 [[ -f "${WORK}/frontend-cache-stage/tsconfig.web.json" ]] \
   || fail "staging did not copy root tsconfig inputs"
+frontend_manifest_paths="$(
+  bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; printf "%s|%s\n" "$(frontend_manifest_path /a/b/frontend-dist)" "$(frontend_manifest_path /a/b/frontend-dist/)"' \
+    _ "${ROOT}" "${ROOT}"
+)"
+[[ "${frontend_manifest_paths}" == "/a/b/frontend-dist.inputs|/a/b/frontend-dist.inputs" ]] \
+  || fail "frontend_manifest_path did not strip a trailing slash: ${frontend_manifest_paths}"
 frontend_stale_check() {
   bash -c 'set -euo pipefail; ROOT="$1"; FORCE_REBUILD=0; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; frontend_stale "$3"' \
     _ "${cache_root}" "${ROOT}" "${cache_out}"
@@ -767,6 +773,23 @@ printf 'export const y = 2;\n' > "${cache_root}/frontend/src/added.ts"
 touch -d '2020-01-01 00:00:00' "${cache_root}/frontend/src/added.ts"
 if ! frontend_stale_check; then fail "added frontend input did not invalidate cache"; fi
 rm -f "${cache_root}/frontend/src/added.ts"
+
+# --- Frontend manifest stays out of git status in a writable checkout ---------------------------
+git_root="${WORK}/frontend-git-root"
+mkdir -p "${git_root}/frontend/src"
+cp "${ROOT}/.gitignore" "${git_root}/.gitignore"
+printf '{"packageManager":"pnpm@12.29.0"}\n' > "${git_root}/package.json"
+printf 'packages:\n  - frontend\n' > "${git_root}/pnpm-workspace.yaml"
+printf "lockfileVersion: '9.0'\n" > "${git_root}/pnpm-lock.yaml"
+printf 'export const main = 1;\n' > "${git_root}/frontend/src/main.ts"
+git -C "${git_root}" init -q
+git -C "${git_root}" add -A
+git -C "${git_root}" -c user.name=ZeroDeck -c user.email=test@example.com -c commit.gpgsign=false commit -q -m init
+bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; write_frontend_manifest "$3"' \
+  _ "${git_root}" "${ROOT}" "${git_root}/frontend/dist"
+printf 'bundle\n' > "${git_root}/frontend/dist/index.js"
+git_dirty="$(git -C "${git_root}" status --porcelain)"
+[[ -z "${git_dirty}" ]] || fail "frontend manifest dirtied git status: ${git_dirty}"
 
 # --- Nested excluded names are staged and tracked; hidden files and symlinks preserved ---------
 nested_root="${WORK}/nested-frontend-root"

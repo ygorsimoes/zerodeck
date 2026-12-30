@@ -1752,13 +1752,13 @@ priv fn fail_pipeline_remaining(
     while i < in_flight.len() {
         let idx: u64 = in_flight[i].req_idx
         if idx < count {
-            results[idx] = sample_err(class.clone(), message.clone())
+            results[idx] = sample_err(class, message)
         }
         i = i + 1u64
     }
     let j: u64 = next_to_send
     while j < count {
-        results[j] = sample_err(class.clone(), message.clone())
+        results[j] = sample_err(class, message)
         j = j + 1u64
     }
 }

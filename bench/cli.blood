@@ -1,8 +1,9 @@
-/// Pure CLI parser and usage renderer for `zerodeck-bench`.
+/// `std.cli`-backed CLI parser and usage renderer for `zerodeck-bench`.
 ///
-/// The command contract is explicit: `run` is required for execution, `--help`/`--version` exit 0,
-/// `--list-targets` renders the static registry, and every unknown flag/subcommand/value or empty
-/// output is a usage error (exit 2). Parsing performs no I/O and takes no capabilities.
+/// `bench_spec` is the single source of truth for the `run` command and its options; `parse_args`
+/// maps `cli.Matches` / `cli.ParseError` onto the stable `BenchCommand` and `BenchError` contracts
+/// while keeping the exact `help_text()`/`version_text()` stdout bytes. Parsing performs no I/O and
+/// takes no capabilities.
 namespace bench
 
 /// Parsed top-level CLI action, including the validated `Config` for `run`.
@@ -42,103 +43,110 @@ pub fn version_text() -> str {
     "zerodeck-bench ${contracts.version.DECLARED_VERSION}"
 }
 
-priv fn split_long_flag(arg: str) -> (str, Option<str>) {
-    try {
-        let eq: u64 = arg.find("=")?
-        (arg[0u64..eq].clone(), .Some(arg[(eq + 1u64)..arg.len()].clone()))
-    } catch {
-        NotFound => (arg.clone(), .None),
+priv fn arg_long(mut s: cli.Spec, cmd: cli.CmdId, move field: str, move long: str, move value_name: str, move help: str) {
+    let _ = cli.arg(mut s, cmd, field, .Maybe, cli.Attrs {
+        role: .Option { long, value_name },
+        help,
+    })
+}
+
+priv fn arg_flag(mut s: cli.Spec, cmd: cli.CmdId, move field: str, move long: str, move help: str) {
+    let _ = cli.arg(mut s, cmd, field, .Flag, cli.Attrs {
+        role: .Flag { long },
+        help,
+    })
+}
+
+/// Builds the declarative `std.cli` specification for `zerodeck-bench`.
+pub fn bench_spec() -> cli.Spec {
+    let s = cli.root("zerodeck-bench", "ZeroDeck benchmark suite v1")
+    s = cli.with_version(s, version_text())
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "list_targets", .Flag, cli.Attrs {
+        role: .Flag { long: "list-targets" },
+        help: "Print the target registry and qualification status",
+        opts: cli.ArgOptions { early_exit: true },
+    })
+    let run = cli.sub(mut s, cli.ROOT_CMD, "run", "Run the selected benchmark scenarios")
+    arg_long(mut s, run, "profile", "profile", "PROFILE", "smoke or quick [default: quick]")
+    arg_long(mut s, run, "targets", "targets", "LIST", "Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]")
+    arg_long(mut s, run, "scenario", "scenario", "SCENARIO", "startup, idle, rpc or all [default: all]")
+    arg_long(mut s, run, "output", "output", "DIR", "Results directory [default: bench/results]")
+    arg_flag(mut s, run, "list_targets_run", "list-targets", "Print the target registry and qualification status")
+    s
+}
+
+priv fn first_text(m: cli.Matches, cmd: cli.CmdId, field: str) -> Option<str> {
+    let vals = cli.texts(m, cmd, field)
+    if vals.len() == 0u64 {
+        .None
+    } else {
+        .Some(vals[0u64].clone())
     }
 }
 
-priv fn take_value(
-    args: [str],
-    i: u64,
-    flag: str,
-    inline: Option<str>,
-) -> Result<(str, u64), BenchError> {
-    match inline {
+priv fn flag_hits(m: cli.Matches, cmd: cli.CmdId, field: str) -> bool {
+    cli.count_hits(m, cmd, field) > 0u64
+}
+
+priv fn map_parse_error(err: cli.ParseError) -> BenchError {
+    match err {
+        .UnknownFlag { flag, .. } => usage("unknown flag '${flag}'"),
+        .UnknownSubcommand { name, .. } => usage("unknown subcommand '${name}'; expected 'run'"),
+        .UnexpectedArgument { token, .. } => usage("unexpected argument '${token}' for 'run'"),
+        .UnexpectedValue { flag, value, .. } => usage("unexpected value '${value}' for '${flag}'; no value was expected"),
+        .MissingValue { flag, .. } => usage("a value is required for '${flag}'"),
+        .Duplicate { flag, .. } => usage("the argument '${flag}' cannot be used multiple times"),
+        .InvalidValue { flag, raw, .. } => usage("invalid value '${raw}' for '${flag}'"),
+        .MissingRequired { .. } => usage("missing required argument"),
+        .MissingSubcommand { .. } => usage("missing subcommand 'run'; try 'zerodeck-bench --help'"),
+        .Conflict { first_flag, second_flag, .. } => usage("the argument '${first_flag}' cannot be used with '${second_flag}'"),
+        .MissingDependency { flag, .. } => usage("the argument '${flag}' requires another argument"),
+        .Custom { message, .. } => usage(message),
+    }
+}
+
+priv fn reject_duplicate(m: cli.Matches, cmd: cli.CmdId, field: str, flag: str) -> Result<(), BenchError> {
+    if cli.count_hits(m, cmd, field) > 1u64 {
+        return .Err(usage("the argument '${flag}' cannot be used multiple times"))
+    }
+    .Ok(())
+}
+
+priv fn require_value_text(m: cli.Matches, cmd: cli.CmdId, field: str, flag: str) -> Result<Option<str>, BenchError> {
+    match first_text(m, cmd, field) {
+        .None => .Ok(.None),
         .Some(value) => {
             if value.len == 0u64 {
-                return .Err(usage("a non-empty value is required for '${flag}'"))
+                .Err(usage("a non-empty value is required for '${flag}'"))
+            } else {
+                .Ok(.Some(value))
             }
-            .Ok((value.clone(), i + 1u64))
         }
+    }
+}
+
+priv fn decode_profile(m: cli.Matches, cmd: cli.CmdId) -> Result<Profile, BenchError> {
+    match require_value_text(m, cmd, "profile", "--profile")? {
+        .None => .Ok(.Quick),
+        .Some(raw) => match parse_profile(raw.clone()) {
+            .Some(parsed) => .Ok(parsed),
+            .None => .Err(usage("invalid value '${raw}' for '--profile': expected smoke or quick (full is deferred in v1)")),
+        },
+    }
+}
+
+priv fn decode_targets(m: cli.Matches, cmd: cli.CmdId) -> Result<Vec<TargetId>, BenchError> {
+    let parsed: Vec<TargetId> = []
+    match require_value_text(m, cmd, "targets", "--targets")? {
         .None => {
-            if i + 1u64 >= args.len() {
-                return .Err(usage("a value is required for '${flag}'"))
-            }
-            let value: str = args[i + 1u64]
-            if value.len == 0u64 {
-                return .Err(usage("a non-empty value is required for '${flag}'"))
-            }
-            if value.starts_with("-") && value.len > 1u64 {
-                return .Err(usage("a value is required for '${flag}'"))
-            }
-            .Ok((value.clone(), i + 2u64))
+            parsed.push(.Zerodeck)
+            .Ok(parsed)
         }
-    }
-}
-
-priv fn reject_value(flag: str, inline: Option<str>) -> Result<(), BenchError> {
-    match inline {
-        .Some(value) => .Err(usage("unexpected value '${value}' for '${flag}'; no value was expected")),
-        .None => .Ok(()),
-    }
-}
-
-priv fn parse_run(args: [str]) -> Result<BenchCommand, BenchError> {
-    let i: u64 = 1u64
-    let profile: Profile = .Quick
-    let profile_set: bool = false
-    let targets: Vec<TargetId> = []
-    targets.push(.Zerodeck)
-    let targets_set: bool = false
-    let scenario: ScenarioSelection = .All
-    let scenario_set: bool = false
-    let output: str = "bench/results"
-    let output_set: bool = false
-
-    while i < args.len() {
-        let arg: str = args[i]
-        if arg == "--help" || arg == "-h" {
-            return .Ok(.Help)
-        }
-        if arg == "--version" || arg == "-V" {
-            if i + 1u64 < args.len() {
-                return .Err(usage("unexpected argument '${args[i + 1u64]}' after '--version'"))
-            }
-            return .Ok(.Version)
-        }
-        if !arg.starts_with("--") {
-            return .Err(usage("unexpected argument '${arg}' for 'run'"))
-        }
-        let (name, inline): (str, Option<str>) = split_long_flag(arg)
-        if name == "--profile" {
-            if profile_set {
-                return .Err(usage("the argument '--profile' cannot be used multiple times"))
-            }
-            let (value, next) = take_value(args, i, "--profile", inline)?
-            match parse_profile(value) {
-                .Some(parsed) => {
-                    profile = parsed
-                    profile_set = true
-                    i = next
-                }
-                .None => return .Err(usage("invalid value '${value}' for '--profile': expected smoke or quick (full is deferred in v1)")),
-            }
-            continue
-        }
-        if name == "--targets" {
-            if targets_set {
-                return .Err(usage("the argument '--targets' cannot be used multiple times"))
-            }
-            let (value, next) = take_value(args, i, "--targets", inline)?
+        .Some(value) => {
             if value.starts_with(",") || value.ends_with(",") || value.contains(",,") {
                 return .Err(usage("invalid empty target id in '--targets'"))
             }
             let parts: Vec<str> = value.split(",")
-            let parsed: Vec<TargetId> = []
             let p: u64 = 0u64
             while p < parts.len() {
                 let raw: str = parts[p]
@@ -154,56 +162,109 @@ priv fn parse_run(args: [str]) -> Result<BenchCommand, BenchError> {
             if parsed.len() == 0u64 {
                 return .Err(usage("at least one target id is required for '--targets'"))
             }
-            targets = parsed
-            targets_set = true
-            i = next
-            continue
+            .Ok(parsed)
         }
-        if name == "--scenario" {
-            if scenario_set {
-                return .Err(usage("the argument '--scenario' cannot be used multiple times"))
+    }
+}
+
+priv fn decode_scenario(m: cli.Matches, cmd: cli.CmdId) -> Result<ScenarioSelection, BenchError> {
+    match require_value_text(m, cmd, "scenario", "--scenario")? {
+        .None => .Ok(.All),
+        .Some(raw) => match parse_scenario_selection(raw.clone()) {
+            .Some(parsed) => .Ok(parsed),
+            .None => .Err(usage("invalid value '${raw}' for '--scenario': expected startup, idle, rpc or all (scale and soak are deferred in v1)")),
+        },
+    }
+}
+
+priv fn decode_output(m: cli.Matches, cmd: cli.CmdId) -> Result<str, BenchError> {
+    match require_value_text(m, cmd, "output", "--output")? {
+        .None => .Ok("bench/results".clone()),
+        .Some(raw) => {
+            if raw.trim().len == 0u64 {
+                .Err(usage("a non-empty value is required for '--output'"))
+            } else {
+                .Ok(raw)
             }
-            let (value, next) = take_value(args, i, "--scenario", inline)?
-            match parse_scenario_selection(value) {
-                .Some(parsed) => {
-                    scenario = parsed
-                    scenario_set = true
-                    i = next
+        }
+    }
+}
+
+priv fn validate_version_and_list_tokens(args: [str]) -> Result<(), BenchError> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok.starts_with("--version=") {
+            let value: str = tok[10u64..tok.len].clone()
+            return .Err(usage("unexpected value '${value}' for '--version'; no value was expected"))
+        }
+        if tok == "--version" || tok == "-V" {
+            if i + 1u64 < args.len() {
+                let next: str = args[i + 1u64]
+                if args[0u64] == "run" {
+                    return .Err(usage("unexpected argument '${next}' after '--version'"))
                 }
-                .None => return .Err(usage("invalid value '${value}' for '--scenario': expected startup, idle, rpc or all (scale and soak are deferred in v1)")),
+                return .Err(usage("unexpected argument '${next}' for '--version'"))
             }
-            continue
         }
-        if name == "--output" {
-            if output_set {
-                return .Err(usage("the argument '--output' cannot be used multiple times"))
-            }
-            let (value, next) = take_value(args, i, "--output", inline)?
-            if value.trim().len == 0u64 {
-                return .Err(usage("a non-empty value is required for '--output'"))
-            }
-            output = value
-            output_set = true
-            i = next
-            continue
+        if tok.starts_with("--list-targets=") {
+            let value: str = tok[16u64..tok.len].clone()
+            return .Err(usage("unexpected value '${value}' for '--list-targets'; no value was expected"))
         }
-        if name == "--list-targets" {
-            reject_value("--list-targets", inline)?
-            // allow only `run --list-targets` with no other args
-            if args.len() != 2u64 {
-                return .Err(usage("'--list-targets' cannot be combined with other 'run' arguments"))
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn parse_matches(args: [str]) -> Result<BenchCommand, BenchError> {
+    let spec = bench_spec()
+    let owned = Vec.with_capacity(args.len())
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        owned.push(args[ai].clone())
+        ai = ai + 1u64
+    }
+    let m: cli.Matches = match (try cli.matches(spec, owned)) {
+        .Ok(matched) => matched,
+        .Err(outcome) => match outcome.kind {
+            .Help { .. } => return .Ok(.Help),
+            .Version => return .Ok(.Version),
+            .Error { err } => return .Err(map_parse_error(err)),
+            .Completion { .. } => return .Err(usage("shell completions are not supported")),
+        },
+    }
+    let sub: cli.CmdId = cli.chosen(m, cli.ROOT_CMD)
+    let cmd_name: str = m.spec.command_name(sub).to_owned()
+    if cmd_name == "run" {
+        let list_hit: bool = flag_hits(m, sub, "list_targets_run") || flag_hits(m, cli.ROOT_CMD, "list_targets")
+        if list_hit {
+            if args.len() == 2u64 && args[0u64] == "run" && args[1u64] == "--list-targets" {
+                return .Ok(.ListTargets)
             }
+            return .Err(usage("'--list-targets' cannot be combined with other 'run' arguments"))
+        }
+        reject_duplicate(m, sub, "profile", "--profile")?
+        reject_duplicate(m, sub, "targets", "--targets")?
+        reject_duplicate(m, sub, "scenario", "--scenario")?
+        reject_duplicate(m, sub, "output", "--output")?
+        let profile: Profile = decode_profile(m, sub)?
+        let targets: Vec<TargetId> = decode_targets(m, sub)?
+        let scenario: ScenarioSelection = decode_scenario(m, sub)?
+        let output: str = decode_output(m, sub)?
+        return .Ok(.Run(Config {
+            profile,
+            targets,
+            scenario,
+            output,
+        }))
+    }
+    if flag_hits(m, cli.ROOT_CMD, "list_targets") {
+        if args.len() == 1u64 && args[0u64] == "--list-targets" {
             return .Ok(.ListTargets)
         }
-        return .Err(usage("unknown flag '${name}'"))
+        return .Err(usage("unexpected argument after '--list-targets'"))
     }
-
-    .Ok(.Run(Config {
-        profile: profile,
-        targets: targets,
-        scenario: scenario,
-        output: output,
-    }))
+    .Err(usage("missing subcommand 'run'; try 'zerodeck-bench --help'"))
 }
 
 /// Parses argv excluding argv[0] into a typed command or a structured usage error.
@@ -211,29 +272,10 @@ pub fn parse_args(args: [str]) -> Result<BenchCommand, BenchError> {
     if args.len == 0u64 {
         return .Err(usage("missing subcommand 'run'; try 'zerodeck-bench --help'"))
     }
-    let first: str = args[0]
+    let first: str = args[0u64]
     if first == "--help" || first == "-h" {
         return .Ok(.Help)
     }
-    let (name0, inline0): (str, Option<str>) = split_long_flag(first)
-    if name0 == "--version" || first == "-V" {
-        reject_value("--version", inline0)?
-        if args.len() > 1u64 {
-            return .Err(usage("unexpected argument '${args[1]}' for '--version'"))
-        }
-        return .Ok(.Version)
-    }
-    if first == "--list-targets" {
-        if args.len > 1u64 {
-            return .Err(usage("unexpected argument '${args[1]}' after '--list-targets'"))
-        }
-        return .Ok(.ListTargets)
-    }
-    if first == "run" {
-        return parse_run(args)
-    }
-    if first.starts_with("-") {
-        return .Err(usage("unknown flag '${first}'"))
-    }
-    .Err(usage("unknown subcommand '${first}'; expected 'run'"))
+    validate_version_and_list_tokens(args)?
+    parse_matches(args)
 }

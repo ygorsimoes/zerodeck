@@ -252,7 +252,7 @@ pub fn delta_percent(reference: f64, compared: f64) -> Option<f64> {
     .Some(((compared - reference) / reference) * 100.0)
 }
 
-fn opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
+priv fn opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
     match (a, b) {
         (.None, .None) => true,
         (.Some(x), .Some(y)) => x == y,
@@ -260,7 +260,7 @@ fn opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
     }
 }
 
-fn opt_u64_equal(a: Option<u64>, b: Option<u64>) -> bool {
+priv fn opt_u64_equal(a: Option<u64>, b: Option<u64>) -> bool {
     match (a, b) {
         (.None, .None) => true,
         (.Some(x), .Some(y)) => x == y,
@@ -482,7 +482,7 @@ priv fn json_secret_key_at(text: str, at: u64) -> Option<str> {
         "\"authorization\"".clone(),
     ]
     for key in keys {
-        if starts_at_ci(text.clone(), at, key.clone()) {
+        if starts_at_ci(text, at, key) {
             return .Some(key.clone())
         }
     }
@@ -497,22 +497,22 @@ pub fn sanitize_sensitive_text(text: str) -> str {
     let i: u64 = 0u64
     while i < text.len {
         // Case-insensitive header: X-Decky-Auth:
-        if starts_at_ci(text.clone(), i, "x-decky-auth:") {
+        if starts_at_ci(text, i, "x-decky-auth:") {
             out.push_str("X-Decky-Auth: [REDACTED]")
             i = i + "x-decky-auth:".len
-            i = skip_spaces(text.clone(), i)
+            i = skip_spaces(text, i)
             while i < text.len && text.byte(i) != 10u8 && text.byte(i) != 13u8 {
                 i = i + 1u64
             }
             continue
         }
         // JSON secret fields such as "token" / "auth" with optional spaces around the colon.
-        let json_key_opt: Option<str> = json_secret_key_at(text.clone(), i)
+        let json_key_opt: Option<str> = json_secret_key_at(text, i)
         match json_key_opt {
             .Some(jkey) => {
-                let j: u64 = skip_spaces(text.clone(), i + jkey.len)
+                let j: u64 = skip_spaces(text, i + jkey.len)
                 if j < text.len && text.byte(j) == 58u8 {
-                    let k: u64 = skip_spaces(text.clone(), j + 1u64)
+                    let k: u64 = skip_spaces(text, j + 1u64)
                     out.push_str(jkey.clone())
                     out.push_str(":\"[REDACTED]\"")
                     if k < text.len && text.byte(k) == 34u8 {
@@ -538,26 +538,26 @@ pub fn sanitize_sensitive_text(text: str) -> str {
             }
             .None => {}
         }
-        let marker: Option<str> = if starts_at_ci(text.clone(), i, "authorization:") {
+        let marker: Option<str> = if starts_at_ci(text, i, "authorization:") {
             .Some("Authorization:")
-        } else if starts_at_ci(text.clone(), i, "api_key=") {
+        } else if starts_at_ci(text, i, "api_key=") {
             .Some("api_key=")
-        } else if starts_at_ci(text.clone(), i, "secret=") {
+        } else if starts_at_ci(text, i, "secret=") {
             .Some("secret=")
-        } else if starts_at_ci(text.clone(), i, "token=") {
+        } else if starts_at_ci(text, i, "token=") {
             .Some("token=")
-        } else if starts_at_ci(text.clone(), i, "auth=") {
+        } else if starts_at_ci(text, i, "auth=") {
             .Some("auth=")
         } else {
             .None
         }
         match marker {
             .Some(m) => {
-                out.push_str(m.clone())
+                out.push_str(m)
                 out.push_str("[REDACTED]")
                 i = i + m.len
-                if std.text.ends_with(m.clone(), ":") {
-                    i = skip_spaces(text.clone(), i)
+                if std.text.ends_with(m, ":") {
+                    i = skip_spaces(text, i)
                     while i < text.len && text.byte(i) != 10u8 && text.byte(i) != 13u8 {
                         i = i + 1u64
                     }
@@ -690,7 +690,7 @@ pub fn create_run_dir(output: str, base_run_id: str) -> Result<RunPaths, BenchEr
         } else {
             "${base_run_id}-${attempt}"
         }
-        let candidate_dir: str = path_join(abs_output.clone(), maybe_id.clone())
+        let candidate_dir: str = path_join(abs_output, maybe_id.clone())
         let created: Result<(), std.sys.IoError> = try {
             .Ok(std.sys.Fs.create_dir_mode(candidate_dir.clone(), WRITE_MODE_DIR)?)
         } catch {
@@ -796,7 +796,7 @@ pub fn retain_failure_logs(scratch_root: str, logs_dir: str) -> Result<u64, Benc
         if name.len == 0u64 || name.contains("/") || name == "." || name == ".." {
             continue
         }
-        let src: str = path_join(failure_dir.clone(), name.clone())
+        let src: str = path_join(failure_dir, name.clone())
         let text_opt: Option<str> = try {
             .Some(std.sys.Fs.read_text(src.clone())?)
         } catch {
@@ -806,7 +806,7 @@ pub fn retain_failure_logs(scratch_root: str, logs_dir: str) -> Result<u64, Benc
             continue
         }
         let clean: str = sanitize_sensitive_text(text)
-        let dest: str = path_join(logs_dir.clone(), name.clone())
+        let dest: str = path_join(logs_dir, name)
         write_report_file(dest, clean, WRITE_MODE_RESULT)?
         copied = copied + 1u64
     }
@@ -1565,6 +1565,7 @@ pub fn render_results_json(env: EnvironmentInfo, results: Vec<ScenarioResult>) -
     w.key("context")
     write_context_json(mut w, context_key(env.clone(), env.profile))
 
+    let result_ctx: ContextKey = context_key(env.clone(), env.profile)
     w.key("results")
     w.begin_array()
     let i: u64 = 0u64
@@ -1586,7 +1587,7 @@ pub fn render_results_json(env: EnvironmentInfo, results: Vec<ScenarioResult>) -
         w.key("error_detail")
         write_opt_str(mut w, r.error_detail)
         w.key("context")
-        write_context_json(mut w, context_key(env.clone(), r.profile))
+        write_context_json(mut w, result_ctx)
         w.key("metrics")
         w.begin_array()
         let j: u64 = 0u64
@@ -1722,8 +1723,8 @@ priv fn append_comparison_pair(mut out: Vec<str>, env: EnvironmentInfo, referenc
             let j: u64 = 0u64
             while j < reference.metrics.len() {
                 let ref_m: MetricResult = reference.metrics[j].clone()
-                let compared_opt: Option<MetricResult> = find_metric_by_name(compared.metrics.clone(), ref_m.name.clone())
-                let direction: str = BetterDirection.as_str(metric_direction(ref_m.name.clone())).clone()
+                let compared_opt: Option<MetricResult> = find_metric_by_name(compared.metrics, ref_m.name)
+                let direction: str = BetterDirection.as_str(metric_direction(ref_m.name))
                 let ref_text: str = format_metric_value(ref_m.value)
                 match compared_opt {
                     .Some(cmp_m) => {
@@ -1829,7 +1830,7 @@ pub fn render_markdown(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> st
     let mut_md: Vec<str> = md
     let scenarios: [Scenario; 3] = [.Startup, .Idle, .Rpc]
     for scenario in scenarios {
-        let matching: Vec<ScenarioResult> = results_for_scenario(results.clone(), scenario)
+        let matching: Vec<ScenarioResult> = results_for_scenario(results, scenario)
         if matching.len() == 0u64 {
             continue
         }
@@ -1839,7 +1840,7 @@ pub fn render_markdown(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> st
     let has_comparison: bool = {
         let found: bool = false
         for scenario in scenarios {
-            if results_for_scenario(results.clone(), scenario).len() >= 2u64 {
+            if results_for_scenario(results, scenario).len() >= 2u64 {
                 found = true
             }
         }
@@ -1849,14 +1850,14 @@ pub fn render_markdown(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> st
         mut_md.push("## Comparisons")
         mut_md.push("".clone())
         for scenario in scenarios {
-            let matching: Vec<ScenarioResult> = results_for_scenario(results.clone(), scenario)
+            let matching: Vec<ScenarioResult> = results_for_scenario(results, scenario)
             if matching.len() < 2u64 {
                 continue
             }
             let reference: ScenarioResult = matching[0u64].clone()
             let k: u64 = 1u64
             while k < matching.len() {
-                append_comparison_pair(mut mut_md, env.clone(), reference.clone(), matching[k].clone())
+                append_comparison_pair(mut mut_md, env, reference, matching[k])
                 k = k + 1u64
             }
         }

@@ -84,7 +84,7 @@ pub fn parse_scenario_selection(raw: str) -> Option<ScenarioSelection> {
 
 /// Fixed per-profile numbers for v1. Durations are milliseconds, counts are dimensionless.
 /// `stop_timeout_ms` exceeds the daemon's 12 s graceful drain budget.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct ProfileSpec {
     pub profile: Profile
     pub startup_reps: u64

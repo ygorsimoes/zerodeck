@@ -69,7 +69,7 @@ pub fn run_scenarios(
             }
             let partial: Vec<ScenarioResult> = []
             for tgt in checked.targets.clone() {
-                for sc in scenarios.clone() {
+                for sc in scenarios {
                     partial.push(ScenarioResult {
                         target: tgt,
                         scenario: sc,

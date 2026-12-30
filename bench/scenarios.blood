@@ -501,7 +501,7 @@ priv fn run_startup_scenario(
                     first_err_class = .Some(cls)
                     first_err_detail = .Some(trim_detail(err.message))
                 }
-                cleanup_rep(scratch_root.clone(), home, label, true)
+                cleanup_rep(scratch_root, home, label, true)
                 rep = rep + 1u64
                 continue
             }
@@ -548,7 +548,7 @@ priv fn run_startup_scenario(
             }
         }
 
-        cleanup_rep(scratch_root.clone(), home, label, rep_failed)
+        cleanup_rep(scratch_root, home, label, rep_failed)
         rep = rep + 1u64
     }
 
@@ -1192,9 +1192,9 @@ pub fn execute(
         while si < scenarios.len() {
             let scenario: Scenario = scenarios[si]
             let res: ScenarioResult = match scenario {
-                .Startup => run_startup_scenario(target, spec, daemon_bin.clone(), scratch_root.clone()),
-                .Idle => run_idle_scenario(target, spec, daemon_bin.clone(), scratch_root.clone()),
-                .Rpc => run_rpc_scenario(target, spec, daemon_bin.clone(), scratch_root.clone()),
+                .Startup => run_startup_scenario(target, spec, daemon_bin, scratch_root),
+                .Idle => run_idle_scenario(target, spec, daemon_bin, scratch_root),
+                .Rpc => run_rpc_scenario(target, spec, daemon_bin, scratch_root),
             }
             results.push(res)
             si = si + 1u64

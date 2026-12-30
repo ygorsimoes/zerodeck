@@ -107,18 +107,7 @@ fn token_core(tok: str) -> str {
 }
 
 fn ascii_lower(text: str) -> str {
-    let out = ""
-    let i = 0u64
-    while i < text.len {
-        let b = text.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-        i = i + 1u64
-    }
-    out
+    std.text.ascii_lower_str(text)
 }
 
 fn is_env_assignment(tok: str) -> bool {
@@ -304,30 +293,28 @@ fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
 
 fn split_tokens(text: str) -> Vec<str> {
     let tokens = Vec.new<str>()
-    let current = ""
     let in_code = false
+    let start = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
         if b == 96u8 {
             in_code = !in_code
-            current.push_byte(b)
             i = i + 1u64
             continue
         }
         if b == 32u8 && !in_code {
-            if current.len > 0u64 {
-                tokens.push(current.clone())
-                current.clear()
+            if i > start {
+                tokens.push(text[start..i].clone())
             }
+            start = i + 1u64
             i = i + 1u64
             continue
         }
-        current.push_byte(b)
         i = i + 1u64
     }
-    if current.len > 0u64 {
-        tokens.push(current.clone())
+    if text.len > start {
+        tokens.push(text[start..text.len].clone())
     }
     merge_command_units(tokens)
 }

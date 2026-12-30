@@ -3,10 +3,14 @@ namespace zerodeck_cli
 
 fn color_strip_sgr(text: str) -> str {
     let out: str = ""
+    let seg = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
         if b == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            if i > seg {
+                out.push(text[seg..i].clone())
+            }
             i = i + 2u64
             while i < text.len {
                 let c = text.byte(i)
@@ -15,10 +19,13 @@ fn color_strip_sgr(text: str) -> str {
                     break
                 }
             }
+            seg = i
             continue
         }
-        out.push_byte(b)
         i = i + 1u64
+    }
+    if seg < text.len {
+        out.push(text[seg..text.len].clone())
     }
     out
 }
@@ -48,13 +55,20 @@ fn assert_flag_accepted(args: [str], flag: str) needs { std.test.Asserts } {
 
 fn compact_ws(text: str) -> str {
     let out: str = ""
+    let start = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
-        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
-            out.push_byte(b)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1u64
         }
         i = i + 1u64
+    }
+    if start < text.len {
+        out.push(text[start..text.len].clone())
     }
     out
 }
@@ -364,4 +378,10 @@ test "real help and error output wraps at 40 80 and 120 columns without losing t
         assert_wrapped_contract(exec_plain.clone(), widths[w3], exec_anchors.clone())
         w3 = w3 + 1u64
     }
+}
+
+test "color helpers preserve non-ASCII UTF-8" {
+    assert compact_ws(" a \u{e9} \u{65e5} \u{1f600}\n".clone()) == "a\u{e9}\u{65e5}\u{1f600}"
+    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".clone()
+    assert color_strip_sgr("\x1b[1;38;2;255;90;31mcaf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}\x1b[0m".clone()) == text
 }

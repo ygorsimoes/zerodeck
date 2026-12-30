@@ -465,3 +465,24 @@ test "loopback port test helper allows only listed ports" {
     let allow_all = OutboundPolicy.plugin().with_allow_loopback_for_tests(true)
     assert (validate_ip(allow_all, loop4)) is .Ok(())
 }
+
+test "non-ASCII hosts normalize safely and parse_url rejects them" {
+    assert normalize_host("B\u{dc}CHER.Example.") == "b\u{dc}cher.example"
+    assert normalize_host("\u{65e5}\u{672c}\u{8a9e}.Example.") == "\u{65e5}\u{672c}\u{8a9e}.example"
+    assert normalize_host("\u{1f600}.Example.") == "\u{1f600}.example"
+
+    let bad_urls: [str] = [
+        "https://B\u{dc}CHER.Example/x",
+        "https://\u{65e5}\u{672c}\u{8a9e}.example/x",
+        "https://\u{1f600}.example/x",
+    ]
+    for raw in bad_urls {
+        match parse_url(raw.clone()) {
+            .Err(.InvalidUrl { detail }) => assert detail.contains("non-ASCII"),
+            _ => assert false,
+        }
+    }
+
+    let .Ok(url) = parse_url("https://Plugins.Deckbrew.XYZ./a.zip") else { assert false; return }
+    assert url.host == "plugins.deckbrew.xyz"
+}

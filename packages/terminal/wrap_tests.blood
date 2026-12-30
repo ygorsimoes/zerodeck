@@ -7,7 +7,7 @@ test "display width counts wide CJK and combining scalars" {
     assert scalar_display_width(0x0301u32) == 0u64
     assert scalar_display_width(0x1F600u32) == 2u64
     assert display_width("abc".clone()) == 3u64
-    assert display_width("A界B".clone()) == 4u64
+    assert display_width("A\u{754c}B".clone()) == 4u64
     assert display_width("\x1b[1;38;2;255;90;31mabc\x1b[0m".clone()) == 3u64
 }
 
@@ -68,4 +68,20 @@ test "wrap_plain breaks an overflowing help prefix before its explanation" {
     for line in std.text.lines(wrapped.clone()) {
         assert display_width(line.clone()) <= 40u64
     }
+}
+
+test "wrap_plain tokenizes and wraps non-ASCII UTF-8 safely" {
+    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600} emoji path /tmp/\u{e9}/\u{754c}/\u{1f600}.log".clone()
+    assert wrap_plain(text.clone(), 200u64) == text
+    let wrapped = wrap_plain(text.clone(), 12u64)
+    assert wrapped.contains("caf\u{e9}")
+    assert wrapped.contains("\u{65e5}\u{672c}\u{8a9e}")
+    assert wrapped.contains("\u{1f600}")
+    assert wrapped.contains("/tmp/\u{e9}/\u{754c}/\u{1f600}.log")
+
+    let cmd = "run ./scripts/dev doctor caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".clone()
+    let wrapped_cmd = wrap_plain(cmd.clone(), 24u64)
+    assert wrapped_cmd.contains("caf\u{e9}")
+    assert wrapped_cmd.contains("\u{65e5}\u{672c}\u{8a9e}")
+    assert wrapped_cmd.contains("\u{1f600}")
 }

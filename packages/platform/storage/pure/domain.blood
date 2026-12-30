@@ -81,11 +81,7 @@ pub fn is_under(path: str, root: str) -> bool {
 
 fn trim_seps(path: str) -> str {
     let end = std.text.rskip_bytes(path, std.text.len(path), { b => b == 47u8 })
-    let out = std.text.with_capacity(end)
-    for i in 0u64..end {
-        std.text.push_byte(mut out, std.text.byte(path, i))
-    }
-    out
+    path[0u64..end].clone()
 }
 
 // ---------------------------------------------------------------------------

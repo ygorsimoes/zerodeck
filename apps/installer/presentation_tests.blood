@@ -3,10 +3,14 @@ namespace installer
 
 fn pres_strip_sgr(text: str) -> str {
     let out: str = ""
+    let seg = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
         if b == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            if i > seg {
+                out.push(text[seg..i].clone())
+            }
             i = i + 2u64
             while i < text.len {
                 let c = text.byte(i)
@@ -15,10 +19,13 @@ fn pres_strip_sgr(text: str) -> str {
                     break
                 }
             }
+            seg = i
             continue
         }
-        out.push_byte(b)
         i = i + 1u64
+    }
+    if seg < text.len {
+        out.push(text[seg..text.len].clone())
     }
     out
 }
@@ -178,4 +185,13 @@ test "installer colored output leaves machine-readable JSON payloads untouched" 
     assert style_output(color, object.clone()) == object
     assert style_output(color, array.clone()) == array
     assert !style_output(color, object).contains("\x1b[")
+}
+
+test "installer color helpers preserve non-ASCII UTF-8" {
+    let color = resolve_theme(false, true, false, false, false)
+    let text = "installed host transaction caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".clone()
+    let styled = style_output(color, text.clone())
+    assert styled.contains("\x1b[")
+    assert pres_strip_sgr(styled) == text
+    assert style_output(resolve_theme(true, true, false, false, false), text.clone()) == text
 }

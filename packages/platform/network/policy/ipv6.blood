@@ -108,7 +108,7 @@ priv fn push_hex_u16(mut out: str, v: u16) {
     for sh in shifts {
         let d = ((v >> sh) & 0xfu16).to_u64()
         if d != 0u64 || started || sh == 0u16 {
-            out.push_byte(hex.byte(d))
+            out.push(hex[d..d + 1u64].clone())
             started = true
         }
     }

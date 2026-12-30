@@ -3,10 +3,14 @@ namespace terminal
 
 fn strip_sgr(text: str) -> str {
     let out: str = ""
+    let seg = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
         if b == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            if i > seg {
+                out.push(text[seg..i].clone())
+            }
             i = i + 2u64
             while i < text.len {
                 let c = text.byte(i)
@@ -15,10 +19,13 @@ fn strip_sgr(text: str) -> str {
                     break
                 }
             }
+            seg = i
             continue
         }
-        out.push_byte(b)
         i = i + 1u64
+    }
+    if seg < text.len {
+        out.push(text[seg..text.len].clone())
     }
     out
 }
@@ -74,6 +81,15 @@ test "colored paint help and error use semantic roles and strip back to plain" {
     assert error.contains("\x1b[1;38;2;255;90;31m")
     assert error.contains("\x1b[38;2;88;166;255m")
     assert strip_sgr(error) == ERROR
+}
+
+test "color helpers preserve non-ASCII UTF-8" {
+    let theme = Theme.color()
+    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".clone()
+    let styled = theme.paint(.Danger, text.clone())
+    assert styled.contains("\x1b[")
+    assert strip_sgr(styled) == text
+    assert strip_sgr("\x1b[1;38;2;255;90;31mcaf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}\x1b[0m".clone()) == text
 }
 
 const HELP: str = r#"ZeroDeck plugin loader

@@ -326,3 +326,12 @@ test "statvfs_free_bytes returns real available space and fails closed on missin
         }
     }
 }
+
+test "is_under preserves non-ASCII path components" {
+    assert storage_pure.is_under("/plugins/\u{e9}/\u{754c}/\u{1f600}/x", "/plugins/\u{e9}/\u{754c}/\u{1f600}")
+    assert storage_pure.is_under("/plugins/\u{e9}/\u{754c}/\u{1f600}/", "/plugins/\u{e9}/\u{754c}/\u{1f600}")
+    assert storage_pure.is_under("/caf\u{e9}/\u{65e5}\u{672c}\u{8a9e}/\u{1f600}", "/caf\u{e9}/\u{65e5}\u{672c}\u{8a9e}/\u{1f600}")
+    assert !storage_pure.is_under("/plugins/\u{e9}/\u{754c}/\u{1f600}x", "/plugins/\u{e9}/\u{754c}/\u{1f600}")
+    assert !storage_pure.is_under("/a/\u{e9}/b", "/a/\u{e9}x")
+    assert !storage_pure.is_under("/a/\u{1f600}b", "/a/\u{1f600}")
+}

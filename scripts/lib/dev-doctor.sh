@@ -25,23 +25,10 @@ doc_info() {
   ui_row info "$1" "$2"
 }
 
-doctor_clang_probe() {
-  if [[ "${DOCTOR_CLANG_PROBED:-0}" -eq 1 ]]; then return 0; fi
-  DOCTOR_CLANG_PROBED=1
-  DOCTOR_CLANG_BIN=""
-  DOCTOR_CLANG_LINE=""
-  DOCTOR_CLANG_VER=""
-  if command -v clang >/dev/null 2>&1; then
-    DOCTOR_CLANG_BIN="$(command -v clang)"
-    DOCTOR_CLANG_LINE="$("${DOCTOR_CLANG_BIN}" --version 2>/dev/null | head -n 1 || true)"
-    DOCTOR_CLANG_VER="$(printf '%s\n' "${DOCTOR_CLANG_LINE}" | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
-  fi
-}
-
 doctor_native_tools_present() {
-  doctor_clang_probe
-  [[ -n "${DOCTOR_CLANG_BIN}" ]] || return 1
-  [[ "${DOCTOR_CLANG_VER}" =~ ^[0-9]+$ ]] && (( DOCTOR_CLANG_VER >= 16 )) || return 1
+  probe_clang
+  [[ -n "${CLANG_BIN}" ]] || return 1
+  [[ "${CLANG_VER}" =~ ^[0-9]+$ ]] && (( CLANG_VER >= 16 )) || return 1
   command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1 || return 1
   command -v git >/dev/null 2>&1 || return 1
   header_present "openssl/ssl.h" || return 1
@@ -182,11 +169,11 @@ doctor() {
       doc_warn "git" "not found on PATH" "install git for native Blood builds and git status"
     fi
   fi
-  doctor_clang_probe
-  if [[ -n "${DOCTOR_CLANG_BIN}" ]]; then
-    local clang_line="${DOCTOR_CLANG_LINE}" clang_ver="${DOCTOR_CLANG_VER}"
+  probe_clang
+  if [[ -n "${CLANG_BIN}" ]]; then
+    local clang_line="${CLANG_LINE}" clang_ver="${CLANG_VER}"
     if [[ "${clang_ver}" =~ ^[0-9]+$ ]] && (( clang_ver >= 16 )); then
-      doc_ok "clang" "${clang_line} (${DOCTOR_CLANG_BIN})"
+      doc_ok "clang" "${clang_line} (${CLANG_BIN})"
     elif [[ "${native_needed}" -eq 1 ]]; then
       clang_missing=1
       doc_fail "clang" "version ${clang_ver:-unknown} (need >= 16)" "put Clang >= 16 on PATH or use ${docker_alt}"

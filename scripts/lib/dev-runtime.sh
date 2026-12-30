@@ -355,17 +355,29 @@ header_present() {
   [[ "${found}" -eq 0 ]]
 }
 
+probe_clang() {
+  if [[ "${CLANG_PROBED:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  CLANG_PROBED=1
+  CLANG_BIN=""
+  CLANG_LINE=""
+  CLANG_VER=""
+  if command -v clang >/dev/null 2>&1; then
+    CLANG_BIN="$(command -v clang)"
+    CLANG_LINE="$("${CLANG_BIN}" --version 2>/dev/null | head -n 1 || true)"
+    CLANG_VER="$(printf '%s\n' "${CLANG_LINE}" | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
+  fi
+}
+
 check_bootstrap_toolchain() {
   TOOLCHAIN_MISSING=""
-  local missing=() clang_bin="" clang_ver="" lld_bin="" tmp=""
-  if command -v clang >/dev/null 2>&1; then
-    clang_bin="$(command -v clang)"
-    clang_ver="$("${clang_bin}" --version 2>/dev/null | sed -n '1s/[^0-9]*\([0-9][0-9]*\).*/\1/p' || true)"
-    if [[ ! "${clang_ver}" =~ ^[0-9]+$ ]] || (( clang_ver < 16 )); then
-      missing+=("clang >= 16 (found ${clang_ver:-unknown})")
-    fi
-  else
+  local missing=() lld_bin=""
+  probe_clang
+  if [[ -z "${CLANG_BIN}" ]]; then
     missing+=("clang >= 16")
+  elif [[ ! "${CLANG_VER}" =~ ^[0-9]+$ ]] || (( CLANG_VER < 16 )); then
+    missing+=("clang >= 16 (found ${CLANG_VER:-unknown})")
   fi
   lld_bin="$(command -v ld.lld 2>/dev/null || command -v lld 2>/dev/null || true)"
   if [[ -z "${lld_bin}" ]]; then

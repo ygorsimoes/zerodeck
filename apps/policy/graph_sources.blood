@@ -1,0 +1,261 @@
+/// Filesystem traversal, banned-crypto/TLS source scan, and C-shim validation for `zerodeck-policy graph`.
+namespace policy
+
+priv fn g_join(base: str, rel: str) -> str {
+    if base.len == 0u64 || base == "." {
+        rel.clone()
+    } else if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+priv fn g_join_rel(base: str, leaf: str) -> str {
+    if base.len == 0u64 {
+        leaf.clone()
+    } else {
+        "${base}/${leaf}"
+    }
+}
+
+priv fn g_is_regular_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        e => return .Err("cannot stat ${path}: ${e.kind}"),
+    }
+    if !exists {
+        return .Ok(false)
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        e => return .Err("cannot stat ${path}: ${e.kind}"),
+    }
+    .Ok(st.kind is .File)
+}
+
+priv fn g_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => .Err("${path} is not valid UTF-8"),
+    }
+}
+
+priv fn g_collect_files(
+    root: str,
+    base_rel: str,
+    suffix: str,
+    exact: bool,
+    mut out: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let base: str = g_join(root.clone(), base_rel.clone())
+    let exists: bool = try {
+        std.sys.Fs.exists(base.clone())?
+    } catch {
+        e => return .Err("cannot stat ${base}: ${e.kind}"),
+    }
+    if !exists {
+        return .Ok(())
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(base.clone())?
+    } catch {
+        e => return .Err("cannot stat ${base}: ${e.kind}"),
+    }
+    if !(st.kind is .Dir) {
+        return .Ok(())
+    }
+    let entries = try {
+        std.sys.Fs.list(base.clone())?
+    } catch {
+        e => return .Err("cannot list ${base}: ${e.kind}"),
+    }
+    for entry in entries {
+        let rel: str = g_join_rel(base_rel, entry.name.clone())
+        if entry.kind is .Dir {
+            g_collect_files(root, rel, suffix, exact, mut out)?
+        } else if entry.kind is .File {
+            let matched: bool = if exact {
+                entry.name == suffix
+            } else {
+                entry.name.ends_with(suffix)
+            }
+            if matched {
+                out.push(rel)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn g_owner_package_dir(rel_file: str, by_dir: [GraphDirBinding]) -> Option<str> {
+    let cur: str = gp_dirname(rel_file.clone())
+    if cur.len == 0u64 {
+        return .None
+    }
+    let probe: str = cur.clone()
+    while probe.len > 0u64 {
+        if g_find_dir_binding(by_dir, probe.clone()) is .Some(_) {
+            return .Some(probe)
+        }
+        let last: u64 = probe.len
+        let k: u64 = 0u64
+        while k < probe.len {
+            if probe.byte(k) == 47u8 {
+                last = k
+            }
+            k = k + 1u64
+        }
+        if last >= probe.len {
+            break
+        }
+        probe = probe[0u64..last].clone()
+    }
+    .None
+}
+
+priv fn g_read_source(rel: str, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("${rel}: cannot read Blood source: ${kind}"),
+        std.Malformed { .. } => .Err("${rel}: Blood source is not valid UTF-8"),
+    }
+}
+
+priv fn g_check_sources(
+    root: str,
+    packages: [GraphPackage],
+    by_dir: [GraphDirBinding],
+    declared_symbols: [Vec<str>],
+    declared_shims: [Vec<str>],
+    rules: GraphRuleSet,
+    mut errors: Vec<str>,
+) needs { std.sys.Fs } {
+    let source_rels: Vec<str> = []
+    let res_a = g_collect_files(root.clone(), "apps".clone(), ".blood".clone(), false, mut source_rels)
+    match res_a {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_p = g_collect_files(root.clone(), "packages".clone(), ".blood".clone(), false, mut source_rels)
+    match res_p {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_t = g_collect_files(root.clone(), "tools/dto-gen".clone(), ".blood".clone(), false, mut source_rels)
+    match res_t {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_b = g_collect_files(root.clone(), "bench".clone(), ".blood".clone(), false, mut source_rels)
+    match res_b {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let source_rels = g_sort_paths(source_rels)
+    let crypto_token: str = std.text.concat("std.", "crypto")
+    let tls_desc: str = "${std.text.concat("http", std.text.concat(".", "Tls"))}, ${std.text.concat("tls", ".")}, or ${std.text.concat("Tls", "Transport")}"
+    for rel in source_rels {
+        let full: str = g_join(root, rel.clone())
+        let text: str = match g_read_source(rel.clone(), full) {
+            .Ok(t) => t,
+            .Err(e) => {
+                errors.push(e)
+                continue
+            }
+        }
+        let lines: Vec<str> = split_lines(text.clone())
+        let lineno: u64 = 0u64
+        for line in lines {
+            lineno = lineno + 1u64
+            let code: str = strip_comment(line)
+            if std.text.contains(code.clone(), crypto_token) {
+                errors.push("${rel}:${lineno} references ${crypto_token} (banned across the graph; use packages/lifecycle/trust_crypto with libsodium)")
+            }
+            if gp_has_tls_reference(code.clone()) {
+                errors.push("${rel}:${lineno} references unaudited TLS (${tls_desc})")
+            }
+        }
+        let extern_syms: Vec<str> = gp_extract_extern_symbols(text.clone(), mut errors)
+        if extern_syms.len() > 0u64 {
+            match g_owner_package_dir(rel.clone(), by_dir) {
+                .None => {
+                    errors.push("${rel} declares extern symbols outside a known package")
+                }
+                .Some(owner_dir) => {
+                    let owner_idx: u64 = g_find_dir_binding(by_dir, owner_dir.clone()) ?? 0u64
+                    if !(
+                        owner_dir.starts_with("packages/platform/")
+                        || owner_dir == "packages/lifecycle/trust_crypto"
+                    ) {
+                        errors.push("${rel} declares extern service outside packages/platform/* or trust_crypto")
+                    }
+                    if !packages[owner_idx].has_ffi {
+                        errors.push("${rel} declares extern service without an `ffi` block in ${owner_dir}/package.blood")
+                    }
+                    let declared: Vec<str> = declared_symbols[owner_idx].clone()
+                    for sym in extern_syms {
+                        if !gp_contains(declared.view_of(), sym.clone()) {
+                            errors.push("${rel} declares extern symbol '${sym}' not listed in ${owner_dir}/package.blood ffi.symbols")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let c_rels: Vec<str> = []
+    let res_ca = g_collect_files(root.clone(), "apps".clone(), ".c".clone(), false, mut c_rels)
+    match res_ca {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_cp = g_collect_files(root.clone(), "packages".clone(), ".c".clone(), false, mut c_rels)
+    match res_cp {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_ct = g_collect_files(root.clone(), "tools/dto-gen".clone(), ".c".clone(), false, mut c_rels)
+    match res_ct {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let res_cb = g_collect_files(root.clone(), "bench".clone(), ".c".clone(), false, mut c_rels)
+    match res_cb {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let c_rels = g_sort_paths(c_rels)
+    for rel_c in c_rels {
+        let cname: str = gp_basename(rel_c.clone())
+        if !gp_contains(rules.allowed_c_shims.view_of(), cname.clone()) {
+            errors.push("${rel_c}: C file on disk outside ALLOWED_C_SHIMS (${gp_list_repr(rules.c_shims_display.view_of())})")
+            continue
+        }
+        match g_owner_package_dir(rel_c.clone(), by_dir) {
+            .None => {
+                errors.push("${rel_c}: C file on disk without an owning package.blood")
+                continue
+            }
+            .Some(owner_dir) => {
+                let owner_idx: u64 = g_find_dir_binding(by_dir, owner_dir.clone()) ?? 0u64
+                if !(
+                    owner_dir.starts_with("packages/platform/")
+                    || owner_dir == "packages/lifecycle/trust_crypto"
+                ) {
+                    errors.push("${rel_c}: C file outside packages/platform/* or trust_crypto")
+                }
+                let declared: Vec<str> = declared_shims[owner_idx].clone()
+                if !gp_contains(declared.view_of(), cname.clone()) {
+                    errors.push("${rel_c}: C file on disk not declared in ${owner_dir}/package.blood ffi.linux.c_sources")
+                }
+            }
+        }
+    }
+}
+

@@ -1,0 +1,342 @@
+/// Dependency, capability ceiling, FFI declaration, and package lookup checks for `zerodeck-policy graph`.
+namespace policy
+
+priv fn g_lookup_set(entries: [GraphSet], key: str) -> Option<Vec<str>> {
+    for entry in entries {
+        if entry.key == key {
+            return .Some(entry.names.clone())
+        }
+    }
+    .None
+}
+
+priv fn g_find_pkg_by_name(packages: [GraphPackage], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < packages.len() {
+        if packages[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn g_find_ext_by_name(external: [GraphExternal], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < external.len() {
+        if external[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn g_find_dir_binding(by_dir: [GraphDirBinding], dir: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < by_dir.len() {
+        if by_dir[i].dir == dir {
+            return .Some(by_dir[i].pkg_idx)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn g_bind_dir(mut by_dir: Vec<GraphDirBinding>, dir: str, pkg_idx: u64) {
+    let i: u64 = 0u64
+    while i < by_dir.len() {
+        if by_dir[i].dir == dir {
+            by_dir[i].pkg_idx = pkg_idx
+            return
+        }
+        i = i + 1u64
+    }
+    by_dir.push(GraphDirBinding { dir: dir.clone(), pkg_idx })
+}
+
+priv fn g_sorted_package_indices(packages: [GraphPackage]) -> Vec<u64> {
+    let idxs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < packages.len() {
+        idxs.push(i)
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < idxs.len() {
+        let b: u64 = a
+        while b > 0u64 && packages[idxs[b]].name < packages[idxs[b - 1u64]].name {
+            let tmp: u64 = idxs[b]
+            idxs[b] = idxs[b - 1u64]
+            idxs[b - 1u64] = tmp
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    idxs
+}
+
+priv fn g_extra_test_deps(rel: str) -> Vec<str> {
+    if rel == "packages/lifecycle/recover_reader" {
+        gp_str_list(["journal"])
+    } else {
+        []
+    }
+}
+
+priv fn g_check_dep(
+    display: str,
+    rel: str,
+    dep_key: str,
+    dep: GraphDep,
+    allowed: [str],
+    extra_test: [str],
+    packages: [GraphPackage],
+    external: [GraphExternal],
+    known_caps: [str],
+    crypto_packages: [str],
+    tls_capability_packages: [str],
+    mut errors: Vec<str>,
+) {
+    if dep.name.len == 0u64 {
+        errors.push("${display} declares a Dep without a name in ${dep_key}")
+        return
+    }
+    let target_idx: Option<u64> = g_find_pkg_by_name(packages, dep.name.clone())
+    let is_external: bool = target_idx is .None
+    let ext_idx: Option<u64> = g_find_ext_by_name(external, dep.name.clone())
+    let is_external_test_only: bool = match ext_idx {
+        .Some(ei) => is_external && external[ei].test_only,
+        .None => false,
+    }
+    if is_external_test_only {
+        if dep_key == "deps" {
+            errors.push("${display} depends on test-only provider '${dep.name}' in production")
+        }
+    } else if dep_key == "deps" {
+        if !gp_contains(allowed, dep.name.clone()) {
+            errors.push("${display} depends on '${dep.name}' outside the AGENTS.md §2/§4 allowed dependencies")
+        }
+    } else {
+        if !gp_contains(allowed, dep.name.clone()) && !gp_contains(extra_test, dep.name.clone()) {
+            errors.push("${display} declares test_dep '${dep.name}' outside the AGENTS.md §2/§4 allowed dependencies")
+        }
+    }
+    if is_external && ext_idx is .None {
+        errors.push("${display} depends on unknown package '${dep.name}'")
+        return
+    }
+    if dep.name == "http" && !(rel.starts_with("packages/runtime/gateway") || rel == "bench") {
+        errors.push("${display} depends on http: pkg/http is only allowed in packages/runtime/gateway* and non-shipped bench")
+    }
+    if dep.name == "http" && dep.allow_ffi {
+        errors.push("${display} uses allow_ffi on pkg/http")
+    }
+    if gp_contains(crypto_packages, dep.name.clone()) {
+        errors.push("${display} depends on unaudited crypto '${dep.name}'")
+    }
+    if dep.name == "tls" {
+        if !gp_contains(tls_capability_packages, rel.clone()) {
+            errors.push("${display} depends on tls capability outside gateway_http/daemon")
+        }
+        let tls_fs_caps: Vec<str> = gp_str_list(["Fs"])
+        if !gp_same_strings(dep.caps.view_of(), tls_fs_caps.view_of()) {
+            errors.push("${display} grants caps ${gp_list_repr(dep.caps.view_of())} to 'tls' (only [.Fs] is allowed)")
+        }
+    }
+    let unknown_dep_caps: Vec<str> = gp_difference(dep.caps.view_of(), known_caps)
+    if unknown_dep_caps.len() > 0u64 {
+        errors.push("${display} grants unknown caps ${gp_list_repr(unknown_dep_caps.view_of())} to '${dep.name}'")
+    }
+    let target_has_ffi: bool = false
+    match target_idx {
+        .Some(ti) => {
+            target_has_ffi = packages[ti].has_ffi
+            let target_caps: Vec<str> = packages[ti].caps.clone()
+            let target_dir: str = packages[ti].dir.clone()
+            if !gp_subset(dep.caps.view_of(), target_caps.view_of()) {
+                errors.push("${display} grants caps ${gp_list_repr(dep.caps.view_of())} to '${dep.name}' above the ceiling ${gp_list_repr(target_caps.view_of())}")
+            }
+            if target_has_ffi && dep_key == "deps" && !(
+                target_dir.starts_with("packages/platform/")
+                || target_dir == "packages/lifecycle/trust_crypto"
+            ) {
+                errors.push("${display} uses ffi provider '${dep.name}' outside packages/platform/* or trust_crypto")
+            }
+        }
+        .None => {
+            if ext_idx is .Some(ei) {
+                let lock_caps: Vec<str> = external[ei].caps.clone()
+                if !gp_subset(dep.caps.view_of(), lock_caps.view_of()) {
+                    errors.push("${display} grants caps ${gp_list_repr(dep.caps.view_of())} to '${dep.name}' above the lock ${gp_list_repr(lock_caps.view_of())}")
+                }
+            }
+        }
+    }
+    if is_external_test_only {
+        if dep.allow_ffi {
+            errors.push("${display} uses allow_ffi on test-only provider '${dep.name}'")
+        }
+        return
+    }
+    if dep.allow_ffi {
+        let gateway_tls_exception: bool = rel == "packages/runtime/gateway_fetch"
+            && (dep.name == "tls_native" || dep.name == "dns_native")
+        let host_fs_storage_exception: bool = rel == "packages/lifecycle/host_fs"
+            && dep.name == "storage"
+        if !(
+            rel.starts_with("apps/")
+            || rel.starts_with("packages/platform/")
+            || gateway_tls_exception
+            || host_fs_storage_exception
+        ) {
+            errors.push("${display} uses allow_ffi on '${dep.name}' outside apps/platform")
+        }
+        if target_idx is .None || !target_has_ffi {
+            errors.push("${display} uses allow_ffi on '${dep.name}', which does not declare ffi in packages/platform/* or trust_crypto")
+        } else {
+            let target_i: u64 = match target_idx {
+                .Some(ti) => ti,
+                .None => 0u64,
+            }
+            let target_dir: str = packages[target_i].dir.clone()
+            if !(
+                target_dir.starts_with("packages/platform/")
+                || target_dir == "packages/lifecycle/trust_crypto"
+            ) {
+                errors.push("${display} uses allow_ffi on '${dep.name}' outside packages/platform/* or trust_crypto")
+            }
+        }
+    } else if dep_key == "deps" && target_idx is .Some(_) && target_has_ffi {
+        errors.push("${display} depends on ffi provider '${dep.name}' without allow_ffi: true")
+    }
+}
+
+priv fn g_check_packages(
+    packages: [GraphPackage],
+    external: [GraphExternal],
+    rules: GraphRuleSet,
+    mut declared_symbols: Vec<Vec<str>>,
+    mut declared_shims: Vec<Vec<str>>,
+    mut errors: Vec<str>,
+) {
+    let sorted_idxs: Vec<u64> = g_sorted_package_indices(packages)
+    for idx in sorted_idxs {
+        let name: str = packages[idx].name.clone()
+        let rel: str = packages[idx].dir.clone()
+        let display: str = "${rel} (${name})"
+        let allowed: Vec<str> = match g_lookup_set(rules.allowed_deps.view_of(), rel.clone()) {
+            .Some(names) => names,
+            .None => {
+                errors.push("${display} is not in the AGENTS.md §2/§4 permissions matrix")
+                []
+            }
+        }
+        let caps: Vec<str> = packages[idx].caps.clone()
+        let unknown_caps: Vec<str> = gp_difference(caps.view_of(), rules.known_caps.view_of())
+        if unknown_caps.len() > 0u64 {
+            errors.push("${display} declares unknown caps: ${gp_list_repr(unknown_caps.view_of())}")
+        }
+        let has_cap_ceiling: bool = g_lookup_set(
+            rules.cap_ceiling.view_of(),
+            rel.clone(),
+        ) is .Some(_)
+        let ceiling: Vec<str> = match g_lookup_set(rules.cap_ceiling.view_of(), rel.clone()) {
+            .Some(names) => names,
+            .None => [],
+        }
+        if !gp_subset(caps.view_of(), ceiling.view_of()) {
+            errors.push("${display} caps ${gp_list_repr(caps.view_of())} exceed the ceiling ${gp_list_repr(ceiling.view_of())}")
+        }
+        if !has_cap_ceiling && caps.len() != 0u64 {
+            errors.push("${display} is a pure package and must declare caps: []")
+        }
+        let test_caps: Vec<str> = packages[idx].test_caps.clone()
+        let unknown_test: Vec<str> = gp_difference(test_caps.view_of(), rules.known_caps.view_of())
+        if unknown_test.len() > 0u64 {
+            errors.push("${display} declares unknown test_caps: ${gp_list_repr(unknown_test.view_of())}")
+        }
+        let test_ceiling: Vec<str> = match g_lookup_set(
+            rules.test_cap_ceiling.view_of(),
+            rel.clone(),
+        ) {
+            .Some(names) => names,
+            .None => ceiling.clone(),
+        }
+        if !gp_subset(test_caps.view_of(), test_ceiling.view_of()) {
+            errors.push("${display} test_caps ${gp_list_repr(test_caps.view_of())} exceed the ceiling ${gp_list_repr(test_ceiling.view_of())}")
+        }
+
+        let declared_ffi_symbols: Vec<str> = []
+        let declared_c_shims: Vec<str> = []
+        if packages[idx].has_ffi {
+            let ffi_allowed: bool = rel.starts_with("packages/platform/")
+                || rel == "packages/lifecycle/trust_crypto"
+            if !ffi_allowed {
+                errors.push("${display} declares ffi outside packages/platform/* or trust_crypto")
+            }
+            match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "symbols".clone()) {
+                .None => {
+                    errors.push("${display} declares ffi without an explicit `symbols` list")
+                }
+                .Some(syms) => {
+                    declared_ffi_symbols = gp_sorted_unique(syms)
+                    if declared_ffi_symbols.len() == 0u64 {
+                        errors.push("${display} declares ffi without an explicit `symbols` list")
+                    }
+                }
+            }
+            match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "c_sources".clone()) {
+                .None => {}
+                .Some(shims) => {
+                    declared_c_shims = gp_sorted_unique(shims)
+                    for shim in shims {
+                        if !gp_contains(rules.allowed_c_shims.view_of(), shim.clone()) {
+                            errors.push("${display} declares disallowed C shim '${shim}' (only ${gp_list_repr(rules.c_shims_display.view_of())})")
+                        }
+                    }
+                }
+            }
+        }
+        declared_symbols[idx] = declared_ffi_symbols
+        declared_shims[idx] = declared_c_shims
+
+        let deps: Vec<GraphDep> = packages[idx].deps.clone()
+        let empty_extra: Vec<str> = []
+        for dep in deps {
+            g_check_dep(
+                display,
+                rel,
+                "deps".clone(),
+                dep,
+                allowed.view_of(),
+                empty_extra.view_of(),
+                packages,
+                external,
+                rules.known_caps.view_of(),
+                rules.crypto_packages.view_of(),
+                rules.tls_capability_packages.view_of(),
+                mut errors,
+            )
+        }
+        let extra_test: Vec<str> = g_extra_test_deps(rel.clone())
+        let test_deps: Vec<GraphDep> = packages[idx].test_deps.clone()
+        for dep in test_deps {
+            g_check_dep(
+                display,
+                rel,
+                "test_deps".clone(),
+                dep,
+                allowed.view_of(),
+                extra_test.view_of(),
+                packages,
+                external,
+                rules.known_caps.view_of(),
+                rules.crypto_packages.view_of(),
+                rules.tls_capability_packages.view_of(),
+                mut errors,
+            )
+        }
+    }
+}
+

@@ -1,13 +1,11 @@
 /// ZeroDeck Blood workspace: eight apps, the domain packages, and the first-party packages.
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: ["apps/*", "packages/**", "tools/dto-gen", "bench"]
     grants: [
-        // Exists only because pkg/http declares schedule; gateway must not call tls.
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        // Exists only because pkg/http declares tls; gateway must not call tls.
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        // Exists only because pkg/http declares tls.io; gateway must not call tls.
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        // Exists only because pkg/http declares schedule; gateways never call schedule.
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        // Exists only because pkg/http declares tls.io; gateways use only tls.Tls, never tls.io.
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

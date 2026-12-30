@@ -888,10 +888,33 @@ def run_upgrade(args: argparse.Namespace) -> int:
         "       docker build --build-arg DEV_UID=\"$(id -u)\" --build-arg DEV_GID=\"$(id -g)\" "
         "--target dev -t zerodeck-dev:local ."
     )
-    print(f"  2. Run `blood pkg update` in the new zerodeck-blood-dev:{new_version} image.")
-    print("  3. Run `python3 tools/blood-pin.py sync-licenses`.")
-    print("  4. Run the gates: `just check-blood`, `just check-policy`, `just lint-infra`.")
-    print("  5. Regenerate the badge: `node website/scripts/generate-badge.mjs`.")
+    print(
+        "  2. In `workspace.blood`, add `source: .Blood` (or `.Git { url, path? }`) to every root "
+        "`Grant` before running package commands (required since 0.0.27; rejected by 0.0.26)."
+    )
+    print(
+        "  3. In the new image, run `blood pkg update`, then `blood pkg fetch`, then dry-run and "
+        "apply `blood rewrite --to <version> --from <old> --apply --allow-dirty`; review notes "
+        "against `blood check` (most rewrite notes are advisory false positives)."
+    )
+    print(
+        "  4. Review the `package.lock` diff, then run "
+        "`python3 tools/blood-pin.py sync-licenses --force-hashes`."
+    )
+    print(
+        "  5. Migrate release-mandated capabilities and policy: for 0.0.27+ `tls.Tls`, add "
+        "`Dep { name: \"tls\", source: .Blood, caps: [.Fs] }`, thread `needs { tls.Tls }`, provide "
+        "`tls.Disabled` at roots/tests, remove the old `http->tls` Grant, and update the policy "
+        "exception plus `Grant.source`/`Dep.source` validation."
+    )
+    print(
+        "  6. Run the gates: `just check-blood`, `just check-policy`, `just lint-infra`, and "
+        "`just docs-links`."
+    )
+    print(
+        "  7. Re-measure versioned docs and smoke fixtures, then regenerate the badge: "
+        "`node website/scripts/generate-badge.mjs`."
+    )
     return 0
 
 

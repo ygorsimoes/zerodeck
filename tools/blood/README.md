@@ -38,8 +38,8 @@ The pinned image downloads and verifies the same upstream release (the concrete 
 below are kept in sync with `toolchain.env` by `just blood-upgrade`; run
 `just blood-pin` for the live values):
 
-- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz`
-- SHA-256: `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`
+- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz`
+- SHA-256: `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`
 
 Native builds require Clang `>= 16`, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `curl`, `tar`,
 `binutils` (`readelf` for the symbol-floor gate), and Python `>= 3.10` for the worker host. Install
@@ -49,11 +49,11 @@ into a user-writable prefix (so SteamOS does not need `steamos-readonly disable`
 prefix="$HOME/.local/blood"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-tarball="blood-0.0.26-linux-x86_64.tar.gz"
+tarball="blood-0.0.28-linux-x86_64.tar.gz"
 curl -fsSL -o "$tmp/$tarball" \
-  "https://github.com/anomalyco/blood/releases/download/v0.0.26/$tarball"
+  "https://github.com/anomalyco/blood/releases/download/v0.0.28/$tarball"
 printf '%s  %s\n' \
-  "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" "$tmp/$tarball" \
+  "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b" "$tmp/$tarball" \
   | sha256sum -c -
 mkdir -p "$tmp/extract" "$prefix/bin"
 tar -xzf "$tmp/$tarball" -C "$tmp/extract"
@@ -109,7 +109,7 @@ mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood check'
 ```
 
@@ -119,13 +119,13 @@ Build a release binary and run native tests with the same cache mount:
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood --version && blood check && blood build --release daemon.main -o /tmp/zd-daemon'
 
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood test --engine native packages/runtime/ws_session'
 ```
 
@@ -145,7 +145,7 @@ the dev cache:
 ```sh
 docker run --rm --user 0:0 -e HOME=/root -e BLOOD_CACHE_DIR=/root/.cache/blood \
   -v zerodeck-priv-blood-cache:/root/.cache/blood \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood test --engine native'
 ```
 
@@ -157,8 +157,8 @@ user.
 
 ## Build Cache (`$HOME/.cache/blood`)
 
-Blood `0.0.26` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
-in `v1/ws/<key>/f<CACHE_FORMAT>/` (`f43/` for `0.0.26`), and fetched packages with their provenance
+Blood `0.0.28` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
+in `v1/ws/<key>/f<CACHE_FORMAT>/` (`f47/` for `0.0.28`), and fetched packages with their provenance
 receipts in `v1/pkgs/` (the old in-checkout `.blood/` cache was removed in `0.0.23`; `just` still
 uses `.blood/bin/` and `.blood/dto-gen-out/` for built scratch binaries and DTO output). Keep the
 cache outside the checkout, create the host directory before binding it (otherwise Docker creates
@@ -174,11 +174,11 @@ mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
   -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 sh -lc 'blood check'
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 sh -lc 'blood check'
 ```
 
 This lets repeated checks, tests, builds and offline `blood check`/`blood map` reuse cached
-artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.26` can
+artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.28` can
 fail with `error: source was superseded by a newer owner` or a missing `k2/journal` entry. Use a
 separate `ZERODECK_BLOOD_CACHE` per parallel job, or serialize shared runs (`scripts/dev.sh` takes a
 `flock` lock before its build).
@@ -213,7 +213,7 @@ Blood is pre-1.0. Keep compiler upgrades isolated from functional pull requests,
 `toolchain` in `workspace.blood`, `toolchain.env`, digest-pinned base images,
 `just lint-infra`, or `zerodeck-release versions check`.
 
-Empirical Blood `0.0.26` behavior observed in this repository:
+Empirical Blood `0.0.28` behavior observed in this repository:
 
 - **`--fuzz` and `--seeds` are not combinable:** `blood test` rejects combining
   `--seeds START:COUNT` and `--fuzz <sec>s` in one invocation. Seed-only `(seed: u64)` tests run
@@ -221,7 +221,7 @@ Empirical Blood `0.0.26` behavior observed in this repository:
   `(seed: u64, word: u64)` or `(seed: u64, mut t: std.Tape)` run in the VM `--fuzz` lane.
   `just fuzz-all` runs the lanes independently through `tools/fuzz-check.py`, failing closed on
   `executed=0`, `failed>0`, or `refused>0`.
-- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.26` style advisories and is
+- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.28` style advisories and is
   not part of CI gates.
 - **`BLOOD_OFFLINE=1` requires a warm cache:** run `blood pkg fetch` online once before offline
   `blood pkg fetch`, `blood check`, or `blood test`.
@@ -231,11 +231,11 @@ Empirical Blood `0.0.26` behavior observed in this repository:
 
 ### Workaround Register
 
-| Workaround | Reason (Blood `0.0.26`) | Removal criterion |
+| Workaround | Reason (Blood `0.0.28`) | Removal criterion |
 |---|---|---|
 | `tools/test-harness.py` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
 | Split `--seeds` / `--fuzz` lanes + `tools/fuzz-check.py` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
-| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.26` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
+| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.28` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
 | `BLOOD_TEST_VM=1` filtering in `tools/test-harness.py` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
 | Minimal ANSI canvas in `packages/terminal` | `pkg/tui` is not available offline in the pinned package cache | `pkg/tui` is pinned, license-reviewed, and available offline |
 | Bookworm glibc sysroot (`BLOOD_CC`, `BLOOD_DIRECT_LD=0`) | Host Ubuntu 26.04 glibc/OpenSSL exceeds the `debian:bookworm-slim` runtime ABI floor | Runtime base image meets or exceeds builder ABI floor, or Blood ships portable target linking |
@@ -253,9 +253,9 @@ Bump the pin with the tested upgrade tool instead of editing copied literals by 
 
 ```bash
 just blood-pin                    # show version, digests, commit and image tag
-just blood-upgrade 0.0.26         # rewrite pin, workspace.blood and the prose allowlist
-just blood-upgrade 0.0.26 --dry-run  # extra args are forwarded to tools/blood-pin.py
-# offline: python3 tools/blood-pin.py upgrade 0.0.26 --sums-file SHA256SUMS.txt
+just blood-upgrade 0.0.28         # rewrite pin, workspace.blood and the prose allowlist
+just blood-upgrade 0.0.28 --dry-run  # extra args are forwarded to tools/blood-pin.py
+# offline: python3 tools/blood-pin.py upgrade 0.0.28 --sums-file SHA256SUMS.txt
 just blood-pin-check              # verify consumers (also runs in `just lint-infra`)
 python3 tools/test-blood-pin.py   # pin tool unit tests
 ```
@@ -278,16 +278,36 @@ python3 tools/test-blood-pin.py   # pin tool unit tests
   `docs/architecture/performance-budget.md` is never rewritten (it is reported for manual review);
 - supports `--dry-run` to print the plan without writing.
 
-After the upgrade, follow the printed next steps:
+After the upgrade, follow the printed next steps in this verified order:
 
 1. Rebuild both images (`just setup`, or the two `docker build` commands) and verify
    `blood --version` matches `just blood-pin`.
-2. Run `blood pkg update` in the new image to refresh `package.lock`, and review the diff across
-   the 43 DTO files plus `index.ts` (44 generated TS files in `frontend/src/protocol/generated/`)
-   and any changed `pkg/*` APIs (`pkg/http`, `pkg/verify`).
-3. Run `python3 tools/blood-pin.py sync-licenses` to mirror the Blood commit into
-   `package-licenses.json` (including the top-level `license_source` sentence); a changed
-   `blake3:` hash is printed and fails closed unless reviewed and rerun with `--force-hashes`.
-4. Re-run the gates: `just check-blood`, `just check-policy` and `just lint-infra` (which includes
-   `tools/blood-pin.py check`), and re-measure `ldd` plus the `GLIBC_`/`OPENSSL_` symbol floor.
-5. Regenerate the badge with `node website/scripts/generate-badge.mjs`.
+2. Update `workspace.blood`: every root `Grant` requires a 0.0.27+ `source: .Blood` (or
+   `.Git { url, path? }`) field. Add `source` only after the pin names the new toolchain, because
+   0.0.26 rejects `Grant.source` while 0.0.27+ reject a `Grant` without it.
+3. In the new image run `blood pkg update`, then `blood pkg fetch` (online once, then verify
+   `BLOOD_OFFLINE=1 blood pkg fetch`), and review the `package.lock` diff (including any promoted
+   direct `Dep` that gains a `ref` pin).
+4. Run the migration dry-run, then apply with `--allow-dirty` because the pin/lock changes are
+   already on disk: `blood rewrite --to <version> --from <old> --apply --allow-dirty`. Rewrite
+   notes are advisory — in the 0.0.28 rehearsal 195/200 were false positives — so validate against
+   `blood check` errors instead of applying every note site.
+5. Review every changed `package.lock` entry, then mirror the commit and hashes into
+   `package-licenses.json` with
+   `python3 tools/blood-pin.py sync-licenses --force-hashes` (without `--force-hashes` the tool
+   fails closed on each changed `blake3:` hash). Inspect the updated `license_source` sentence too.
+6. Apply release-mandated capability and policy changes. For 0.0.27+ `http.Duplex`/`StreamApp`
+   callers such as `gateway_http`, the `tls.Tls` capability is now explicit:
+   add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`, thread `needs { tls.Tls }` through the
+   affected functions, provide `tls.Disabled` at roots and tests, remove the old transitive
+   `Grant { via: ["http", "tls"] }`, and update `apps/policy` to allow the narrow `tls` capability
+   dependency for `gateway_http`/`daemon` while keeping unaudited TLS/crypto dependencies and tokens
+   banned. The policy parser also validates `Grant.source` and `Dep.source` against the 0.0.27+
+   grammar (`.Blood`, `.Git { url, path? }`, and `.Path { path }` for workspace-relative deps).
+7. Re-run the gates: `just check-blood`, `just check-policy` (including the workspace-grant
+   allowlist), and `just lint-infra` (which includes `tools/blood-pin.py check`); run
+   `just docs-links` if docs changed, and re-measure `ldd` plus the `GLIBC_`/`OPENSSL_` symbol floor
+   and any versioned size/timing numbers in docs. Re-run DTO parity if package APIs changed
+   (currently 43 DTO files plus `index.ts`, 44 generated TS files).
+8. Update CI/smoke fixtures that hard-code the old Blood version, then regenerate the badge with
+   `node website/scripts/generate-badge.mjs`.

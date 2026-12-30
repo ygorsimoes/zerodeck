@@ -6,7 +6,7 @@ This file defines mandatory rules, architectural invariants, and verification wo
 
 - **ZeroDeck** is a clean-room, **MIT-licensed** Blood replacement for `decky-loader`.
 - **NEVER copy GPL-licensed code** (or any copyleft code) from `decky-loader` or external GPL projects. Implement against public wire/IPC contracts documented in `docs/architecture/wire-protocol.md`.
-- All Blood dependencies in `package.lock` must satisfy the repository license policy (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`; no wildcards or unknown sources). Pin `.Blood` packages in `package.lock` with `blood pkg lock`. Because Blood 0.0.26's lock has no license field, record the reviewed SPDX license and pinned source/commit/hash metadata for every locked entry in `package-licenses.json`; `zerodeck-policy license` (`apps/policy`, run by `just check-policy` and by the `blood` CI job via `just check-blood`) fails closed on any missing, disallowed, unpinned or mismatched entry.
+- All Blood dependencies in `package.lock` must satisfy the repository license policy (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`; no wildcards or unknown sources). Pin `.Blood` packages in `package.lock` with `blood pkg lock`. Because Blood 0.0.28's lock has no license field, record the reviewed SPDX license and pinned source/commit/hash metadata for every locked entry in `package-licenses.json`; `zerodeck-policy license` (`apps/policy`, run by `just check-policy` and by the `blood` CI job via `just check-blood`) fails closed on any missing, disallowed, unpinned or mismatched entry.
 
 ## 2. Repository Architecture & Package Boundaries
 
@@ -37,10 +37,10 @@ bench ── non-shipped benchmark suite (contracts version dep only; never link
 
 ## 3. Toolchain & Code Standards
 
-- **Blood:** Pinned to `0.0.26` (`toolchain: "0.0.26"` in `workspace.blood`; the single pin is `tools/blood/toolchain.env`, bumped with `just blood-upgrade <version>` — see [Upgrading the pinned Blood toolchain](CONTRIBUTING.md#upgrading-the-pinned-blood-toolchain)), formatted with 4-space indentation per `.editorconfig`; package manifests use `package.blood` with explicit `caps`/`test_caps`, `deps`, `test_deps`, `batches` and `unloaded`.
+- **Blood:** Pinned to `0.0.28` (`toolchain: "0.0.28"` in `workspace.blood`; the single pin is `tools/blood/toolchain.env`, bumped with `just blood-upgrade <version>` — see [Upgrading the pinned Blood toolchain](CONTRIBUTING.md#upgrading-the-pinned-blood-toolchain)), formatted with 4-space indentation per `.editorconfig`; package manifests use `package.blood` with explicit `caps`/`test_caps`, `deps`, `test_deps`, `batches` and `unloaded`.
   - Use `needs { … }`, `fails { … }` and explicit `caps`; keep domain packages pure (`caps: []`) and put I/O behind adapters composed in `main`.
   - Enforce FFI only in `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary, with explicit `ffi.symbols` and an `allow_ffi: true` grant; keep `std.Unsafe` inside the adapter package.
-  - Run `blood check`, `blood test --engine native`, `zerodeck-policy graph`, `zerodeck-policy license` and `zerodeck-release versions check` in CI (the gate is `just check-blood`, which runs `_blood-lint` = `_policy-check` + `blood check`, `_blood-test` native + VM lanes, `_dto-check`, `_blood-build` and `_release-security-check`; `blood lint` is advisory only and exits non-zero on Blood 0.0.26 style advisories). `blood build <entry>` must succeed for every app entry.
+  - Run `blood check`, `blood test --engine native`, `zerodeck-policy graph`, `zerodeck-policy license` and `zerodeck-release versions check` in CI (the gate is `just check-blood`, which runs `_blood-lint` = `_policy-check` + `blood check`, `_blood-test` native + VM lanes, `_dto-check`, `_blood-build` and `_release-security-check`; `blood lint` is advisory only and exits non-zero on Blood 0.0.28 style advisories). `blood build <entry>` must succeed for every app entry.
 - **Python (`hosts/python`):** Target `>=3.10`, line length `100`, `ruff` (`E`, `F`, `I`, `UP`, `B`, `SIM`, `RUF`, `ASYNC`, `C4`, `PIE`; `ASYNC` ignored under `tests/`), and `pyright` in `"strict"` mode.
 - **Frontend (`frontend/`):** Use **`pnpm` exclusively** (`pnpm@12.29.0`, pinned by `packageManager` in the root `package.json`; workspace in `pnpm-workspace.yaml`; never create `package-lock.json` or `yarn.lock`). TypeScript `^7.1.2` strict mode + `@biomejs/biome` (`biome.json`: 2-space indent, single quotes in JS/TS, line width `100`).
 - **Editor defaults:** Follow `.editorconfig` (LF, UTF-8, trailing newline, 4 spaces for `.blood`/`.py`/`.toml`/`justfile`, 2 spaces for `.ts`/`.tsx`/`.js`/`.jsx`/`.json`/`.yml`/`.yaml`/`.md`).
@@ -75,12 +75,12 @@ Never weaken or bypass these invariants:
 
 ## 6. Docker-First Workflow
 
-- The pinned `dev` image (`Dockerfile` `dev` stage, `zerodeck-dev:local`) is the canonical environment for `just`; the Blood-only image (`tools/blood/Dockerfile`, `zerodeck-blood-dev:0.0.26`) runs the `blood` CI job and the Blood release helpers. `just <recipe>` runs inside the `dev` container by default; `ZERODECK_NATIVE=1` opts into the host toolchain (Blood 0.0.26), and recipes run natively automatically inside the container (`ZERODECK_IN_CONTAINER=1`).
+- The pinned `dev` image (`Dockerfile` `dev` stage, `zerodeck-dev:local`) is the canonical environment for `just`; the Blood-only image (`tools/blood/Dockerfile`, `zerodeck-blood-dev:0.0.28`) runs the `blood` CI job and the Blood release helpers. `just <recipe>` runs inside the `dev` container by default; `ZERODECK_NATIVE=1` opts into the host toolchain (Blood 0.0.28), and recipes run natively automatically inside the container (`ZERODECK_IN_CONTAINER=1`).
 - Add new tasks as a public recipe that forwards to a private `_recipe` (see `justfile`), so the logic exists once and works in Docker, natively, and in CI.
 - CI jobs must call `just` recipes rather than inline tool commands. Keep the required check job ids `blood`, `infra`, `python`, `frontend`, `docker` stable for branch protection; the `blood` job runs the Blood verification (including the package graph, license and version policy) and `infra` runs `just lint-infra` (toolchain pins, compose config, actionlint, zizmor and hadolint).
 - Pin new tools in `Dockerfile` or `tools/blood/Dockerfile` with a version `ARG` and, for downloaded binaries, a SHA-256 digest (fail closed). Pin GitHub Actions by full commit SHA (version in a trailing comment), declare `permissions` per job (workflow level stays read-only or `{}`), and check out with `persist-credentials: false`.
 - Versions duplicated across files must move together: Blood (`tools/blood/toolchain.env` is the single pin consumed by `Dockerfile`, `tools/blood/Dockerfile`, `justfile`, `scripts/dev.sh`, `.github/actions/blood-image` and `tools/blood-pin.py`; `workspace.blood` keeps `toolchain` in sync; bump via `just blood-upgrade <version>`, never by hand), pnpm (`package.json` `packageManager`, `Dockerfile`), just (`JUST_VERSION`, `just@` pins in `.github/`). `just lint-infra` and `zerodeck-release versions check` enforce this.
-- Blood 0.0.26 has no line-coverage tool; use the per-package native test inventory, `pkg/verify` property/model tests, seeded `--fuzz` campaigns and ASan/TSan/UBSan builds instead.
+- Blood 0.0.28 has no line-coverage tool; use the per-package native test inventory, `pkg/verify` property/model tests, seeded `--fuzz` campaigns and ASan/TSan/UBSan builds instead.
 - The compose `privileged-test` service (`just test-privileged`, always run in Docker even with `ZERODECK_NATIVE=1`) is the only root container: it keeps `no-new-privileges`, adds back only the capabilities the privilege drop needs, and uses its own volumes. Root-only tests check `euid == 0` up front and drop to the user named by `ZERODECK_TEST_HOST_USER` (compose sets `dev`).
 
 ## 7. Required Verification Before Finishing
@@ -94,7 +94,7 @@ just check-blood
 just docs-links
 ```
 
-With native Blood `0.0.26` (`ZERODECK_NATIVE=1` or inside the `dev` / `zerodeck-blood-dev:0.0.26`
+With native Blood `0.0.28` (`ZERODECK_NATIVE=1` or inside the `dev` / `zerodeck-blood-dev:0.0.28`
 container):
 
 ```bash
@@ -113,7 +113,7 @@ changing documentation or navigation. For the full Blood suite in Docker or nati
 
 ```bash
 just check-blood              # Docker (default)
-# or, natively with Blood 0.0.26:
+# or, natively with Blood 0.0.28:
 blood check
 blood test --engine native
 ```

@@ -697,6 +697,88 @@ if [[ "$(id -u)" -ne 0 ]]; then
   [[ "${state_out}" != *"/.local/state"* ]] || fail "empty HOME resolved /.local/state: ${state_out}"
 fi
 
+# --- Library probe uses the dynamic loader and honours LD_LIBRARY_PATH ------------------------
+sodium_src=""
+for candidate in /usr/lib/x86_64-linux-gnu/libsodium.so.23 /lib/x86_64-linux-gnu/libsodium.so.23 \
+  /usr/lib/aarch64-linux-gnu/libsodium.so.23 /usr/lib64/libsodium.so.23; do
+  if [[ -e "${candidate}" ]]; then
+    sodium_src="${candidate}"
+    break
+  fi
+done
+[[ -n "${sodium_src}" ]] || fail "libsodium.so.23 not found for the LD_LIBRARY_PATH probe test"
+lib_test_root="${WORK}/lib-probe"
+lib_priv="${lib_test_root}/private-libs"
+lib_stub_bin="${lib_test_root}/stub-bin"
+lib_no_py_bin="${lib_test_root}/no-py-bin"
+mkdir -p "${lib_priv}" "${lib_stub_bin}" "${lib_no_py_bin}"
+cp -L "${sodium_src}" "${lib_priv}/libsodium.so.23"
+# Hide the old ldconfig/find probes so the only way to report present is the loader check.
+printf '#!/bin/sh\nexit 1\n' > "${lib_stub_bin}/find"
+printf '#!/bin/sh\nexit 1\n' > "${lib_stub_bin}/ldconfig"
+printf '#!/bin/sh\nexit 1\n' > "${lib_no_py_bin}/python3"
+chmod +x "${lib_stub_bin}/find" "${lib_stub_bin}/ldconfig" "${lib_no_py_bin}/python3"
+
+loaded_private="$(
+  env LD_LIBRARY_PATH="${lib_priv}" python3 - "${lib_priv}" <<'PY'
+import ctypes
+import sys
+
+ctypes.CDLL("libsodium.so.23")
+target = sys.argv[1].rstrip("/") + "/libsodium.so.23"
+with open("/proc/self/maps", encoding="utf-8") as maps:
+    found = any(target in line for line in maps)
+print("private" if found else "system")
+PY
+)"
+[[ "${loaded_private}" == "private" ]] \
+  || fail "dynamic loader did not resolve libsodium.so.23 from LD_LIBRARY_PATH (${loaded_private})"
+
+probe_out="$(
+  env PATH="${lib_stub_bin}:${BASE_PATH}" LD_LIBRARY_PATH="${lib_priv}" \
+    LDCONFIG_BIN_PROBED=1 LDCONFIG_BIN= \
+    bash -c 'set -euo pipefail; . "$1/scripts/lib/dev-runtime.sh"; LIBRARY_FALLBACK_DIRS=(/nonexistent); if library_present libsodium.so.23; then printf present; else printf missing; fi' \
+    _ "${ROOT}"
+)"
+[[ "${probe_out}" == "present" ]] \
+  || fail "library_present ignored LD_LIBRARY_PATH when old probes were hidden: ${probe_out}"
+
+probe_results="$(
+  env PATH="${lib_stub_bin}:${BASE_PATH}" LD_LIBRARY_PATH="${lib_priv}" \
+    bash -c 'set -euo pipefail; . "$1/scripts/lib/dev-runtime.sh"; library_probe_python libsodium.so.23 libzerodeck-definitely-missing.so.99' \
+    _ "${ROOT}"
+)"
+grep -qx 'libsodium.so.23=ok' <<<"${probe_results}" \
+  || fail "loader probe did not report libsodium.so.23=ok: ${probe_results}"
+grep -qx 'libzerodeck-definitely-missing.so.99=missing' <<<"${probe_results}" \
+  || fail "loader probe did not report a missing library: ${probe_results}"
+
+missing_out="$(
+  env PATH="${lib_stub_bin}:${BASE_PATH}" \
+    LDCONFIG_BIN_PROBED=1 LDCONFIG_BIN= \
+    bash -c 'set -euo pipefail; . "$1/scripts/lib/dev-runtime.sh"; LIBRARY_FALLBACK_DIRS=(/nonexistent); if library_present libzerodeck-definitely-missing.so.99; then printf present; else printf missing; fi' \
+    _ "${ROOT}"
+)"
+[[ "${missing_out}" == "missing" ]] \
+  || fail "library_present reported present for a missing library: ${missing_out}"
+
+fallback_out="$(
+  env PATH="${lib_no_py_bin}:${BASE_PATH}" LD_LIBRARY_PATH="${lib_priv}" \
+    LDCONFIG_BIN_PROBED=1 LDCONFIG_BIN= \
+    bash -c 'set -euo pipefail; . "$1/scripts/lib/dev-runtime.sh"; LIBRARY_FALLBACK_DIRS=(/nonexistent); if library_present libsodium.so.23; then printf present; else printf missing; fi' \
+    _ "${ROOT}"
+)"
+[[ "${fallback_out}" == "missing" ]] \
+  || fail "library fallback (no python3) ignored LIBRARY_FALLBACK_DIRS stub: ${fallback_out}"
+fallback_present="$(
+  env PATH="${lib_no_py_bin}:${BASE_PATH}" \
+    LDCONFIG_BIN_PROBED=1 LDCONFIG_BIN= \
+    bash -c 'set -euo pipefail; . "$1/scripts/lib/dev-runtime.sh"; LIBRARY_FALLBACK_DIRS=("$2"); if library_present libsodium.so.23; then printf present; else printf missing; fi' \
+    _ "${ROOT}" "${lib_priv}"
+)"
+[[ "${fallback_present}" == "present" ]] \
+  || fail "library fallback (no python3) did not find libsodium in LIBRARY_FALLBACK_DIRS: ${fallback_present}"
+
 # --- Frontend staging copies only inputs (excludes build outputs at copy time) ---------------
 stage_root="${WORK}/stage-root"
 mkdir -p "${stage_root}/frontend/src" "${stage_root}/frontend/node_modules/pkg" \

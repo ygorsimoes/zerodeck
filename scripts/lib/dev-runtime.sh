@@ -207,6 +207,41 @@ choose_runtime() {
   esac
 }
 
+LIBRARY_PROBE_LIBS=(libssl.so.3 libcrypto.so.3 libsodium.so.23)
+LIBRARY_FALLBACK_DIRS=(/lib /usr/lib /lib64 /usr/lib64 /usr/local/lib)
+
+library_probe_python() {
+  local py=""
+  py="$(command -v python3 2>/dev/null || true)"
+  [[ -n "${py}" ]] || return 1
+  "${py}" - "$@" <<'PY'
+import ctypes
+import sys
+
+for name in sys.argv[1:]:
+    try:
+        ctypes.CDLL(name)
+    except OSError:
+        print(f"{name}=missing")
+    else:
+        print(f"{name}=ok")
+PY
+}
+
+library_probe_load() {
+  if [[ "${LIBRARY_PROBE_READY:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  LIBRARY_PROBE_READY=1
+  LIBRARY_PROBE_STATE="unavailable"
+  LIBRARY_PROBE_OUTPUT=""
+  local out=""
+  if out="$(library_probe_python "${LIBRARY_PROBE_LIBS[@]}" 2>/dev/null)"; then
+    LIBRARY_PROBE_STATE="ok"
+    LIBRARY_PROBE_OUTPUT="${out}"
+  fi
+}
+
 ldconfig_binary() {
   if [[ "${LDCONFIG_BIN_PROBED:-0}" -eq 1 ]]; then
     printf '%s' "${LDCONFIG_BIN:-}"
@@ -228,6 +263,13 @@ ldconfig_binary() {
 
 library_present() {
   local lib="$1" ld entries="" found=""
+  library_probe_load
+  if [[ "${LIBRARY_PROBE_STATE}" == "ok" ]]; then
+    case $'\n'"${LIBRARY_PROBE_OUTPUT}"$'\n' in
+      *$'\n'"${lib}=ok"$'\n'*) return 0 ;;
+      *$'\n'"${lib}=missing"$'\n'*) return 1 ;;
+    esac
+  fi
   ld="$(ldconfig_binary)"
   if [[ -n "${ld}" ]]; then
     if [[ "${LDCONFIG_ENTRIES_PROBED:-0}" -ne 1 ]]; then
@@ -239,7 +281,9 @@ library_present() {
       return 0
     fi
   fi
-  found="$(find /lib /usr/lib /lib64 /usr/lib64 /usr/local/lib -maxdepth 4 -name "${lib}" -print -quit 2>/dev/null || true)"
+  if [[ ${#LIBRARY_FALLBACK_DIRS[@]} -gt 0 ]]; then
+    found="$(find "${LIBRARY_FALLBACK_DIRS[@]}" -maxdepth 4 -name "${lib}" -print -quit 2>/dev/null || true)"
+  fi
   [[ -n "${found}" ]]
 }
 

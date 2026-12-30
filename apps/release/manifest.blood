@@ -1,12 +1,16 @@
 /// Release name validation, unit digests, and `release.json`/checksum/candidate manifests.
 namespace release
 
+priv struct UnitDigestOrder {
+    name: str,
+    idx: u64,
+}
+
 /// Computes the deterministic systemd units digest used by `candidate.json`.
 /// Each entry is reduced to its basename, sorted lexicographically, and hashed as
 /// `name + 0x00 + bytes + 0x00`.
 pub fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
-    let base_names: Vec<str> = []
-    let order: Vec<u64> = []
+    let items: Vec<UnitDigestOrder> = []
     let i: u64 = 0u64
     while i < names.len {
         let full: str = names[i]
@@ -19,26 +23,17 @@ pub fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
             p += 1u64
         }
         let leaf: str = if slash < full.len { full[slash + 1u64..full.len].clone() } else { full.clone() }
-        base_names.push(leaf)
-        order.push(i)
+        items.push(UnitDigestOrder { name: leaf, idx: i })
         i += 1u64
     }
-    let a: u64 = 1u64
-    while a < order.len() {
-        let b: u64 = a
-        while b > 0u64 && str_less(base_names[order[b]], base_names[order[b - 1u64]]) {
-            let tmp: u64 = order[b]
-            order[b] = order[b - 1u64]
-            order[b - 1u64] = tmp
-            b -= 1u64
-        }
-        a += 1u64
-    }
+    items.sort_by(|a: UnitDigestOrder, b: UnitDigestOrder| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    for idx in order {
-        buf.push_str(base_names[idx])
+    for item in items {
+        buf.push_str(item.name)
         buf.push_byte(0u8)
-        buf.push_bytes(contents[idx].view_of())
+        buf.push_bytes(contents[item.idx].view_of())
         buf.push_byte(0u8)
     }
     sha256_hex(buf.view_of())

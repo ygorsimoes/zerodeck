@@ -29,11 +29,6 @@ priv fn is_ascii_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
-@inline
-priv fn is_semver_ident_char(b: u8) -> bool {
-    is_ascii_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8
-}
-
 /// Parses a non-negative decimal integer without leading zeros (unless the whole string is `"0"`).
 priv fn parse_core_num(s: str) -> Option<u64> {
     if s.len == 0u64 {
@@ -67,76 +62,25 @@ priv fn parse_positive_num(s: str) -> Option<u64> {
     parse_core_num(s)
 }
 
-/// Checks a dot-separated SemVer prerelease or build suffix (`[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*`).
-priv fn valid_ident_list(s: str) -> bool {
-    if s.len == 0u64 {
-        return false
-    }
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= s.len {
-        if i == s.len || s.byte(i) == 46u8 {
-            if i == start {
-                return false
-            }
-            let j: u64 = start
-            while j < i {
-                if !is_semver_ident_char(s.byte(j)) {
-                    return false
-                }
-                j += 1u64
-            }
-            start = i + 1u64
-        }
-        i += 1u64
-    }
-    true
-}
-
 /// Parses strict SemVer: numeric core without leading zeros plus optional prerelease/build identifiers.
 pub fn parse_semver(text: str) -> Option<SemVer> {
     if text.len == 0u64 {
         return .None
     }
-    // Split optional `+build` first.
-    let core_and_pre: str = text.clone()
-    let build: str = ""
-    let plus_pos: u64 = std.bytes.find_byte(text, 0u64, text.len, 43u8)
-    if plus_pos < text.len {
-        core_and_pre = text[0u64..plus_pos].clone()
-        build = text[plus_pos + 1u64..text.len].clone()
-        if !valid_ident_list(build) {
-            return .None
-        }
-    }
-    // Split optional `-prerelease`.
-    let core: str = core_and_pre.clone()
-    let pre: str = ""
-    let dash_pos: u64 = std.bytes.find_byte(core_and_pre, 0u64, core_and_pre.len, 45u8)
-    if dash_pos < core_and_pre.len {
-        core = core_and_pre[0u64..dash_pos].clone()
-        pre = core_and_pre[dash_pos + 1u64..core_and_pre.len].clone()
-        if !valid_ident_list(pre) {
-            return .None
-        }
-    }
-    // Parse `MAJOR.MINOR.PATCH`.
-    let dot1: u64 = std.bytes.find_byte(core, 0u64, core.len, 46u8)
-    if dot1 >= core.len {
+    let parsed: Option<semver.Version> = try { .Some(semver.Version.parse(text)?) } catch { _ => .None }
+    let .Some(version) = parsed else {
         return .None
     }
-    let dot2: u64 = std.bytes.find_byte(core, dot1 + 1u64, core.len, 46u8)
-    if dot2 >= core.len {
-        return .None
-    }
-    // Must have no third dot.
-    if std.bytes.find_byte(core, dot2 + 1u64, core.len, 46u8) < core.len {
-        return .None
-    }
-    let .Some(major) = parse_core_num(core[0u64..dot1]) else { return .None }
-    let .Some(minor) = parse_core_num(core[dot1 + 1u64..dot2]) else { return .None }
-    let .Some(patch) = parse_core_num(core[dot2 + 1u64..core.len]) else { return .None }
-    .Some(SemVer { major, minor, patch, pre, build, raw: text.clone() })
+    let pre: str = semver.Prerelease.as_str(version.pre).to_owned()
+    let build: str = semver.BuildMetadata.as_str(version.build).to_owned()
+    .Some(SemVer {
+        major: version.major,
+        minor: version.minor,
+        patch: version.patch,
+        pre,
+        build,
+        raw: text.clone(),
+    })
 }
 
 /// Checks whether `text` matches `SEMVER_PATTERN`.
@@ -242,18 +186,7 @@ pub fn is_stable_version(text: str) -> bool {
 
 /// Checks if a string is a 64-character lowercase hexadecimal SHA-256 digest.
 pub fn is_lower_hex_sha256(s: str) -> bool {
-    if s.len != 64u64 {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < 64u64 {
-        let b: u8 = s.byte(i)
-        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    s.len == 64u64 && std.enc.is_lower_hex(s)
 }
 
 /// Checks if a string is a non-zero 64-character lowercase hexadecimal SHA-256 digest.

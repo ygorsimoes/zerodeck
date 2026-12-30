@@ -1184,24 +1184,18 @@ priv fn ch_cmp_semver(a: SemVer, b: SemVer) -> i32 {
 
 priv fn ch_sort_tags_desc(tags_in: Vec<ReleaseTag>) -> Vec<str> {
     let tags: Vec<ReleaseTag> = tags_in.clone()
-    // Insertion sort descending by SemVer.
-    let a: u64 = 1u64
-    while a < tags.len() {
-        let b_idx: u64 = a
-        while b_idx > 0u64 {
-            if ch_cmp_semver(tags[b_idx].version.clone(), tags[b_idx - 1u64].version.clone()) > 0 {
-                let tmp: ReleaseTag = tags[b_idx].clone()
-                tags[b_idx] = tags[b_idx - 1u64].clone()
-                tags[b_idx - 1u64] = tmp
-                b_idx = b_idx - 1u64
-            } else {
-                break
-            }
+    tags.sort_by(|a: ReleaseTag, b: ReleaseTag| -> std.Ordering {
+        let c: i32 = ch_cmp_semver(a.version, b.version)
+        if c > 0i32 {
+            .Greater
+        } else if c < 0i32 {
+            .Less
+        } else {
+            .Equal
         }
-        a = a + 1u64
-    }
+    })
     let out: Vec<str> = []
-    for t in tags {
+    for t in move tags {
         out.push(t.text.clone())
     }
     out

@@ -153,7 +153,8 @@ priv fn top_level_names(members: [ArchiveMember]) -> Vec<str> {
             names.push(top)
         }
     }
-    sort_strings(mut names)
+    names.sort()
+    names
 }
 
 priv fn require_file(members: [ArchiveMember], name: str, expected_mode: Option<u32>) -> Result<(), str> {

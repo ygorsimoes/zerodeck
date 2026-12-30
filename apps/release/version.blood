@@ -1,6 +1,7 @@
 /// Release version parsing and formatting helpers shared by `zerodeck-release versions`.
 /// Filesystem version checking/sync/bump orchestration lives in `sync.blood`; pure marker text
-/// rewrites live in `bump.blood`.
+/// rewrites live in `bump.blood`. TOML reads use `pkg/toml` and SemVer validation uses
+/// `pkg/semver`.
 namespace release
 
 /// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`:
@@ -26,15 +27,6 @@ pub fn python_version(value: str) -> str {
         label
     }
     "${base}${pep_label}${number}"
-}
-
-priv fn strip_quotes(raw: str) -> str {
-    let s: str = raw.trim()
-    if s.len >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len - 1u64) == 34u8 {
-        s[1u64..s.len - 1u64].clone()
-    } else {
-        s.clone()
-    }
 }
 
 priv fn strip_comment(line: str) -> str {
@@ -91,49 +83,26 @@ priv fn find_substr(haystack: str, needle: str, from: u64) -> Option<u64> {
     .None
 }
 
-priv fn extract_quoted_value(raw: str, key: str) -> Option<str> {
-    let needle: str = "${key} = \""
-    let .Some(pos) = find_substr(raw, needle, 0u64) else {
-        return .None
+priv fn toml_select(text: str, path: [str]) -> Option<toml.Value> {
+    let doc: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { _ => .None }
+    match doc {
+        .Some(v) => v.select(path),
+        .None => .None,
     }
-    let start: u64 = pos + needle.len
-    let end: u64 = std.bytes.find_byte(raw, start, raw.len, 34u8)
-    if end >= raw.len {
-        return .None
-    }
-    .Some(raw[start..end].clone())
 }
 
-priv fn split_once_char(s: str, ch: u8) -> Option<(str, str)> {
-    let pos: u64 = std.bytes.find_byte(s, 0u64, s.len, ch)
-    if pos >= s.len {
-        return .None
+priv fn toml_string(text: str, path: [str]) -> Option<str> {
+    match toml_select(text, path) {
+        .Some(toml.Value.Str { v }) => .Some(v),
+        _ => .None,
     }
-    .Some((s[0u64..pos].clone(), s[pos + 1u64..s.len].clone()))
 }
 
-priv fn extract_toml_key(text: str, section: str, key: str) -> Option<str> {
-    let target: str = "[${section}]"
-    let in_section: bool = false
-    for line in split_lines(text) {
-        let clean: str = strip_comment(line)
-        if clean.len == 0u64 {
-            continue
-        }
-        if clean.starts_with("[") && clean.ends_with("]") {
-            in_section = clean == target
-            continue
-        }
-        if !in_section {
-            continue
-        }
-        if split_once_char(clean, 61u8) is .Some(pair) {
-            if pair.0.trim() == key {
-                return .Some(pair.1.trim())
-            }
-        }
+priv fn toml_bool(text: str, path: [str]) -> Option<bool> {
+    match toml_select(text, path) {
+        .Some(toml.Value.Bool { v }) => .Some(v),
+        _ => .None,
     }
-    .None
 }
 
 /// Parses and validates a `VERSION` file's contents (single source of truth).
@@ -142,10 +111,11 @@ pub fn parse_version_file(text: str) -> Result<str, str> {
     if v.len == 0u64 {
         return .Err("VERSION file is empty")
     }
-    let .Some(parsed) = parse_semver(v) else {
+    let parsed: Option<semver.Version> = try { .Some(semver.Version.parse(v)?) } catch { _ => .None }
+    let .Some(version) = parsed else {
         return .Err("VERSION is invalid SemVer: '${v}'")
     }
-    if parsed.build.len > 0u64 {
+    if semver.Version.has_build(version) {
         return .Err("VERSION is invalid SemVer: '${v}'")
     }
     .Ok(v)
@@ -153,10 +123,9 @@ pub fn parse_version_file(text: str) -> Result<str, str> {
 
 /// Reads `[workspace.package].version` from `Cargo.toml` text.
 pub fn parse_cargo_workspace_version(text: str) -> Result<str, str> {
-    let .Some(raw) = extract_toml_key(text, "workspace.package", "version") else {
+    let .Some(v) = toml_string(text, ["workspace", "package", "version"]) else {
         return .Err("Cargo.toml has no [workspace.package].version")
     }
-    let v: str = strip_quotes(raw)
     if v.len == 0u64 {
         return .Err("Cargo.toml has an empty [workspace.package].version")
     }
@@ -169,35 +138,39 @@ pub fn parse_cargo_workspace_version(text: str) -> Result<str, str> {
 /// Checks `[workspace.dependencies]` path entries in `Cargo.toml` text against `expected`.
 pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
     let problems: Vec<str> = []
-    let in_deps: bool = false
-    for line in split_lines(text) {
-        let clean: str = strip_comment(line)
-        if clean.len == 0u64 {
+    let .Some(deps_val) = toml_select(text, ["workspace", "dependencies"]) else {
+        return problems
+    }
+    let toml.Value.Table { entries: deps } = deps_val else {
+        return problems
+    }
+    for entry in deps {
+        let name: str = entry.key
+        let toml.Value.Table { entries: fields } = entry.value else {
             continue
         }
-        if clean.starts_with("[") && clean.ends_with("]") {
-            in_deps = clean == "[workspace.dependencies]"
-            continue
-        }
-        if !in_deps {
-            continue
-        }
-        if split_once_char(clean, 61u8) is .Some(pair) {
-            let name: str = pair.0.trim()
-            let raw: str = pair.1.trim()
-            if find_substr(raw, "path", 0u64) is .None {
-                continue
+        let has_path: bool = false
+        let declared: Option<str> = .None
+        for field in fields {
+            if field.key == "path" {
+                has_path = true
+            } else if field.key == "version" {
+                if field.value is toml.Value.Str { v: s } {
+                    declared = .Some(s.clone())
+                }
             }
-            let declared = extract_quoted_value(raw, "version")
-            match declared {
-                .Some(v) => {
-                    if v != expected {
-                        problems.push("Cargo.toml workspace dependency ${name} is '${v}', expected '${expected}'")
-                    }
+        }
+        if !has_path {
+            continue
+        }
+        match declared {
+            .Some(v) => {
+                if v != expected {
+                    problems.push("Cargo.toml workspace dependency ${name} is '${v}', expected '${expected}'")
                 }
-                .None => {
-                    problems.push("Cargo.toml workspace dependency ${name} has no version, expected '${expected}'")
-                }
+            }
+            .None => {
+                problems.push("Cargo.toml workspace dependency ${name} has no version, expected '${expected}'")
             }
         }
     }
@@ -206,10 +179,9 @@ pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
 
 /// Reads `[project].version` from `hosts/python/pyproject.toml` text.
 pub fn parse_pyproject_version(text: str) -> Result<str, str> {
-    let .Some(raw) = extract_toml_key(text, "project", "version") else {
+    let .Some(v) = toml_string(text, ["project", "version"]) else {
         return .Err("hosts/python/pyproject.toml has no [project].version")
     }
-    let v: str = strip_quotes(raw)
     if v.len == 0u64 {
         return .Err("hosts/python/pyproject.toml has an empty version")
     }
@@ -258,12 +230,11 @@ pub struct CrateManifestInfo {
 
 /// Parses a legacy `Cargo.toml` `[package]` section into name, version and `version.workspace`.
 pub fn parse_crate_manifest(text: str) -> CrateManifestInfo {
-    let name: Option<str> = extract_toml_key(text, "package", "name").map(|move s| strip_quotes(s))
-    let vw_raw: Option<str> = extract_toml_key(text, "package", "version.workspace")
-    let version_workspace: bool = match vw_raw {
-        .Some(v) => v.trim() == "true",
+    let name: Option<str> = toml_string(text, ["package", "name"])
+    let version_workspace: bool = match toml_bool(text, ["package", "version", "workspace"]) {
+        .Some(v) => v,
         .None => false,
     }
-    let version: Option<str> = extract_toml_key(text, "package", "version").map(|move s| strip_quotes(s))
+    let version: Option<str> = toml_string(text, ["package", "version"])
     CrateManifestInfo { name, version, version_workspace }
 }

@@ -21,20 +21,11 @@ pub struct PublishOutcome {
     pub changed: bool,
 }
 
-/// Sorts strings lexicographically (insertion sort; release asset sets are small).
+/// Sorts strings lexicographically.
 pub fn sorted_strings(mut items: Vec<str>) -> Vec<str> {
-    let a: u64 = 1u64
-    while a < items.len() {
-        let b: u64 = a
-        while b > 0u64 && items[b] < items[b - 1u64] {
-            let tmp: str = items[b].clone()
-            items[b] = items[b - 1u64].clone()
-            items[b - 1u64] = tmp
-            b = b - 1u64
-        }
-        a = a + 1u64
-    }
-    items.clone()
+    let out: Vec<str> = items.clone()
+    out.sort()
+    out
 }
 
 priv fn contains_name(names: [str], target: str) -> bool {
@@ -580,7 +571,6 @@ priv fn body_asset_table(records: [AssetRecord]) -> str {
     for rec in records {
         names.push(rec.name.clone())
     }
-    // Sort records by name (insertion sort keeps this deterministic and dependency-free).
     let sorted_names: Vec<str> = sorted_strings(mut names)
     let lines: Vec<str> = []
     lines.push("| Asset | Size | SHA-256 |".clone())

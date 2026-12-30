@@ -1,5 +1,5 @@
 /// Archive layout constants, entry types and canonical path/mode/permission helpers for the
-/// release package. The deterministic tar writer lives in `tar_writer.blood`, validation in
+/// release package. The deterministic tar writer is backed by `pkg/tar`; validation lives in
 /// `validate.blood`, mutation/packaging in `packaging.blood` and manifest formatting in
 /// `manifest.blood`.
 ///
@@ -194,4 +194,86 @@ pub fn normalized_entry_name(name: str) -> Result<str, str> {
         return .Err("empty archive path: '${name}'")
     }
     .Ok(std.text.join(parts, "/"))
+}
+
+priv struct DeterministicEntry {
+    name: str,
+    idx: u64,
+}
+
+/// Builds a deterministic GNU TAR byte stream:
+/// - filters out `__MACOSX` and `.DS_Store`
+/// - sorts entries lexicographically by normalized path
+/// - normalizes permissions to `0755` / `0644`
+/// - sets `mtime = 0`, `uid = 0`, `gid = 0`, empty `uname`/`gname`
+pub fn build_deterministic_tar(entries: Vec<TarWriteEntry>) -> Result<Vec<u8>, str> {
+    let items: Vec<DeterministicEntry> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        if !is_ignored_entry_name(entry.name) {
+            let norm: str = normalized_entry_name(entry.name)?
+            if !is_ignored_entry_name(norm) {
+                items.push(DeterministicEntry { name: norm, idx: i })
+            }
+        }
+        i += 1u64
+    }
+    items.sort_by(|a: DeterministicEntry, b: DeterministicEntry| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+    for j in 1u64..items.len() {
+        if items[j].name == items[j - 1u64].name {
+            return .Err("duplicate archive entry: '${items[j].name}'")
+        }
+    }
+
+    let writer: tar.Writer = tar.Writer.for_format(.Gnu, tar.Options.standard())
+    let out: Vec<u8> = []
+    for item in move items {
+        let entry = entries[item.idx]
+        let mode: u32 = canonical_mode(entry.is_dir, entry.mode)
+        if entry.is_dir {
+            let header: tar.Header = tar.Header {
+                path: item.name,
+                kind: .Directory,
+                mode,
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+            }
+            try {
+                writer.write_entry(header, b"", mut out)?
+            } catch {
+                e => return .Err("tar write failed: ${e}"),
+            }
+        } else {
+            let header: tar.Header = tar.Header {
+                path: item.name,
+                kind: .Regular,
+                size: entry.data.len(),
+                mode,
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+            }
+            try {
+                writer.write_entry(header, entry.data.view_of(), mut out)?
+            } catch {
+                e => return .Err("tar write failed: ${e}"),
+            }
+        }
+    }
+    try {
+        writer.finish(mut out)?
+    } catch {
+        e => return .Err("tar write failed: ${e}"),
+    }
+    .Ok(out)
+}
+
+/// Builds a deterministic `.tar.gz` byte stream (canonical gzip header with `MTIME=0`, `OS=3`).
+pub fn build_deterministic_tar_gz(entries: Vec<TarWriteEntry>, level: u8) -> Result<Vec<u8>, str> {
+    let tar_bytes: Vec<u8> = build_deterministic_tar(entries)?
+    .Ok(std.compress.gzip.compress_level(tar_bytes.view_of(), level))
 }

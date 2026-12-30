@@ -30,6 +30,33 @@ pub struct GraphOpts {
     pub json: bool,
 }
 
+/// Options for the `symbol-floor` subcommand.
+@derive(Eq)
+pub struct SymbolFloorOpts {
+    pub max_glibc: Option<str>,
+    pub max_openssl: Option<str>,
+    pub max_glibcxx: Option<str>,
+    pub targets: Vec<str>,
+}
+
+/// Options for the `sysroot-sync` subcommand.
+@derive(Eq)
+pub struct SysrootSyncOpts {
+    pub root: str,
+}
+
+/// Raw arguments for `test-gate` (parsed by [[test_gate.parse_harness_args]]).
+@derive(Eq)
+pub struct TestGateOpts {
+    pub args: Vec<str>,
+}
+
+/// Raw arguments for `fuzz-gate` (parsed by [[fuzz_gate.parse_fuzz_args]]).
+@derive(Eq)
+pub struct FuzzGateOpts {
+    pub args: Vec<str>,
+}
+
 /// Parsed `zerodeck-policy` command and its options.
 @derive(Eq)
 pub enum PolicyCommand {
@@ -38,6 +65,10 @@ pub enum PolicyCommand {
     Version,
     Graph { opts: GraphOpts },
     License { opts: LicenseOpts },
+    SymbolFloor { opts: SymbolFloorOpts },
+    SysrootSync { opts: SysrootSyncOpts },
+    TestGate { opts: TestGateOpts },
+    FuzzGate { opts: FuzzGateOpts },
 }
 
 /// Usage error carrying the diagnostic shown to the user.
@@ -48,7 +79,7 @@ pub struct CliError {
 
 /// Returns the top-level help text listing subcommands, options and exit codes.
 pub fn help_text() -> str {
-    "ZeroDeck workspace policy verifier\n\nUsage: zerodeck-policy <COMMAND> [OPTIONS]\n\nCommands:\n  graph    Verify the Blood package graph, caps, FFI, crypto and workspace policy\n  license  Verify package.lock and package-licenses.json against license/origin policy\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or I/O failure\n  2  Usage error\n\nRun 'zerodeck-policy <COMMAND> --help' for command-specific options."
+    "ZeroDeck workspace policy verifier\n\nUsage: zerodeck-policy <COMMAND> [OPTIONS]\n\nCommands:\n  graph         Verify the Blood package graph, caps, FFI, crypto and workspace policy\n  license       Verify package.lock and package-licenses.json against license/origin policy\n  symbol-floor  Enforce the ELF GLIBC/OPENSSL/GLIBCXX symbol-version ABI floor\n  sysroot-sync  Verify the duplicated glibc-sysroot Dockerfile stage and sysroot block stay in sync\n  test-gate     Run blood test and classify or fail closed on runtime skips\n  fuzz-gate     Run a Blood fuzz/seed command and fail closed on empty or refused runs\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Policy satisfied\n  1  Policy violation or I/O failure\n  2  Usage error\n\nRun 'zerodeck-policy <COMMAND> --help' for command-specific options."
 }
 
 /// Returns help text for `graph` or `license`, falling back to `help_text()`.
@@ -58,6 +89,18 @@ pub fn subcommand_help_text(command: str) -> str {
     }
     if command == "license" {
         return "Verify package.lock and package-licenses.json against license/origin policy\n\nUsage: zerodeck-policy license [OPTIONS]\n\nOptions:\n      --root <DIR>       Workspace root directory [default: .]\n      --lock <PATH>      Path to package.lock [default: <root>/package.lock]\n      --licenses <PATH>  Path to package-licenses.json [default: <root>/package-licenses.json]\n      --json             Emit machine-readable JSON result on stdout\n  -h, --help             Print help\n  -V, --version          Print version\n\nExit codes:\n  0  All locked dependencies verified\n  1  Policy violation or missing/invalid input\n  2  Usage error"
+    }
+    if command == "symbol-floor" {
+        return "Enforce the ELF64 GLIBC/OPENSSL/GLIBCXX symbol-version ABI floor\n\nUsage: zerodeck-policy symbol-floor [OPTIONS] <binary>...\n\nOptions:\n      --max-glibc <X.Y>        Maximum allowed GLIBC_* version [env: ZERODECK_MAX_GLIBC] [default: 2.36]\n      --max-openssl <X.Y.Z>    Maximum allowed OPENSSL_* version [env: ZERODECK_MAX_OPENSSL] [default: 3.0.9]\n      --max-glibcxx <X.Y.Z|none> Maximum allowed GLIBCXX_* version [env: ZERODECK_MAX_GLIBCXX] [default: none]\n  -h, --help                   Print help\n  -V, --version                Print version\n\nExit codes:\n  0  All binaries satisfy the floor\n  1  Floor violation or unreadable binary\n  2  Usage error or invalid floor value"
+    }
+    if command == "sysroot-sync" {
+        return "Verify Dockerfile and tools/blood/Dockerfile glibc-sysroot setup stays synchronized\n\nUsage: zerodeck-policy sysroot-sync [ROOT]\n\nOptions:\n      --root <DIR>  Workspace root directory [default: .]\n  -h, --help        Print help\n  -V, --version     Print version\n\nExit codes:\n  0  glibc-sysroot stage and sysroot block are in sync\n  1  Missing input or diverged setup\n  2  Usage error"
+    }
+    if command == "test-gate" {
+        return "Run blood test and classify runtime skip markers\n\nUsage: zerodeck-policy test-gate [OPTIONS] [-- BLOOD_ARGS...]\n\nRuns `blood test` with --show-output and --no-color, rewrites BLOOD_TEST_SKIP_V1 markers into explicit skipped rows, and fails closed on unexpected skip reasons.\n\nOptions:\n      --allow-skip-reason <REASON>  Add an exact allowed skip reason\n      --no-default-allowlist        Use only explicitly supplied skip reasons\n      --forbid-unexpected-skips     Fail on unexpected skips (default)\n      --allow-unexpected-skips      Report unexpected skips without failing\n      --stdin                       Parse captured blood test output from stdin\n      --rc <INT>                    Exit code to pair with --stdin [default: 0]\n  -h, --help                        Print help\n  -V, --version                     Print version\n\nArguments after `--` are forwarded verbatim to `blood test`."
+    }
+    if command == "fuzz-gate" {
+        return "Run a Blood fuzz/seed test command and verify executed>0, failed=0, refused=0.\n\nUsage: zerodeck-policy fuzz-gate [OPTIONS] [-- COMMAND...]\n\nOptions:\n      --label <LABEL>  Label included in the final status line\n      --stdin          Parse captured Blood test output from stdin instead of executing a command\n      --rc <INT>       Exit code to pair with --stdin [default: 0]\n  -h, --help           Print help\n  -V, --version        Print version\n\nThe command output is preserved verbatim (including --replay tokens) and a single `fuzz-check` status line is printed."
     }
     help_text()
 }
@@ -74,7 +117,7 @@ priv fn usage_err(msg: str) -> CliError {
 /// Parses CLI arguments excluding argv[0].
 pub fn parse_cli(args: [str]) -> Result<PolicyCommand, CliError> {
     if args.len() == 0u64 {
-        return .Err(usage_err("missing subcommand (expected 'graph' or 'license')"))
+        return .Err(usage_err("missing subcommand (expected 'graph', 'license', 'symbol-floor', 'sysroot-sync', 'test-gate' or 'fuzz-gate')"))
     }
     let first: str = args[0u64]
     if first == "-h" || first == "--help" {
@@ -89,10 +132,22 @@ pub fn parse_cli(args: [str]) -> Result<PolicyCommand, CliError> {
     if first == "graph" {
         return parse_graph_args(args, 1u64)
     }
-    if first != "license" {
-        return .Err(usage_err("unknown subcommand '${first}' (expected 'graph' or 'license')"))
+    if first == "license" {
+        return parse_license_args(args, 1u64)
     }
-    parse_license_args(args, 1u64)
+    if first == "symbol-floor" {
+        return parse_symbol_floor_args(args, 1u64)
+    }
+    if first == "sysroot-sync" {
+        return parse_sysroot_sync_args(args, 1u64)
+    }
+    if first == "test-gate" {
+        return parse_gate_subcommand_args(args, 1u64, "test-gate".clone())
+    }
+    if first == "fuzz-gate" {
+        return parse_gate_subcommand_args(args, 1u64, "fuzz-gate".clone())
+    }
+    .Err(usage_err("unknown subcommand '${first}' (expected 'graph', 'license', 'symbol-floor', 'sysroot-sync', 'test-gate' or 'fuzz-gate')"))
 }
 
 priv fn parse_graph_args(args: [str], start: u64) -> Result<PolicyCommand, CliError> {
@@ -237,4 +292,131 @@ priv fn parse_license_args(args: [str], start: u64) -> Result<PolicyCommand, Cli
             json,
         },
     })
+}
+
+priv fn parse_symbol_floor_args(args: [str], start: u64) -> Result<PolicyCommand, CliError> {
+    let max_glibc: Option<str> = .None
+    let max_openssl: Option<str> = .None
+    let max_glibcxx: Option<str> = .None
+    let targets: Vec<str> = []
+    let i: u64 = start
+    while i < args.len {
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            return .Ok(.SubcommandHelp { command: "symbol-floor".clone() })
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Ok(.Version)
+        }
+        if arg == "--" {
+            let j: u64 = i + 1u64
+            while j < args.len {
+                targets.push(args[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
+        if arg == "--max-glibc" || arg == "--max-openssl" || arg == "--max-glibcxx" {
+            if i + 1u64 >= args.len {
+                return .Err(usage_err("a value is required for '${arg}'"))
+            }
+            let value: str = args[i + 1u64].clone()
+            if arg == "--max-glibc" {
+                max_glibc = .Some(value)
+            } else if arg == "--max-openssl" {
+                max_openssl = .Some(value)
+            } else {
+                max_glibcxx = .Some(value)
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--max-glibc=") {
+            max_glibc = .Some(arg[12..arg.len].clone())
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--max-openssl=") {
+            max_openssl = .Some(arg[14..arg.len].clone())
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--max-glibcxx=") {
+            max_glibcxx = .Some(arg[14..arg.len].clone())
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            return .Err(usage_err("unknown option '${arg}' for subcommand 'symbol-floor'"))
+        }
+        targets.push(arg)
+        i = i + 1u64
+    }
+    .Ok(.SymbolFloor { opts: SymbolFloorOpts { max_glibc, max_openssl, max_glibcxx, targets } })
+}
+
+priv fn parse_sysroot_sync_args(args: [str], start: u64) -> Result<PolicyCommand, CliError> {
+    let root: str = ".".clone()
+    let root_set: bool = false
+    let i: u64 = start
+    while i < args.len {
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            return .Ok(.SubcommandHelp { command: "sysroot-sync".clone() })
+        }
+        if arg == "-V" || arg == "--version" {
+            return .Ok(.Version)
+        }
+        if arg == "--root" {
+            let (val, next) = take_flag_value(args, i, "--root", root_set)?
+            root = val
+            root_set = true
+            i = next
+            continue
+        }
+        if arg.starts_with("--root=") {
+            root = parse_inline_flag_value(arg, "--root", root_set)?
+            root_set = true
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("-") {
+            return .Err(usage_err("unknown flag '${arg}' for subcommand 'sysroot-sync'"))
+        }
+        if root_set {
+            return .Err(usage_err("unexpected argument '${arg}' for subcommand 'sysroot-sync'"))
+        }
+        root = arg
+        root_set = true
+        i = i + 1u64
+    }
+    .Ok(.SysrootSync { opts: SysrootSyncOpts { root } })
+}
+
+priv fn parse_gate_subcommand_args(
+    args: [str],
+    start: u64,
+    command: str,
+) -> Result<PolicyCommand, CliError> {
+    let forwarded: Vec<str> = []
+    let after_separator: bool = false
+    let i: u64 = start
+    while i < args.len {
+        let arg: str = args[i].clone()
+        if !after_separator && (arg == "-h" || arg == "--help") {
+            return .Ok(.SubcommandHelp { command: command.clone() })
+        }
+        if !after_separator && (arg == "-V" || arg == "--version") {
+            return .Ok(.Version)
+        }
+        if !after_separator && arg == "--" {
+            after_separator = true
+        }
+        forwarded.push(arg)
+        i = i + 1u64
+    }
+    if command == "test-gate" {
+        return .Ok(.TestGate { opts: TestGateOpts { args: forwarded } })
+    }
+    .Ok(.FuzzGate { opts: FuzzGateOpts { args: forwarded } })
 }

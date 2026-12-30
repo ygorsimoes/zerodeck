@@ -7,11 +7,35 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")
-    try {
-        std.sys.Stdio.write_out(b.view_of())?
-    } catch {
-        std.sys.IoError { .. } => {}
+    match (try std.sys.Stdio.write_out(b.view_of())) {
+        .Ok(_) => (),
+        .Err(_) => (),
     }
+}
+
+priv fn write_text_out(s: str, to_stderr: bool) needs { std.sys.Stdio } {
+    if s.len == 0u64 {
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    if to_stderr {
+        match (try std.sys.Stdio.write_err_bytes(b.view_of())) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    } else {
+        match (try std.sys.Stdio.write_out(b.view_of())) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn emit_gate_run(run: GateRun) -> u8 needs { std.sys.Stdio } {
+    write_text_out(run.stdout.clone(), false)
+    write_text_out(run.stderr.clone(), true)
+    run.exit_code
 }
 
 /// Human-mode diagnostic for a graph root without any `package.blood` manifest.
@@ -75,6 +99,10 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, s
                 EXIT_POLICY
             }
         }
+        .SymbolFloor { opts } => emit_gate_run(run_symbol_floor(opts)),
+        .SysrootSync { opts } => emit_gate_run(run_sysroot_sync(opts.root)),
+        .TestGate { opts } => emit_gate_run(execute_test_gate(opts.args)),
+        .FuzzGate { opts } => emit_gate_run(execute_fuzz_gate(opts.args)),
     }
 }
 

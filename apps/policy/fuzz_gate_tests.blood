@@ -1,0 +1,141 @@
+/// Regression tests for `zerodeck-policy fuzz-gate` (`tools/fuzz-check.py` semantics).
+namespace policy
+
+priv const FG_ARCHIVES_FUZZ_OK: str = "query-v2 test scope=declarations\narchives.zip central-directory parser never exposes an entry outside the jail for tape-fuzzed names (depth 0, Direct) vm\n  pass cases=691 corpus=103 edges=1278 milestones=0\nskipped archives.zip reader never returns an entry path outside the jail for fuzzed names: seed only; use --seeds START:COUNT\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=19 refused=0\n"
+
+priv const FG_ARCHIVES_SEEDS_OK: str = "query-v2 test scope=declarations\narchives.zip central-directory parser never exposes an entry outside the jail for tape-fuzzed names (depth 0, Direct) native\n  pass cases=8\narchives.zip reader never returns an entry path outside the jail for fuzzed names (depth 0, Direct) native\n  pass cases=8\nok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=18 refused=0\n"
+
+priv const FG_WS_SESSION_FUZZ_OK: str = "query-v2 test scope=declarations\nws_session.arbitrary bytes fed to a session never trap and keep retention bounded (depth 0, Direct) vm\n  pass cases=71 corpus=26 edges=510 milestones=0\nws_session.tape-generated frames round-trip through arbitrary decoder read splits (depth 0, Direct) vm\n  pass cases=282 corpus=22 edges=395 milestones=0\nok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=19 refused=0\n"
+
+priv const FG_SEED_ONLY_REFUSED: str = "query-v2 test scope=declarations\nskipped archives.zip reader never returns an entry path outside the jail for fuzzed names: seed only; use --seeds START:COUNT\nrefused : no matching tests\nlisted=0 picked=0 executed=0 passed=0 failed=0 skipped=19 refused=1\n"
+
+priv fn fg_assert_summary(s: FuzzSummary, listed: u64, picked: u64, executed: u64, passed: u64, failed: u64, skipped: u64, refused: u64) {
+    assert s.listed == listed
+    assert s.picked == picked
+    assert s.executed == executed
+    assert s.passed == passed
+    assert s.failed == failed
+    assert s.skipped == skipped
+    assert s.refused == refused
+}
+
+test "fuzz-gate parses real archives and ws_session summaries plus ANSI output" {
+    let a: Option<FuzzSummary> = parse_fuzz_summary(FG_ARCHIVES_FUZZ_OK.clone())
+    match a {
+        .Some(s) => fg_assert_summary(s, 0u64, 1u64, 1u64, 1u64, 0u64, 19u64, 0u64),
+        .None => std.test.fail_msg("expected archives fuzz summary"),
+    }
+    match parse_fuzz_summary(FG_ARCHIVES_SEEDS_OK.clone()) {
+        .Some(s) => fg_assert_summary(s, 0u64, 2u64, 2u64, 2u64, 0u64, 18u64, 0u64),
+        .None => std.test.fail_msg("expected archives seeds summary"),
+    }
+    match parse_fuzz_summary(FG_WS_SESSION_FUZZ_OK.clone()) {
+        .Some(s) => fg_assert_summary(s, 0u64, 2u64, 2u64, 2u64, 0u64, 19u64, 0u64),
+        .None => std.test.fail_msg("expected ws_session summary"),
+    }
+    let ansi: str = "\x1b[32mok\x1b[0m listed=0 picked=2 executed=2 passed=2 failed=0 skipped=19 refused=0\n"
+    match parse_fuzz_summary(ansi) {
+        .Some(s) => assert s.executed == 2u64,
+        .None => std.test.fail_msg("expected ANSI summary"),
+    }
+}
+
+test "fuzz-gate accepts passing runs and rejects seed-only refusals and empty selections" {
+    let ok: FuzzEval = evaluate_fuzz_output(FG_ARCHIVES_FUZZ_OK.clone(), 0i32, "packages/platform/archives (fuzz)".clone())
+    assert ok.ok
+    assert std.text.contains(ok.line.clone(), "fuzz-check [packages/platform/archives (fuzz)]: ok")
+    assert std.text.contains(ok.line.clone(), "executed=1 passed=1 failed=0 skipped=19 refused=0")
+
+    let refused: FuzzEval = evaluate_fuzz_output(FG_SEED_ONLY_REFUSED.clone(), 0i32, "packages/platform/archives (fuzz)".clone())
+    assert !refused.ok
+    assert std.text.contains(refused.line.clone(), "executed=0")
+    assert std.text.contains(refused.line.clone(), "refused=1")
+    assert std.text.contains(refused.line.clone(), "use --seeds START:COUNT")
+
+    let empty: FuzzEval = evaluate_fuzz_output("ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=5 refused=0\n".clone(), 0i32, "empty".clone())
+    assert !empty.ok
+    assert std.text.contains(empty.line.clone(), "executed=0")
+
+    let missing: FuzzEval = evaluate_fuzz_output("nothing useful\n".clone(), 0i32, "missing".clone())
+    assert !missing.ok
+    assert std.text.contains(missing.line.clone(), "missing summary line")
+
+    let crash: FuzzEval = evaluate_fuzz_output(FG_WS_SESSION_FUZZ_OK.clone(), 1i32, "crash-after-summary".clone())
+    assert !crash.ok
+    assert std.text.contains(crash.line.clone(), "exit=1")
+}
+
+test "fuzz-gate CLI stdin refusal reports exit, zero executed and refusal" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let run: GateRun = execute_fuzz_gate_with_input(
+            ["--stdin".clone(), "--rc".clone(), "2".clone(), "--label".clone(), "seed-only".clone()],
+            FG_SEED_ONLY_REFUSED.clone(),
+        )
+        assert run.exit_code == 1u8
+        assert std.text.contains(run.stderr.clone(), "exit=2")
+        assert std.text.contains(run.stderr.clone(), "executed=0")
+        assert std.text.contains(run.stderr.clone(), "refused=1")
+    }
+}
+
+test "fuzz-gate process failures preserve replay token and passing command output" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let failure_script: str = "echo '--replay deadbeef1234'; echo 'fail listed=0 picked=1 executed=1 passed=0 failed=1 skipped=19 refused=0'; exit 1"
+        let failed: GateRun = execute_fuzz_gate_with_input(
+            ["--label".clone(), "ws_session (fuzz)".clone(), "--".clone(), "/bin/sh".clone(), "-c".clone(), failure_script],
+            "".clone(),
+        )
+        assert failed.exit_code == 1u8
+        assert std.text.contains(failed.stdout.clone(), "--replay deadbeef1234")
+        assert std.text.contains(failed.stderr.clone(), "failed=1")
+        assert std.text.contains(failed.stderr.clone(), "exit=1")
+
+        let pass_script: str = "echo 'ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=19 refused=0'"
+        let passed: GateRun = execute_fuzz_gate_with_input(
+            ["--label".clone(), "ws_session (fuzz)".clone(), "--".clone(), "/bin/sh".clone(), "-c".clone(), pass_script],
+            "".clone(),
+        )
+        assert passed.exit_code == 0u8
+        assert std.text.contains(passed.stdout.clone(), "fuzz-check [ws_session (fuzz)]: ok")
+        assert std.text.contains(passed.stdout.clone(), "executed=2 passed=2")
+        assert passed.stderr.len == 0u64
+    }
+}
+
+test "fuzz-gate CLI streams child output before returning the status line" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let script: str = "echo 'inside child'; echo 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0'"
+        let run: GateRun = execute_fuzz_gate([
+            "--label".clone(), "streamed".clone(), "--".clone(), "/bin/sh".clone(), "-c".clone(), script,
+        ])
+        assert run.exit_code == 0u8
+        let captured: str = match (try std.sys.Stdio.Capture.stdout_text()) {
+            .Ok(t) => t,
+            .Err(_) => "".clone(),
+        }
+        assert std.text.contains(captured.clone(), "inside child")
+        assert std.text.contains(captured.clone(), "ok listed=0 picked=1")
+        assert std.text.contains(run.stdout.clone(), "fuzz-check [streamed]: ok")
+        assert !std.text.contains(run.stdout.clone(), "inside child")
+    }
+}
+
+test "fuzz-gate rejects missing command and parses options" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let missing: GateRun = execute_fuzz_gate_with_input([], "".clone())
+        assert missing.exit_code == 2u8
+        assert std.text.contains(missing.stderr.clone(), "missing command after `--`")
+    }
+    match parse_fuzz_args(["--label".clone(), "x".clone(), "--stdin".clone(), "--rc=2".clone()]) {
+        .Ok(opts) => {
+            assert opts.label == "x"
+            assert opts.stdin_mode
+            assert opts.stdin_rc == 2i32
+            assert opts.cmd.len() == 0u64
+        }
+        .Err(_) => std.test.fail_msg("expected parsed fuzz args"),
+    }
+    assert parse_fuzz_args(["--nope".clone()]).is_err()
+    assert parse_fuzz_args(["--label".clone()]).is_err()
+    assert parse_fuzz_args(["--rc".clone(), "nope".clone()]).is_err()
+}

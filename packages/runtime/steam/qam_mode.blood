@@ -609,7 +609,7 @@ pub fn QamGuard.failures(g: QamGuard) -> u64 {
     g.failures
 }
 
-fn QamGuard.observe_build(mut g: QamGuard, build: Option<str>) {
+priv fn QamGuard.observe_build(mut g: QamGuard, build: Option<str>) {
     match build {
         .None => {}
         .Some(next) => {

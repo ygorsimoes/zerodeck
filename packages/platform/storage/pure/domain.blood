@@ -61,7 +61,7 @@ pub fn has_win_prefix(path: str) -> bool {
     std.text.starts_with(path, "\\\\")
 }
 
-fn has_nul(s: str) -> bool {
+priv fn has_nul(s: str) -> bool {
     std.text.find_byte_in(s, 0u64, std.text.len(s), 0u8) < std.text.len(s)
 }
 
@@ -79,7 +79,7 @@ pub fn is_under(path: str, root: str) -> bool {
     std.text.starts_with(p, r) && std.text.byte(p, r.len()) == 47u8
 }
 
-fn trim_seps(path: str) -> str {
+priv fn trim_seps(path: str) -> str {
     let end = std.text.rskip_bytes(path, std.text.len(path), { b => b == 47u8 })
     path[0u64..end].clone()
 }
@@ -162,7 +162,7 @@ pub fn decide_ownership(meta: EntryMeta) -> OwnershipDecision {
     }
 }
 
-fn fmt_octal(mode: u32) -> str {
+priv fn fmt_octal(mode: u32) -> str {
     // Format the permission word as an octal `0o...` literal for stable messages.
     let digits = std.text.with_capacity(8u64)
     std.text.push(mut digits, "0o")
@@ -354,7 +354,7 @@ pub fn lookup_env(entries: [(str, str)], key: str) -> Option<str> {
     .None
 }
 
-fn non_empty_env(entries: [(str, str)], key: str) -> Option<str> {
+priv fn non_empty_env(entries: [(str, str)], key: str) -> Option<str> {
     match lookup_env(entries, key) {
         .Some(v) => if v.len() == 0u64 { .None } else { .Some(v) },
         .None => .None,
@@ -511,7 +511,7 @@ pub fn parse_supplemental_groups(contents: str, username: str, primary_gid: u32)
     out
 }
 
-fn list_contains_trimmed(members: str, username: str) -> bool {
+priv fn list_contains_trimmed(members: str, username: str) -> bool {
     for member in std.text.split(members, ",") {
         if std.text.trim(member) == username {
             return true
@@ -577,7 +577,7 @@ pub fn resolve_host_user_from(
     })
 }
 
-fn owned_entry(e: PasswdEntry) -> PasswdEntry {
+priv fn owned_entry(e: PasswdEntry) -> PasswdEntry {
     PasswdEntry {
         username: e.username.clone(),
         uid: e.uid,
@@ -586,7 +586,7 @@ fn owned_entry(e: PasswdEntry) -> PasswdEntry {
     }
 }
 
-fn find_by_name(entries: Vec<PasswdEntry>, want: str) -> Option<PasswdEntry> {
+priv fn find_by_name(entries: Vec<PasswdEntry>, want: str) -> Option<PasswdEntry> {
     for e in entries {
         if e.username == want && e.uid != 0u32 {
             return .Some(owned_entry(e))
@@ -595,7 +595,7 @@ fn find_by_name(entries: Vec<PasswdEntry>, want: str) -> Option<PasswdEntry> {
     .None
 }
 
-fn find_by_uid(entries: Vec<PasswdEntry>, want: u32) -> Option<PasswdEntry> {
+priv fn find_by_uid(entries: Vec<PasswdEntry>, want: u32) -> Option<PasswdEntry> {
     if want == 0u32 {
         return .None
     }

@@ -218,14 +218,14 @@ pub fn GenerationLayout.manifest_path(g: GenerationLayout) -> str { g.manifest_p
 /// Returns the raw bounded `release.json` bytes captured on open.
 pub fn GenerationLayout.manifest_bytes(g: GenerationLayout) -> Vec<u8> { g.manifest_bytes.clone() }
 
-fn with_exec_mode_if_virtual(s: storage_pure.EntryStat) -> storage_pure.EntryStat {
+priv fn with_exec_mode_if_virtual(s: storage_pure.EntryStat) -> storage_pure.EntryStat {
     if s.kind is .File && s.mode == 0u32 {
         return storage_pure.EntryStat { kind: s.kind, mode: 0o755u32 }
     }
     s
 }
 
-fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.LayoutError> needs { std.sys.Fs } {
+priv fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.LayoutError> needs { std.sys.Fs } {
     let got: Result<std.sys.Stat, storage_pure.LayoutError> = try {
         let st = std.sys.Fs.lstat(path)?
         .Ok(st)

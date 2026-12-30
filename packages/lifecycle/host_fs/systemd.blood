@@ -10,7 +10,7 @@ pub struct SystemctlState {
     pub invocation_id: str,
 }
 
-fn shell_argv(binary: str, args: Vec<str>) -> Vec<str> {
+priv fn shell_argv(binary: str, args: Vec<str>) -> Vec<str> {
     let argv = Vec.with_capacity<str>(args.len() + 1u64)
     argv.push(binary.clone())
     for a in args {

@@ -310,20 +310,17 @@ fn ops_write_stdout_checked(bytes: [u8]) -> Result<(), OpError> needs { std.sys.
     }
 }
 
-fn ops_json_quote(s: str) -> str {
-    let w = std.json.Writer.new()
-    w.str(s)
-    w.finish()
-}
-
 /// Redacts one line and appends it to `out`. JSON follow output is newline-delimited so every
 /// emitted line is a complete JSON object even when the stream is interrupted.
 fn ops_stream_emit_line(line: str, json: bool, mut out: std.bytes.Bytes) {
     let redacted = ops_redact_log_line(line)
     if json {
-        out.push_str("{\"line\":")
-        out.push_str(ops_json_quote(redacted))
-        out.push_str("}\n")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("line", redacted)
+        w.end_object()
+        out.push_str(w.finish())
+        out.push_byte(10u8)
     } else {
         if redacted.len > 0u64 {
             out.push_str(redacted)

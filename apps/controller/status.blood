@@ -175,7 +175,7 @@ pub fn valid_version_label(value: str) -> bool {
     state.valid_version(value.clone())
 }
 
-fn valid_iso_sha(value: str) -> bool {
+priv fn valid_iso_sha(value: str) -> bool {
     if value.len() != 40u64 {
         return false
     }
@@ -189,41 +189,41 @@ fn valid_iso_sha(value: str) -> bool {
     true
 }
 
-fn json_opt_str(mut w: std.json.Writer, value: Option<str>) {
+priv fn json_opt_str(mut w: std.json.Writer, value: Option<str>) {
     match value {
         .Some(s) => w.str(s),
         .None => w.null(),
     }
 }
 
-fn json_opt_u64(mut w: std.json.Writer, value: Option<u64>) {
+priv fn json_opt_u64(mut w: std.json.Writer, value: Option<u64>) {
     match value {
         .Some(n) => w.u64(n),
         .None => w.null(),
     }
 }
 
-fn status_write_public_pending(mut w: std.json.Writer, value: PublicPending) {
+priv fn status_write_public_pending(mut w: std.json.Writer, value: PublicPending) {
     w.begin_object()
     w.key("phase")
     w.str(value.phase.clone())
     w.key("candidate")
-    json_opt_str(mut w, value.candidate.clone())
+    json_opt_str(mut w, value.candidate)
     w.key("previous")
-    json_opt_str(mut w, value.previous.clone())
+    json_opt_str(mut w, value.previous)
     w.key("was_running")
     w.bool(value.was_running)
     w.end_object()
 }
 
-fn status_write_opt_public_pending(mut w: std.json.Writer, value: Option<PublicPending>) {
+priv fn status_write_opt_public_pending(mut w: std.json.Writer, value: Option<PublicPending>) {
     match value {
         .Some(pending) => status_write_public_pending(mut w, pending),
         .None => w.null(),
     }
 }
 
-fn status_write_public_preview(mut w: std.json.Writer, value: PublicPreview) {
+priv fn status_write_public_preview(mut w: std.json.Writer, value: PublicPreview) {
     w.begin_object()
     w.key("pr")
     w.u64(value.pr)
@@ -234,26 +234,26 @@ fn status_write_public_preview(mut w: std.json.Writer, value: PublicPreview) {
     w.key("digest")
     w.str(value.digest.clone())
     w.key("tested_sha")
-    json_opt_str(mut w, value.tested_sha.clone())
+    json_opt_str(mut w, value.tested_sha)
     w.key("scope")
-    json_opt_str(mut w, value.scope.clone())
+    json_opt_str(mut w, value.scope)
     w.key("anchor")
-    json_opt_str(mut w, value.anchor.clone())
+    json_opt_str(mut w, value.anchor)
     w.key("previous_preview")
-    json_opt_str(mut w, value.previous_preview.clone())
+    json_opt_str(mut w, value.previous_preview)
     w.key("expires")
     w.u64(value.expires)
     w.end_object()
 }
 
-fn status_write_opt_public_preview(mut w: std.json.Writer, value: Option<PublicPreview>) {
+priv fn status_write_opt_public_preview(mut w: std.json.Writer, value: Option<PublicPreview>) {
     match value {
         .Some(preview) => status_write_public_preview(mut w, preview),
         .None => w.null(),
     }
 }
 
-fn status_write_public_update(mut w: std.json.Writer, value: PublicUpdate) {
+priv fn status_write_public_update(mut w: std.json.Writer, value: PublicUpdate) {
     w.begin_object()
     w.key("checked_at")
     w.u64(value.checked_at)
@@ -262,51 +262,51 @@ fn status_write_public_update(mut w: std.json.Writer, value: PublicUpdate) {
     w.key("outcome")
     w.str(value.outcome.clone())
     w.key("available_version")
-    json_opt_str(mut w, value.available_version.clone())
+    json_opt_str(mut w, value.available_version)
     w.key("available_digest")
-    json_opt_str(mut w, value.available_digest.clone())
+    json_opt_str(mut w, value.available_digest)
     w.key("valid_until")
     json_opt_u64(mut w, value.valid_until.clone())
     w.key("failure")
-    json_opt_str(mut w, value.failure.clone())
+    json_opt_str(mut w, value.failure)
     w.end_object()
 }
 
-fn status_write_opt_public_update(mut w: std.json.Writer, value: Option<PublicUpdate>) {
+priv fn status_write_opt_public_update(mut w: std.json.Writer, value: Option<PublicUpdate>) {
     match value {
         .Some(update) => status_write_public_update(mut w, update),
         .None => w.null(),
     }
 }
 
-fn status_write_public_status(mut w: std.json.Writer, value: PublicStatus) {
+priv fn status_write_public_status(mut w: std.json.Writer, value: PublicStatus) {
     w.begin_object()
     w.key("schema")
     w.u64(value.schema.to_u64())
     w.key("controller_version")
     w.str(value.controller_version.clone())
     w.key("current")
-    json_opt_str(mut w, value.current.clone())
+    json_opt_str(mut w, value.current)
     w.key("last_confirmed")
-    json_opt_str(mut w, value.last_confirmed.clone())
+    json_opt_str(mut w, value.last_confirmed)
     w.key("rollback")
-    json_opt_str(mut w, value.rollback.clone())
+    json_opt_str(mut w, value.rollback)
     w.key("installed_version")
-    json_opt_str(mut w, value.installed_version.clone())
+    json_opt_str(mut w, value.installed_version)
     w.key("installed_build_id")
-    json_opt_str(mut w, value.installed_build_id.clone())
+    json_opt_str(mut w, value.installed_build_id)
     w.key("installed_digest")
-    json_opt_str(mut w, value.installed_digest.clone())
+    json_opt_str(mut w, value.installed_digest)
     w.key("selected_channel")
-    json_opt_str(mut w, value.selected_channel.clone())
+    json_opt_str(mut w, value.selected_channel)
     w.key("pinned")
     w.bool(value.pinned)
     w.key("pending")
-    status_write_opt_public_pending(mut w, value.pending.clone())
+    status_write_opt_public_pending(mut w, value.pending)
     w.key("preview")
-    status_write_opt_public_preview(mut w, value.preview.clone())
+    status_write_opt_public_preview(mut w, value.preview)
     w.key("update")
-    status_write_opt_public_update(mut w, value.update.clone())
+    status_write_opt_public_update(mut w, value.update)
     w.key("quarantined")
     w.u64(value.quarantined)
     w.key("updated_at")
@@ -314,7 +314,7 @@ fn status_write_public_status(mut w: std.json.Writer, value: PublicStatus) {
     w.end_object()
 }
 
-fn status_pretty_with_newline(compact: str) -> str {
+priv fn status_pretty_with_newline(compact: str) -> str {
     let formatted: Result<str, std.json.Bad> = try {
         .Ok(std.json.format_pretty(compact.clone())?)
     } catch {
@@ -348,7 +348,7 @@ pub fn public_status_bytes(status: PublicStatus) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
-fn status_parse_phase_name(raw: str) -> Option<str> {
+priv fn status_parse_phase_name(raw: str) -> Option<str> {
     match raw {
         "prepared" | "journaled" | "stopped" | "switched" | "verifying" | "committing"
         | "confirmed" | "reverting" => .Some(raw.clone()),
@@ -356,21 +356,21 @@ fn status_parse_phase_name(raw: str) -> Option<str> {
     }
 }
 
-fn status_parse_outcome_name(raw: str) -> Option<str> {
+priv fn status_parse_outcome_name(raw: str) -> Option<str> {
     match raw {
         "up_to_date" | "available" | "failed" => .Some(raw.clone()),
         _ => .None,
     }
 }
 
-fn status_parse_failure_name(raw: str) -> Option<str> {
+priv fn status_parse_failure_name(raw: str) -> Option<str> {
     match raw {
         "unreachable" | "rejected" | "expired" | "invalid" => .Some(raw.clone()),
         _ => .None,
     }
 }
 
-fn status_parse_opt_str_value(value: std.json.Value, field: str) -> Result<Option<str>, StoreError> {
+priv fn status_parse_opt_str_value(value: std.json.Value, field: str) -> Result<Option<str>, StoreError> {
     match value.get_view(field.clone()) {
         .None => .Ok(.None),
         .Some(v) => {
@@ -385,7 +385,7 @@ fn status_parse_opt_str_value(value: std.json.Value, field: str) -> Result<Optio
     }
 }
 
-fn status_parse_opt_u64_value(value: std.json.Value, field: str) -> Result<Option<u64>, StoreError> {
+priv fn status_parse_opt_u64_value(value: std.json.Value, field: str) -> Result<Option<u64>, StoreError> {
     match value.get_view(field.clone()) {
         .None => .Ok(.None),
         .Some(v) => {
@@ -413,8 +413,8 @@ priv fn status_parse_pending_value(value: std.json.Value) -> Result<PublicPendin
     let .Some(phase) = status_parse_phase_name(phase_raw.clone()) else {
         return .Err(.Invalid { path: "", code: "invalid_field", detail: "pending.phase is invalid" })
     }
-    let candidate = status_parse_opt_str_value(value.clone(), "candidate")?
-    let previous = status_parse_opt_str_value(value.clone(), "previous")?
+    let candidate = status_parse_opt_str_value(value, "candidate")?
+    let previous = status_parse_opt_str_value(value, "previous")?
     let was_running = match value.get_view("was_running") {
         .None => false,
         .Some(v) => match v.as_bool() {
@@ -436,13 +436,13 @@ priv fn status_parse_preview_value(value: std.json.Value) -> Result<PublicPrevie
         },
         .None => 0u64,
     }
-    let version = match status_parse_opt_str_value(value.clone(), "version")? { .Some(v) => v, .None => "".clone() }
-    let build_id = match status_parse_opt_str_value(value.clone(), "build_id")? { .Some(v) => v, .None => "".clone() }
-    let digest = match status_parse_opt_str_value(value.clone(), "digest")? { .Some(v) => v, .None => "".clone() }
-    let tested_sha = status_parse_opt_str_value(value.clone(), "tested_sha")?
-    let scope = status_parse_opt_str_value(value.clone(), "scope")?
-    let anchor = status_parse_opt_str_value(value.clone(), "anchor")?
-    let previous_preview = status_parse_opt_str_value(value.clone(), "previous_preview")?
+    let version = match status_parse_opt_str_value(value, "version")? { .Some(v) => v, .None => "".clone() }
+    let build_id = match status_parse_opt_str_value(value, "build_id")? { .Some(v) => v, .None => "".clone() }
+    let digest = match status_parse_opt_str_value(value, "digest")? { .Some(v) => v, .None => "".clone() }
+    let tested_sha = status_parse_opt_str_value(value, "tested_sha")?
+    let scope = status_parse_opt_str_value(value, "scope")?
+    let anchor = status_parse_opt_str_value(value, "anchor")?
+    let previous_preview = status_parse_opt_str_value(value, "previous_preview")?
     let expires = match value.get_view("expires") {
         .Some(v) => match v.as_u64() {
             .Some(n) => n,
@@ -474,13 +474,13 @@ priv fn status_parse_update_value(value: std.json.Value) -> Result<PublicUpdate,
         },
         .None => 0u64,
     }
-    let channel = match status_parse_opt_str_value(value.clone(), "channel")? { .Some(v) => v, .None => "".clone() }
-    let outcome_raw = match status_parse_opt_str_value(value.clone(), "outcome")? { .Some(v) => v, .None => "".clone() }
+    let channel = match status_parse_opt_str_value(value, "channel")? { .Some(v) => v, .None => "".clone() }
+    let outcome_raw = match status_parse_opt_str_value(value, "outcome")? { .Some(v) => v, .None => "".clone() }
     let outcome = match status_parse_outcome_name(outcome_raw.clone()) {
         .Some(name) => name,
         .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "update.outcome is invalid" }),
     }
-    let failure_raw = status_parse_opt_str_value(value.clone(), "failure")?
+    let failure_raw = status_parse_opt_str_value(value, "failure")?
     let failure: Option<str> = match failure_raw {
         .Some(raw) => match status_parse_failure_name(raw.clone()) {
             .Some(name) => .Some(name),
@@ -488,9 +488,9 @@ priv fn status_parse_update_value(value: std.json.Value) -> Result<PublicUpdate,
         },
         .None => .None,
     }
-    let available_version = status_parse_opt_str_value(value.clone(), "available_version")?
-    let available_digest = status_parse_opt_str_value(value.clone(), "available_digest")?
-    let valid_until = status_parse_opt_u64_value(value.clone(), "valid_until")?
+    let available_version = status_parse_opt_str_value(value, "available_version")?
+    let available_digest = status_parse_opt_str_value(value, "available_digest")?
+    let valid_until = status_parse_opt_u64_value(value, "valid_until")?
     .Ok(PublicUpdate {
         checked_at,
         channel,
@@ -535,12 +535,12 @@ pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs 
         },
         .None => return .None,
     }
-    let channel_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "channel") {
+    let channel_opt: Option<str> = match status_parse_opt_str_value(value, "channel") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
     let .Some(channel) = channel_opt else { return .None }
-    let outcome_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "outcome") {
+    let outcome_opt: Option<str> = match status_parse_opt_str_value(value, "outcome") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
@@ -573,7 +573,7 @@ pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs 
             }
         }
     }
-    let valid_until = match status_parse_opt_u64_value(value.clone(), "valid_until") {
+    let valid_until = match status_parse_opt_u64_value(value, "valid_until") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
@@ -619,7 +619,7 @@ pub fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus 
     let installed_digest: Option<str> = .None
     match state.confirmed.clone() {
         .Some(confirmed) => {
-            match read_generation_release(root.clone(), confirmed.generation.clone()) {
+            match read_generation_release(root.clone(), confirmed.generation) {
                 .Some(info) => {
                     installed_version = .Some(info.version)
                     installed_build_id = .Some(info.build_id)
@@ -681,7 +681,7 @@ pub fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus 
     result
 }
 
-fn public_preview_of(session: state.PreviewSession) -> PublicPreview {
+priv fn public_preview_of(session: state.PreviewSession) -> PublicPreview {
     PublicPreview {
         pr: session.pr,
         version: session.version.clone(),
@@ -729,39 +729,39 @@ pub fn read_public_status(root: str) -> Option<PublicStatus> needs { std.sys.Fs 
     if schema != PUBLIC_STATUS_SCHEMA.to_u64() {
         return .None
     }
-    let cv_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "controller_version") {
+    let cv_opt: Option<str> = match status_parse_opt_str_value(value, "controller_version") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
     let .Some(controller_version) = cv_opt else { return .None }
-    let current: Option<str> = match status_parse_opt_str_value(value.clone(), "current") {
+    let current: Option<str> = match status_parse_opt_str_value(value, "current") {
         .Ok(v) => v,
-        .Err(_) => match status_parse_opt_str_value(value.clone(), "active") {
+        .Err(_) => match status_parse_opt_str_value(value, "active") {
             .Ok(v2) => v2,
             .Err(_) => return .None,
         },
     }
-    let last_confirmed = match status_parse_opt_str_value(value.clone(), "last_confirmed") {
+    let last_confirmed = match status_parse_opt_str_value(value, "last_confirmed") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
-    let rollback = match status_parse_opt_str_value(value.clone(), "rollback") {
+    let rollback = match status_parse_opt_str_value(value, "rollback") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
-    let installed_version = match status_parse_opt_str_value(value.clone(), "installed_version") {
+    let installed_version = match status_parse_opt_str_value(value, "installed_version") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
-    let installed_build_id = match status_parse_opt_str_value(value.clone(), "installed_build_id") {
+    let installed_build_id = match status_parse_opt_str_value(value, "installed_build_id") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
-    let installed_digest = match status_parse_opt_str_value(value.clone(), "installed_digest") {
+    let installed_digest = match status_parse_opt_str_value(value, "installed_digest") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
-    let selected_channel = match status_parse_opt_str_value(value.clone(), "selected_channel") {
+    let selected_channel = match status_parse_opt_str_value(value, "selected_channel") {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
@@ -855,7 +855,7 @@ pub fn write_status_sidecar_best_effort(root: str, state: state.UpdateState) nee
     }
 }
 
-fn status_write_public_text_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn status_write_public_text_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     match host_fs.write_file_durable(path.clone(), bytes, PUBLIC_MODE, false) {
         .Ok(()) => .Ok(()),
         .Err(_) => .Err(.Io { path: path.clone(), kind: .Invalid }),
@@ -916,7 +916,7 @@ pub fn read_catalog_candidate(root: str) -> Result<Option<PublicRelease>, StoreE
     .Ok(.Some(PublicRelease { version, build_id, digest, channel, size }))
 }
 
-fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), StoreError> needs { std.sys.Fs } {
+priv fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), StoreError> needs { std.sys.Fs } {
     let path = apply_request_path(root)
     let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES)? {
         .Some(b) => b,
@@ -930,7 +930,7 @@ fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), StoreE
     if !value.is_object() {
         return .Ok((.None, true))
     }
-    let kind_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "kind") {
+    let kind_opt: Option<str> = match status_parse_opt_str_value(value, "kind") {
         .Ok(v) => v,
         .Err(_) => return .Ok((.None, true)),
     }
@@ -941,7 +941,7 @@ fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), StoreE
         "preview" => "preview".clone(),
         _ => return .Ok((.None, true)),
     }
-    let generation_opt: Option<str> = match status_parse_opt_str_value(value.clone(), "generation") {
+    let generation_opt: Option<str> = match status_parse_opt_str_value(value, "generation") {
         .Ok(val) => val,
         .Err(_) => return .Ok((.None, true)),
     }
@@ -949,7 +949,7 @@ fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), StoreE
     .Ok((Option.Some(StatusRequest { kind, generation }), false))
 }
 
-fn redact_status_text(value: str, root: str) -> str {
+priv fn redact_status_text(value: str, root: str) -> str {
     let replaced = if root.len() > 0u64 { value.replace(root, "<root>") } else { value.clone() }
     let out = Vec.new<str>()
     for token in replaced.split(" ") {
@@ -982,7 +982,7 @@ fn redact_status_text(value: str, root: str) -> str {
     }
 }
 
-fn trim_path_punctuation(text: str) -> str {
+priv fn trim_path_punctuation(text: str) -> str {
     let start = 0u64
     let end = text.len()
     while start < end {
@@ -1072,15 +1072,15 @@ pub fn build_controller_status(root: str, state: state.UpdateState) -> Controlle
     }
 }
 
-fn status_write_opt_str_field(mut w: std.json.Writer, key: str, value: Option<str>) {
+priv fn status_write_opt_str_field(mut w: std.json.Writer, key: str, value: Option<str>) {
     w.key(key)
     json_opt_str(mut w, value)
 }
 
-fn status_write_controller_status(mut w: std.json.Writer, status: ControllerStatus) {
+priv fn status_write_controller_status(mut w: std.json.Writer, status: ControllerStatus) {
     w.begin_object()
-    status_write_opt_str_field(mut w, "active", status.active.clone())
-    status_write_opt_str_field(mut w, "rollback", status.rollback.clone())
+    status_write_opt_str_field(mut w, "active", status.active)
+    status_write_opt_str_field(mut w, "rollback", status.rollback)
     w.key("candidate")
     if status.candidate_unknown {
         w.str("unknown")
@@ -1110,7 +1110,7 @@ fn status_write_controller_status(mut w: std.json.Writer, status: ControllerStat
     }
     w.end_array()
     w.key("pending")
-    status_write_opt_public_pending(mut w, status.pending.clone())
+    status_write_opt_public_pending(mut w, status.pending)
     w.key("request")
     if status.request_invalid {
         w.str("invalid")
@@ -1184,7 +1184,7 @@ pub fn public_status_cli_text(root: str, json: bool) -> str needs { std.sys.Fs }
     }
 }
 
-fn update_outcome_human(outcome: str) -> str {
+priv fn update_outcome_human(outcome: str) -> str {
     match outcome {
         "up_to_date" => "up-to-date".clone(),
         "available" => "available".clone(),
@@ -1193,7 +1193,7 @@ fn update_outcome_human(outcome: str) -> str {
     }
 }
 
-fn update_failure_human(failure: str) -> str {
+priv fn update_failure_human(failure: str) -> str {
     match failure {
         "unreachable" | "rejected" | "expired" | "invalid" => failure.clone(),
         _ => failure.clone(),

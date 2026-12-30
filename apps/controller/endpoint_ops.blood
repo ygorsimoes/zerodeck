@@ -1,7 +1,7 @@
 /// Loopback daemon endpoint discovery and auth-token commands (`url`, `token`).
 namespace controller
 
-fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
+priv fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
     let endpoint: str = resolve_ready_url()
     match steam_bundle.parse_loopback_http_endpoint(endpoint.clone()) {
         .Ok(parsed) => .Ok("http://${parsed.authority}".clone()),

@@ -5,7 +5,7 @@ namespace controller
 // qam — native QAM mode file, runtime snapshot and environment override
 // ---------------------------------------------------------------------------
 
-fn ops_qam_mode_read(root: str) -> Result<(steam.QamMode, str), OpError> needs { std.sys.Fs } {
+priv fn ops_qam_mode_read(root: str) -> Result<(steam.QamMode, str), OpError> needs { std.sys.Fs } {
     let path = qam_mode_path(root)
     let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
         .Ok(.Some(b)) => b,
@@ -26,7 +26,7 @@ fn ops_qam_mode_read(root: str) -> Result<(steam.QamMode, str), OpError> needs {
     .Ok((mode, "state".clone()))
 }
 
-fn ops_qam_mode_write(root: str, mode: steam.QamMode) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn ops_qam_mode_write(root: str, mode: steam.QamMode) -> Result<(), OpError> needs { std.sys.Fs } {
     let path = qam_mode_path(root)
     let w = std.json.Writer.new()
     w.str(mode.as_str())
@@ -39,7 +39,7 @@ fn ops_qam_mode_write(root: str, mode: steam.QamMode) -> Result<(), OpError> nee
 }
 
 @derive(Eq)
-struct QamRuntimeView {
+priv struct QamRuntimeView {
     reporting: bool,
     active_mode: Option<str>,
     state: Option<str>,
@@ -47,7 +47,7 @@ struct QamRuntimeView {
     phase: Option<str>,
 }
 
-fn ops_process_alive(pid: u64) -> bool needs { std.sys.Fs } {
+priv fn ops_process_alive(pid: u64) -> bool needs { std.sys.Fs } {
     if pid == 0u64 || pid > 4294967295u64 {
         return false
     }
@@ -63,7 +63,7 @@ fn ops_process_alive(pid: u64) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn ops_read_qam_runtime(root: str) -> Result<QamRuntimeView, OpError> needs { std.sys.Fs } {
+priv fn ops_read_qam_runtime(root: str) -> Result<QamRuntimeView, OpError> needs { std.sys.Fs } {
     let path = qam_runtime_path(root)
     let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
         .Ok(.Some(b)) => b,
@@ -106,10 +106,10 @@ fn ops_read_qam_runtime(root: str) -> Result<QamRuntimeView, OpError> needs { st
             phase: .None,
         })
     }
-    let active_mode = ops_runtime_str(value.clone(), "mode")
-    let state = ops_runtime_str(value.clone(), "state")
-    let surface = ops_runtime_str(value.clone(), "surface")
-    let phase = ops_runtime_str(value.clone(), "phase")
+    let active_mode = ops_runtime_str(value, "mode")
+    let state = ops_runtime_str(value, "state")
+    let surface = ops_runtime_str(value, "surface")
+    let phase = ops_runtime_str(value, "phase")
     .Ok(QamRuntimeView {
         reporting: true,
         active_mode,
@@ -119,7 +119,7 @@ fn ops_read_qam_runtime(root: str) -> Result<QamRuntimeView, OpError> needs { st
     })
 }
 
-fn ops_runtime_str(value: std.json.Value, key: str) -> Option<str> {
+priv fn ops_runtime_str(value: std.json.Value, key: str) -> Option<str> {
     match value.get_view(key) {
         .Some(v) => match v.as_str() {
             .Some(s) => .Some(s.clone()),
@@ -129,7 +129,7 @@ fn ops_runtime_str(value: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-fn ops_qam_effective(saved: steam.QamMode, saved_source: str) -> (steam.QamMode, str) needs { std.sys.Env } {
+priv fn ops_qam_effective(saved: steam.QamMode, saved_source: str) -> (steam.QamMode, str) needs { std.sys.Env } {
     match ops_env_nonempty("ZERODECK_QAM_NATIVE") {
         .Some(v) => match steam.QamMode.parse(v) {
             .Some(parsed) => (parsed, "environment".clone()),
@@ -139,7 +139,7 @@ fn ops_qam_effective(saved: steam.QamMode, saved_source: str) -> (steam.QamMode,
     }
 }
 
-fn ops_qam_mode_json(mode: steam.QamMode) -> str {
+priv fn ops_qam_mode_json(mode: steam.QamMode) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("mode")
@@ -148,7 +148,7 @@ fn ops_qam_mode_json(mode: steam.QamMode) -> str {
     ops_json_writer_text(move w)
 }
 
-fn ops_qam_status_json(
+priv fn ops_qam_status_json(
     mode: steam.QamMode,
     source: str,
     saved_mode: steam.QamMode,
@@ -161,13 +161,13 @@ fn ops_qam_status_json(
     w.key("mode")
     w.str(mode.as_str())
     w.key("source")
-    w.str(source.clone())
+    w.str(source)
     w.key("saved")
     w.begin_object()
     w.key("mode")
     w.str(saved_mode.as_str())
     w.key("source")
-    w.str(saved_source.clone())
+    w.str(saved_source)
     w.end_object()
     w.key("active")
     if runtime.reporting {
@@ -292,7 +292,7 @@ pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
 // reset-cef — reset the CEF safe-mode latch through the local daemon endpoint
 // ---------------------------------------------------------------------------
 
-fn ops_loopback_post_reset(
+priv fn ops_loopback_post_reset(
     url: str,
     token: str,
 ) -> Result<Vec<u8>, OpError> needs {

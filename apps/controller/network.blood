@@ -45,7 +45,7 @@ pub const DEFAULT_PREVIEW_TARGETS_URL: str = "https://github.com/ygorsimoes/zero
 
 const MAX_KEYS_BYTES: u64 = 64u64 * 1024u64
 
-fn net_trim_trailing_slashes(mut raw: str) -> str {
+priv fn net_trim_trailing_slashes(mut raw: str) -> str {
     let end = raw.len()
     while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
         end = end - 1u64
@@ -88,7 +88,7 @@ pub fn net_hex_decode(raw: str, bytes_len: u64) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-fn net_hex_nibble(c: u8) -> Option<u8> {
+priv fn net_hex_nibble(c: u8) -> Option<u8> {
     if c >= 48u8 && c <= 57u8 {
         .Some(c - 48u8)
     } else if c >= 97u8 && c <= 102u8 {
@@ -128,11 +128,11 @@ pub fn net_valid_commit(value: str) -> bool {
     true
 }
 
-fn net_is_lower_hex(b: u8) -> bool {
+priv fn net_is_lower_hex(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
 }
 
-fn net_safe_segment(seg: str) -> bool {
+priv fn net_safe_segment(seg: str) -> bool {
     if seg.is_empty() || seg == "." || seg == ".." {
         return false
     }
@@ -167,7 +167,7 @@ pub fn net_safe_target(target: str) -> bool {
         && net_safe_segment(target[slash + 1u64..target.len()].clone())
 }
 
-fn net_json_str(value: std.json.Value, field: str) -> Option<str> {
+priv fn net_json_str(value: std.json.Value, field: str) -> Option<str> {
     match value.get_view(field) {
         .Some(v) => match v.as_str() {
             .Some(s) => .Some(s.clone()),
@@ -177,14 +177,14 @@ fn net_json_str(value: std.json.Value, field: str) -> Option<str> {
     }
 }
 
-fn net_json_u64(value: std.json.Value, field: str) -> Option<u64> {
+priv fn net_json_u64(value: std.json.Value, field: str) -> Option<u64> {
     match value.get_view(field) {
         .Some(v) => v.as_u64(),
         .None => .None,
     }
 }
 
-fn net_json_obj_has_only(value: std.json.Value, allowed: [str]) -> bool {
+priv fn net_json_obj_has_only(value: std.json.Value, allowed: [str]) -> bool {
     match value {
         std.json.Value.Object { keys, values: _ } => {
             for i in 0u64..keys.len() {
@@ -205,7 +205,7 @@ fn net_json_obj_has_only(value: std.json.Value, allowed: [str]) -> bool {
     }
 }
 
-fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
+priv fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
     let value = try {
         std.json.Value.parse_bytes(bytes)?
     } catch {
@@ -214,7 +214,7 @@ fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
     .Ok(value)
 }
 
-fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
+priv fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
     match err {
         .Policy { error } => op_fail("outbound request blocked: ${network_policy.policy_error_message(error)}"),
         .TlsNotAvailable { .. } => op_fail("outbound HTTPS TLS provider is not available"),
@@ -223,7 +223,7 @@ fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
     }
 }
 
-fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
+priv fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
     let parsed = match network_policy.parse_url(url.clone()) {
         .Ok(u) => u,
         .Err(e) => return .Err(op_fail("invalid outbound URL: ${network_policy.policy_error_message(e)}")),
@@ -254,7 +254,7 @@ fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
 ///
 /// `total_timeout_ns == 0` disables the total deadline (used for streaming release archives
 /// where only the per-chunk idle timeout and size boundary apply).
-fn net_fetch_request_bounded_mode_ca(
+priv fn net_fetch_request_bounded_mode_ca(
     url: str,
     method: network_policy.HttpMethod,
     headers: Vec<network_policy.HeaderPair>,
@@ -273,7 +273,7 @@ fn net_fetch_request_bounded_mode_ca(
         .Ok(p) => p,
         .Err(err) => return .Err(err),
     }
-    let validated = match network_policy.validate_url(policy.clone(), url.clone()) {
+    let validated = match network_policy.validate_url(policy, url.clone()) {
         .Ok(u) => u,
         .Err(e) => return .Err(op_fail("outbound URL rejected: ${network_policy.policy_error_message(e)}")),
     }
@@ -502,7 +502,7 @@ pub fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs
     }
     let allowed = Vec.new<str>()
     allowed.push("keys".clone())
-    if !net_json_obj_has_only(value.clone(), allowed.view_of()) {
+    if !net_json_obj_has_only(value, allowed.view_of()) {
         return .Err(op_fail("malformed trusted keys document"))
     }
     let .Some(keys_v) = value.get_view("keys") else {
@@ -611,17 +611,17 @@ pub fn net_parse_channel_document(
     ] {
         allowed.push(field.clone())
     }
-    if !net_json_obj_has_only(value.clone(), allowed.view_of()) {
+    if !net_json_obj_has_only(value, allowed.view_of()) {
         return .Err(op_fail("malformed channel document: unknown or missing fields"))
     }
-    let schema = match net_json_u64(value.clone(), "schema".clone()) {
+    let schema = match net_json_u64(value, "schema".clone()) {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid schema")),
     }
     if schema != 1u64 {
         return .Err(op_fail("unsupported channel schema ${schema}"))
     }
-    let channel_name = match net_json_str(value.clone(), "channel".clone()) {
+    let channel_name = match net_json_str(value, "channel".clone()) {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid channel")),
     }
@@ -632,50 +632,50 @@ pub fn net_parse_channel_document(
     if doc_channel != requested {
         return .Err(op_fail("channel document is for `${doc_channel.as_str()}`, requested `${requested.as_str()}`"))
     }
-    let sequence = match net_json_u64(value.clone(), "sequence".clone()) {
+    let sequence = match net_json_u64(value, "sequence".clone()) {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid sequence")),
     }
-    let expires = match net_json_u64(value.clone(), "expires".clone()) {
+    let expires = match net_json_u64(value, "expires".clone()) {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid expires")),
     }
-    let version = match net_json_str(value.clone(), "version".clone()) {
+    let version = match net_json_str(value, "version".clone()) {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid version")),
     }
     if !state.valid_version(version.clone()) {
         return .Err(op_fail("malformed channel document: invalid version `${version}`"))
     }
-    let digest = match net_json_str(value.clone(), "digest".clone()) {
+    let digest = match net_json_str(value, "digest".clone()) {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid digest")),
     }
     if !net_valid_sha256(digest.clone()) {
         return .Err(op_fail("malformed channel document: digest is not 64 lowercase hex"))
     }
-    let size = match net_json_u64(value.clone(), "size".clone()) {
+    let size = match net_json_u64(value, "size".clone()) {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid size")),
     }
     if size == 0u64 {
         return .Err(op_fail("malformed channel document: size must be positive"))
     }
-    let build_id = match net_json_str(value.clone(), "build_id".clone()) {
+    let build_id = match net_json_str(value, "build_id".clone()) {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid build_id")),
     }
     if build_id.trim().is_empty() {
         return .Err(op_fail("malformed channel document: build_id is empty"))
     }
-    let min_updater = match net_json_str(value.clone(), "min_updater".clone()) {
+    let min_updater = match net_json_str(value, "min_updater".clone()) {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid min_updater")),
     }
     if !state.valid_version(min_updater.clone()) {
         return .Err(op_fail("malformed channel document: invalid min_updater `${min_updater}`"))
     }
-    let target = match net_json_str(value.clone(), "target".clone()) {
+    let target = match net_json_str(value, "target".clone()) {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid target")),
     }
@@ -783,7 +783,7 @@ pub struct NetCandidate {
     pub installed_digest: Option<str>,
 }
 
-fn net_reason_error(reason: selection.Reason) -> OpError {
+priv fn net_reason_error(reason: selection.Reason) -> OpError {
     match reason {
         .NoRelease { channel } => op_fail("no release available for channel `${channel.as_str()}`"),
         .ChannelMismatch { requested, found } => op_fail("channel document is for `${found.as_str()}`, requested `${requested.as_str()}`"),
@@ -799,7 +799,7 @@ fn net_reason_error(reason: selection.Reason) -> OpError {
         .InvalidDigest { value } => op_fail("invalid release digest `${value}`"),
         .InvalidVersion { field, value } => op_fail("invalid ${field} `${value}`"),
         .InvalidBuildId => op_fail("release build_id is empty"),
-        .TrustRejected { reason } => op_fail("release authorization rejected: ${reason.code()}"),
+        .TrustRejected { reason: rejected } => op_fail("release authorization rejected: ${rejected.code()}"),
     }
 }
 
@@ -912,7 +912,7 @@ pub fn net_candidate_from_choice(
     }
 }
 
-fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
     let path = std.path.join_in(.Posix, std.path.join_in(.Posix, root, STATE_DIR), "catalog.json")
     let w = std.json.Writer.new()
     w.begin_object()
@@ -965,19 +965,19 @@ fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Re
     }
 }
 
-fn net_persist_candidate(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
-    match net_write_catalog_state(root.clone(), candidate.clone(), now_s) {
+priv fn net_persist_candidate(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+    match net_write_catalog_state(root.clone(), candidate, now_s) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
-    match write_trust(root, candidate.next_floor.clone()) {
+    match write_trust(root, candidate.next_floor) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
     .Ok(())
 }
 
-fn net_write_update_check(
+priv fn net_write_update_check(
     root: str,
     checked_at: u64,
     channel: state.Channel,

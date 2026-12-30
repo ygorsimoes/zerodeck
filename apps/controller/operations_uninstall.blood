@@ -52,12 +52,12 @@ pub fn op_uninstall(
         let dropin_dirs = Vec.new<str>()
         let has_units = false
         for unit in host.managed_units() {
-            let unit_path = host.path_join(systemd_norm.clone(), unit.clone())
+            let unit_path = host.path_join(systemd_norm, unit.clone())
             units.push(unit_path.clone())
             if doc_lstat_opt(unit_path.clone()) is .Some(_) {
                 has_units = true
             }
-            dropin_dirs.push(host.path_join(systemd_norm.clone(), "${unit}.d"))
+            dropin_dirs.push(host.path_join(systemd_norm, "${unit}.d"))
         }
         let polkit_policy = host.polkit_policy_path(config_norm.clone())
         let has_config = doc_lstat_opt(config_norm.clone()) is .Some(_)
@@ -176,7 +176,7 @@ pub fn op_uninstall(
             .Execute { exit_code, plan, steps } => {
                 let _ = exit_code
                 let _ = steps
-                match ops_write_uninstall_intent(plan.clone(), now) {
+                match ops_write_uninstall_intent(plan, now) {
                     .Ok(()) => {}
                     .Err(err) => return op_from_result(.Err(err.clone())),
                 }

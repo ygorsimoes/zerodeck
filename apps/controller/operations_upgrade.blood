@@ -1,7 +1,7 @@
 /// Online update staging, verification and activation.
 namespace controller
 
-fn ops_online_update(
+priv fn ops_online_update(
     root: str,
     channel: state.Channel,
     updater_state: state.UpdateState,
@@ -57,7 +57,7 @@ fn ops_online_update(
     }
     if check_only {
         if !read_only {
-            match write_trust(root.clone(), selected.floor.clone()) {
+            match write_trust(root.clone(), selected.floor) {
                 .Ok(()) => {}
                 .Err(err) => return .Err(op_fail(StoreError.message(err))),
             }
@@ -165,7 +165,7 @@ fn ops_online_update(
         }
     }
     if !read_only {
-        match net_persist_candidate(root.clone(), candidate.clone(), now_s) {
+        match net_persist_candidate(root.clone(), candidate, now_s) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -182,7 +182,7 @@ fn ops_online_update(
     let .Some(generation) = ops_parse_generation_id(candidate.digest.clone()) else {
         return .Err(op_fail("authorized release digest is invalid"))
     }
-    let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+    let .Some(info) = read_generation_release(root.clone(), generation) else {
         return .Err(op_fail("staged generation ${generation.as_str()} is not installed"))
     }
     if apply {
@@ -214,7 +214,7 @@ fn ops_online_update(
             root,
             fresh_state,
             generation,
-            info.clone(),
+            info,
             state.Selection.Follow { channel: channel.clone() },
             info.data_schema,
             false,

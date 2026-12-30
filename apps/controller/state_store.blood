@@ -179,14 +179,14 @@ pub fn read_optional_bytes(path: str, max_bytes: u64) -> Result<Option<Vec<u8>>,
     }
 }
 
-fn write_secret_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_secret_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     match host_fs.write_file_durable(path.clone(), bytes, PRIVATE_MODE, true) {
         .Ok(()) => .Ok(()),
         .Err(err) => .Err(.Io { path: path.clone(), kind: .Invalid }),
     }
 }
 
-fn write_public_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_public_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     match host_fs.write_file_durable(path.clone(), bytes, PUBLIC_MODE, false) {
         .Ok(()) => .Ok(()),
         .Err(err) => .Err(.Io { path: path.clone(), kind: .Invalid }),
@@ -223,7 +223,7 @@ pub fn read_state_or_empty(root: str) -> Result<state.UpdateState, StoreError> n
 /// Writes `state/update.json` atomically (mode `0600`) and refreshes the public sidecar.
 pub fn write_state(root: str, value: state.UpdateState) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
     let path = state_path(root.clone())
-    let bytes = state.to_bytes(value.clone())
+    let bytes = state.to_bytes(value)
     write_secret_bytes(path, bytes.view_of())?
     // Best-effort public snapshot refresh; a sidecar failure must not make a durable state
     // transition fail.
@@ -378,7 +378,7 @@ pub fn parse_generation_manifest(bytes: [u8]) -> Option<(str, str, u32)> {
 
 /// Opens and validates a generation directory (mirrors `GenerationStore::verify_generation`).
 pub fn read_generation_release(root: str, generation: state.GenerationId) -> Option<GenerationReleaseInfo> needs { std.sys.Fs } {
-    let dir = generation_dir(root, generation.clone())
+    let dir = generation_dir(root, generation)
     let layout = match storage.GenerationLayout.open(dir.clone()) {
         .Ok(layout) => layout,
         .Err(_) => return .None,
@@ -399,7 +399,7 @@ pub fn read_generation_release(root: str, generation: state.GenerationId) -> Opt
 /// Appends the active reference to a public status document (helper for status.blood).
 pub fn read_installed_identity(root: str, state: state.UpdateState) -> Option<(str, str, str)> needs { std.sys.Fs } {
     let .Some(confirmed) = state.confirmed.clone() else { return .None }
-    let info = read_generation_release(root, confirmed.generation.clone())?
+    let info = read_generation_release(root, confirmed.generation)?
     .Some((info.version, info.build_id, confirmed.generation.as_str()))
 }
 

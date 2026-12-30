@@ -4,12 +4,12 @@ namespace controller
 const SP_CEF_MARKER: str = ".cef-enable-remote-debugging"
 const SP_PROVENANCE_SCHEMA: u64 = 1u64
 
-fn sp_now_secs() -> u64 needs { std.sys.Clock } {
+priv fn sp_now_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
 }
 
-fn sp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+priv fn sp_is_dir(path: str) -> bool needs { std.sys.Fs } {
     let res: Result<std.sys.Stat, std.sys.IoError> = try {
         .Ok(std.sys.Fs.stat(path.clone())?)
     } catch {
@@ -21,7 +21,7 @@ fn sp_is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn sp_canonical(path: str) -> str needs { std.sys.Fs } {
+priv fn sp_canonical(path: str) -> str needs { std.sys.Fs } {
     let res: Result<str, std.sys.IoError> = try {
         .Ok(std.sys.Fs.resolve(path.clone())?)
     } catch {
@@ -33,7 +33,7 @@ fn sp_canonical(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-fn sp_steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn sp_steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
     let candidates = [
         host.path_join(home.clone(), ".steam/steam"),
@@ -43,7 +43,7 @@ fn sp_steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
     for candidate in candidates {
         if sp_is_dir(candidate.clone()) {
             let canonical = sp_canonical(candidate)
-            if !ops_str_vec_has(out.clone(), canonical.clone()) {
+            if !ops_str_vec_has(out, canonical.clone()) {
                 out.push(canonical)
             }
         }
@@ -51,7 +51,7 @@ fn sp_steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-fn sp_steam_running(home: str) -> bool needs { std.sys.Fs } {
+priv fn sp_steam_running(home: str) -> bool needs { std.sys.Fs } {
     let pids = [
         host.path_join(home.clone(), ".steam/steam.pid"),
         host.path_join(home.clone(), ".local/share/Steam/steam.pid"),
@@ -81,7 +81,7 @@ fn sp_steam_running(home: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn sp_probe_debugger() -> bool needs { std.sys.Net } {
+priv fn sp_probe_debugger() -> bool needs { std.sys.Net } {
     let addr = std.sys.SocketAddr.localhost(8080u16)
     let res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }))?)
@@ -97,7 +97,7 @@ fn sp_probe_debugger() -> bool needs { std.sys.Net } {
     }
 }
 
-fn sp_prerequisite(home: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+priv fn sp_prerequisite(home: str) -> str needs { std.sys.Fs, std.sys.Net } {
     let roots = sp_steam_roots(home.clone())
     if roots.len() > 1u64 {
         return "ambiguous".clone()
@@ -126,11 +126,11 @@ fn sp_prerequisite(home: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Cl
     }
 }
 
-fn sp_provenance_path(home: str) -> str {
+priv fn sp_provenance_path(home: str) -> str {
     host.path_join(home.clone(), ".local/state/zerodeck/steam-integration.json")
 }
 
-fn sp_provenance_content(marker: str, created_at: u64) -> str {
+priv fn sp_provenance_content(marker: str, created_at: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -145,7 +145,7 @@ fn sp_provenance_content(marker: str, created_at: u64) -> str {
     w.finish().clone()
 }
 
-fn sp_write_provenance(home: str, marker: str) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn sp_write_provenance(home: str, marker: str) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock } {
     let dir = host.path_join(home.clone(), ".local/state/zerodeck")
     match host_fs.create_dir_mode(dir, 0o700u32) {
         .Ok(()) => {}
@@ -159,7 +159,7 @@ fn sp_write_provenance(home: str, marker: str) -> Result<(), OpError> needs { st
     }
 }
 
-fn sp_enable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+priv fn sp_enable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let roots = sp_steam_roots(home.clone())
     if roots.len() > 1u64 {
         return .Err(op_fail("more than one Steam root was found; refusing to guess where to enable CEF debugging"))
@@ -217,7 +217,7 @@ fn sp_enable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs
     .Ok(("created".clone(), "${marker} (recorded in the user's state directory)".clone()))
 }
 
-fn sp_disable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs } {
+priv fn sp_disable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.Fs } {
     let provenance = sp_provenance_path(home.clone())
     let bytes = match read_optional_bytes(provenance.clone(), 64u64 * 1024u64) {
         .Ok(.Some(b)) => b,

@@ -5,7 +5,7 @@ namespace controller
 // repair — delegate to the pinned installer
 // ---------------------------------------------------------------------------
 
-fn ops_installer_path(root: str, controller_path: str) -> str {
+priv fn ops_installer_path(root: str, controller_path: str) -> str {
     if controller_path.len() > 0u64 {
         match ops_parent_in(controller_path.clone()) {
             .Some(parent) => if parent.len() > 0u64 {
@@ -17,7 +17,7 @@ fn ops_installer_path(root: str, controller_path: str) -> str {
     std.path.join_in(.Posix, std.path.join_in(.Posix, root, "bin"), "zerodeck-install")
 }
 
-fn ops_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
+priv fn ops_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
     let entries = Vec.new<str>()
     for pair in std.sys.Env.vars() {
         let key = pair.0.clone()
@@ -195,14 +195,14 @@ pub fn op_repair(
 // uninstall — remove managed host artifacts and retain plugin data
 // ---------------------------------------------------------------------------
 
-fn ops_canonical_or_raw(path: str) -> str needs { std.sys.Fs } {
+priv fn ops_canonical_or_raw(path: str) -> str needs { std.sys.Fs } {
     match ops_resolve_path(path.clone()) {
         .Ok(v) => v,
         .Err(_) => host.trim_trailing_slashes(path.clone()),
     }
 }
 
-fn ops_read_uninstall_intent(path: str) -> Result<Option<host.UninstallIntent>, OpError> needs { std.sys.Fs } {
+priv fn ops_read_uninstall_intent(path: str) -> Result<Option<host.UninstallIntent>, OpError> needs { std.sys.Fs } {
     let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
         .Ok(.Some(b)) => b,
         .Ok(.None) => return .Ok(.None),
@@ -226,12 +226,12 @@ fn ops_read_uninstall_intent(path: str) -> Result<Option<host.UninstallIntent>, 
     if schema != host.UNINSTALL_INTENT_SCHEMA {
         return .Err(op_fail("unsupported uninstall intent schema ${schema}"))
     }
-    let root = match status_parse_opt_str_value(value.clone(), "root") {
+    let root = match status_parse_opt_str_value(value, "root") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
         .Err(_) => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
     }
-    let retain = match status_parse_opt_str_value(value.clone(), "retain") {
+    let retain = match status_parse_opt_str_value(value, "retain") {
         .Ok(v) => v,
         .Err(_) => return .Err(op_fail("the uninstall intent at ${path} is unreadable")),
     }
@@ -245,7 +245,7 @@ fn ops_read_uninstall_intent(path: str) -> Result<Option<host.UninstallIntent>, 
     .Ok(.Some(host.UninstallIntent { schema, root, retain, created_at }))
 }
 
-fn ops_write_uninstall_intent(plan: host.UninstallPlan, now: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn ops_write_uninstall_intent(plan: host.UninstallPlan, now: u64) -> Result<(), OpError> needs { std.sys.Fs } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -268,7 +268,7 @@ fn ops_write_uninstall_intent(plan: host.UninstallPlan, now: u64) -> Result<(), 
     }
 }
 
-fn ops_remove_managed_file(path: str) -> Result<bool, OpError> needs { std.sys.Fs } {
+priv fn ops_remove_managed_file(path: str) -> Result<bool, OpError> needs { std.sys.Fs } {
     let .Some(st) = doc_lstat_opt(path.clone()) else {
         return .Ok(false)
     }
@@ -286,7 +286,7 @@ fn ops_remove_managed_file(path: str) -> Result<bool, OpError> needs { std.sys.F
     }
 }
 
-fn ops_remove_managed_tree(path: str) -> Result<bool, OpError> needs { std.sys.Fs } {
+priv fn ops_remove_managed_tree(path: str) -> Result<bool, OpError> needs { std.sys.Fs } {
     let .Some(st) = doc_lstat_opt(path.clone()) else {
         return .Ok(false)
     }
@@ -304,7 +304,7 @@ fn ops_remove_managed_tree(path: str) -> Result<bool, OpError> needs { std.sys.F
     }
 }
 
-fn ops_systemctl_run(systemctl: str, args: Vec<str>, required: bool) -> Result<(), OpError> needs { std.sys.Process } {
+priv fn ops_systemctl_run(systemctl: str, args: Vec<str>, required: bool) -> Result<(), OpError> needs { std.sys.Process } {
     let cmd = std.sys.command(systemctl.clone())
     for arg in args {
         std.sys.arg(mut cmd, arg)

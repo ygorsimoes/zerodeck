@@ -1,15 +1,16 @@
 /// Shell completion script dispatch for `zerodeck completions <SHELL>`.
 ///
-/// The completion scripts live in the `completions/` folder, one file per shell, so the
-/// dispatch stays separate from the script data.
+/// Bash, Zsh and Fish scripts are generated directly from `zerodeck_spec` via
+/// `std.cli` (`cli.complete`). Elvish and PowerShell remain static scripts in
+/// `completions/` because `cli.Shell` covers Bash, Zsh and Fish only.
 namespace zerodeck_cli
 
-/// Returns the completion script for `shell` byte-for-byte as clap_complete emits it.
+/// Returns the completion script for `shell`.
 pub fn completion_script(shell: Shell) -> str {
     match shell {
-        .Bash => BASH,
-        .Zsh => ZSH,
-        .Fish => FISH,
+        .Bash => cli.complete(zerodeck_spec(EnvDefaults.default()), .Bash),
+        .Zsh => cli.complete(zerodeck_spec(EnvDefaults.default()), .Zsh),
+        .Fish => cli.complete(zerodeck_spec(EnvDefaults.default()), .Fish),
         .Elvish => ELVISH,
         .PowerShell => POWERSHELL,
     }

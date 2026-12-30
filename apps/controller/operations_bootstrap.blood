@@ -981,7 +981,7 @@ priv fn adopt_inner(
         .Ok(b) => b,
         .Err(err) => return .Err(op_fail("cannot read plugin archive: ${host_fs.HostFsError.message(err)}")),
     }
-    let actual_sha = archives.sha256_hex(read_bytes.view_of())
+    let actual_sha = hash.sha256_hex(read_bytes.view_of())
     // Keep the exact verified bytes in a private temp file inside the plugin root so extraction
     // cannot race a swapped archive path after the digest check.
     let temp_id = ops_new_uuid()?

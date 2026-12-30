@@ -451,7 +451,7 @@ priv fn w_read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
 
 priv fn w_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
-    archives.sha256_hex(bytes.view_of())
+    hash.sha256_hex(bytes.view_of())
 }
 
 priv fn w_json_error_name(text: str) -> str {

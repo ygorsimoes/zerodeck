@@ -174,7 +174,7 @@ test "adopt-plugin CLI publishes a verified local archive into the root plugin s
 
         let archive = host.path_join(base.clone(), "fixture-plugin.zip")
         let archive_bytes = std.sys.Fs.read("tests/fixtures/plugins/fixture-plugin.zip")?
-        let sha = archives.sha256_hex(archive_bytes.view_of())
+        let sha = hash.sha256_hex(archive_bytes.view_of())
         match host_fs.write_file_durable(archive.clone(), archive_bytes.view_of(), 0o644u32, false) {
             .Ok(()) => {}
             .Err(_) => assert false,

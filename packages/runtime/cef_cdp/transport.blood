@@ -12,7 +12,7 @@
 ///   frames are rejected per RFC 6455 §5.1.
 /// - The 16-byte `Sec-WebSocket-Key` nonce and each frame's 4-byte masking key come from
 ///   `std.sys.Random`, matching RFC 6455 §4.2.1/§5.3 unpredictability requirements.
-/// - Local RFC 3174 SHA-1 (`sha1.blood`) + Base64 is used strictly for the RFC 6455 §4.2.2
+/// - `hash.sha1` + Base64 is used strictly for the RFC 6455 §4.2.2
 ///   `Sec-WebSocket-Accept` framing check; no `std.crypto` dependency.
 namespace cef_cdp
 
@@ -85,7 +85,7 @@ pub fn ws_accept_key(client_key: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(client_key.len() + WS_GUID.len())
     buf.push_str(client_key)
     buf.push_str(WS_GUID)
-    let digest: [u8; 20] = sha1(buf.view_of())
+    let digest: [u8; 20] = hash.sha1(buf.view_of())
     let out = [0u8; 28]
     let _ = std.enc.base64_encode_into(digest, std.enc.Base64.Standard, mut out)
     std.bytes.to_str(out) ?? ""

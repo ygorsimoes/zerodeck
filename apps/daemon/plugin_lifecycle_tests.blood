@@ -208,7 +208,7 @@ priv fn vl_make_zip(
 
 priv fn vl_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
-    archives.sha256_hex(bytes.view_of())
+    hash.sha256_hex(bytes.view_of())
 }
 
 priv fn vl_has_parked_tree(plugins_dir: str) -> bool needs { std.sys.Fs } {

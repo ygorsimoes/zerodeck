@@ -122,7 +122,7 @@ test "async local plugin install job completes without blocking the reactor" {
         std.sys.Fs.write(zip.clone(), bytes)?
         lca_chmod(zip.clone(), 0o644u32)
         let zip_bytes = std.sys.Fs.read(zip.clone())?
-        let sha = archives.sha256_hex(zip_bytes.view_of())
+        let sha = hash.sha256_hex(zip_bytes.view_of())
         let coord = lca_coord(root.clone(), false)
         let req = InstallRequest {
             url_or_path: zip.clone(),
@@ -161,7 +161,7 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         std.sys.Fs.write(helper_path.clone(), std.bytes.of_str(helper_content))?
         lca_chmod(helper_path.clone(), 0o644u32)
         let helper_bytes = std.sys.Fs.read(helper_path.clone())?
-        let helper_sha = archives.sha256_hex(helper_bytes.view_of())
+        let helper_sha = hash.sha256_hex(helper_bytes.view_of())
         let port_file = "${root}/http.port"
         let srv = processes.SpawnRequest.new(resolve_python_bin(.None))
         srv.arg("-u".clone())
@@ -218,7 +218,7 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         let cmd = std.sys.argv_command(argv)
         let _ = try std.sys.Process.run_status(cmd)
         let zip_bytes = std.sys.Fs.read(zip_path.clone())?
-        let zip_sha = archives.sha256_hex(zip_bytes.view_of())
+        let zip_sha = hash.sha256_hex(zip_bytes.view_of())
         let coord = lca_coord(root.clone(), false)
         coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
         let req = InstallRequest {

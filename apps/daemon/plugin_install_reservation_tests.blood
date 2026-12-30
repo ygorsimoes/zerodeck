@@ -62,7 +62,7 @@ priv fn pir_fixture_zip(root: str) -> (str, str) needs { std.sys.Fs } fails { st
     std.sys.Fs.write(zip.clone(), bytes)?
     pir_chmod(zip.clone(), 0o644u32)
     let zip_bytes = std.sys.Fs.read(zip.clone())?
-    let sha = archives.sha256_hex(zip_bytes.view_of())
+    let sha = hash.sha256_hex(zip_bytes.view_of())
     (zip, sha)
 }
 

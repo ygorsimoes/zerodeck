@@ -71,7 +71,7 @@ pub fn scalar_count(s: str) -> u64 {
     let n = 0u64
     let i = 0u64
     while i < s.len {
-        let (_cp, next) = utf8_next(s.clone(), i)
+        let (_cp, next) = utf8_next(s, i)
         i = next
         n = n + 1u64
     }
@@ -81,12 +81,12 @@ pub fn scalar_count(s: str) -> u64 {
 /// First `max` scalars of `s`.
 pub fn take_scalars(s: str, max: u64) -> str {
     if max == 0u64 {
-        return "".clone()
+        return ""
     }
     let n = 0u64
     let i = 0u64
     while i < s.len && n < max {
-        let (_cp, next) = utf8_next(s.clone(), i)
+        let (_cp, next) = utf8_next(s, i)
         i = next
         n = n + 1u64
     }
@@ -98,7 +98,7 @@ pub fn skip_scalars(s: str, skip: u64) -> str {
     let n = 0u64
     let i = 0u64
     while i < s.len && n < skip {
-        let (_cp, next) = utf8_next(s.clone(), i)
+        let (_cp, next) = utf8_next(s, i)
         i = next
         n = n + 1u64
     }
@@ -126,6 +126,24 @@ pub fn Canvas.new(cols: u64, rows: u64) -> Canvas {
 /// Zero-sized canvas with no cells.
 pub fn Canvas.empty() -> Canvas {
     Canvas { cols: 0u64, rows: 0u64, cells: Vec.new<Cell>() }
+}
+
+/// Resizes and clears `c` in place to `cols`×`rows` unstyled spaces, reusing the backing buffer.
+pub fn Canvas.reset(mut c: Canvas, cols: u64, rows: u64) {
+    let need = cols * rows
+    let blank = Cell { cp: SPACE, style: .Normal }
+    if c.cells.len() == need {
+        for i in 0u64..need {
+            c.cells[i] = blank
+        }
+    } else {
+        c.cells.clear()
+        for _ in 0u64..need {
+            c.cells.push(blank)
+        }
+    }
+    c.cols = cols
+    c.rows = rows
 }
 
 /// Writes one glyph at `(x, y)`; coordinates outside the grid are ignored.
@@ -163,7 +181,7 @@ pub fn Canvas.put_line(mut c: Canvas, x: u64, y: u64, max_w: u64, text: str, sty
     let used = 0u64
     let at = 0u64
     while at < text.len && used < max_w {
-        let (cp, next) = utf8_next(text.clone(), at)
+        let (cp, next) = utf8_next(text, at)
         let glyph: u32 = if cp == 10u32 || cp == 13u32 || cp == 9u32 { SPACE } else { cp }
         c.set(x + used, y, glyph, style)
         used = used + 1u64
@@ -245,52 +263,91 @@ pub fn split_percent(total: u64, p1: u64, p2: u64) -> (u64, u64, u64) {
     (a, b, c)
 }
 
+/// Encodes one Unicode scalar directly as UTF-8 bytes into `out` without per-cell allocation.
+priv fn push_cp_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Appends plain text (no ANSI), one row per line terminated by `\n`, into `out`.
+pub fn Canvas.to_plain_into(c: Canvas, mut out: std.bytes.Bytes) {
+    let row_base = 0u64
+    for _y in 0u64..c.rows {
+        for x in 0u64..c.cols {
+            let cell = c.cells[row_base + x]
+            push_cp_utf8(mut out, cell.cp)
+        }
+        out.push_byte(10u8)
+        row_base = row_base + c.cols
+    }
+}
+
 /// Plain text (no ANSI), one row per line terminated by `\n`.
 pub fn Canvas.to_plain(c: Canvas) -> str {
-    let out: str = ""
-    let y = 0u64
-    while y < c.rows {
-        let x = 0u64
-        while x < c.cols {
-            let cell = c.get(x, y)
-            out.push(std.text.from_scalar(cell.cp))
-            x = x + 1u64
-        }
-        out.push("\n")
-        y = y + 1u64
+    let out = std.bytes.Bytes.with_capacity(c.rows * (c.cols + 1u64))
+    c.to_plain_into(mut out)
+    // `push_cp_utf8` always emits valid UTF-8 (including U+FFFD for surrogates/>0x10FFFF).
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
     }
-    out
+}
+
+/// Appends full-frame ANSI output (no cursor positioning) into `out`.
+pub fn Canvas.to_ansi_into(c: Canvas, theme: Theme, mut out: std.bytes.Bytes) {
+    let row_base = 0u64
+    for _y in 0u64..c.rows {
+        let current: Style = .Normal
+        for x in 0u64..c.cols {
+            let cell = c.cells[row_base + x]
+            if cell.style != current {
+                if current != .Normal {
+                    out.push_str(RESET)
+                }
+                let sgr = theme.sgr(cell.style)
+                if sgr.len > 0u64 {
+                    out.push_str(sgr)
+                }
+                current = cell.style
+            }
+            push_cp_utf8(mut out, cell.cp)
+        }
+        if current != .Normal {
+            out.push_str(RESET)
+        }
+        out.push_byte(10u8)
+        row_base = row_base + c.cols
+    }
 }
 
 /// Full-frame ANSI output (no cursor positioning; the host prints `\x1b[H` before it).
 pub fn Canvas.to_ansi(c: Canvas, theme: Theme) -> str {
-    let out: str = ""
-    let y = 0u64
-    while y < c.rows {
-        let current: Style = .Normal
-        let x = 0u64
-        while x < c.cols {
-            let cell = c.get(x, y)
-            if cell.style != current {
-                if current != .Normal {
-                    out.push(RESET)
-                }
-                let sgr = theme.sgr(cell.style)
-                if sgr.len > 0u64 {
-                    out.push(sgr)
-                }
-                current = cell.style
-            }
-            out.push(std.text.from_scalar(cell.cp))
-            x = x + 1u64
-        }
-        if current != .Normal {
-            out.push(RESET)
-        }
-        out.push("\n")
-        y = y + 1u64
+    let out = std.bytes.Bytes.with_capacity(c.rows * (c.cols + 1u64) * 2u64)
+    c.to_ansi_into(theme, mut out)
+    // `push_cp_utf8` always emits valid UTF-8 (including U+FFFD for surrogates/>0x10FFFF).
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
     }
-    out
 }
 
 /// Code point for the solid bullet glyph (`●`).

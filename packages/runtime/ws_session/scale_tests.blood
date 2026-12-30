@@ -1,0 +1,213 @@
+/// Scale, ordering-parity, and direct-encoding tests for `ws_session` (B28-E-02, B28-E-03).
+namespace ws_session
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "64 executing + 1024 awaiting preserves FIFO order, cancel, join, outputs, and byte retention" {
+    let cfg = Config.default()
+    cfg.awaiting_timeout_ns = 10_000u64
+    cfg.ping_interval_ns = 50_000u64
+    cfg.pong_timeout_ns = 50_000u64
+    let s = Session.new(cfg)
+
+    // Fill all 64 executing slots (ids 1..=64, 10 bytes each).
+    for id in 1u64..=64u64 {
+        assert s.begin_call(0u64, id, "plugin/exec", 10u64) == .Admit { leader: true }
+    }
+    // Fill all 1024 awaiting slots (ids 65..=1088, 4 bytes each).
+    for id in 65u64..=1088u64 {
+        assert s.begin_call(0u64, id, "plugin/wait", 4u64) == .Admit { leader: false }
+    }
+    assert s.executing_count() == 64u64
+    assert s.awaiting_count() == 1024u64
+    assert s.bytes_retained() == 64u64 * 10u64 + 1024u64 * 4u64
+    assert s.next_deadline_ns() == .Some(10_000u64)
+
+    // Polling before next_deadline_ns() is a no-op and keeps all queues intact.
+    assert s.poll(9_999u64).is_empty()
+    assert s.executing_count() == 64u64
+    assert s.awaiting_count() == 1024u64
+
+    // Cancel head (65), tail (1088), and every 5th awaiting id in between.
+    let expected_fifo = Vec.new<u64>()
+    let cancelled_count: u64 = 0u64
+    for id in 65u64..=1088u64 {
+        let drop = id == 65u64 || id == 1088u64 || (id % 5u64 == 0u64)
+        if drop {
+            assert s.cancel_awaiting(id)
+            cancelled_count = cancelled_count + 1u64
+        } else {
+            expected_fifo.push(id)
+        }
+    }
+    assert !s.cancel_awaiting(65u64)
+    assert !s.cancel_awaiting(1u64) // executing id must not cancel
+    assert s.awaiting_count() == 1024u64 - cancelled_count
+    assert s.bytes_retained() == 64u64 * 10u64 + (1024u64 - cancelled_count) * 4u64
+
+    // Attach join waiters to executing id 1 and surviving awaiting id 66.
+    assert s.begin_call(1u64, 1u64, "plugin/exec", 7u64) == .Join
+    assert s.begin_call(1u64, 1u64, "plugin/exec", 3u64) == .Join
+    assert s.begin_call(2u64, 66u64, "plugin/wait", 5u64) == .Join
+    assert s.join_count() == 3u64
+    assert s.bytes_retained() == 64u64 * 10u64 + (1024u64 - cancelled_count) * 4u64 + 15u64
+
+    // Drain every surviving awaiting entry through executing slots and assert exact FIFO promotion.
+    let live_exec = Vec.with_capacity<u64>(64u64)
+    for id in 1u64..=64u64 {
+        live_exec.push(id)
+    }
+    let promo_idx: u64 = 0u64
+    let exec_cursor: u64 = 0u64
+    let saw_join_1 = false
+    let saw_join_66 = false
+    while promo_idx < expected_fifo.len() {
+        let finishing_id = live_exec[exec_cursor]
+        let fin = s.finish(10u64, finishing_id, 12u64)
+        assert fin.found
+        assert fin.retained_output
+        if finishing_id == 1u64 {
+            assert fin.joined_released == 2u64
+            saw_join_1 = true
+        } else if finishing_id == 66u64 {
+            assert fin.joined_released == 1u64
+            saw_join_66 = true
+        } else {
+            assert fin.joined_released == 0u64
+        }
+        let want = expected_fifo[promo_idx]
+        assert fin.promoted == .Some(want)
+        live_exec[exec_cursor] = want
+        exec_cursor = (exec_cursor + 1u64) % 64u64
+        promo_idx = promo_idx + 1u64
+        assert s.release_output(finishing_id)
+    }
+    assert saw_join_1
+    assert s.awaiting_count() == (if saw_join_66 { 0u64 } else { 1u64 })
+    assert s.join_count() == (if saw_join_66 { 0u64 } else { 1u64 })
+    assert s.executing_count() == 64u64
+
+    // Finish the remaining 64 executing calls and drain bytes to 0.
+    for i in 0u64..live_exec.len() {
+        let id = live_exec[i]
+        let fin = s.finish(20u64, id, 8u64)
+        assert fin.found
+        assert fin.promoted is .None
+        if id == 66u64 {
+            assert fin.joined_released == 1u64
+            saw_join_66 = true
+        } else {
+            assert fin.joined_released == 0u64
+        }
+        assert s.release_output(id)
+    }
+    assert saw_join_66
+    assert s.executing_count() == 0u64
+    assert s.awaiting_count() == 0u64
+    assert s.join_count() == 0u64
+    assert s.retained_output_bytes() == 0u64
+    assert s.bytes_retained() == 0u64
+}
+
+test "non-monotonic awaiting deadlines track true minimum and preserve survivor FIFO order" {
+    let cfg = Config.default()
+    cfg.max_executing = 1u64
+    cfg.max_awaiting = 16u64
+    cfg.awaiting_timeout_ns = 100u64
+    cfg.ping_interval_ns = 10_000u64
+    cfg.pong_timeout_ns = 10_000u64
+    let s = Session.new(cfg)
+
+    assert s.begin_call(500u64, 1u64, "r", 1u64) == .Admit { leader: true }
+    // Insert awaiting calls out of timestamp order: deadlines 600, 200, 400, 300.
+    assert s.begin_call(500u64, 10u64, "r", 2u64) == .Admit { leader: false }
+    assert s.next_deadline_ns() == .Some(600u64)
+    assert s.begin_call(100u64, 11u64, "r", 3u64) == .Admit { leader: false }
+    assert s.next_deadline_ns() == .Some(200u64)
+    assert s.begin_call(300u64, 12u64, "r", 4u64) == .Admit { leader: false }
+    assert s.next_deadline_ns() == .Some(200u64)
+    assert s.begin_call(200u64, 13u64, "r", 5u64) == .Admit { leader: false }
+    assert s.next_deadline_ns() == .Some(200u64)
+
+    // Before 200: nothing expires.
+    assert s.poll(199u64).is_empty()
+    assert s.awaiting_count() == 4u64
+
+    // At 300: ids 11 (dl=200) and 13 (dl=300) expire; 10 (dl=600) and 12 (dl=400) survive in FIFO order.
+    let actions = s.poll(300u64)
+    assert actions.len() == 1u64
+    match actions[0u64] {
+        .ExpireAwaiting { ids } => {
+            assert ids.len() == 2u64
+            assert ids[0u64] == 11u64
+            assert ids[1u64] == 13u64
+        }
+        _ => assert false,
+    }
+    assert s.next_deadline_ns() == .Some(400u64)
+    assert s.awaiting_count() == 2u64
+    assert s.bytes_retained() == 1u64 + 2u64 + 4u64
+
+    // Survivors promote in arrival FIFO order (10 then 12), not deadline order.
+    let f1 = s.finish(301u64, 1u64, 0u64)
+    assert f1.promoted == .Some(10u64)
+    assert s.next_deadline_ns() == .Some(400u64)
+    let f2 = s.finish(302u64, 10u64, 0u64)
+    assert f2.promoted == .Some(12u64)
+    let f3 = s.finish(303u64, 12u64, 0u64)
+    assert f3.found
+    assert s.bytes_retained() == 0u64
+}
+
+test "duplicate retained output ids release in FIFO order" {
+    let cfg = Config.default()
+    cfg.max_executing = 1u64
+    let s = Session.new(cfg)
+
+    assert s.begin_call(0u64, 7u64, "r", 0u64) == .Admit { leader: true }
+    assert s.finish(1u64, 7u64, 100u64).retained_output
+    assert s.begin_call(2u64, 7u64, "r", 0u64) == .Admit { leader: true }
+    assert s.finish(3u64, 7u64, 250u64).retained_output
+    assert s.begin_call(4u64, 7u64, "r", 0u64) == .Admit { leader: true }
+    assert s.finish(5u64, 7u64, 50u64).retained_output
+    assert s.retained_output_bytes() == 400u64
+
+    assert s.release_output(7u64)
+    assert s.retained_output_bytes() == 300u64
+    assert s.release_output(7u64)
+    assert s.retained_output_bytes() == 50u64
+    assert s.release_output(7u64)
+    assert s.retained_output_bytes() == 0u64
+    assert !s.release_output(7u64)
+}
+
+test "encode_text_into matches encode_text across all RFC 6455 length bands" {
+    let lengths: [u64; 5] = [0u64, 125u64, 126u64, 65535u64, 65536u64]
+    for n in lengths {
+        let payload_buf = std.bytes.Bytes.with_capacity(n)
+        payload_buf.resize(n, 0x61u8)
+        let text = payload_buf.into_str()?
+        let expected = encode_text(text)
+
+        let direct = std.bytes.Bytes.new()
+        encode_text_into(mut direct, text)
+        assert bytes_equal(direct.view_of(), expected.view_of())
+
+        let prefixed = std.bytes.Bytes.new()
+        prefixed.push_bytes(b"hdr:")
+        encode_text_into(mut prefixed, text)
+        assert prefixed.len() == 4u64 + expected.len()
+        assert bytes_equal(prefixed.view_range(0u64, 4u64), b"hdr:")
+        assert bytes_equal(prefixed.view_range(4u64, prefixed.len()), expected.view_of())
+    }
+}

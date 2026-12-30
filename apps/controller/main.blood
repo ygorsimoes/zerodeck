@@ -139,14 +139,14 @@ pub struct Cli {
     pub expected_name: Option<str>,
 }
 
-fn main_env(name: str) -> Option<str> needs { std.sys.Env } {
+priv fn main_env(name: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
         .None => .None,
     }
 }
 
-fn main_defaults() -> Cli needs { std.sys.Env, std.sys.Fs } {
+priv fn main_defaults() -> Cli needs { std.sys.Env, std.sys.Fs } {
     let defaults = load_controller_defaults()
     Cli {
         root: defaults.root.clone(),
@@ -206,390 +206,339 @@ fn main_defaults() -> Cli needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-fn main_split_flag(arg: str) -> (str, Option<str>) {
-    match ops_text_find(arg.clone(), "=".clone()) {
-        .Some(eq) => (arg[0u64..eq].clone(), .Some(arg[eq + 1u64..arg.len()].clone())),
-        .None => (arg.clone(), .None),
-    }
-}
-
-fn main_usage(message: str) -> OpError {
+priv fn main_usage(message: str) -> OpError {
     op_usage(message)
 }
 
-fn main_flag_value(args: [str], i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), OpError> {
-    match inline {
-        .Some(v) => {
-            if v.len() == 0u64 {
-                return .Err(main_usage("a value is required for `${flag}` but none was supplied"))
-            }
-            .Ok((v.clone(), i))
-        }
-        .None => {
-            if i >= args.len() {
-                return .Err(main_usage("a value is required for `${flag}` but none was supplied"))
-            }
-            .Ok((args[i].clone(), i + 1u64))
-        }
+priv fn main_add_opt(
+    mut s: cli.Spec,
+    move field: str,
+    move long: str,
+    move value_name: str,
+    move aliases: Vec<str>,
+) {
+    let _ = cli.arg(mut s, cli.ROOT_CMD, field, .Maybe, cli.Attrs {
+        role: .Option { long, aliases, value_name, last_wins: true },
+        help: "",
+    })
+}
+
+priv fn main_add_flag(mut s: cli.Spec, move field: str, move long: str) {
+    let _ = cli.arg(mut s, cli.ROOT_CMD, field, .Flag, cli.Attrs {
+        role: .Flag { long },
+        help: "",
+    })
+}
+
+/// Declarative `std.cli` specification for `zerodeckctl` flags and positionals.
+pub fn controller_spec() -> cli.Spec {
+    let s = cli.root("zerodeckctl", "ZeroDeck managed loader controller")
+    main_add_opt(mut s, "root", "root", "ROOT", [])
+    main_add_flag(mut s, "json", "json")
+    main_add_flag(mut s, "yes", "yes")
+    main_add_flag(mut s, "quiet", "quiet")
+    main_add_flag(mut s, "no_color", "no-color")
+    main_add_flag(mut s, "check", "check")
+    main_add_flag(mut s, "offline", "offline")
+    main_add_flag(mut s, "verbose", "verbose")
+    main_add_opt(mut s, "controller", "controller", "PATH", [])
+    main_add_opt(mut s, "channel", "channel", "CHANNEL", [])
+    main_add_opt(mut s, "metadata_url", "metadata-url", "URL", [])
+    main_add_opt(mut s, "targets_url", "targets-url", "URL", [])
+    main_add_opt(mut s, "pr", "pr", "N", [])
+    main_add_flag(mut s, "check_only", "check-only")
+    main_add_flag(mut s, "read_only", "read-only")
+    main_add_flag(mut s, "apply", "apply")
+    main_add_flag(mut s, "start", "start")
+    main_add_flag(mut s, "full", "full")
+    main_add_opt(mut s, "output", "output", "PATH", [])
+    main_add_opt(mut s, "homebrew", "homebrew", "PATH", [])
+    main_add_opt(mut s, "archive", "archive", "PATH", ["package"])
+    main_add_opt(mut s, "sha256", "sha256", "HEX", [])
+    main_add_opt(mut s, "retain", "retain", "POLICY", [])
+    main_add_opt(mut s, "systemd_dir", "systemd-dir", "PATH", [])
+    main_add_opt(mut s, "config_dir", "config-dir", "PATH", [])
+    main_add_opt(mut s, "keep_list", "keep-list", "PATH", [])
+    main_add_opt(mut s, "user_home", "user-home", "PATH", [])
+    main_add_opt(mut s, "systemctl", "systemctl", "PATH", [])
+    main_add_flag(mut s, "user_integration", "user-integration")
+    main_add_flag(mut s, "follow", "follow")
+    main_add_opt(mut s, "lines", "lines", "LINES", [])
+    main_add_flag(mut s, "install", "install")
+    main_add_opt(mut s, "ready_url", "ready-url", "URL", [])
+    main_add_opt(mut s, "plugin_root", "plugin-root", "PATH", [])
+    main_add_opt(mut s, "steam_home", "steam-home", "PATH", ["home"])
+    main_add_opt(mut s, "plan", "plan", "ID", [])
+    main_add_opt(mut s, "authorization", "authorization", "MODE", [])
+    main_add_flag(mut s, "enable_marker", "enable-marker")
+    main_add_flag(mut s, "disable_marker", "disable-marker")
+    main_add_flag(mut s, "require_authorization", "require-authorization")
+    main_add_flag(mut s, "discard_request", "discard-request")
+    main_add_opt(mut s, "generation_archive", "generation-archive", "PATH", [])
+    main_add_opt(mut s, "generation_sha256", "generation-sha256", "HEX", [])
+    main_add_opt(mut s, "generation", "generation", "DIGEST", [])
+    main_add_flag(mut s, "prepare", "prepare")
+    main_add_flag(mut s, "confirm", "confirm")
+    main_add_flag(mut s, "convert_existing_zerodeck", "convert-existing-zerodeck")
+    main_add_opt(mut s, "directory", "directory", "DIR", [])
+    main_add_opt(mut s, "expected_name", "expected-name", "NAME", [])
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "args", .Many, cli.Attrs {
+        role: .Positional { value_name: "COMMAND" },
+        help: "Subcommand and positional arguments",
+    })
+    s
+}
+
+priv fn main_field_takes_value(field: str) -> bool {
+    match field {
+        "json" | "yes" | "quiet" | "no_color" | "check" | "offline" | "verbose"
+        | "check_only" | "read_only" | "apply" | "start" | "full" | "user_integration"
+        | "follow" | "install" | "enable_marker" | "disable_marker"
+        | "require_authorization" | "discard_request" | "prepare" | "confirm"
+        | "convert_existing_zerodeck" => false,
+        _ => true,
     }
 }
 
-fn main_bool_inline(flag: str, inline: Option<str>) -> Result<(), OpError> {
-    match inline {
-        .Some(v) => .Err(main_usage("unexpected value '${v}' for '${flag}'; no value was expected")),
-        .None => .Ok(()),
+priv struct MainScan {
+    args: Vec<str>,
+    help: bool,
+    version: bool,
+    json_before: bool,
+}
+
+priv fn main_scan_args(spec: cli.Spec, args: [str]) -> MainScan {
+    let out = Vec.with_capacity(args.len())
+    let help = false
+    let version = false
+    let json_before = false
+    let saw_subcommand = false
+    let after_dd = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if after_dd {
+            out.push(tok.clone())
+            if !saw_subcommand {
+                saw_subcommand = true
+            }
+            i = i + 1u64
+            continue
+        }
+        if tok == "--" {
+            out.push(tok.clone())
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if tok == "-h" || tok == "--help" {
+            help = true
+            i = i + 1u64
+            continue
+        }
+        if tok == "-V" || tok == "--version" {
+            version = true
+            i = i + 1u64
+            continue
+        }
+        if tok.starts_with("--") {
+            let eq: Option<u64> = try {
+                let pos = tok.find("=")?
+                Option.Some(pos)
+            } catch {
+                NotFound => Option.None,
+            }
+            let name = match eq {
+                .Some(pos) => tok[0u64..pos].clone(),
+                .None => tok.clone(),
+            }
+            out.push(tok.clone())
+            match spec.find_option(cli.ROOT_CMD, name) {
+                .Some(id) => if main_field_takes_value(spec.field(id)) && eq is .None && i + 1u64 < args.len() {
+                    out.push(args[i + 1u64].clone())
+                    i = i + 2u64
+                    continue
+                },
+                .None => {}
+            }
+            if name == "--json" && !saw_subcommand {
+                json_before = true
+            }
+            i = i + 1u64
+            continue
+        }
+        if tok.len > 1u64 && tok.starts_with("-") {
+            out.push(tok.clone())
+            i = i + 1u64
+            continue
+        }
+        if !saw_subcommand {
+            saw_subcommand = true
+        }
+        out.push(tok.clone())
+        i = i + 1u64
+    }
+    MainScan { args: out, help, version, json_before }
+}
+
+priv fn main_map_parse_error(err: cli.ParseError) -> OpError {
+    match err {
+        .UnknownFlag { flag, .. } => main_usage("unexpected argument '${flag}' found"),
+        .UnknownSubcommand { name, .. } => main_usage("unexpected argument '${name}' found"),
+        .UnexpectedArgument { token, .. } => main_usage("unexpected argument '${token}' found"),
+        .UnexpectedValue { flag, value, .. } => main_usage("unexpected value '${value}' for '${flag}'; no value was expected"),
+        .MissingValue { flag, .. } => main_usage("a value is required for `${flag}` but none was supplied"),
+        .InvalidValue { flag, raw, .. } => main_usage("invalid value '${raw}' for `${flag}`"),
+        .Duplicate { flag, .. } => main_usage("unexpected argument '${flag}' found"),
+        .MissingRequired { .. } => main_usage("a required argument was not provided"),
+        .MissingSubcommand { .. } => main_usage("a subcommand is required; use `zerodeckctl --help`"),
+        .Conflict { first_flag, second_flag, .. } => main_usage("the argument `${first_flag}` cannot be used with `${second_flag}`"),
+        .MissingDependency { flag, .. } => main_usage("the argument `${flag}` requires another argument"),
+        .Custom { message, .. } => main_usage(message.clone()),
     }
 }
 
-fn main_parse_lines(raw: str) -> Result<u16, OpError> {
-    let parsed: Result<u64, str> = try {
-        .Ok(std.num.parse_u64(raw.clone())?)
+priv fn main_opt_value(m: cli.Matches, field: str, flag: str) -> Result<Option<str>, OpError> {
+    let vals = cli.texts(m, cli.ROOT_CMD, field)
+    if vals.is_empty() {
+        return .Ok(.None)
+    }
+    let value = vals[vals.len() - 1u64].clone()
+    if value.len() == 0u64 {
+        return .Err(main_usage("a value is required for `${flag}` but none was supplied"))
+    }
+    .Ok(.Some(value))
+}
+
+priv fn main_flag_on(m: cli.Matches, field: str) -> bool {
+    cli.count_hits(m, cli.ROOT_CMD, field) > 0u64
+}
+
+priv fn main_parse_lines(raw: str) -> Result<u16, OpError> {
+    let parsed = try {
+        std.num.parse_u64(raw.clone())?
     } catch {
-        _ => .Err("invalid".clone())
+        _ => return .Err(main_usage("invalid value '${raw}' for '--lines <LINES>': expected 1..=1000"))
     }
-    match parsed {
-        .Ok(n) => {
-            if n < 1u64 || n > 1000u64 {
-                return .Err(main_usage("invalid value '${raw}' for '--lines <LINES>': expected 1..=1000"))
-            }
-            .Ok(n.to_u16())
-        }
-        .Err(_) => .Err(main_usage("invalid value '${raw}' for '--lines <LINES>': expected 1..=1000")),
+    if parsed < 1u64 || parsed > 1000u64 {
+        return .Err(main_usage("invalid value '${raw}' for '--lines <LINES>': expected 1..=1000"))
     }
+    .Ok(parsed.to_u16())
 }
 
 /// Parses argv excluding argv[0] into a `Cli` using environment defaults. Supports
 /// `--flag value`, `--flag=value`, `--` terminator, and help/version flags; rejects unknown flags
 /// and invalid enumerated values with usage errors (exit code `2`).
 pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env, std.sys.Fs } {
-    let cli = main_defaults()
-    let i = 0u64
-    let after_double_dash = false
-    while i < args.len() {
-        let raw = args[i].clone()
-        if after_double_dash {
-            if cli.subcommand.len() == 0u64 {
-                cli.subcommand = raw.clone()
-            } else {
-                cli.positionals.push(raw.clone())
+    let parsed = main_defaults()
+    let spec = controller_spec()
+    let scan = main_scan_args(spec, args)
+    let m: cli.Matches = match (try cli.matches(spec, scan.args)) {
+        .Ok(matched) => matched,
+        .Err(outcome) => match outcome.kind {
+            .Help { .. } => {
+                parsed.help = true
+                return .Ok(parsed)
             }
-            i = i + 1u64
-            continue
-        }
-        if raw == "--" {
-            after_double_dash = true
-            i = i + 1u64
-            continue
-        }
-        if raw == "-h" || raw == "--help" {
-            cli.help = true
-            i = i + 1u64
-            continue
-        }
-        if raw == "-V" || raw == "--version" {
-            cli.version = true
-            i = i + 1u64
-            continue
-        }
-        if std.text.starts_with(raw.clone(), "--") {
-            let (name, inline) = main_split_flag(raw.clone())
-            match name {
-                "--root" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--root".clone(), inline)?
-                    cli.root = v
-                    i = next
-                }
-                "--controller" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--controller".clone(), inline)?
-                    cli.controller = v
-                    i = next
-                }
-                "--channel" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--channel".clone(), inline)?
-                    if v != "stable" && v != "beta" && v != "testing" {
-                        return .Err(main_usage("invalid value '${v}' for '--channel <CHANNEL>': possible values: stable, beta, testing"))
-                    }
-                    cli.channel = .Some(v)
-                    i = next
-                }
-                "--metadata-url" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--metadata-url".clone(), inline)?
-                    cli.metadata_url = .Some(v)
-                    i = next
-                }
-                "--targets-url" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--targets-url".clone(), inline)?
-                    cli.targets_url = .Some(v)
-                    i = next
-                }
-                "--pr" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--pr".clone(), inline)?
-                    let parsed: Result<u64, str> = try {
-                        .Ok(std.num.parse_u64(v.trim().clone())?)
-                    } catch {
-                        _ => .Err("invalid".clone())
-                    }
-                    match parsed {
-                        .Ok(n) => if n == 0u64 {
-                            return .Err(main_usage("invalid value '${v}' for '--pr <PR>': expected a positive pull request number"))
-                        } else {
-                            cli.pr = .Some(n)
-                        },
-                        .Err(_) => return .Err(main_usage("invalid value '${v}' for '--pr <PR>': expected a positive pull request number")),
-                    }
-                    i = next
-                }
-                "--output" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--output".clone(), inline)?
-                    cli.output = .Some(v)
-                    i = next
-                }
-                "--homebrew" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--homebrew".clone(), inline)?
-                    cli.homebrew = v
-                    i = next
-                }
-                "--archive" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--archive".clone(), inline)?
-                    cli.archive = .Some(v)
-                    i = next
-                }
-                "--package" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--package".clone(), inline)?
-                    cli.archive = .Some(v)
-                    i = next
-                }
-                "--sha256" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--sha256".clone(), inline)?
-                    cli.sha256 = .Some(v)
-                    i = next
-                }
-                "--retain" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--retain".clone(), inline)?
-                    cli.retain = .Some(v)
-                    i = next
-                }
-                "--systemd-dir" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--systemd-dir".clone(), inline)?
-                    cli.systemd_dir = v
-                    i = next
-                }
-                "--config-dir" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--config-dir".clone(), inline)?
-                    cli.config_dir = v
-                    i = next
-                }
-                "--keep-list" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--keep-list".clone(), inline)?
-                    cli.keep_list = v
-                    i = next
-                }
-                "--user-home" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--user-home".clone(), inline)?
-                    cli.user_home = v
-                    i = next
-                }
-                "--systemctl" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--systemctl".clone(), inline)?
-                    cli.systemctl = v
-                    i = next
-                }
-                "--lines" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--lines".clone(), inline)?
-                    cli.lines = main_parse_lines(v)?
-                    i = next
-                }
-                "--ready-url" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--ready-url".clone(), inline)?
-                    cli.ready_url = .Some(v)
-                    i = next
-                }
-                "--plugin-root" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--plugin-root".clone(), inline)?
-                    cli.plugin_root = .Some(v)
-                    i = next
-                }
-                "--generation-archive" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--generation-archive".clone(), inline)?
-                    cli.generation_archive = .Some(v)
-                    i = next
-                }
-                "--generation" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--generation".clone(), inline)?
-                    cli.generation = .Some(v)
-                    i = next
-                }
-                "--prepare" => {
-                    main_bool_inline("--prepare".clone(), inline)?
-                    cli.prepare = true
-                    i = i + 1u64
-                }
-                "--confirm" => {
-                    main_bool_inline("--confirm".clone(), inline)?
-                    cli.confirm = true
-                    i = i + 1u64
-                }
-                "--convert-existing-zerodeck" => {
-                    main_bool_inline("--convert-existing-zerodeck".clone(), inline)?
-                    cli.convert_existing_zerodeck = true
-                    i = i + 1u64
-                }
-                "--directory" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--directory".clone(), inline)?
-                    cli.directory = .Some(v)
-                    i = next
-                }
-                "--expected-name" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--expected-name".clone(), inline)?
-                    cli.expected_name = .Some(v)
-                    i = next
-                }
-                "--generation-sha256" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--generation-sha256".clone(), inline)?
-                    cli.generation_sha256 = .Some(v)
-                    i = next
-                }
-                "--steam-home" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--steam-home".clone(), inline)?
-                    cli.steam_home = .Some(v)
-                    i = next
-                }
-                "--home" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--home".clone(), inline)?
-                    cli.steam_home = .Some(v)
-                    i = next
-                }
-                "--plan" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--plan".clone(), inline)?
-                    cli.plan = .Some(v)
-                    i = next
-                }
-                "--authorization" => {
-                    let (v, next) = main_flag_value(args, i + 1u64, "--authorization".clone(), inline)?
-                    cli.authorization = .Some(v)
-                    i = next
-                }
-                "--enable-marker" => {
-                    main_bool_inline("--enable-marker".clone(), inline)?
-                    cli.enable_marker = true
-                    i = i + 1u64
-                }
-                "--disable-marker" => {
-                    main_bool_inline("--disable-marker".clone(), inline)?
-                    cli.disable_marker = true
-                    i = i + 1u64
-                }
-                "--require-authorization" => {
-                    main_bool_inline("--require-authorization".clone(), inline)?
-                    cli.require_authorization = true
-                    i = i + 1u64
-                }
-                "--discard-request" => {
-                    main_bool_inline("--discard-request".clone(), inline)?
-                    cli.discard_request = true
-                    i = i + 1u64
-                }
-                "--json" => {
-                    main_bool_inline("--json".clone(), inline)?
-                    cli.json = true
-                    if cli.subcommand.len() == 0u64 {
-                        cli.json_before = true
-                    }
-                    i = i + 1u64
-                }
-                "--yes" => {
-                    main_bool_inline("--yes".clone(), inline)?
-                    cli.yes = true
-                    i = i + 1u64
-                }
-                "--quiet" => {
-                    main_bool_inline("--quiet".clone(), inline)?
-                    cli.quiet = true
-                    i = i + 1u64
-                }
-                "--no-color" => {
-                    main_bool_inline("--no-color".clone(), inline)?
-                    cli.no_color = true
-                    i = i + 1u64
-                }
-                "--check" => {
-                    main_bool_inline("--check".clone(), inline)?
-                    cli.check = true
-                    i = i + 1u64
-                }
-                "--offline" => {
-                    main_bool_inline("--offline".clone(), inline)?
-                    cli.offline = true
-                    i = i + 1u64
-                }
-                "--verbose" => {
-                    main_bool_inline("--verbose".clone(), inline)?
-                    cli.verbose = true
-                    i = i + 1u64
-                }
-                "--check-only" => {
-                    main_bool_inline("--check-only".clone(), inline)?
-                    cli.check_only = true
-                    i = i + 1u64
-                }
-                "--read-only" => {
-                    main_bool_inline("--read-only".clone(), inline)?
-                    cli.read_only = true
-                    i = i + 1u64
-                }
-                "--apply" => {
-                    main_bool_inline("--apply".clone(), inline)?
-                    cli.apply = true
-                    i = i + 1u64
-                }
-                "--start" => {
-                    main_bool_inline("--start".clone(), inline)?
-                    cli.start = true
-                    i = i + 1u64
-                }
-                "--full" => {
-                    main_bool_inline("--full".clone(), inline)?
-                    cli.full = true
-                    i = i + 1u64
-                }
-                "--follow" => {
-                    main_bool_inline("--follow".clone(), inline)?
-                    cli.follow = true
-                    i = i + 1u64
-                }
-                "--install" => {
-                    main_bool_inline("--install".clone(), inline)?
-                    cli.install = true
-                    i = i + 1u64
-                }
-                "--user-integration" => {
-                    main_bool_inline("--user-integration".clone(), inline)?
-                    cli.user_integration = true
-                    i = i + 1u64
-                }
-                _ => return .Err(main_usage("unexpected argument '${raw}' found")),
+            .Version => {
+                parsed.version = true
+                return .Ok(parsed)
             }
-            continue
-        }
-        if std.text.starts_with(raw.clone(), "-") {
-            return .Err(main_usage("unexpected argument '${raw}' found"))
-        }
-        if cli.subcommand.len() == 0u64 {
-            cli.subcommand = raw.clone()
-        } else {
-            cli.positionals.push(raw.clone())
-        }
-        i = i + 1u64
+            .Completion { .. } => return .Err(main_usage("shell completions are not supported")),
+            .Error { err } => return .Err(main_map_parse_error(err)),
+        },
     }
-    .Ok(cli)
+    parsed.help = scan.help
+    parsed.version = scan.version
+    parsed.json_before = scan.json_before && main_flag_on(m, "json")
+    let positionals = cli.texts(m, cli.ROOT_CMD, "args")
+    if positionals.len() > 0u64 {
+        parsed.subcommand = positionals[0u64].clone()
+        let pi: u64 = 1u64
+        while pi < positionals.len() {
+            parsed.positionals.push(positionals[pi].clone())
+            pi = pi + 1u64
+        }
+    }
+    match main_opt_value(m, "root", "--root")? { .Some(v) => parsed.root = v, .None => {} }
+    match main_opt_value(m, "controller", "--controller")? { .Some(v) => parsed.controller = v, .None => {} }
+    match main_opt_value(m, "channel", "--channel")? {
+        .Some(v) => {
+            if v != "stable" && v != "beta" && v != "testing" {
+                return .Err(main_usage("invalid value '${v}' for '--channel <CHANNEL>': possible values: stable, beta, testing"))
+            }
+            parsed.channel = .Some(v)
+        }
+        .None => {}
+    }
+    match main_opt_value(m, "metadata_url", "--metadata-url")? { .Some(v) => parsed.metadata_url = .Some(v), .None => {} }
+    match main_opt_value(m, "targets_url", "--targets-url")? { .Some(v) => parsed.targets_url = .Some(v), .None => {} }
+    match main_opt_value(m, "pr", "--pr")? {
+        .Some(v) => {
+            let n = try {
+                std.num.parse_u64(v.trim().clone())?
+            } catch {
+                _ => return .Err(main_usage("invalid value '${v}' for '--pr <PR>': expected a positive pull request number"))
+            }
+            if n == 0u64 {
+                return .Err(main_usage("invalid value '${v}' for '--pr <PR>': expected a positive pull request number"))
+            }
+            parsed.pr = .Some(n)
+        }
+        .None => {}
+    }
+    match main_opt_value(m, "output", "--output")? { .Some(v) => parsed.output = .Some(v), .None => {} }
+    match main_opt_value(m, "homebrew", "--homebrew")? { .Some(v) => parsed.homebrew = v, .None => {} }
+    match main_opt_value(m, "archive", "--archive")? { .Some(v) => parsed.archive = .Some(v), .None => {} }
+    match main_opt_value(m, "sha256", "--sha256")? { .Some(v) => parsed.sha256 = .Some(v), .None => {} }
+    match main_opt_value(m, "retain", "--retain")? { .Some(v) => parsed.retain = .Some(v), .None => {} }
+    match main_opt_value(m, "systemd_dir", "--systemd-dir")? { .Some(v) => parsed.systemd_dir = v, .None => {} }
+    match main_opt_value(m, "config_dir", "--config-dir")? { .Some(v) => parsed.config_dir = v, .None => {} }
+    match main_opt_value(m, "keep_list", "--keep-list")? { .Some(v) => parsed.keep_list = v, .None => {} }
+    match main_opt_value(m, "user_home", "--user-home")? { .Some(v) => parsed.user_home = v, .None => {} }
+    match main_opt_value(m, "systemctl", "--systemctl")? { .Some(v) => parsed.systemctl = v, .None => {} }
+    match main_opt_value(m, "lines", "--lines")? { .Some(v) => parsed.lines = main_parse_lines(v)?, .None => {} }
+    match main_opt_value(m, "ready_url", "--ready-url")? { .Some(v) => parsed.ready_url = .Some(v), .None => {} }
+    match main_opt_value(m, "plugin_root", "--plugin-root")? { .Some(v) => parsed.plugin_root = .Some(v), .None => {} }
+    match main_opt_value(m, "steam_home", "--steam-home")? { .Some(v) => parsed.steam_home = .Some(v), .None => {} }
+    match main_opt_value(m, "plan", "--plan")? { .Some(v) => parsed.plan = .Some(v), .None => {} }
+    match main_opt_value(m, "authorization", "--authorization")? { .Some(v) => parsed.authorization = .Some(v), .None => {} }
+    match main_opt_value(m, "generation_archive", "--generation-archive")? { .Some(v) => parsed.generation_archive = .Some(v), .None => {} }
+    match main_opt_value(m, "generation_sha256", "--generation-sha256")? { .Some(v) => parsed.generation_sha256 = .Some(v), .None => {} }
+    match main_opt_value(m, "generation", "--generation")? { .Some(v) => parsed.generation = .Some(v), .None => {} }
+    match main_opt_value(m, "directory", "--directory")? { .Some(v) => parsed.directory = .Some(v), .None => {} }
+    match main_opt_value(m, "expected_name", "--expected-name")? { .Some(v) => parsed.expected_name = .Some(v), .None => {} }
+    parsed.json = main_flag_on(m, "json")
+    parsed.yes = main_flag_on(m, "yes")
+    parsed.quiet = main_flag_on(m, "quiet")
+    parsed.no_color = main_flag_on(m, "no_color")
+    parsed.check = main_flag_on(m, "check")
+    parsed.offline = main_flag_on(m, "offline")
+    parsed.verbose = main_flag_on(m, "verbose")
+    parsed.check_only = main_flag_on(m, "check_only")
+    parsed.read_only = main_flag_on(m, "read_only")
+    parsed.apply = main_flag_on(m, "apply")
+    parsed.start = main_flag_on(m, "start")
+    parsed.full = main_flag_on(m, "full")
+    parsed.user_integration = main_flag_on(m, "user_integration")
+    parsed.follow = main_flag_on(m, "follow")
+    parsed.install = main_flag_on(m, "install")
+    parsed.enable_marker = main_flag_on(m, "enable_marker")
+    parsed.disable_marker = main_flag_on(m, "disable_marker")
+    parsed.require_authorization = main_flag_on(m, "require_authorization")
+    parsed.discard_request = main_flag_on(m, "discard_request")
+    parsed.prepare = main_flag_on(m, "prepare")
+    parsed.confirm = main_flag_on(m, "confirm")
+    parsed.convert_existing_zerodeck = main_flag_on(m, "convert_existing_zerodeck")
+    .Ok(parsed)
 }
 
-fn main_help_text() -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn main_help_text() -> str needs { std.sys.Env, std.sys.Fs } {
     let d = load_controller_defaults()
     "ZeroDeck managed loader controller\n\nUsage: zerodeckctl [OPTIONS] <COMMAND>\n\nCommands:\n  status           Print the installed, staged and pending state\n  doctor           Read-only diagnostics for the installation\n  update           Verify/stage a release or print an offline check report\n  upgrade          Activate the staged update (exit 75 when --start is required)\n  switch           Select stable, beta, back, an exact version or pr <N>\n  preview          Enter a signed preview (--pr <N> [--full]) or leave it offline\n  rollback         Restore the retained rollback generation\n  repair           Check the installation and reinstall via zerodeck-install\n  backup           Export plugin settings and data to a new verified archive (mode 0600)\n                   --output must not already exist (existing files, symlinks and directories are refused)\n  restore          Restore plugin settings and data from a verified archive\n  uninstall        Remove the managed installation and keep user data\n  qam              Inspect or change the native QAM mode (status|off|auto|on)\n  dashboard        Open the interactive terminal dashboard [alias: tui]\n  reset-cef        Reset CEF safe mode using the local daemon\n  logs             Show bounded, redacted service logs (or the dev daemon log)\n  url              Print the loopback daemon URL and helper endpoints\n  token            Fetch the live daemon's ephemeral X-Decky-Auth token\n  recover          Reconcile an interrupted activation or discard a stale apply request\n  admin            Manage typed QAM administrative plans\n  steam-preflight  Inspect or configure Steam CEF remote debugging marker\n  bootstrap        Install or convert an already extracted verified generation\n  unquarantine     Remove a reviewed digest from update state quarantine\n  adopt-plugin     Root-only: verify and publish a local plugin archive into the plugin store\n\nGlobal options:\n      --root <ROOT>              Update root (default ${d.root})\n      --json                     Print machine-readable JSON (place after the subcommand for switch/dashboard)\n      --yes                      Confirm destructive actions\n      --check                    Verify only (update, upgrade, repair, bootstrap)\n      --offline                  Stay offline where supported\n      --quiet                    Suppress human-oriented output\n      --no-color                 Disable color in delegated output\n      --verbose                  Verbose output\n      --metadata-url <URL>       Signed channel metadata base URL\n      --targets-url <URL>        Release archive base URL\n      --pr <N>                   Pull request number for preview selection\n      --controller <PATH>        Controller path used for repair\n  -h, --help                     Print help\n  -V, --version                  Print version\n\nExit codes:\n  0   Success\n  1   Operational failure\n  2   Usage error (invalid/unsupported flag, missing argument or confirmation)\n  75  Start required (staged candidate while the managed service is stopped)\n\nRun `zerodeckctl <COMMAND> --help` for command-specific options."
 }
 
-fn main_subcommand_help_text(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn main_subcommand_help_text(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let d = load_controller_defaults()
     let raw: str = match cmd {
         "status" => "Print the installed, staged and pending state\n\nUsage: zerodeckctl status [OPTIONS]\n\nOptions:\n      --root <ROOT>   Update root (default /home/.zerodeck)\n      --json          Print machine-readable JSON\n      --offline       Stay offline\n  -h, --help          Print help",
@@ -620,7 +569,7 @@ fn main_subcommand_help_text(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } 
     raw.replace("(default /home/.zerodeck)", "(default ${d.root})")
 }
 
-fn main_offline_supported(cli: Cli) -> bool {
+priv fn main_offline_supported(cli: Cli) -> bool {
     if cli.subcommand == "update" || cli.subcommand == "status" || cli.subcommand == "doctor"
         || cli.subcommand == "logs" || cli.subcommand == "rollback"
     {
@@ -638,7 +587,7 @@ fn main_offline_supported(cli: Cli) -> bool {
     false
 }
 
-fn main_json_supported(cli: Cli) -> bool {
+priv fn main_json_supported(cli: Cli) -> bool {
     match cli.subcommand.clone() {
         "status" | "doctor" | "update" | "upgrade" | "qam" | "switch" | "rollback"
         | "preview" | "repair" | "backup" | "restore" | "uninstall" | "reset-cef" | "logs"
@@ -648,11 +597,11 @@ fn main_json_supported(cli: Cli) -> bool {
     }
 }
 
-fn main_check_supported(cli: Cli) -> bool {
+priv fn main_check_supported(cli: Cli) -> bool {
     cli.subcommand == "update" || cli.subcommand == "upgrade" || cli.subcommand == "repair" || cli.subcommand == "bootstrap"
 }
 
-fn main_known_commands() -> Vec<str> {
+priv fn main_known_commands() -> Vec<str> {
     let names = Vec.new<str>()
     for name in [
         "status", "doctor", "update", "upgrade", "switch", "preview", "rollback",
@@ -666,7 +615,7 @@ fn main_known_commands() -> Vec<str> {
     names
 }
 
-fn main_is_known_command(name: str) -> bool {
+priv fn main_is_known_command(name: str) -> bool {
     for known in main_known_commands() {
         if known == name {
             return true
@@ -675,7 +624,7 @@ fn main_is_known_command(name: str) -> bool {
     false
 }
 
-fn main_common_prefix(a: str, b: str) -> u64 {
+priv fn main_common_prefix(a: str, b: str) -> u64 {
     let limit: u64 = if a.len < b.len { a.len } else { b.len }
     let i: u64 = 0u64
     while i < limit && a.byte(i) == b.byte(i) {
@@ -684,14 +633,14 @@ fn main_common_prefix(a: str, b: str) -> u64 {
     i
 }
 
-fn main_suggest_command(name: str) -> Option<str> {
+priv fn main_suggest_command(name: str) -> Option<str> {
     if name.len < 3u64 {
         return .None
     }
     let best: Option<str> = .None
     let best_score: u64 = 0u64
     for candidate in main_known_commands() {
-        let prefix: u64 = main_common_prefix(name.clone(), candidate.clone())
+        let prefix: u64 = main_common_prefix(name, candidate.clone())
         let diff: u64 = if name.len > candidate.len { name.len - candidate.len } else { candidate.len - name.len }
         if prefix >= 3u64 && diff <= 4u64 {
             if best is .None || prefix > best_score {
@@ -703,7 +652,7 @@ fn main_suggest_command(name: str) -> Option<str> {
     best
 }
 
-fn main_unknown_subcommand_error(name: str) -> OpError {
+priv fn main_unknown_subcommand_error(name: str) -> OpError {
     let base: str = "unrecognized subcommand '${name}'"
     let message: str = match main_suggest_command(name.clone()) {
         .Some(s) => "${base}\n  tip: did you mean '${s}'? (a similar subcommand exists)\n\nRun 'zerodeckctl --help' for usage.",
@@ -712,7 +661,7 @@ fn main_unknown_subcommand_error(name: str) -> OpError {
     main_usage(message)
 }
 
-fn main_validate(cli: Cli) -> Result<(), OpError> {
+priv fn main_validate(cli: Cli) -> Result<(), OpError> {
     if cli.help || cli.version {
         return .Ok(())
     }
@@ -734,7 +683,7 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     if !main_is_known_command(cli.subcommand.clone()) {
         return .Err(main_unknown_subcommand_error(cli.subcommand.clone()))
     }
-    if cli.json && cli.json_before && !main_json_supported(cli.clone()) {
+    if cli.json && cli.json_before && !main_json_supported(cli) {
         return .Err(op_fail("--json is not supported by this command"))
     }
     if cli.json && cli.json_before && cli.subcommand == "switch" {
@@ -760,13 +709,13 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
         let extra: str = cli.positionals[max_positionals].clone()
         return .Err(main_usage("unexpected argument '${extra}' found for '${cli.subcommand}'"))
     }
-    if cli.check && !main_check_supported(cli.clone()) {
+    if cli.check && !main_check_supported(cli) {
         if cli.subcommand == "backup" {
             return .Err(op_fail("--check is not supported by `backup`; export always writes a new archive"))
         }
         return .Err(op_fail("--check is not supported by this command; use `--help`"))
     }
-    if cli.offline && !main_offline_supported(cli.clone()) {
+    if cli.offline && !main_offline_supported(cli) {
         return .Err(op_fail("--offline is not supported by this command"))
     }
     if cli.yes && cli.subcommand == "backup" {
@@ -888,7 +837,7 @@ fn main_validate(cli: Cli) -> Result<(), OpError> {
     .Ok(())
 }
 
-fn main_root_is_dir(root: str) -> bool needs { std.sys.Fs } {
+priv fn main_root_is_dir(root: str) -> bool needs { std.sys.Fs } {
     let observed: Result<std.sys.Stat, std.sys.IoError> = try {
         .Ok(std.sys.Fs.stat(root.clone())?)
     } catch {
@@ -900,13 +849,13 @@ fn main_root_is_dir(root: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn main_status(root: str, json: bool) -> OpOutcome needs { std.sys.Fs } {
+priv fn main_status(root: str, json: bool) -> OpOutcome needs { std.sys.Fs } {
     if !main_root_is_dir(root.clone()) {
         return op_from_result(.Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>")))
     }
     match read_state(root.clone()) {
         .Ok(.Some(state)) => {
-            let status = build_controller_status(root.clone(), state.clone())
+            let status = build_controller_status(root.clone(), state)
             let text = if json {
                 controller_status_text(status)
             } else {
@@ -919,7 +868,7 @@ fn main_status(root: str, json: bool) -> OpOutcome needs { std.sys.Fs } {
     }
 }
 
-fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let plugin_root: str = match cli.plugin_root.clone() {
         .Some(v) => v,
         .None => match main_env("PRIVILEGED_PATH") {
@@ -969,7 +918,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
 } {
     match cli.subcommand.clone() {
         "status" => main_status(cli.root.clone(), cli.json),
-        "doctor" => main_doctor(cli.clone()),
+        "doctor" => main_doctor(cli),
         "update" => op_update_with_urls(
             cli.root.clone(),
             cli.channel.clone(),
@@ -980,14 +929,14 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             cli.quiet,
             cli.apply,
             cli.start,
-            cli.metadata_url.clone(),
-            cli.targets_url.clone(),
+            cli.metadata_url,
+            cli.targets_url,
         ),
         "upgrade" => {
             if cli.check {
                 op_update_with_urls(
                     cli.root.clone(),
-                    cli.channel.clone(),
+                    cli.channel,
                     true,
                     true,
                     cli.offline,
@@ -995,17 +944,17 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
                     cli.quiet,
                     false,
                     false,
-                    cli.metadata_url.clone(),
-                    cli.targets_url.clone(),
+                    cli.metadata_url,
+                    cli.targets_url,
                 )
             } else {
-                op_upgrade(cli.root.clone(), cli.start, cli.channel.clone(), cli.json)
+                op_upgrade(cli.root.clone(), cli.start, cli.channel, cli.json)
             }
         }
         "switch" => {
             let target = match cli.pr {
                 .Some(pr) => "pr ${pr}".clone(),
-                .None => vec_join(cli.positionals.clone(), " ".clone()),
+                .None => vec_join(cli.positionals, " ".clone()),
             }
             op_switch(cli.root.clone(), target, cli.start, cli.full, cli.json)
         }
@@ -1037,16 +986,16 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
                 cli.json,
                 cli.quiet,
                 cli.no_color,
-                cli.archive.clone(),
-                cli.sha256.clone(),
+                cli.archive,
+                cli.sha256,
                 generation_archive,
-                cli.generation_sha256.clone(),
+                cli.generation_sha256,
                 cli.systemd_dir.clone(),
                 cli.config_dir.clone(),
                 cli.keep_list.clone(),
                 cli.homebrew.clone(),
                 cli.systemctl.clone(),
-                cli.ready_url.clone(),
+                cli.ready_url,
             )
         }
         "backup" => match cli.output.clone() {
@@ -1071,7 +1020,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             op_uninstall(
                 cli.root.clone(),
                 cli.yes,
-                cli.retain.clone(),
+                cli.retain,
                 cli.systemd_dir.clone(),
                 cli.config_dir.clone(),
                 cli.keep_list.clone(),
@@ -1110,11 +1059,11 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
         "recover" => op_recover(cli.root.clone(), .AfterApply, cli.discard_request, false),
         "recover-after-apply" => op_recover(cli.root.clone(), .AfterApply, false, false),
         "recover-boot" => op_recover(cli.root.clone(), .BeforeBootStart, false, true),
-        "admin" => op_admin(cli.clone()),
-        "steam-preflight" => op_steam_preflight(cli.clone()),
+        "admin" => op_admin(cli),
+        "steam-preflight" => op_steam_preflight(cli),
         "bootstrap" => op_bootstrap(
             cli.root.clone(),
-            cli.generation.clone(),
+            cli.generation,
             cli.convert_existing_zerodeck,
             cli.check,
             cli.prepare,
@@ -1126,11 +1075,11 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
         }
         "adopt-plugin" => op_adopt_plugin(
             cli.root.clone(),
-            cli.plugin_root.clone(),
-            cli.archive.clone(),
-            cli.sha256.clone(),
-            cli.directory.clone(),
-            cli.expected_name.clone(),
+            cli.plugin_root,
+            cli.archive,
+            cli.sha256,
+            cli.directory,
+            cli.expected_name,
             cli.systemctl.clone(),
         ),
         _ => op_from_result(.Err(main_usage("unrecognized subcommand '${cli.subcommand}'"))),
@@ -1166,7 +1115,7 @@ pub fn run_cli(args: [str]) -> OpOutcome needs {
             if cli.version {
                 return op_ok("zerodeckctl ${contracts.version.DECLARED_VERSION}\n".clone())
             }
-            match main_validate(cli.clone()) {
+            match main_validate(cli) {
                 .Err(err) => OpOutcome {
                     exit_code: err.exit_code,
                     stdout: err.stdout.clone(),
@@ -1178,7 +1127,7 @@ pub fn run_cli(args: [str]) -> OpOutcome needs {
     }
 }
 
-fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
+priv fn main_emit(outcome: OpOutcome) needs { std.sys.Stdio, std.sys.Process } {
     if outcome.stdout.len > 0u64 {
         let bytes = std.bytes.of_str(outcome.stdout.clone())
         let written: Result<(), std.sys.IoError> = try {

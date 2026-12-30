@@ -354,23 +354,28 @@ frontend_pnpm_store() {
 }
 
 header_search_dirs() {
-  local dir pkg inc
-  # Advisory listing: callers may stop reading early (for example grep -q in a pipeline), so
-  # tolerate SIGPIPE instead of surfacing a broken-pipe diagnostic as a failed check.
-  printf '%s\n' /usr/include /usr/local/include 2>/dev/null || return 0
-  for dir in /usr/include/*-linux-gnu; do
-    if [[ -d "${dir}" ]]; then
-      printf '%s\n' "${dir}" 2>/dev/null || return 0
-    fi
-  done
-  if command -v pkg-config >/dev/null 2>&1; then
-    for pkg in openssl libsodium; do
-      inc="$(pkg-config --variable=includedir "${pkg}" 2>/dev/null || true)"
-      if [[ -n "${inc}" && -d "${inc}" ]]; then
-        printf '%s\n' "${inc}" 2>/dev/null || return 0
+  # Advisory listing: callers may stop reading early (for example grep -q in a pipeline). Run the
+  # writer in a subshell that ignores SIGPIPE so an early-closing consumer sees a clean exit 0
+  # instead of a failed producer under pipefail or a broken-pipe diagnostic.
+  (
+    trap '' PIPE 2>/dev/null || true
+    local dir pkg inc
+    printf '%s\n' /usr/include /usr/local/include 2>/dev/null || exit 0
+    for dir in /usr/include/*-linux-gnu; do
+      if [[ -d "${dir}" ]]; then
+        printf '%s\n' "${dir}" 2>/dev/null || exit 0
       fi
     done
-  fi
+    if command -v pkg-config >/dev/null 2>&1; then
+      for pkg in openssl libsodium; do
+        inc="$(pkg-config --variable=includedir "${pkg}" 2>/dev/null || true)"
+        if [[ -n "${inc}" && -d "${inc}" ]]; then
+          printf '%s\n' "${inc}" 2>/dev/null || exit 0
+        fi
+      done
+    fi
+    exit 0
+  )
 }
 
 header_dirs_load() {

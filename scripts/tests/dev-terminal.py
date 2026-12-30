@@ -197,21 +197,82 @@ class DevTerminalTest(unittest.TestCase):
             self.assertNotIn("\x1b[", combined)
 
     def test_header_listing_pipeline_has_no_broken_pipe(self):
-        script = (
-            f'source "{ROOT}/scripts/lib/dev-runtime.sh"; '
-            'header_search_dirs | grep -q .'
+        scratch = Path(tempfile.mkdtemp(prefix="zd-header-case.", dir=self.tmp))
+        late_include = scratch / "include"
+        late_include.mkdir()
+        (late_include / "sodium.h").write_text("", encoding="utf-8")
+        stub_bin = scratch / "bin"
+        stub_bin.mkdir()
+        log = scratch / "pkg-config.log"
+        write_exec(
+            stub_bin / "pkg-config",
+            f"""#!/bin/sh
+printf '%s\\n' "$*" >> "${{HEADER_PKG_LOG}}"
+if [ "${{1:-}}" = "--variable=includedir" ]; then
+  printf '%s\\n' "{late_include}"
+  exit 0
+fi
+exit 1
+""",
         )
+        env = {
+            "PATH": f"{stub_bin}:{self.bin}",
+            "HOME": str(scratch / "home"),
+            "LANG": "C.UTF-8",
+            "HEADER_PKG_LOG": str(log),
+        }
+        # The application contract is the full-drain header_dirs_load/header_present path: an early
+        # match in /usr/include must still drain the whole listing and cache the late pkg-config
+        # directory, otherwise a later header in that directory would be missed and pkg-config
+        # would be re-run.
+        script = f"""
+set -euo pipefail
+source "{ROOT}/scripts/lib/dev-runtime.sh"
+header_present stdio.h
+found=0
+for dir in "${{HEADER_DIRS[@]}}"; do
+  if [ "$dir" = "{late_include}" ]; then found=1; fi
+done
+[ "$found" -eq 1 ]
+[ "$(grep -c -- "--variable=includedir" "${{HEADER_PKG_LOG}}" || true)" -eq 2 ]
+header_present sodium.h
+header_present sodium.h
+[ "$(grep -c -- "--variable=includedir" "${{HEADER_PKG_LOG}}" || true)" -eq 2 ]
+if header_present definitely-not-a-header-zerodeck.h; then exit 1; fi
+"""
         proc = subprocess.run(
             ["/bin/bash", "-c", script],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={"PATH": str(self.bin), "LANG": "C.UTF-8"},
+            env=env,
             cwd=str(ROOT),
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
         self.assertNotIn(b"Broken pipe", proc.stderr)
+
+        # An early-closing consumer must not turn a SIGPIPE into a producer failure or a
+        # "Broken pipe" diagnostic, even under pipefail.
+        pipeline = (
+            f'source "{ROOT}/scripts/lib/dev-runtime.sh"; '
+            'set -o pipefail; '
+            'header_search_dirs | grep -q .'
+        )
+        for attempt in range(1, 51):
+            proc = subprocess.run(
+                ["/bin/bash", "-c", pipeline],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                cwd=str(ROOT),
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode, 0, f"iteration {attempt}: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+            self.assertNotIn(b"Broken pipe", proc.stderr)
 
     def test_installer_matrix(self):
         case_root = Path(tempfile.mkdtemp(prefix="zd-install-case.", dir=self.tmp))

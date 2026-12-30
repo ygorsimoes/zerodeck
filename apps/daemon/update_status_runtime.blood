@@ -3,9 +3,25 @@ namespace daemon
 
 /// Hard cap on bytes read from `state/update-check.json` (512 KiB).
 pub const UPDATE_STATUS_MAX_BYTES: u64 = 512u64 * 1024u64
-/// Interval after which an unchanged cached update snapshot is reloaded anyway (1 s); the file is
-/// re-statted on every refresh call.
+/// Interval after which an unchanged cached update snapshot is re-statted and reloaded (1 s).
+/// Calls before the TTL expires perform no filesystem syscalls unless `force` is set.
 pub const UPDATE_STATUS_TTL_NS: u64 = 1_000_000_000u64
+
+priv fn update_status_sat_add(a: u64, b: u64) -> u64 {
+    if b > u64.MAX - a { u64.MAX } else { a + b }
+}
+
+/// Returns the next monotonic deadline when `state/update-check.json` should be re-statted,
+/// or `None` when no update-status path is configured.
+pub fn update_status_next_deadline_ns(coord: CallCoordinator) -> Option<u64> {
+    if coord.update_status_path is .None {
+        return .None
+    }
+    if !coord.update_status_loaded {
+        return .Some(0u64)
+    }
+    .Some(update_status_sat_add(coord.update_status_last_check_ns, UPDATE_STATUS_TTL_NS))
+}
 
 /// Configures the update-status snapshot path and loads its initial contents.
 pub fn init_update_status(mut coord: CallCoordinator, path_opt: Option<str>, now_ns: u64) needs { std.sys.Fs } {
@@ -19,9 +35,19 @@ pub fn init_update_status(mut coord: CallCoordinator, path_opt: Option<str>, now
     }
 }
 
-/// Re-stats `update-check.json` and reloads the raw snapshot when mtime/size changed or the short
-/// TTL elapsed. A missing file yields `never`; an unreadable/malformed file yields `unreadable`.
+/// Re-stats `update-check.json` and reloads the raw snapshot when the TTL elapsed (or `force`
+/// is set / no snapshot has been loaded yet) and mtime/size changed or the TTL expired. A missing
+/// file yields `never`; an unreadable/malformed file yields `unreadable`.
 pub fn refresh_update_status_at(mut coord: CallCoordinator, now_ns: u64, force: bool) needs { std.sys.Fs } {
+    if coord.update_status_path is .None {
+        return
+    }
+    let ttl_due = !coord.update_status_loaded
+        || now_ns < coord.update_status_last_check_ns
+        || (now_ns - coord.update_status_last_check_ns) >= UPDATE_STATUS_TTL_NS
+    if !force && !ttl_due {
+        return
+    }
     let .Some(path) = coord.update_status_path.clone() else {
         return
     }
@@ -54,8 +80,6 @@ pub fn refresh_update_status_at(mut coord: CallCoordinator, now_ns: u64, force: 
         .Some(stat) => if stat.kind is .File { stat.len } else { 0u64 },
         .None => 0u64,
     }
-    let ttl_due = now_ns >= coord.update_status_last_check_ns
-        && (now_ns - coord.update_status_last_check_ns) >= UPDATE_STATUS_TTL_NS
     let changed = !coord.update_status_loaded
         || stamp_mtime != coord.update_status_mtime_ns
         || stamp_len != coord.update_status_len

@@ -96,13 +96,13 @@ fn find_needle(text: str, needle: str) -> Option<u64> {
     .None
 }
 
-fn line_has_long_command(line: str, width: u64) -> bool {
-    let needles: [str] = ["zerodeck ".clone(), "./scripts/dev ".clone()]
+priv fn line_has_long_command(line: str, width: u64) -> bool {
+    let needles: [str] = ["zerodeck ", "./scripts/dev "]
     let i = 0u64
     while i < needles.len() {
-        match find_needle(line.clone(), needles[i].clone()) {
+        match find_needle(line, needles[i]) {
             .Some(idx) => {
-                if terminal.display_width(line[idx..line.len].trim().clone()) >= width {
+                if terminal.display_width(line[idx..line.len].trim()) >= width {
                     return true
                 }
             }
@@ -353,29 +353,29 @@ test "real help and error output wraps at 40 80 and 120 columns without losing t
         let plain = help_text(targets[t])
         let w = 0u64
         while w < widths.len() {
-            assert_wrapped_contract(plain.clone(), widths[w], anchors.clone())
+            assert_wrapped_contract(plain, widths[w], anchors)
             w = w + 1u64
         }
         t = t + 1u64
     }
 
-    let parse_err = match parse(["frobnicate".clone()]) {
+    let parse_err = match parse(["frobnicate"]) {
         .Err(err) => err,
         .Ok(_) => CliError.new(.UnknownCommand, "unexpected ok", .Usage),
     }
     let parse_plain = usage_error(parse_err)
     let w2 = 0u64
     while w2 < widths.len() {
-        assert_wrapped_contract(parse_plain.clone(), widths[w2], [])
+        assert_wrapped_contract(parse_plain, widths[w2], [])
         w2 = w2 + 1u64
     }
 
-    let exec_message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)".clone()
+    let exec_message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
     let exec_plain = "zerodeck: ${exec_message}"
     let exec_anchors: [str] = ["./scripts/dev bootstrap", "./scripts/dev)", "`--controller <PATH>`"]
     let w3 = 0u64
     while w3 < widths.len() {
-        assert_wrapped_contract(exec_plain.clone(), widths[w3], exec_anchors.clone())
+        assert_wrapped_contract(exec_plain, widths[w3], exec_anchors)
         w3 = w3 + 1u64
     }
 }

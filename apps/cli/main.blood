@@ -4,7 +4,7 @@
 /// and delegates every other command through `zerodeck_cli.execute_command`.
 namespace zerodeck_cli
 
-fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")
@@ -15,7 +15,7 @@ fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-fn emit_outcome(
+priv fn emit_outcome(
     outcome: ExecOutcome,
     url_plain: bool,
     theme: terminal.Theme,
@@ -53,7 +53,7 @@ fn emit_outcome(
     }
 }
 
-fn read_env_defaults() -> EnvDefaults needs { std.sys.Env, std.sys.Fs } {
+priv fn read_env_defaults() -> EnvDefaults needs { std.sys.Env, std.sys.Fs } {
     load_env_defaults()
 }
 
@@ -93,9 +93,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                     } else if !target_env.stdin_tty || !target_env.stdout_tty {
                         ExecOutcome {
                             exit_code: 1u8,
-                            stdout: "".clone(),
-                            stderr: "".clone(),
-                            error_message: .Some(NOT_A_TERMINAL_MESSAGE.clone()),
+                            stdout: "",
+                            stderr: "",
+                            error_message: .Some(NOT_A_TERMINAL_MESSAGE),
                         }
                     } else {
                         run_dashboard_command(flags, target_env)

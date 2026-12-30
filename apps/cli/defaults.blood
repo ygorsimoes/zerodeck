@@ -20,14 +20,14 @@ pub struct DefaultsInput {
     pub managed_root_exists: bool,
 }
 
-fn defaults_nonempty(value: Option<str>) -> Option<str> {
+priv fn defaults_nonempty(value: Option<str>) -> Option<str> {
     match value {
         .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
     }
 }
 
-fn defaults_join(base: str, child: str) -> str {
+priv fn defaults_join(base: str, child: str) -> str {
     if base.len == 0u64 {
         return child.clone()
     }
@@ -37,11 +37,11 @@ fn defaults_join(base: str, child: str) -> str {
     "${base}/${child}"
 }
 
-fn defaults_xdg_base(explicit: Option<str>, home: str, rel: str) -> str {
+priv fn defaults_xdg_base(explicit: Option<str>, home: str, rel: str) -> str {
     match defaults_nonempty(explicit) {
         .Some(base) => base,
         .None => if home.len > 0u64 {
-            defaults_join(home.clone(), rel)
+            defaults_join(home, rel)
         } else {
             ""
         },
@@ -53,12 +53,12 @@ pub fn resolve_user_data_dir(input: DefaultsInput) -> str {
     let base: str = defaults_xdg_base(
         input.xdg_data_home.clone(),
         input.home.clone(),
-        ".local/share".clone(),
+        ".local/share",
     )
     if base.len == 0u64 {
-        return "/home/.zerodeck".clone()
+        return "/home/.zerodeck"
     }
-    defaults_join(base, "zerodeck".clone())
+    defaults_join(base, "zerodeck")
 }
 
 /// Resolves `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck`.
@@ -66,12 +66,12 @@ pub fn resolve_user_cache_dir(input: DefaultsInput) -> str {
     let base: str = defaults_xdg_base(
         input.xdg_cache_home.clone(),
         input.home.clone(),
-        ".cache".clone(),
+        ".cache",
     )
     if base.len == 0u64 {
-        return "/home/.cache/zerodeck".clone()
+        return "/home/.cache/zerodeck"
     }
-    defaults_join(base, "zerodeck".clone())
+    defaults_join(base, "zerodeck")
 }
 
 /// Resolves `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck`.
@@ -79,25 +79,25 @@ pub fn resolve_user_state_dir(input: DefaultsInput) -> str {
     let base: str = defaults_xdg_base(
         input.xdg_state_home.clone(),
         input.home.clone(),
-        ".local/state".clone(),
+        ".local/state",
     )
     if base.len == 0u64 {
-        return "/home/.local/state/zerodeck".clone()
+        return "/home/.local/state/zerodeck"
     }
-    defaults_join(base, "zerodeck".clone())
+    defaults_join(base, "zerodeck")
 }
 
 /// Resolves the update root, controller path and homebrew directory for the CLI.
 pub fn resolve_defaults(input: DefaultsInput) -> EnvDefaults {
-    let data_dir: str = resolve_user_data_dir(input.clone())
+    let data_dir: str = resolve_user_data_dir(input)
     let is_managed: bool = input.managed_root_exists || input.euid == 0u32
     let dev_home: Option<str> = defaults_nonempty(input.dev_home.clone())
     let root: str = match defaults_nonempty(input.update_root.clone()) {
         .Some(r) => r,
         .None => match dev_home.clone() {
-            .Some(dev) => defaults_join(dev, "update-root".clone()),
+            .Some(dev) => defaults_join(dev, "update-root"),
             .None => if is_managed {
-                DEFAULT_ROOT.clone()
+                DEFAULT_ROOT
             } else {
                 data_dir.clone()
             },
@@ -106,8 +106,8 @@ pub fn resolve_defaults(input: DefaultsInput) -> EnvDefaults {
     let controller: str = match defaults_nonempty(input.controller.clone()) {
         .Some(c) => c,
         .None => match dev_home.clone() {
-            .Some(dev) => defaults_join(defaults_join(dev, "bin".clone()), "zerodeckctl".clone()),
-            .None => defaults_join(defaults_join(root.clone(), "bin".clone()), "zerodeckctl".clone()),
+            .Some(dev) => defaults_join(defaults_join(dev, "bin"), "zerodeckctl"),
+            .None => defaults_join(defaults_join(root, "bin"), "zerodeckctl"),
         },
     }
     let homebrew: str = match defaults_nonempty(input.unprivileged_path.clone()) {
@@ -115,7 +115,7 @@ pub fn resolve_defaults(input: DefaultsInput) -> EnvDefaults {
         .None => match dev_home {
             .Some(dev) => dev,
             .None => if is_managed {
-                DEFAULT_HOMEBREW.clone()
+                DEFAULT_HOMEBREW
             } else {
                 data_dir
             },

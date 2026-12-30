@@ -66,19 +66,19 @@ default:
 
 # Show the pinned Blood toolchain version, digests, commit and image tag
 [group('dev')]
-blood-pin:
-    python3 tools/blood-pin.py show
+blood-pin *args: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release pin show {{ args }}
 
 # Verify every Blood toolchain pin consumer matches tools/blood/toolchain.env
 [group('ci')]
-blood-pin-check:
-    python3 tools/blood-pin.py check
+blood-pin-check: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release pin check
 
 # Upgrade the pinned Blood toolchain (rewrites the pin, workspace.blood and prose allowlist)
 [group('dev')]
 [positional-arguments]
-blood-upgrade version *args:
-    python3 tools/blood-pin.py upgrade "{{ version }}" {{ args }}
+blood-upgrade version *args: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release pin upgrade "{{ version }}" {{ args }}
 
 # Build the pinned dev and Blood images and install workspace dependencies (run once per toolchain change)
 [group('dev')]
@@ -369,7 +369,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
 
 # Lint the infrastructure: version pins, tool unit tests, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('ci')]
-lint-infra: _toolchain-sync _tools-tests _check-sysroot-sync
+lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
     # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ actionlint_image }} -color \
@@ -1071,7 +1071,7 @@ _check-sysroot-sync: _blood-build-policy
 
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).
 [private]
-_toolchain-sync:
+_toolchain-sync: _blood-build-release
     #!/usr/bin/env bash
     set -euo pipefail
     fail=0
@@ -1084,8 +1084,8 @@ _toolchain-sync:
             fi
         done
     }
-    python3 tools/blood-pin.py check
-    blood="$(python3 tools/blood-pin.py show version)"
+    {{ blood }} ./.blood/bin/zerodeck-release pin check
+    blood="$({{ blood }} ./.blood/bin/zerodeck-release pin show version)"
     ubuntu_main="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)[[:space:]]+AS[[:space:]]+blood$/\1/p' Dockerfile | head -n1)"
     ubuntu_blood="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)([[:space:]]|$).*/\1/p' tools/blood/Dockerfile | head -n1)"
     if [[ -z "${ubuntu_main}" ]]; then
@@ -1164,11 +1164,6 @@ _toolchain-sync:
     done
     [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, ${ubuntu_main})"
     exit "${fail}"
-
-# Unit tests for the stdlib-only repository tools (pin)
-[private]
-_tools-tests:
-    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-blood-pin.py
 
 [private]
 _deps:

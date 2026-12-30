@@ -1,0 +1,197 @@
+/// SemVer/tag comparison, immutable release selection, baseline lookup, and draft-source helpers.
+namespace release
+
+priv fn semver_cmp(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i32 } else { 1i32 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i32 } else { 1i32 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i32 } else { 1i32 }
+    }
+    let a_pre: bool = a.pre.len > 0u64
+    let b_pre: bool = b.pre.len > 0u64
+    if !a_pre && !b_pre {
+        return 0i32
+    }
+    if !a_pre {
+        return 1i32
+    }
+    if !b_pre {
+        return -1i32
+    }
+    let a_parts: Vec<str> = a.pre.split(".")
+    let b_parts: Vec<str> = b.pre.split(".")
+    let count: u64 = if a_parts.len() < b_parts.len() { a_parts.len() } else { b_parts.len() }
+    let i: u64 = 0u64
+    while i < count {
+        let ap: str = a_parts[i].clone()
+        let bp: str = b_parts[i].clone()
+        if ap != bp {
+            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { _ => .None }
+            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { _ => .None }
+            match (an, bn) {
+                (.Some(x), .Some(y)) => return if x < y { -1i32 } else { 1i32 },
+                (.Some(_), .None) => return -1i32,
+                (.None, .Some(_)) => return 1i32,
+                (.None, .None) => return if ap < bp { -1i32 } else { 1i32 },
+            }
+        }
+        i += 1u64
+    }
+    if a_parts.len() == b_parts.len() {
+        0i32
+    } else if a_parts.len() < b_parts.len() {
+        -1i32
+    } else {
+        1i32
+    }
+}
+
+priv fn parse_stable_base(value: str) -> Option<SemVer> {
+    let .Some(v) = parse_semver(value.clone()) else { return .None }
+    if v.pre.len > 0u64 || v.build.len > 0u64 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn stable_greater(a: str, b: str) -> bool {
+    match (parse_stable_base(a.clone()), parse_stable_base(b.clone())) {
+        (.Some(av), .Some(bv)) => semver_cmp(av, bv) > 0i32,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+}
+
+priv fn base_of_tag(tag_text: str) -> Option<str> {
+    match ReleaseTag.parse(tag_text) {
+        .Ok(parsed) => {
+            let v: SemVer = parsed.version.clone()
+            .Some("${v.major}.${v.minor}.${v.patch}".clone())
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn tag_pre_of(parsed: ReleaseTag) -> str {
+    parsed.version.pre.clone()
+}
+
+priv fn latest_release(releases: [GithubRelease], stable_only: bool) -> Option<GithubRelease> {
+    let best: Option<GithubRelease> = .None
+    let best_version: Option<SemVer> = .None
+    for release in releases {
+        if release.draft || !release.immutable {
+            continue
+        }
+        if stable_only && release.prerelease {
+            continue
+        }
+        match ReleaseTag.parse(release.tag_name.clone()) {
+            .Ok(parsed) => {
+                let candidate: SemVer = parsed.version.clone()
+                let better: bool = match best_version {
+                    .Some(current) => semver_cmp(candidate.clone(), current) > 0i32,
+                    .None => true,
+                }
+                if better {
+                    best_version = .Some(candidate)
+                    best = .Some(release.clone())
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    best
+}
+
+priv fn is_stable_release_version(value: str) -> bool {
+    parse_stable_base(value.clone()) is .Some(_)
+}
+
+priv fn tag_is_release(tag_text: str) -> bool {
+    ReleaseTag.parse(tag_text.clone()) is .Ok(_)
+}
+
+priv fn declared_version_at(root: str, source: str) -> Result<str, str> needs { std.sys.Process } {
+    match git_show(root.clone(), source.clone(), "VERSION".clone()) {
+        .Ok(text) => try { .Ok(parse_version_file(text)?) } catch { e => .Err(VersionError.message(e)) },
+        .Err(_) => {
+            let text: str = git_show(root, source.clone(), "Cargo.toml".clone())?
+            for line in ops_lines(text) {
+                if line.starts_with("version = \"") && line.contains("# x-zerodeck-version") {
+                    let rest: str = line[11u64..line.len].clone()
+                    let quote: u64 = match ops_find_char(rest.clone(), 34u8) {
+                        .Some(q) => q,
+                        .None => return .Err("${source}:Cargo.toml has no x-zerodeck-version marker"),
+                    }
+                    let value: str = rest[0u64..quote].clone()
+                    return .Ok(value)
+                }
+            }
+            .Err("${source}:Cargo.toml has no x-zerodeck-version marker")
+        }
+    }
+}
+
+priv fn reachable_baseline(root: str, reference: str, source: str) -> Result<str, str> needs { std.sys.Process } {
+    let commit: str = git_rev_parse(root.clone(), reference.clone())?
+    if git_is_ancestor(root.clone(), commit.clone(), source.clone()) {
+        return .Ok(commit)
+    }
+    let parent: str = git_run(root.clone(), ["rev-parse".clone(), "${commit}^".clone()])?
+    let trimmed: str = parent.trim().clone()
+    if !git_is_ancestor(root, trimmed.clone(), source) {
+        return .Err("baseline ${reference} is not reachable from main")
+    }
+    .Ok(trimmed)
+}
+
+priv fn draft_source(cfg: ApiConfig, draft: GithubRelease, root: str) -> Result<Option<str>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    let refs: Vec<str> = []
+    if draft.tag_name.len > 0u64 {
+        refs.push(draft.tag_name.clone())
+    }
+    if draft.target_commitish.len == 40u64 {
+        refs.push(draft.target_commitish.clone())
+    }
+    for reference in refs {
+        let endpoint: str = "repos/${cfg.repo}/commits/${reference}"
+        match api_json_optional(cfg, .Get, endpoint)? {
+            .Some(body) => {
+                let doc: std.json.Value = match ops_parse_json_bytes(body.view_of(), "commit".clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => std.json.Value.Null,
+                }
+                match doc.get_view("parents") {
+                    .Some(parents) => {
+                        if parents.is_array() && parents.len() > 0u64 {
+                            let parent_val: std.json.Value = match parents.at_view(0u64) {
+                                .Some(v) => v.to_owned(),
+                                .None => std.json.Value.Null,
+                            }
+                            match ops_json_str(parent_val, "sha".clone()) {
+                                .Some(sha) => return .Ok(.Some(sha)),
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if draft.tag_name.len > 0u64 {
+        match git_rev_parse(root, "${draft.tag_name}^".clone()) {
+            .Ok(sha) => return .Ok(.Some(sha.trim().clone())),
+            .Err(_) => {}
+        }
+    }
+    .Ok(.None)
+}

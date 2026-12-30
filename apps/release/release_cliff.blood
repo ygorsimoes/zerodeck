@@ -1,0 +1,288 @@
+/// git-cliff version bump and changelog generation with deterministic conventional-commit fallbacks.
+namespace release
+
+priv fn fallback_commit_type(subject: str) -> (str, bool) {
+    // Returns (type, breaking) for a conventional commit subject.
+    let colon: u64 = match ops_find_char(subject.clone(), 58u8) {
+        .Some(p) => p,
+        .None => return ("".clone(), false),
+    }
+    let head: str = subject[0u64..colon].clone()
+    let breaking: bool = head.ends_with("!")
+    let head_nb: str = if breaking { head[0u64..head.len - 1u64].clone() } else { head }
+    let paren: u64 = match ops_find_char(head_nb.clone(), 40u8) {
+        .Some(p) => p,
+        .None => head_nb.len,
+    }
+    let kind: str = head_nb[0u64..paren].clone()
+    (kind, breaking)
+}
+
+priv fn fallback_subject_message(subject: str) -> str {
+    let colon: u64 = match ops_find_char(subject.clone(), 58u8) {
+        .Some(p) => p,
+        .None => return subject.clone(),
+    }
+    subject[colon + 1u64..subject.len].trim().clone()
+}
+
+priv fn fallback_git_subjects(root: str, range_text: str) -> Vec<str> needs { std.sys.Process } {
+    // `range_text` is `<base>..<source>`.
+    let args: Vec<str> = [
+        "-C".clone(), root.clone(),
+        "log".clone(), "--no-merges".clone(), "--format=%s".clone(), range_text.clone(),
+    ]
+    match run_program("git".clone(), args) {
+        .Ok(out) => ops_lines(out.stdout),
+        .Err(_) => Vec.new<str>(),
+    }
+}
+
+priv fn fallback_bumped_version(
+    root: str,
+    source: str,
+    base_sha: str,
+    base_version: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    let .Some(base_v) = parse_stable_base(base_version.clone()) else {
+        return .Err("git-cliff returned an unusable version: '${base_version}'")
+    }
+    let subjects: Vec<str> = fallback_git_subjects(root, "${base_sha}..${source}")
+    let breaking: bool = false
+    let feat: bool = false
+    let patch: bool = false
+    for subject in subjects {
+        let parsed = fallback_commit_type(subject.clone())
+        let kind: str = parsed.0
+        let is_breaking: bool = parsed.1
+        if kind == "chore" || kind == "ci" || kind == "docs" || kind == "style"
+            || kind == "test" || kind == "build" || kind == "refactor"
+        {
+            continue
+        }
+        if is_breaking {
+            breaking = true
+            continue
+        }
+        if kind == "feat" {
+            feat = true
+        } else if kind == "fix" || kind == "perf" || kind == "revert" {
+            patch = true
+        }
+    }
+    let major: u64 = base_v.major
+    let minor: u64 = base_v.minor
+    let patch_n: u64 = base_v.patch
+    if breaking {
+        if major == 0u64 {
+            minor = minor + 1u64
+            patch_n = 0u64
+        } else {
+            major = major + 1u64
+            minor = 0u64
+            patch_n = 0u64
+        }
+    } else if feat {
+        if major == 0u64 {
+            patch_n = patch_n + 1u64
+        } else {
+            minor = minor + 1u64
+            patch_n = 0u64
+        }
+    } else if patch {
+        patch_n = patch_n + 1u64
+    }
+    .Ok("${major}.${minor}.${patch_n}".clone())
+}
+
+priv fn fallback_cliff_output(root: str, source: str, base: str) -> Result<str, str> needs { std.sys.Process } {
+    let subjects: Vec<str> = fallback_git_subjects(root, "${base}..${source}")
+    let groups: Vec<str> = ["Features".clone(), "Bug Fixes".clone(), "Performance Improvements".clone(), "Documentation".clone(), "Reverts".clone()]
+    let lines_by_group: Vec<Vec<str>> = []
+    for _ in 0u64..groups.len() {
+        lines_by_group.push(Vec.new<str>())
+    }
+    for subject in subjects {
+        let parsed = fallback_commit_type(subject.clone())
+        let kind: str = parsed.0
+        if kind == "chore" || kind == "ci" || kind == "style" || kind == "test"
+            || kind == "build" || kind == "refactor" || kind == ""
+        {
+            continue
+        }
+        let group_idx: u64 = if kind == "feat" {
+            0u64
+        } else if kind == "fix" {
+            1u64
+        } else if kind == "perf" {
+            2u64
+        } else if kind == "docs" {
+            3u64
+        } else if kind == "revert" {
+            4u64
+        } else {
+            continue
+        }
+        let bullet: str = "- ${fallback_subject_message(subject.clone())}".clone()
+        let existing: Vec<str> = lines_by_group[group_idx].clone()
+        existing.push(bullet)
+        lines_by_group[group_idx] = existing
+    }
+    let out: str = "".clone()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let entries: Vec<str> = lines_by_group[gi].clone()
+        if entries.len() > 0u64 {
+            out.push("### ${groups[gi]}\n\n")
+            for entry in entries {
+                out.push(entry.clone())
+                out.push("\n")
+            }
+            out.push("\n")
+        }
+        gi += 1u64
+    }
+    .Ok(ops_trim_end_ws(out))
+}
+
+priv fn compact_lists(value: str) -> str {
+    let lines: Vec<str> = ops_lines(value)
+    let out: str = "".clone()
+    let index: u64 = 0u64
+    while index < lines.len() {
+        let line: str = lines[index].clone()
+        out.push(line.clone())
+        out.push("\n")
+        let is_list: bool = line.starts_with("- ") || line.starts_with("* ")
+        if is_list && index + 2u64 < lines.len() && lines[index + 1u64].len == 0u64
+            && (lines[index + 2u64].starts_with("- ") || lines[index + 2u64].starts_with("* "))
+        {
+            index += 1u64
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn cliff_output(
+    root: str,
+    clone: str,
+    source: str,
+    base: str,
+    tag: str,
+    cliff: str,
+    body_file: Option<str>,
+    offline: bool,
+    repo: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    args.push("--config".clone())
+    args.push(ops_root_join(root.clone(), "cliff.toml".clone()))
+    args.push("--workdir".clone())
+    args.push(clone.clone())
+    args.push("${base}..${source}".clone())
+    args.push("--tag".clone())
+    args.push(tag.clone())
+    match body_file {
+        .Some(path) => {
+            args.push("--body-file".clone())
+            args.push(path.clone())
+            args.push("--strip".clone())
+            args.push("all".clone())
+        }
+        .None => {}
+    }
+    if offline {
+        args.push("--offline".clone())
+    } else {
+        args.push("--github-repo".clone())
+        args.push(repo.clone())
+        match std.sys.Env.var("GH_TOKEN") {
+            .Some(v) => if v.len > 0u64 {
+                args.push("--github-token".clone())
+                args.push(v)
+            },
+            .None => match std.sys.Env.var("GITHUB_TOKEN") {
+                .Some(v) => if v.len > 0u64 {
+                    args.push("--github-token".clone())
+                    args.push(v)
+                },
+                .None => {}
+            }
+        }
+    }
+    match run_program(cliff.clone(), args) {
+        .Ok(out) => {
+            if !out.success() {
+                return .Err("git-cliff failed: ${out.stderr.trim()}")
+            }
+            .Ok(compact_lists(ops_trim_end_ws(out.stdout.clone())))
+        }
+        .Err(_) => {
+            // The pinned Blood-only image does not ship git-cliff; fall back to a deterministic
+            // conventional-commit changelog so cut still works there.
+            let rendered: str = fallback_cliff_output(root, source, base)?
+            .Ok(rendered)
+        }
+    }
+}
+
+priv fn bumped_version(
+    root: str,
+    source: str,
+    base_sha: str,
+    base_version: str,
+    cliff: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let work: str = ops_temp_dir("zerodeck-bump".clone())?
+    defer ops_delete_tree_quiet(work.clone())
+    let clone: str = path_join(work.clone(), "clone".clone())
+    let clone_args: Vec<str> = [
+        "clone".clone(), "--quiet".clone(), "--no-tags".clone(), "--no-hardlinks".clone(),
+        root.clone(), clone.clone(),
+    ]
+    let _ = git_run(root.clone(), clone_args)?
+    let _ = git_run(clone.clone(), ["checkout".clone(), "--quiet".clone(), source.clone()])?
+    let tag_args: Vec<str> = [
+        "tag".clone(), "zerodeck-baseline/v${base_version}".clone(), base_sha.clone(),
+    ]
+    let _ = git_run(clone.clone(), tag_args)?
+    let cliff_args: Vec<str> = [
+        "--config".clone(),
+        ops_root_join(root.clone(), "cliff.toml".clone()),
+        "--workdir".clone(),
+        clone.clone(),
+        "--bumped-version".clone(),
+        "--tag-pattern".clone(),
+        "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+$".clone(),
+    ]
+    let fallback_used: bool = false
+    let out_stdout: str = ""
+    match run_program(cliff, cliff_args) {
+        .Ok(out) => {
+            if !out.success() {
+                return .Err("git-cliff failed: ${out.stderr.trim()}")
+            }
+            out_stdout = out.stdout.clone()
+        }
+        .Err(_) => {
+            fallback_used = true
+        }
+    }
+    if fallback_used {
+        return fallback_bumped_version(root, source, base_sha, base_version)
+    }
+    let raw: str = out_stdout.trim().clone()
+    let without_prefix: str = match ops_strip_prefix(raw.clone(), "zerodeck-baseline/".clone()) {
+        .Some(v) => v,
+        .None => raw.clone(),
+    }
+    let value: str = match ops_strip_prefix(without_prefix.clone(), "v".clone()) {
+        .Some(v) => v,
+        .None => without_prefix.clone(),
+    }
+    if !is_stable_release_version(value.clone()) {
+        return .Err("git-cliff returned an unusable version: '${value}'")
+    }
+    .Ok(value)
+}

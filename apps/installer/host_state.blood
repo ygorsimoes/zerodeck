@@ -1,7 +1,7 @@
 /// Read-only inspection of installed host state, recovery journal flags, and disk facts.
 namespace installer
 
-fn read_current_generation(root: str) -> Option<str> needs { std.sys.Fs } {
+priv fn read_current_generation(root: str) -> Option<str> needs { std.sys.Fs } {
     let path = host.path_join(root.clone(), "current")
     let bytes_res = host_fs.read_regular_bounded(path.clone(), 256u64, false)
     let bytes = match move bytes_res {
@@ -21,7 +21,7 @@ fn read_current_generation(root: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-fn json_str_field(value: std.json.Value, key: str) -> Option<str> {
+priv fn json_str_field(value: std.json.Value, key: str) -> Option<str> {
     match value.get_view(key) {
         .Some(v) => match v.as_str() {
             .Some(s) => .Some(s.clone()),
@@ -31,13 +31,13 @@ fn json_str_field(value: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-struct StateFacts {
+priv struct StateFacts {
     confirmed_generation: Option<str>,
     rollback_target: Option<str>,
     has_pending_activation: bool,
 }
 
-fn read_state_facts(root: str) -> StateFacts needs { std.sys.Fs } {
+priv fn read_state_facts(root: str) -> StateFacts needs { std.sys.Fs } {
     let path = host.path_join(root.clone(), "state/update.json")
     let bytes_res = host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, false)
     let bytes = match move bytes_res {
@@ -83,7 +83,7 @@ fn read_state_facts(root: str) -> StateFacts needs { std.sys.Fs } {
     }
 }
 
-fn journal_flags(root: str) -> (bool, bool) needs { std.sys.Fs } {
+priv fn journal_flags(root: str) -> (bool, bool) needs { std.sys.Fs } {
     let parsed = host_fs.read_journal(root.clone())
     match move parsed {
         .Ok(.Some(j)) => {
@@ -105,7 +105,7 @@ fn journal_flags(root: str) -> (bool, bool) needs { std.sys.Fs } {
     }
 }
 
-fn disk_state(
+priv fn disk_state(
     cli: HostCli,
     managed_identity: host.ReleaseIdentity,
     wrapper: str,

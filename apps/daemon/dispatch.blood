@@ -349,7 +349,7 @@ priv fn find_pending_by_ipc(
     let n = coord.pending.len()
     for i in 0u64..n {
         if coord.pending[i].ipc_id == ipc_id {
-            match plugin_name_opt.clone() {
+            match plugin_name_opt {
                 .Some(pname) => if coord.pending[i].plugin_name == pname { return .Some(i) },
                 .None => return .Some(i),
             }
@@ -367,7 +367,7 @@ priv fn emit_completion(
     if entry.http_call_id is .Some(cid) {
         coord.completed_http_rpcs.push(gateway_http.CompletedHttpRpc {
             call_id: cid,
-            reply: backend_frame_reply(frame.clone()),
+            reply: backend_frame_reply(frame),
         })
     }
     if !entry.subscribers.is_empty() {
@@ -1118,13 +1118,8 @@ pub fn CallCoordinator.handle_call(
     health_json: str,
 ) -> DispatchAction needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
-    std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     coord.handle_call_with(
@@ -1154,13 +1149,8 @@ pub fn CallCoordinator.handle_call_with(
     filepicker_error: Option<(str, str)>,
 ) -> DispatchAction needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
-    std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if coord.shutting_down {
@@ -1251,7 +1241,7 @@ pub fn CallCoordinator.handle_call_with(
                 ) {
                     .Ok(.Some(result_json)) => {
                         let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
-                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        let _ = coord.cache.complete(now_ns, key, frame)
                         return .SendNow { frame }
                     }
                     .Ok(.None) => {
@@ -1272,7 +1262,7 @@ pub fn CallCoordinator.handle_call_with(
                     }
                     .Err((ename, emsg)) => {
                         let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
-                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        let _ = coord.cache.complete(now_ns, key, frame)
                         return .SendNow { frame }
                     }
                 }

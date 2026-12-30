@@ -1,7 +1,7 @@
 /// Install plan construction and idempotency checks for the host transaction.
 namespace installer
 
-fn capture_service(systemctl: str) -> Result<host.ServiceState, host_fs.HostFsError> needs { std.sys.Process } {
+priv fn capture_service(systemctl: str) -> Result<host.ServiceState, host_fs.HostFsError> needs { std.sys.Process } {
     let active = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
         .Ok(v) => v,
         .Err(err) => return .Err(err.clone()),
@@ -26,7 +26,7 @@ fn capture_service(systemctl: str) -> Result<host.ServiceState, host_fs.HostFsEr
     })
 }
 
-fn inactive_service() -> host.ServiceState {
+priv fn inactive_service() -> host.ServiceState {
     host.ServiceState {
         zerodeck_active: false,
         zerodeck_enabled: false,
@@ -35,14 +35,14 @@ fn inactive_service() -> host.ServiceState {
     }
 }
 
-struct TreeEntry {
+priv struct TreeEntry {
     source: str,
     destination: str,
     is_dir: bool,
     mode: u32,
 }
 
-fn scan_tree(source: str, destination: str, mut out: Vec<TreeEntry>) -> Result<(), host_fs.HostFsError> needs { std.sys.Fs } {
+priv fn scan_tree(source: str, destination: str, mut out: Vec<TreeEntry>) -> Result<(), host_fs.HostFsError> needs { std.sys.Fs } {
     out.push(TreeEntry { source: source.clone(), destination: destination.clone(), is_dir: true, mode: 0o755u32 })
     let entries = try {
         std.sys.Fs.list(source.clone())?
@@ -50,8 +50,8 @@ fn scan_tree(source: str, destination: str, mut out: Vec<TreeEntry>) -> Result<(
         e => return .Err(host_fs.io_error(source.clone(), e)),
     }
     for entry in entries {
-        let src = host.path_join(source.clone(), entry.name.clone())
-        let dst = host.path_join(destination.clone(), entry.name.clone())
+        let src = host.path_join(source, entry.name.clone())
+        let dst = host.path_join(destination, entry.name.clone())
         let observed = host_fs.lstat_optional(src.clone())
         let st = match move observed {
             .Ok(.Some(s)) => s,
@@ -78,7 +78,7 @@ fn scan_tree(source: str, destination: str, mut out: Vec<TreeEntry>) -> Result<(
     .Ok(())
 }
 
-fn update_env_content() -> Result<Vec<u8>, host_fs.HostFsError> needs { std.sys.Env } {
+priv fn update_env_content() -> Result<Vec<u8>, host_fs.HostFsError> needs { std.sys.Env } {
     let metadata = match std.sys.Env.var("ZERODECK_UPDATE_METADATA_URL") {
         .Some(v) => v,
         .None => DEFAULT_METADATA_URL.clone(),
@@ -94,7 +94,7 @@ fn update_env_content() -> Result<Vec<u8>, host_fs.HostFsError> needs { std.sys.
     .Ok(std.bytes.of_str(text))
 }
 
-fn keep_list_content(root: str, systemd_dir: str, config_dir: str) -> Vec<u8> {
+priv fn keep_list_content(root: str, systemd_dir: str, config_dir: str) -> Vec<u8> {
     let text = ""
     std.text.push(mut text, "${root}/**\n")
     for unit in units_list() {
@@ -109,7 +109,7 @@ fn keep_list_content(root: str, systemd_dir: str, config_dir: str) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
-fn state_content(generation: str, version: str, build_id: str, rollback_target: Option<str>) -> Vec<u8> {
+priv fn state_content(generation: str, version: str, build_id: str, rollback_target: Option<str>) -> Vec<u8> {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -141,7 +141,7 @@ fn state_content(generation: str, version: str, build_id: str, rollback_target: 
     std.bytes.of_str(w.finish())
 }
 
-fn build_plan(
+priv fn build_plan(
     cli: HostCli,
     wrapper: str,
     managed_root: str,
@@ -154,7 +154,7 @@ fn build_plan(
     transaction_id: std.Uuid,
     now_secs: u64,
     rollback_target: Option<str>,
-) -> Result<host_fs.InstallPlan, host_fs.HostFsError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Result<host_fs.InstallPlan, host_fs.HostFsError> needs { std.sys.Env, std.sys.Fs } {
     let plan = host_fs.InstallPlan.new(cli.root.clone(), transaction_id, true)
     plan.add_dir(cli.root.clone(), 0o755u32)
     plan.add_dir(host.path_join(cli.root.clone(), "generations"), 0o755u32)
@@ -174,8 +174,8 @@ fn build_plan(
     plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck-recover"), host.path_join(cli.controller_root.clone(), "bin/zerodeck-recover"), 0o755u32, false)
     plan.add_file(host.path_join(wrapper.clone(), "bin/zerodeck"), host.path_join(cli.controller_root.clone(), "bin/zerodeck"), 0o755u32, false)
     for unit in units_list() {
-        let src = host.path_join(host.path_join(wrapper.clone(), "systemd"), unit.clone())
-        let dst = host.path_join(cli.systemd_dir.clone(), unit.clone())
+        let src = host.path_join(host.path_join(wrapper, "systemd"), unit.clone())
+        let dst = host.path_join(cli.systemd_dir, unit.clone())
         plan.add_file(src, dst, 0o644u32, false)
     }
     let authorizer = host.path_join(wrapper.clone(), "polkit/zerodeck-authorize")
@@ -223,7 +223,7 @@ fn build_plan(
     plan.add_content(host.path_join(cli.root.clone(), "current"), std.bytes.of_str("${generation_id}\n"), 0o644u32, false)
     plan.add_content(
         host.path_join(cli.root.clone(), "state/update.json"),
-        state_content(generation_id.clone(), version.clone(), build_id.clone(), rollback_target.clone()),
+        state_content(generation_id.clone(), version.clone(), build_id.clone(), rollback_target),
         0o600u32,
         true,
     )
@@ -263,7 +263,7 @@ fn build_plan(
     .Ok(plan)
 }
 
-fn idempotent_same(
+priv fn idempotent_same(
     cli: HostCli,
     managed_identity: host.ReleaseIdentity,
     generation_id: str,

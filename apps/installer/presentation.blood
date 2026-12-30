@@ -16,21 +16,21 @@ pub fn resolve_theme(
     terminal.Theme.from_policy(mode, stdout_tty, no_color_env, term_dumb, ci_env)
 }
 
-fn env_no_color() -> bool needs { std.sys.Env } {
+priv fn env_no_color() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("NO_COLOR") {
         .Some(value) => value.len > 0u64,
         .None => false,
     }
 }
 
-fn env_term_dumb() -> bool needs { std.sys.Env } {
+priv fn env_term_dumb() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("TERM") {
         .Some(value) => value == "dumb",
         .None => false,
     }
 }
 
-fn env_ci() -> bool needs { std.sys.Env } {
+pub fn env_ci() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("CI") {
         .Some(value) => value.len > 0u64,
         .None => false,
@@ -179,7 +179,7 @@ pub fn compose_mapped_error(mapped: MappedError) -> str {
     out
 }
 
-fn first_colon(line: str) -> Option<u64> {
+priv fn first_colon(line: str) -> Option<u64> {
     if line.len == 0u64 {
         return .None
     }
@@ -191,7 +191,7 @@ fn first_colon(line: str) -> Option<u64> {
     }
 }
 
-fn style_colon_line(
+priv fn style_colon_line(
     theme: terminal.Theme,
     line: str,
     label_style: terminal.Style,
@@ -207,7 +207,7 @@ fn style_colon_line(
     }
 }
 
-fn style_output_line(theme: terminal.Theme, line: str) -> str {
+priv fn style_output_line(theme: terminal.Theme, line: str) -> str {
     if line.len == 0u64 {
         return "".clone()
     }
@@ -269,14 +269,12 @@ pub fn style_output(theme: terminal.Theme, text: str) -> str {
         return text.clone()
     }
     let parts = std.text.split(text, "\n")
-    let out: str = ""
-    let i = 0u64
-    while i < parts.len() {
+    let out = std.text.Builder.with_capacity(text.len + 16u64)
+    for i in 0u64..parts.len() {
         if i > 0u64 {
-            out.push("\n")
+            out.push_str("\n")
         }
-        out.push(style_output_line(theme, parts[i].clone()))
-        i = i + 1u64
+        out.push_str(style_output_line(theme, parts[i]))
     }
-    out
+    out.finish()
 }

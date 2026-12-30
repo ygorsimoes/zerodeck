@@ -5,7 +5,7 @@ namespace controller
 // logs — bounded, redacted journalctl output
 // ---------------------------------------------------------------------------
 
-fn ops_journal_arguments(follow: bool, lines: u16) -> Vec<str> {
+priv fn ops_journal_arguments(follow: bool, lines: u16) -> Vec<str> {
     let args = Vec.new<str>()
     args.push("--unit".clone())
     args.push("zerodeck.service".clone())
@@ -24,11 +24,11 @@ fn ops_journal_arguments(follow: bool, lines: u16) -> Vec<str> {
     args
 }
 
-fn ops_is_ascii_alnum(b: u8) -> bool {
+priv fn ops_is_ascii_alnum(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
-fn ops_lower_ascii(s: str) -> str {
+priv fn ops_lower_ascii(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     let i = 0u64
     while i < s.len() {
@@ -47,7 +47,7 @@ fn ops_lower_ascii(s: str) -> str {
     }
 }
 
-fn ops_assignment_prefix(word: str, key: str) -> Option<str> {
+priv fn ops_assignment_prefix(word: str, key: str) -> Option<str> {
     let lower = ops_lower_ascii(word.clone())
     let klen = key.len()
     if klen == 0u64 || lower.len() < klen + 2u64 {
@@ -55,7 +55,7 @@ fn ops_assignment_prefix(word: str, key: str) -> Option<str> {
     }
     let i = 0u64
     while i + klen < lower.len() {
-        if lower[i..i + klen].clone() == key.clone() {
+        if lower[i..i + klen].clone() == key {
             let boundary = i == 0u64 || !ops_is_ascii_alnum(lower.byte(i - 1u64))
                 || lower.byte(i - 1u64) == 63u8 || lower.byte(i - 1u64) == 38u8 || lower.byte(i - 1u64) == 58u8 || lower.byte(i - 1u64) == 59u8
             let after = i + klen
@@ -68,7 +68,7 @@ fn ops_assignment_prefix(word: str, key: str) -> Option<str> {
     .None
 }
 
-fn ops_redact_quoted_assignment(word: str, key: str) -> Option<str> {
+priv fn ops_redact_quoted_assignment(word: str, key: str) -> Option<str> {
     let lower = ops_lower_ascii(word.clone())
     let needle = "\"${key}\":\""
     let .Some(start) = ops_text_find(lower.clone(), needle.clone()) else { return .None }
@@ -79,7 +79,7 @@ fn ops_redact_quoted_assignment(word: str, key: str) -> Option<str> {
     }
 }
 
-fn ops_redact_log_line(line: str) -> str {
+priv fn ops_redact_log_line(line: str) -> str {
     let redact_next = false
     let words = Vec.new<str>()
     for word in line.split_whitespace() {
@@ -185,7 +185,7 @@ fn ops_redact_log_line(line: str) -> str {
     }
 }
 
-fn ops_dev_home_candidate(candidate: str) -> Option<str> needs { std.sys.Fs } {
+priv fn ops_dev_home_candidate(candidate: str) -> Option<str> needs { std.sys.Fs } {
     let marker = std.path.join_in(.Posix, candidate.clone(), "dev.env")
     let log = std.path.join_in(.Posix, candidate.clone(), "logs/daemon.log")
     let has_marker: bool = match (try std.sys.Fs.exists(marker.clone())) {
@@ -203,7 +203,7 @@ fn ops_dev_home_candidate(candidate: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-fn ops_dev_home_path_for(root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn ops_dev_home_path_for(root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     match ops_env_nonempty("ZERODECK_DEV_HOME") {
         .Some(dev) => return .Some(dev),
         .None => {}
@@ -253,11 +253,11 @@ fn ops_dev_home_path_for(root: str) -> Option<str> needs { std.sys.Env, std.sys.
     .None
 }
 
-fn ops_dev_home_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn ops_dev_home_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     ops_dev_home_path_for("".clone())
 }
 
-fn ops_logs_dev_path_hint() -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn ops_logs_dev_path_hint() -> str needs { std.sys.Env, std.sys.Fs } {
     match ops_dev_home_path() {
         .Some(dev) => std.path.join_in(.Posix, dev, "logs/daemon.log"),
         .None => match ops_env_nonempty("HOME") {
@@ -267,7 +267,7 @@ fn ops_logs_dev_path_hint() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-fn ops_render_log_lines(redacted_lines: Vec<str>, json: bool) -> Result<str, OpError> {
+priv fn ops_render_log_lines(redacted_lines: Vec<str>, json: bool) -> Result<str, OpError> {
     if json {
         let w = std.json.Writer.new()
         w.begin_object()
@@ -294,7 +294,7 @@ fn ops_render_log_lines(redacted_lines: Vec<str>, json: bool) -> Result<str, OpE
     }
 }
 
-fn ops_write_stdout_checked(bytes: [u8]) -> Result<(), OpError> needs { std.sys.Stdio } {
+priv fn ops_write_stdout_checked(bytes: [u8]) -> Result<(), OpError> needs { std.sys.Stdio } {
     if bytes.len == 0u64 {
         return .Ok(())
     }
@@ -310,20 +310,17 @@ fn ops_write_stdout_checked(bytes: [u8]) -> Result<(), OpError> needs { std.sys.
     }
 }
 
-fn ops_json_quote(s: str) -> str {
-    let w = std.json.Writer.new()
-    w.str(s)
-    w.finish()
-}
-
 /// Redacts one line and appends it to `out`. JSON follow output is newline-delimited so every
 /// emitted line is a complete JSON object even when the stream is interrupted.
-fn ops_stream_emit_line(line: str, json: bool, mut out: std.bytes.Bytes) {
+priv fn ops_stream_emit_line(line: str, json: bool, mut out: std.bytes.Bytes) {
     let redacted = ops_redact_log_line(line)
     if json {
-        out.push_str("{\"line\":")
-        out.push_str(ops_json_quote(redacted))
-        out.push_str("}\n")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("line", redacted)
+        w.end_object()
+        out.push_str(w.finish())
+        out.push_byte(10u8)
     } else {
         if redacted.len > 0u64 {
             out.push_str(redacted)
@@ -335,7 +332,7 @@ fn ops_stream_emit_line(line: str, json: bool, mut out: std.bytes.Bytes) {
 /// Streams a follow-mode child's stdout line by line, redacting each line and writing it
 /// immediately so `logs --follow` never buffers until the child exits. With `json`, emits one
 /// complete `{"line":"<redacted>"}` object per line (NDJSON).
-fn ops_follow_stream(
+priv fn ops_follow_stream(
     cmd: std.sys.Command,
     json: bool,
     spawn_prefix: str,
@@ -432,8 +429,11 @@ fn ops_follow_stream(
     .Ok("".clone())
 }
 
-fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio
+priv fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Result<str, OpError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio
 } {
     let path: str = std.path.join_in(.Posix, dev_home, "logs/daemon.log")
     let exists: bool = match (try std.sys.Fs.exists(path.clone())) {
@@ -487,14 +487,20 @@ fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Res
 /// renders a JSON `lines` object, NDJSON objects for `--follow --json`, or plain text. Fails with
 /// guidance when journalctl cannot be run or access is denied.
 pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio
 } {
     op_logs_at("".clone(), follow, lines, json)
 }
 
 /// Like `op_logs`, but also detects a dev home from the explicit `--root` path and its parent.
 pub fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio
 } {
     let result: Result<str, OpError> = {
         match ops_dev_home_path_for(root) {

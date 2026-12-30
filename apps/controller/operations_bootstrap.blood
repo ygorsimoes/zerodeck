@@ -79,7 +79,7 @@ priv fn bootstrap_opt_gen_id(raw: Option<str>) -> Option<state.GenerationId> {
     }
 }
 
-priv fn bootstrap_journal_committed(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn bootstrap_journal_committed(root: str) -> bool needs { std.sys.Fs } {
     match host_fs.read_journal(root.clone()) {
         .Ok(.Some(j)) => match host_fs.read_marker(root.clone()) {
             .Ok(marker) => match journal.decide(journal.State { journal: j, marker }) {
@@ -102,7 +102,7 @@ priv fn bootstrap_state_for_prepare(
 ) -> state.UpdateState {
     let generation = bootstrap_gen_id(generation_text)
     let previous = bootstrap_opt_gen_id(previous_text)
-    let rollback_target = bootstrap_opt_gen_id(rollback_text.clone())
+    let rollback_target = bootstrap_opt_gen_id(rollback_text)
     let confirmed_snapshot = st.confirmed.clone()
     let selection: state.Selection = match confirmed_snapshot.clone() {
         .Some(c) => c.selection.clone(),
@@ -112,7 +112,7 @@ priv fn bootstrap_state_for_prepare(
         .Some(c) => c.data_schema,
         .None => info.data_schema,
     }
-    let pending = state.runtime_pending(tx_id.clone(), previous.clone(), generation.clone(), .Prepared)
+    let pending = state.runtime_pending(tx_id.clone(), previous, generation, .Prepared)
     pending.rollback_target = rollback_target.clone()
     pending.selection = selection
     pending.data_schema = data_schema
@@ -172,7 +172,8 @@ priv fn bootstrap_confirm_applied(
 }
 
 priv fn bootstrap_confirm_from_pending(root: str) -> Result<host.BootstrapOutcome, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env
+    std.sys.Fs,
+    std.sys.Clock
 } {
     let st = match read_state_or_empty(root.clone()) {
         .Ok(v) => v,
@@ -254,7 +255,7 @@ priv fn bootstrap_confirm_from_pending(root: str) -> Result<host.BootstrapOutcom
         .Some(p) => .Some(p.id),
         .None => .None,
     }
-    let next = bootstrap_confirm_applied(st, outcome.clone(), tx_uuid)
+    let next = bootstrap_confirm_applied(st, outcome, tx_uuid)
     match write_state(root.clone(), next) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
@@ -269,7 +270,7 @@ priv fn bootstrap_inner(
     check: bool,
     prepare: bool,
     confirm: bool,
-) -> Result<str, OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+) -> Result<str, OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !doc_dir_exists(root.clone()) {
         return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>"))
     }
@@ -287,7 +288,7 @@ priv fn bootstrap_inner(
     let .Some(generation) = ops_parse_generation_id(gen_text.clone()) else {
         return .Err(op_fail("invalid generation digest `${gen_text}`"))
     }
-    let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+    let .Some(info) = read_generation_release(root.clone(), generation) else {
         return .Err(op_fail("generation ${gen_text} is not installed or failed integrity verification"))
     }
     let st = match read_state_or_empty(root.clone()) {
@@ -375,12 +376,12 @@ priv fn bootstrap_inner(
         .Ok(j) => j,
         .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
     }
-    let prepared = bootstrap_state_for_prepare(st.clone(), gen_text.clone(), outcome.previous.clone(), outcome.rollback_target.clone(), tx_uuid.clone(), info.clone())
-    match write_state(root.clone(), prepared.clone()) {
+    let prepared = bootstrap_state_for_prepare(st.clone(), gen_text.clone(), outcome.previous, outcome.rollback_target, tx_uuid.clone(), info)
+    match write_state(root.clone(), prepared) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
-    match write_current(root.clone(), generation.clone()) {
+    match write_current(root.clone(), generation) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
@@ -394,7 +395,7 @@ priv fn bootstrap_inner(
         .None => .None,
     }
     switched.pending = switched_pending
-    match write_state(root.clone(), switched.clone()) {
+    match write_state(root.clone(), switched) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
@@ -408,7 +409,7 @@ priv fn bootstrap_inner(
         changed: true,
         confirmed: true,
     }
-    let final_state = bootstrap_confirm_applied(switched, confirmed_outcome.clone(), .Some(tx_uuid.clone()))
+    let final_state = bootstrap_confirm_applied(switched, confirmed_outcome, .Some(tx_uuid.clone()))
     match write_state(root.clone(), final_state) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
@@ -432,7 +433,7 @@ pub fn op_bootstrap(
     check: bool,
     prepare: bool,
     confirm: bool,
-) -> OpOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+) -> OpOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     op_from_result(bootstrap_inner(root, generation_text, convert, check, prepare, confirm))
 }
 
@@ -538,7 +539,7 @@ priv fn adopt_path_secure(path: str) -> bool needs { std.sys.Fs, std.sys.Process
 }
 
 priv fn adopt_read_json_str(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
-    let bytes = match host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, false) {
+    let bytes = match host_fs.read_regular_bounded(path, 1024u64 * 1024u64, false) {
         .Ok(b) => b,
         .Err(_) => return .None,
     }
@@ -727,7 +728,7 @@ priv fn adopt_extract_zip(archive_path: str, raw_dir: str) -> Result<Option<str>
             .Ok(()) => {}
             .Err(_) => return .Err(op_fail("archive entry has unsafe writable permissions")),
         }
-        let dest = host.path_join(raw_dir.clone(), entry.path.clone())
+        let dest = host.path_join(raw_dir, entry.path.clone())
         if entry.is_dir {
             match host_fs.create_dir_mode(dest.clone(), 0o755u32) {
                 .Ok(()) => {}
@@ -795,7 +796,7 @@ priv fn adopt_extract_and_publish(
     archive_temp: str,
     decision: host.AdoptionDecision,
     replaced: bool,
-) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Random } {
     let plugins_dir = host.path_join(plugin_root.clone(), "plugins".clone())
     match host_fs.create_dir_mode(plugins_dir.clone(), 0o755u32) {
         .Ok(()) => {}
@@ -883,7 +884,9 @@ pub fn op_adopt_plugin(
     expected_opt: Option<str>,
     systemctl: str,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Process
 } {
     op_from_result(adopt_inner(update_root, plugin_root_opt, archive_opt, sha256_opt, directory_opt, expected_opt, systemctl))
 }
@@ -897,7 +900,9 @@ priv fn adopt_inner(
     expected_opt: Option<str>,
     systemctl: str,
 ) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Process
 } {
     let .Some(plugin_root_raw) = plugin_root_opt else {
         return .Err(main_usage("the following required arguments were not provided: --plugin-root <PLUGIN_ROOT>"))
@@ -1018,10 +1023,10 @@ priv fn adopt_inner(
                 let prefix = ".${directory}.previous-".clone()
                 for entry in entries {
                     let name = entry.name.clone()
-                    if name.starts_with(prefix.clone()) {
-                        previous_backups.push(host.path_join(plugins_dir.clone(), name.clone()))
+                    if name.starts_with(prefix) {
+                        previous_backups.push(host.path_join(plugins_dir, name.clone()))
                     } else if name.ends_with(".extract-staging") {
-                        stale_staging.push(host.path_join(plugins_dir.clone(), name.clone()))
+                        stale_staging.push(host.path_join(plugins_dir, name.clone()))
                     }
                 }
             }

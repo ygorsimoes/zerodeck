@@ -50,7 +50,7 @@ priv fn watch_collect_files(base: str, rel_dir: str, mut backend: Vec<inventory.
             .Err(_) => continue,
         }
         if st.kind is .Dir {
-            watch_collect_files(base.clone(), rel, mut backend, mut frontend)
+            watch_collect_files(base, rel, mut backend, mut frontend)
         } else if st.kind is .File {
             let modified_ms: Option<u64> = if st.modified.ns > 0i64 {
                 .Some(st.modified.ns.to_u64() / 1_000_000u64)
@@ -169,7 +169,6 @@ pub fn watch_tick_locked(
     now_ns: u64,
 ) -> Vec<WatchEvent> needs {
     std.sys.Fs,
-    std.sys.Clock,
     std.sys.Process,
     processes.SpawnHost,
     std.sys.Net,
@@ -232,7 +231,7 @@ pub fn watch_tick_locked(
         }
         // Periodically rescan once per plugin; compare both scopes from that single pass.
         let (next_b, next_f) = watch_scan_plugin(state.coord.plugins[i].dir.clone())
-        if inventory.snapshot_changed(old[bi].stamps.clone(), next_b.clone()) {
+        if inventory.snapshot_changed(old[bi].stamps.clone(), next_b) {
             state.watch.pending = inventory.mark_dirty(
                 state.watch.pending,
                 dir_name.clone(),
@@ -240,7 +239,7 @@ pub fn watch_tick_locked(
                 now_ms,
             )
         }
-        if inventory.snapshot_changed(old[fi].stamps.clone(), next_f.clone()) {
+        if inventory.snapshot_changed(old[fi].stamps.clone(), next_f) {
             state.watch.pending = inventory.mark_dirty(
                 state.watch.pending,
                 dir_name.clone(),

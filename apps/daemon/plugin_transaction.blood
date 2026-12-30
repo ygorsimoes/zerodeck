@@ -161,7 +161,7 @@ pub fn rollback_replacement(
         let _ = stop_worker_by_name(mut workers, cname.clone())
         coord.discard_and_queue_outputs(now_ns, cname)
     }
-    let restored_ok = restore_pending_trees(pending.clone())
+    let restored_ok = restore_pending_trees(pending)
     if restored_ok {
         remove_path_quiet(pending.journal_path.clone())
     }
@@ -175,16 +175,16 @@ pub fn rollback_replacement(
     }
     match discover_single_plugin(pending.target_path.clone(), pending.directory.clone()) {
         .Ok(restored) => {
-            replace_plugin_entry(mut coord, restored.clone())
+            replace_plugin_entry(mut coord, restored)
             if keep_worker
                 && had_running_worker
                 && !restored.passive
                 && !coord.safe_mode
-                && !coord_plugin_is_disabled(coord.clone(), restored.name.clone())
+                && !coord_plugin_is_disabled(coord, restored.name.clone())
                 && (coord.python_host_ready || restored.has_native_backend)
             {
                 coord.plugin_generation = coord.plugin_generation + 1u64
-                match spawn_plugin_worker(eff_cfg, restored.clone(), coord.plugin_generation) {
+                match spawn_plugin_worker(eff_cfg, restored, coord.plugin_generation) {
                     .Ok(w) => {
                         plugin_failure_clear(mut coord, restored.name.clone())
                         note_plugin_spawned(mut coord, restored.name.clone(), now_ns)
@@ -224,14 +224,14 @@ pub fn finalize_swapped_install(
     std.sys.Process,
     storage.SafeFs,
 } {
-    let published = match plugins.on_published(pending.journal.clone()) {
+    let published = match plugins.on_published(pending.journal) {
         .Ok(j) => j,
         .Err(err) => {
             rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
             return .Err(install_error_code(err))
         }
     }
-    if write_journal(pending.journal_path.clone(), published.clone()) is .Err(_) {
+    if write_journal(pending.journal_path.clone(), published) is .Err(_) {
         rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
         return .Err(("BackendError", "cannot record plugin install publication".clone()))
     }
@@ -255,14 +255,14 @@ pub fn finalize_swapped_install(
 
     let should_verify = !discovered.passive
         && !coord.safe_mode
-        && !coord_plugin_is_disabled(coord.clone(), discovered.name.clone())
+        && !coord_plugin_is_disabled(coord, discovered.name.clone())
         && (coord.python_host_ready || discovered.has_native_backend)
 
     let candidate_workers = Vec.new_linear<PluginWorker>()
     defer stop_all_workers(move candidate_workers)
     if should_verify {
         coord.plugin_generation = coord.plugin_generation + 1u64
-        match spawn_plugin_worker(eff_cfg.clone(), discovered.clone(), coord.plugin_generation) {
+        match spawn_plugin_worker(eff_cfg, discovered, coord.plugin_generation) {
             .Ok(w) => {
                 candidate_workers.push_linear(move w)
             }
@@ -282,7 +282,7 @@ pub fn finalize_swapped_install(
         }
     }
 
-    let confirmed = match plugins.on_confirmed(published.clone()) {
+    let confirmed = match plugins.on_confirmed(published) {
         .Ok(j) => j,
         .Err(err) => {
             let drained = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
@@ -300,7 +300,7 @@ pub fn finalize_swapped_install(
             return .Err(install_error_code(err))
         }
     }
-    match write_journal(published_pending.journal_path.clone(), confirmed.clone()) {
+    match write_journal(published_pending.journal_path.clone(), confirmed) {
         .Ok(()) => {}
         .Err(err) => {
             let drained = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
@@ -335,17 +335,17 @@ pub fn finalize_swapped_install(
     }
     plugin_failure_clear(mut coord, discovered.name.clone())
     clear_plugin_restart(mut coord, discovered.name.clone())
-    replace_plugin_entry(mut coord, discovered.clone())
+    replace_plugin_entry(mut coord, discovered)
 
     if keep_worker && candidate_workers.len_linear() > 0u64 {
         let ready = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
         for w in move ready {
-            note_plugin_spawned(mut coord, discovered.name.clone(), now_ns)
+            note_plugin_spawned(mut coord, discovered.name, now_ns)
             workers.push_linear(move w)
         }
     }
 
-    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version.clone())},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(published_pending.replaced)}}"
+    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version)},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(published_pending.replaced)}}"
     .Ok(outcome)
 }
 
@@ -386,7 +386,7 @@ test "W3-2.5 failed confirmation journal write rolls back candidate and restores
         coord.python_host_ready = false
         let workers = Vec.new_linear<PluginWorker>()
         defer stop_all_workers(move workers)
-        let eff_cfg = config_from_coord(coord.clone())
+        let eff_cfg = config_from_coord(coord)
 
         // Rollback restores 1.0.0 and removes the backup, journal, and staging directory.
         rollback_replacement(mut coord, mut workers, eff_cfg, pending, .Some("TxPlug"), false, false, 1000u64)
@@ -414,7 +414,7 @@ test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconn
         let act = coord.handle_call_with(
             t0,
             42u64,
-            scope.clone(),
+            scope,
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 10u64,
@@ -477,7 +477,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             let act = coord.handle_call_with(
                 t0,
                 1u64,
-                scope.clone(),
+                scope,
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,
@@ -495,7 +495,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
         let seventeenth = coord.handle_call_with(
             t0,
             1u64,
-            scope.clone(),
+            scope,
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 17u64,

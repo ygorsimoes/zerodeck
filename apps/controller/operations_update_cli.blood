@@ -90,7 +90,7 @@ pub fn op_update_with_urls(
                 .None => {}
             }
         }
-        let channel = match ops_resolve_channel(channel_req.clone(), updater_state.clone()) {
+        let channel = match ops_resolve_channel(channel_req, updater_state) {
             .Ok(ch) => ch,
             .Err(err) => return op_from_result(.Err(err)),
         }
@@ -148,12 +148,12 @@ pub fn op_update_with_urls(
         }
         let config_dir = ops_config_dir()
         let metadata_opt = ops_update_url_opt(
-            metadata_override.clone(),
+            metadata_override,
             "ZERODECK_UPDATE_METADATA_URL".clone(),
             config_dir.clone(),
         )
         let targets_opt = ops_update_url_opt(
-            targets_override.clone(),
+            targets_override,
             "ZERODECK_UPDATE_TARGETS_URL".clone(),
             config_dir,
         )
@@ -164,7 +164,7 @@ pub fn op_update_with_urls(
             match ops_online_update(
                 root.clone(),
                 channel.clone(),
-                updater_state.clone(),
+                updater_state,
                 check_only,
                 read_only,
                 json,
@@ -199,7 +199,7 @@ pub fn op_update_with_urls(
         let .Some(generation) = ops_parse_generation_id(rel.digest.clone()) else {
             return op_from_result(.Err(op_fail("authorized release digest is invalid")))
         };
-        let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+        let .Some(info) = read_generation_release(root.clone(), generation) else {
             return op_from_result(.Err(op_fail("candidate ${generation.as_str()} is staged but the generation is not installed")))
         };
         if apply {

@@ -5,7 +5,7 @@ const DASH_ALT_ENTER: str = "\x1b[?1049h\x1b[?25l"
 const DASH_ALT_LEAVE: str = "\x1b[?25h\x1b[?1049l\x1b[0m"
 const DASH_HOME: str = "\x1b[H"
 
-fn dash_write(s: str) -> Result<(), str> needs { std.sys.Stdio } {
+priv fn dash_write(s: str) -> Result<(), str> needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str(s.clone())
     let res: Result<(), std.sys.IoError> = try {
         std.sys.Stdio.write_out(bytes.view_of())?
@@ -19,11 +19,11 @@ fn dash_write(s: str) -> Result<(), str> needs { std.sys.Stdio } {
     }
 }
 
-fn dash_write_ignore(s: str) needs { std.sys.Stdio } {
+priv fn dash_write_ignore(s: str) needs { std.sys.Stdio } {
     let _ = dash_write(s)
 }
 
-fn dash_size() -> (u64, u64) needs { std.sys.Tty } {
+priv fn dash_size() -> (u64, u64) needs { std.sys.Tty } {
     let fd: std.os.Fd = std.os.from_raw(1i32)
     let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
     let _ = std.os.into_raw(move fd)
@@ -37,7 +37,7 @@ fn dash_size() -> (u64, u64) needs { std.sys.Tty } {
     }
 }
 
-fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Tty } {
+priv fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Tty } {
     let fd: std.os.Fd = std.os.from_raw(0)
     let res: Result<std.sys.TtyMode, std.sys.IoError> = try {
         .Ok(std.sys.Tty.raw_mode(fd)?)
@@ -51,7 +51,7 @@ fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Tty } {
     }
 }
 
-fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+priv fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
     let fd: std.os.Fd = std.os.from_raw(0)
     let res: Result<(), std.sys.IoError> = try {
         std.sys.Tty.restore(fd, mode)?
@@ -63,14 +63,14 @@ fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
     let _ = std.os.into_raw(move fd)
 }
 
-fn dash_euid() -> u32 {
+priv fn dash_euid() -> u32 {
     match std.os.current_euid() {
         .Some(v) => v,
         .None => 1000u32,
     }
 }
 
-fn dash_ctx(cli: Cli) -> terminal.CommandContext {
+priv fn dash_ctx(cli: Cli) -> terminal.CommandContext {
     terminal.CommandContext {
         controller: cli.controller.clone(),
         root: cli.root.clone(),
@@ -79,7 +79,7 @@ fn dash_ctx(cli: Cli) -> terminal.CommandContext {
     }
 }
 
-fn dash_theme(cli: Cli) -> terminal.Theme needs { std.sys.Env } {
+priv fn dash_theme(cli: Cli) -> terminal.Theme needs { std.sys.Env } {
     let env_no_color: bool = match std.sys.Env.var("NO_COLOR") {
         .Some(v) => v.len > 0u64,
         .None => false,
@@ -91,7 +91,7 @@ fn dash_theme(cli: Cli) -> terminal.Theme needs { std.sys.Env } {
     }
 }
 
-fn dash_load_status(cli: Cli) -> terminal.Load<terminal.StatusView> needs { std.sys.Fs, std.sys.Clock } {
+priv fn dash_load_status(cli: Cli) -> terminal.Load<terminal.StatusView> needs { std.sys.Fs } {
     let text = match read_state(cli.root.clone()) {
         .Ok(.Some(state)) => {
             let status = build_controller_status(cli.root.clone(), state)
@@ -106,15 +106,15 @@ fn dash_load_status(cli: Cli) -> terminal.Load<terminal.StatusView> needs { std.
     }
 }
 
-fn dash_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+priv fn dash_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
         .None => .None,
     }
 }
 
-fn dash_load_doctor(cli: Cli) -> terminal.Load<terminal.DoctorView>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn dash_load_doctor(cli: Cli) -> terminal.Load<terminal.DoctorView>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let plugin_root: str = match cli.plugin_root.clone() {
         .Some(v) => v,
         .None => dash_env_nonempty("PRIVILEGED_PATH") ?? DEFAULT_HOMEBREW.clone(),
@@ -137,8 +137,11 @@ fn dash_load_doctor(cli: Cli) -> terminal.Load<terminal.DoctorView>
     }
 }
 
-fn dash_load_logs(cli: Cli) -> terminal.Load<str> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+priv fn dash_load_logs(cli: Cli) -> terminal.Load<str> needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process
 } {
     let _ = cli
     let out = op_logs(false, 200u16, false)
@@ -149,8 +152,9 @@ fn dash_load_logs(cli: Cli) -> terminal.Load<str> needs {
     .Ready(out.stdout)
 }
 
-fn dash_load_qam(cli: Cli) -> terminal.Load<terminal.QamView> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+priv fn dash_load_qam(cli: Cli) -> terminal.Load<terminal.QamView> needs {
+    std.sys.Env,
+    std.sys.Fs
 } {
     let out = op_qam(cli.root.clone(), "status".clone(), true)
     if out.exit_code != 0u8 {
@@ -166,7 +170,7 @@ fn dash_load_qam(cli: Cli) -> terminal.Load<terminal.QamView> needs {
     }
 }
 
-fn dash_action_cli(cli: Cli, action: terminal.Action) -> Cli {
+priv fn dash_action_cli(cli: Cli, action: terminal.Action) -> Cli {
     let next = cli.clone()
     next.json = false
     next.check = false
@@ -218,34 +222,34 @@ fn dash_action_cli(cli: Cli, action: terminal.Action) -> Cli {
     next
 }
 
-fn dash_apply_loads(
+priv fn dash_apply_loads(
     mut machine: terminal.Machine,
     cli: Cli,
     reload: terminal.ReloadTargets,
-) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if reload.status {
-        let load = dash_load_status(cli.clone())
+        let load = dash_load_status(cli)
         let generation = machine.status_generation()
         let _ = machine.apply_update(.Status { generation, load })
     }
     if reload.doctor {
-        let load = dash_load_doctor(cli.clone())
+        let load = dash_load_doctor(cli)
         let generation = machine.status_generation()
         let _ = machine.apply_update(.Doctor { generation, load })
     }
     if reload.logs {
-        let load = dash_load_logs(cli.clone())
+        let load = dash_load_logs(cli)
         let generation = machine.logs_generation()
         let _ = machine.apply_update(.Logs { generation, load })
     }
 }
 
-fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+priv fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
     dash_restore_raw(mode)
     dash_write_ignore(DASH_ALT_LEAVE)
 }
 
-fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.Stdio } {
+priv fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.Stdio } {
     match dash_enter_raw() {
         .Ok(mode) => {
             dash_write_ignore(DASH_HOME)
@@ -256,8 +260,8 @@ fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.Stdio }
     }
 }
 
-fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { std.sys.Stdio } {
-    let frame = terminal.render_ansi(machine.clone(), ctx)
+priv fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { std.sys.Stdio } {
+    let frame = terminal.render_ansi(machine, ctx)
     dash_write_ignore(DASH_HOME)
     dash_write_ignore(frame)
 }
@@ -270,9 +274,9 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost,
     trust_crypto.SodiumHost
 } {
-    let ctx = dash_ctx(cli.clone())
+    let ctx = dash_ctx(cli)
     let (cols, rows) = dash_size()
-    let machine = terminal.Machine.with_theme_size(dash_theme(cli.clone()), cols, rows)
+    let machine = terminal.Machine.with_theme_size(dash_theme(cli), cols, rows)
     let saved_mode: std.sys.TtyMode = match dash_enter_raw() {
         .Ok(mode) => mode,
         .Err(err) => return op_from_result(.Err(op_fail(err))),
@@ -284,9 +288,9 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
             return op_from_result(.Err(op_fail(err)))
         }
     }
-    dash_draw(machine, ctx.clone())
+    dash_draw(machine, ctx)
     let start = machine.start_effects()
-    dash_apply_loads(mut machine, cli.clone(), start.reload)
+    dash_apply_loads(mut machine, cli, start.reload)
     dash_draw(machine, ctx)
     let decoder = terminal.KeyDecoder.new()
     let active_mode = saved_mode
@@ -313,11 +317,11 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
                 break
             }
             if effect.reload.status || effect.reload.doctor || effect.reload.logs {
-                dash_apply_loads(mut machine, cli.clone(), effect.reload)
+                dash_apply_loads(mut machine, cli, effect.reload)
             }
             if effect.load_qam {
                 dash_suspend(active_mode)
-                let load = dash_load_qam(cli.clone())
+                let load = dash_load_qam(cli)
                 let _ = machine.apply_update(.Qam { load })
                 match dash_resume() {
                     .Some(new_mode) => active_mode = new_mode,
@@ -330,7 +334,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
             match effect.action {
                 .Some(action) => {
                     dash_suspend(active_mode)
-                    let action_cli = dash_action_cli(cli.clone(), action)
+                    let action_cli = dash_action_cli(cli, action)
                     let result = main_dispatch(action_cli)
                     if result.exit_code == 0u8 {
                         machine.set_message("Action completed.")
@@ -355,7 +359,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
                         }
                     }
                     let refresh = machine.refresh_effects()
-                    dash_apply_loads(mut machine, cli.clone(), refresh.reload)
+                    dash_apply_loads(mut machine, cli, refresh.reload)
                 }
                 .None => {}
             }
@@ -363,7 +367,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
                 quit = true
                 break
             }
-            dash_draw(machine, ctx.clone())
+            dash_draw(machine, ctx)
         }
         if quit || machine.should_quit() {
             break
@@ -372,7 +376,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
         if new_cols != machine.width() || new_rows != machine.height() {
             let resize = machine.handle_event(.Resize { width: new_cols, height: new_rows })
             if resize.redraw {
-                dash_draw(machine, ctx.clone())
+                dash_draw(machine, ctx)
             }
         }
     }

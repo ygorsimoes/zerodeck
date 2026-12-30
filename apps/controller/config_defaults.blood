@@ -25,14 +25,14 @@ pub struct ControllerDefaults {
     pub homebrew: str,
 }
 
-fn ctl_nonempty(value: Option<str>) -> Option<str> {
+priv fn ctl_nonempty(value: Option<str>) -> Option<str> {
     match value {
         .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
     }
 }
 
-fn ctl_join(base: str, child: str) -> str {
+priv fn ctl_join(base: str, child: str) -> str {
     if base.len == 0u64 {
         return child.clone()
     }
@@ -44,7 +44,7 @@ fn ctl_join(base: str, child: str) -> str {
 
 /// Resolves the controller root, controller executable and homebrew directory.
 pub fn resolve_controller_defaults(input: ControllerDefaultsInput) -> ControllerDefaults {
-    let data_base: str = match ctl_nonempty(input.xdg_data_home.clone()) {
+    let data_base: str = match ctl_nonempty(input.xdg_data_home) {
         .Some(v) => v,
         .None => if input.home.len > 0u64 {
             ctl_join(input.home.clone(), ".local/share".clone())
@@ -58,22 +58,22 @@ pub fn resolve_controller_defaults(input: ControllerDefaultsInput) -> Controller
         "/home/.zerodeck".clone()
     }
     let managed: bool = input.managed_root_exists || input.euid == 0u32
-    let dev_home: Option<str> = ctl_nonempty(input.dev_home.clone())
-    let root: str = match ctl_nonempty(input.update_root.clone()) {
+    let dev_home: Option<str> = ctl_nonempty(input.dev_home)
+    let root: str = match ctl_nonempty(input.update_root) {
         .Some(r) => r,
         .None => match dev_home.clone() {
             .Some(dev) => ctl_join(dev, "update-root".clone()),
             .None => if managed { DEFAULT_ROOT.clone() } else { data_dir.clone() },
         },
     }
-    let controller: str = match ctl_nonempty(input.controller.clone()) {
+    let controller: str = match ctl_nonempty(input.controller) {
         .Some(c) => c,
         .None => match dev_home.clone() {
             .Some(dev) => ctl_join(ctl_join(dev, "bin".clone()), "zerodeckctl".clone()),
             .None => ctl_join(ctl_join(root.clone(), "bin".clone()), "zerodeckctl".clone()),
         },
     }
-    let homebrew: str = match ctl_nonempty(input.unprivileged_path.clone()) {
+    let homebrew: str = match ctl_nonempty(input.unprivileged_path) {
         .Some(p) => p,
         .None => match dev_home {
             .Some(dev) => dev,

@@ -1,7 +1,7 @@
 /// Mapping host filesystem, activation, and refusal errors to installer diagnostics.
 namespace installer
 
-fn map_activation_failure(detail: str) -> MappedError {
+priv fn map_activation_failure(detail: str) -> MappedError {
     MappedError {
         stage: "daemon_readiness".clone(),
         code: "DAEMON_READINESS_FAILED".clone(),
@@ -69,7 +69,7 @@ pub fn map_fs_error(err: host_fs.HostFsError) -> MappedError {
 
 /// Converts a native host transaction refusal into the installer's mapped error type.
 pub fn map_refusal(refusal: host.InstallRefusal) -> MappedError {
-    let code_text = host.InstallRefusal.code(refusal.clone())
+    let code_text = host.InstallRefusal.code(refusal)
     let detail = match refusal {
         .DigestMismatch { label } => "SHA-256 digest mismatch for ${label} archive",
         .IdentityPairMismatch => "the manual and managed archives identify different releases",

@@ -59,14 +59,14 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
         if keys[i] == key {
             found = true
             if final_seg {
-                ob.push(key.clone(), value.clone())
+                ob.push(key, value)
             } else {
                 let child = values[i].clone()
                 if !(child is .Object { .. }) {
                     return .Err("invalid setting: `${full_path}` traverses a non-object")
                 }
-                let updated = json_set_path(child, segments.clone(), idx + 1u64, value.clone(), full_path.clone())?
-                ob.push(key.clone(), updated)
+                let updated = json_set_path(child, segments, idx + 1u64, value, full_path)?
+                ob.push(key, updated)
             }
         } else {
             ob.push(keys[i].clone(), values[i].clone())
@@ -74,11 +74,11 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
     }
     if !found {
         if final_seg {
-            ob.push(key.clone(), value.clone())
+            ob.push(key, value)
         } else {
             let empty = std.json.object().finish()
-            let updated = json_set_path(empty, segments.clone(), idx + 1u64, value.clone(), full_path.clone())?
-            ob.push(key.clone(), updated)
+            let updated = json_set_path(empty, segments, idx + 1u64, value, full_path)?
+            ob.push(key, updated)
         }
     }
     .Ok(ob.finish())
@@ -104,7 +104,7 @@ pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Resul
     } else {
         std.json.object().finish()
     }
-    let updated = json_set_path(obj_root, segments, 0u64, value, key.clone())?
+    let updated = json_set_path(obj_root, segments, 0u64, value, key)?
     .Ok(std.json.encode(updated))
 }
 
@@ -151,7 +151,7 @@ priv fn update_status_reply_json(coord: CallCoordinator) -> str {
         .None => "{\"outcome\":\"never\"}",
         .Some(raw) => {
             let parsed_opt: Option<std.json.Value> = try {
-                .Some(std.json.Value.parse(raw.clone())?)
+                .Some(std.json.Value.parse(raw)?)
             } catch {
                 std.json.Bad { .. } => .None,
             }
@@ -234,13 +234,8 @@ pub fn dispatch_route(
     now_ns: u64,
 ) -> Result<str, (str, str)> needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
-    std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if route == "utilities/filepicker" {

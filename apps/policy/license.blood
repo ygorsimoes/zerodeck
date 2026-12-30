@@ -123,11 +123,11 @@ priv fn check_duplicate_keys(keys: [str], context: str, mut errors: Vec<str>) {
 
 priv fn json_field_display(v: std.json.Value) -> str {
     match v {
-        std.json.Value.Null => "None".clone(),
-        std.json.Value.Bool { value } => if value { "true".clone() } else { "false".clone() },
+        std.json.Value.Null => "None",
+        std.json.Value.Bool { value } => if value { "true" } else { "false" },
         std.json.Value.Number { value } => value.text.clone(),
         std.json.Value.Str { value } => value.clone(),
-        _ => "<non-string>".clone(),
+        _ => "<non-string>",
     }
 }
 

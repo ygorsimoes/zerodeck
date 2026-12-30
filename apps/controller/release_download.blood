@@ -13,11 +13,11 @@ pub struct NetDownloaded {
     pub size: u64,
 }
 
-fn net_open_create(path: str) -> Result<std.os.Fd, OpError> needs { std.sys.Fs } {
+priv fn net_open_create(path: str) -> Result<std.os.Fd, OpError> needs { std.sys.Fs } {
     net_open_create_mode(path, 0o600u32)
 }
 
-fn net_open_create_mode(path: str, mode: u32) -> Result<std.os.Fd, OpError> needs { std.sys.Fs } {
+priv fn net_open_create_mode(path: str, mode: u32) -> Result<std.os.Fd, OpError> needs { std.sys.Fs } {
     let res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Fs.open_mode_os(
             std.path.OsPath.from_str(path.clone()),
@@ -33,7 +33,7 @@ fn net_open_create_mode(path: str, mode: u32) -> Result<std.os.Fd, OpError> need
     }
 }
 
-fn net_set_fd_mode(fd: std.os.Fd, mode: u32) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn net_set_fd_mode(fd: std.os.Fd, mode: u32) -> Result<(), OpError> needs { std.sys.Fs } {
     if std.sys.Fs.native_fd(fd) is .None {
         return .Ok(())
     }
@@ -49,7 +49,7 @@ fn net_set_fd_mode(fd: std.os.Fd, mode: u32) -> Result<(), OpError> needs { std.
     }
 }
 
-fn net_close_fd(move fd: std.os.Fd) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn net_close_fd(move fd: std.os.Fd) -> Result<(), OpError> needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.close(move fd)?)
     } catch {
@@ -61,7 +61,7 @@ fn net_close_fd(move fd: std.os.Fd) -> Result<(), OpError> needs { std.sys.Fs } 
     }
 }
 
-fn net_remove_quiet(path: str) needs { std.sys.Fs } {
+priv fn net_remove_quiet(path: str) needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.remove(path.clone())?)
     } catch {
@@ -73,7 +73,7 @@ fn net_remove_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-fn net_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+priv fn net_remove_tree_quiet(path: str) needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.remove_tree(path.clone())?)
     } catch {
@@ -98,7 +98,13 @@ pub fn net_download_verified(
     expected_digest: str,
     total_timeout_ns: u64,
 ) -> Result<NetDownloaded, OpError> needs {
-    gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tls_native.TlsClient
+    gateway_fetch.HostResolver,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    tls_native.TlsClient
 } {
     if !net_valid_sha256(expected_digest.clone()) {
         return .Err(op_fail("authorized release digest is invalid"))
@@ -273,7 +279,7 @@ pub fn net_extract_release_archive(
     digest: str,
     expected_version: str,
     expected_build_id: str,
-) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Random } {
     let generation = match ops_parse_generation_id(digest.clone()) {
         .Some(id) => id,
         .None => return .Err(op_fail("authorized release digest is invalid")),
@@ -283,7 +289,7 @@ pub fn net_extract_release_archive(
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
     }
-    let final_dir = generation_dir(root.clone(), generation.clone())
+    let final_dir = generation_dir(root.clone(), generation)
     if doc_dir_exists(final_dir.clone()) {
         return .Ok(())
     }
@@ -343,7 +349,7 @@ pub fn net_extract_release_archive(
     .Ok(())
 }
 
-fn net_read_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
+priv fn net_read_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, OpError> needs { std.sys.Fs } {
     let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
         .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
     } catch {
@@ -355,7 +361,7 @@ fn net_read_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, OpError> needs
     }
 }
 
-fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(), str>, OpError> needs { std.sys.Fs } {
+priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(), str>, OpError> needs { std.sys.Fs } {
     let opened: Result<archives.TarReader, str> = try {
         .Ok(archives.TarReader.open(archive_path.clone())?)
     } catch {
@@ -381,7 +387,7 @@ fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(), str>
             .Ok(p) => p,
             .Err(_) => return .Ok(.Err("release archive contains an unsafe path".clone())),
         }
-        let dest = host.path_join(stage_dir.clone(), normalized.clone())
+        let dest = host.path_join(stage_dir, normalized.clone())
         let mode = entry.mode & 0o777u32
         match entry.kind {
             .Directory => {

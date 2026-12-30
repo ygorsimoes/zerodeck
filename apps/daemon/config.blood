@@ -109,7 +109,7 @@ pub fn parse_boolish(raw: str) -> bool {
         || raw == "ON"
 }
 
-fn join_path(base: str, child: str) -> str {
+priv fn join_path(base: str, child: str) -> str {
     if base.len() == 0u64 {
         return child.clone()
     }
@@ -119,7 +119,7 @@ fn join_path(base: str, child: str) -> str {
     "${base}/${child}"
 }
 
-fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(key) {
         .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
@@ -168,7 +168,7 @@ pub fn resolve_python_bin(override_bin: Option<str>) -> str needs { std.sys.Fs }
 
 /// Resolves the Python 3 interpreter from an override, then PATH entries (`~/.local/bin`, pyenv, uv),
 /// then standard locations.
-fn resolve_python_bin_with_path(override_bin: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn resolve_python_bin_with_path(override_bin: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     if override_bin is .Some(b) {
         if b.len() > 0u64 {
             return b.clone()
@@ -180,14 +180,14 @@ fn resolve_python_bin_with_path(override_bin: Option<str>) -> str needs { std.sy
     }
 }
 
-fn daemon_nonempty(value: Option<str>) -> Option<str> {
+priv fn daemon_nonempty(value: Option<str>) -> Option<str> {
     match value {
         .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
     }
 }
 
-fn daemon_user_data_zerodeck() -> str needs { std.sys.Env } {
+pub fn daemon_user_data_zerodeck() -> str needs { std.sys.Env } {
     match daemon_nonempty(std.sys.Env.var("XDG_DATA_HOME")) {
         .Some(base) => "${base}/zerodeck",
         .None => match daemon_nonempty(std.sys.Env.var("HOME")) {
@@ -197,7 +197,7 @@ fn daemon_user_data_zerodeck() -> str needs { std.sys.Env } {
     }
 }
 
-fn daemon_resolve_update_root() -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn daemon_resolve_update_root() -> str needs { std.sys.Env, std.sys.Fs } {
     match daemon_nonempty(std.sys.Env.var("ZERODECK_UPDATE_ROOT")) {
         .Some(root) => return root,
         .None => {}
@@ -220,7 +220,7 @@ fn daemon_resolve_update_root() -> str needs { std.sys.Env, std.sys.Fs } {
     daemon_user_data_zerodeck()
 }
 
-fn daemon_resolve_unpriv(user_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn daemon_resolve_unpriv(user_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     match daemon_nonempty(std.sys.Env.var("UNPRIVILEGED_PATH")) {
         .Some(path) => return path,
         .None => {}

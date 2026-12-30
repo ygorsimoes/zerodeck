@@ -25,7 +25,7 @@ pub fn list_filepicker_for_args(
         .Ok(q) => q,
         .Err(msg) => return .Err(("ValueError", msg)),
     }
-    let normalized = match inventory.normalize_query(query.clone()) {
+    let normalized = match inventory.normalize_query(query) {
         .Ok(q) => q,
         .Err(.FilterTooLong { max, .. }) => {
             return .Err(("ValueError", "filepicker filter exceeds maximum length of ${max} characters"))
@@ -88,7 +88,7 @@ pub fn list_filepicker_for_args(
             size: if is_dir { 0u64 } else { st.len },
             modified_ms: u64_from_ns(st.modified.ns),
         }
-        let accepted = inventory.accepts_entry(normalized.clone(), fact.clone())
+        let accepted = inventory.accepts_entry(normalized, fact)
         facts.push(fact)
         // A zero budget lists nothing and one accepted entry already proves truncation; larger
         // budgets must scan the full directory so sorting selects the true top entry set instead
@@ -100,25 +100,30 @@ pub fn list_filepicker_for_args(
     let selected = inventory.select_and_sort_entries(normalized, facts)
     let kept = selected.0
     let truncated = selected.1
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_str("{\"path\":${std.json.encode(canonical_dir.clone())},\"realpath\":${std.json.encode(canonical_dir.clone())},\"files\":[")
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("path", canonical_dir.clone())
+    w.field_str("realpath", canonical_dir.clone())
+    w.key("files")
+    w.begin_array()
     for i in 0u64..kept.len() {
-        if i > 0u64 {
-            out.push_byte(44u8)
-        }
         let fact = kept[i].clone()
         let entry_path = "${canonical_dir}/${fact.name}"
-        let rp = find_realpath(realpaths.clone(), fact.name.clone())
+        let rp = find_realpath(realpaths, fact.name.clone())
         let secs = fact.modified_ms.to_f64() / 1000.0
-        out.push_str("{\"name\":${std.json.encode(fact.name.clone())},\"path\":${std.json.encode(entry_path)},\"realpath\":${std.json.encode(rp)},\"isdir\":${json_bool(fact.is_dir)},\"size\":${fact.size},\"modified\":${std.json.encode(secs)}}")
+        w.begin_object()
+        w.field_str("name", fact.name.clone())
+        w.field_str("path", entry_path)
+        w.field_str("realpath", rp)
+        w.field_bool("isdir", fact.is_dir)
+        w.field_u64("size", fact.size)
+        w.field_f64("modified", secs)
+        w.end_object()
     }
-    out.push_str("],\"truncated\":${json_bool(truncated)}}")
-    let text = try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => return .Err(("BackendError", "failed to encode filepicker listing")),
-    }
-    .Ok(text)
+    w.end_array()
+    w.field_bool("truncated", truncated)
+    w.end_object()
+    .Ok(w.finish())
 }
 
 /// Admits one `utilities/filepicker` call through the replay cache and computes the jailed
@@ -188,11 +193,11 @@ pub fn handle_filepicker_call(
             } else {
                 ""
             }
-            let frame = match list_filepicker_for_args(call.args_json.clone(), coord.filepicker_roots.clone(), home) {
+            let frame = match list_filepicker_for_args(call.args_json.clone(), coord.filepicker_roots, home) {
                 .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json },
                 .Err((ename, emsg)) => replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg },
             }
-            let _ = coord.cache.complete(now_ns, key, frame.clone())
+            let _ = coord.cache.complete(now_ns, key, frame)
             .SendNow { frame }
         }
     }

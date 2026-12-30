@@ -16,25 +16,25 @@ pub const ADMIN_APPLY_ENV_FILE: str = "state/admin-apply.env"
 priv const ADMIN_MAX_STATE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 priv const ADMIN_LEGACY_SALT: u64 = 1_000_000_000u64
 
-fn admin_opt_str_json(value: Option<str>) -> str {
+priv fn admin_opt_str_json(value: Option<str>) -> str {
     match value {
         .Some(s) => std.json.encode(s),
-        .None => "null".clone(),
+        .None => "null",
     }
 }
 
-fn admin_opt_u64_json(value: Option<u64>) -> str {
+priv fn admin_opt_u64_json(value: Option<u64>) -> str {
     match value {
         .Some(n) => "${n}",
-        .None => "null".clone(),
+        .None => "null",
     }
 }
 
-fn admin_sat_sub(a: u64, b: u64) -> u64 {
+priv fn admin_sat_sub(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { 0u64 }
 }
 
-fn admin_secs_to_ns(secs: u64) -> u64 {
+priv fn admin_secs_to_ns(secs: u64) -> u64 {
     if secs > 18_446_744_073u64 {
         18_446_744_073_709_551_615u64
     } else {
@@ -42,7 +42,7 @@ fn admin_secs_to_ns(secs: u64) -> u64 {
     }
 }
 
-fn admin_now_secs() -> u64 needs { std.sys.Clock } {
+pub fn admin_now_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {
         0u64
@@ -51,12 +51,12 @@ fn admin_now_secs() -> u64 needs { std.sys.Clock } {
     }
 }
 
-fn admin_now_ns() -> u64 needs { std.sys.Clock } {
+priv fn admin_now_ns() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 { 0u64 } else { ns.to_u64() }
 }
 
-fn admin_read_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn admin_read_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
     match (try std.sys.Fs.lstat(path.clone())) {
         .Ok(st) => {
             if !(st.kind is .File) {
@@ -79,7 +79,7 @@ fn admin_read_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs 
     }
 }
 
-fn admin_root_path(root: str, rel: str) -> str {
+priv fn admin_root_path(root: str, rel: str) -> str {
     if root.len() == 0u64 {
         rel.clone()
     } else {
@@ -87,7 +87,7 @@ fn admin_root_path(root: str, rel: str) -> str {
     }
 }
 
-fn admin_parse_opt_str(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+priv fn admin_parse_opt_str(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
     match obj.get_view(key) {
         .None => .Ok(.None),
         .Some(v) => {
@@ -103,7 +103,7 @@ fn admin_parse_opt_str(obj: std.json.Value, key: str) -> Result<Option<str>, str
     }
 }
 
-fn admin_parse_opt_u64(obj: std.json.Value, key: str) -> Result<Option<u64>, str> {
+priv fn admin_parse_opt_u64(obj: std.json.Value, key: str) -> Result<Option<u64>, str> {
     match obj.get_view(key) {
         .None => .Ok(.None),
         .Some(v) => {
@@ -119,7 +119,7 @@ fn admin_parse_opt_u64(obj: std.json.Value, key: str) -> Result<Option<u64>, str
     }
 }
 
-fn admin_parse_req_str(obj: std.json.Value, key: str) -> Result<str, str> {
+priv fn admin_parse_req_str(obj: std.json.Value, key: str) -> Result<str, str> {
     match obj.get_view(key) {
         .Some(v) => match v.as_str() {
             .Some(s) => .Ok(s.clone()),
@@ -129,7 +129,7 @@ fn admin_parse_req_str(obj: std.json.Value, key: str) -> Result<str, str> {
     }
 }
 
-fn admin_parse_req_u64(obj: std.json.Value, key: str) -> Result<u64, str> {
+priv fn admin_parse_req_u64(obj: std.json.Value, key: str) -> Result<u64, str> {
     match obj.get_view(key) {
         .Some(v) => match v.as_u64() {
             .Some(n) => .Ok(n),
@@ -139,7 +139,7 @@ fn admin_parse_req_u64(obj: std.json.Value, key: str) -> Result<u64, str> {
     }
 }
 
-fn admin_parse_preview_scope(raw: str) -> Option<admin.PreviewScope> {
+priv fn admin_parse_preview_scope(raw: str) -> Option<admin.PreviewScope> {
     if raw == "managed" {
         .Some(.Managed)
     } else if raw == "full" {
@@ -149,18 +149,18 @@ fn admin_parse_preview_scope(raw: str) -> Option<admin.PreviewScope> {
     }
 }
 
-fn admin_preview_scope_str(scope: admin.PreviewScope) -> str {
+priv fn admin_preview_scope_str(scope: admin.PreviewScope) -> str {
     match scope {
         .Managed => "managed".clone(),
         .Full => "full".clone(),
     }
 }
 
-fn admin_parse_action_value(value: std.json.Value) -> Result<admin.Action, str> {
+priv fn admin_parse_action_value(value: std.json.Value) -> Result<admin.Action, str> {
     if !value.is_object() {
         return .Err("admin action must be a JSON object".clone())
     }
-    let kind = admin_parse_req_str(value.clone(), "kind")?
+    let kind = admin_parse_req_str(value, "kind")?
     if kind == "check_updates" {
         let channel = admin_parse_opt_str(value, "channel")?
         return .Ok(.CheckUpdates { channel })
@@ -207,7 +207,7 @@ fn admin_parse_action_value(value: std.json.Value) -> Result<admin.Action, str> 
     .Err("admin action kind is invalid: `${kind}`".clone())
 }
 
-fn admin_parse_plan(raw: str) -> Result<admin.Plan, str> {
+priv fn admin_parse_plan(raw: str) -> Result<admin.Plan, str> {
     let parsed = match (try std.json.Value.parse(raw)) {
         .Ok(v) => v,
         .Err(_) => return .Err("admin plan is not valid JSON".clone()),
@@ -332,53 +332,34 @@ fn admin_parse_plan(raw: str) -> Result<admin.Plan, str> {
     })
 }
 
-fn admin_parse_phase_wire(raw: str) -> Option<admin.Phase> {
-    if raw == "idle" {
-        .Some(.Idle)
-    } else if raw == "checking" {
-        .Some(.Checking)
-    } else if raw == "downloading" {
-        .Some(.Downloading)
-    } else if raw == "verifying" {
-        .Some(.Verifying)
-    } else if raw == "applying" {
-        .Some(.Applying)
-    } else if raw == "reconnecting" {
-        .Some(.Reconnecting)
-    } else if raw == "succeeded" {
-        .Some(.Succeeded)
-    } else if raw == "failed" {
-        .Some(.Failed)
-    } else if raw == "rolled_back" {
-        .Some(.RolledBack)
-    } else {
-        .None
+priv fn admin_parse_phase_wire(raw: str) -> Option<admin.Phase> {
+    match raw {
+        "idle" => .Some(.Idle),
+        "checking" => .Some(.Checking),
+        "downloading" => .Some(.Downloading),
+        "verifying" => .Some(.Verifying),
+        "applying" => .Some(.Applying),
+        "reconnecting" => .Some(.Reconnecting),
+        "succeeded" => .Some(.Succeeded),
+        "failed" => .Some(.Failed),
+        "rolled_back" => .Some(.RolledBack),
+        _ => .None,
     }
 }
 
 /// Maps a pure `admin.Phase` to its frozen lowercase wire spelling.
 pub fn admin_phase_wire(phase: admin.Phase) -> str {
-    match phase {
-        .Idle => "idle".clone(),
-        .Checking => "checking".clone(),
-        .Downloading => "downloading".clone(),
-        .Verifying => "verifying".clone(),
-        .Applying => "applying".clone(),
-        .Reconnecting => "reconnecting".clone(),
-        .Succeeded => "succeeded".clone(),
-        .Failed => "failed".clone(),
-        .RolledBack => "rolled_back".clone(),
-    }
+    admin.Phase.as_str(phase).clone()
 }
 
-struct StoredOperation {
+priv struct StoredOperation {
     raw_action: str,
     progress: Option<u64>,
     message: Option<str>,
     state: admin.OperationState,
 }
 
-fn admin_parse_operation(raw: str) -> Option<StoredOperation> {
+priv fn admin_parse_operation(raw: str) -> Option<StoredOperation> {
     let parsed = match (try std.json.Value.parse(raw)) {
         .Ok(v) => v,
         .Err(_) => return .None,
@@ -451,7 +432,7 @@ fn admin_parse_operation(raw: str) -> Option<StoredOperation> {
     })
 }
 
-fn format_admin_operation_json(stored: StoredOperation, state: admin.OperationState) -> str {
+priv fn format_admin_operation_json(stored: StoredOperation, state: admin.OperationState) -> str {
     let started_secs = state.started_at_ns / ADMIN_LEGACY_SALT
     let finished_secs: Option<u64> = match state.finished_at_ns {
         .Some(ns) => .Some(ns / ADMIN_LEGACY_SALT),
@@ -465,7 +446,7 @@ fn format_admin_operation_json(stored: StoredOperation, state: admin.OperationSt
     "{\"schema\":1,\"id\":${std.json.encode(state.id)},\"plan_id\":${std.json.encode(state.plan_id)},\"action\":${stored.raw_action},\"phase\":${std.json.encode(admin_phase_wire(state.phase))},\"progress\":${admin_opt_u64_json(progress)},\"message\":${admin_opt_str_json(msg)},\"started_at\":${started_secs},\"finished_at\":${admin_opt_u64_json(finished_secs)},\"error\":${admin_opt_str_json(state.error)}}"
 }
 
-fn admin_parse_public(raw: str) -> Option<std.json.Value> {
+priv fn admin_parse_public(raw: str) -> Option<std.json.Value> {
     let parsed = match (try std.json.Value.parse(raw)) {
         .Ok(v) => v,
         .Err(_) => return .None,
@@ -485,30 +466,58 @@ fn admin_parse_public(raw: str) -> Option<std.json.Value> {
     .Some(parsed)
 }
 
-fn admin_pending_phase_from_public(public: std.json.Value) -> Option<admin.Phase> {
+/// Wire phases projected by `state/update.json` for a pending host transaction.
+@derive(Copy, Eq)
+priv enum PublicPendingPhase {
+    Prepared,
+    Journaled,
+    Committing,
+    Stopped,
+    Switched,
+    Reverting,
+    Verifying,
+    Confirmed,
+    Failed,
+}
+
+priv fn admin_parse_public_pending_phase(raw: str) -> Option<PublicPendingPhase> {
+    match raw {
+        "prepared" => .Some(.Prepared),
+        "journaled" => .Some(.Journaled),
+        "committing" => .Some(.Committing),
+        "stopped" => .Some(.Stopped),
+        "switched" => .Some(.Switched),
+        "reverting" => .Some(.Reverting),
+        "verifying" => .Some(.Verifying),
+        "confirmed" => .Some(.Confirmed),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+priv fn admin_pending_phase_to_admin(phase: PublicPendingPhase) -> admin.Phase {
+    match phase {
+        .Prepared => .Downloading,
+        .Journaled | .Committing | .Stopped | .Switched | .Reverting => .Applying,
+        .Verifying => .Reconnecting,
+        .Confirmed => .Succeeded,
+        .Failed => .Failed,
+    }
+}
+
+priv fn admin_pending_phase_from_public(public: std.json.Value) -> Option<admin.Phase> {
     let .Some(pending) = public.get_view("pending") else { return .None }
     if pending.is_null() {
         return .None
     }
     let .Some(phase_v) = pending.get_view("phase") else { return .None }
     let .Some(raw) = phase_v.as_str() else { return .None }
-    if raw == "prepared" {
-        .Some(.Downloading)
-    } else if raw == "journaled" || raw == "committing" || raw == "stopped" || raw == "switched" || raw == "reverting" {
-        .Some(.Applying)
-    } else if raw == "verifying" {
-        .Some(.Reconnecting)
-    } else if raw == "confirmed" {
-        .Some(.Succeeded)
-    } else if raw == "failed" {
-        .Some(.Failed)
-    } else {
-        .None
-    }
+    let .Some(phase) = admin_parse_public_pending_phase(raw) else { return .None }
+    .Some(admin_pending_phase_to_admin(phase))
 }
 
 
-fn admin_markers(root: str, public_opt: Option<std.json.Value>) -> admin.Markers needs { std.sys.Fs } {
+priv fn admin_markers(root: str, public_opt: Option<std.json.Value>) -> admin.Markers needs { std.sys.Fs } {
     let committed: Option<str> = .None
     let pending: Option<str> = .None
     match admin_read_text(admin_root_path(root.clone(), "state/update.json".clone()), ADMIN_MAX_STATE_BYTES) {
@@ -561,7 +570,7 @@ fn admin_markers(root: str, public_opt: Option<std.json.Value>) -> admin.Markers
     }
 }
 
-fn admin_reconciled_operation(
+priv fn admin_reconciled_operation(
     coord: CallCoordinator,
     id_filter: Option<str>,
     include_public: bool,
@@ -598,67 +607,67 @@ fn admin_reconciled_operation(
     })
 }
 
-fn admin_qam_default_json() -> str {
-    "{\"surface\":\"none\",\"phase\":\"waiting\",\"registered\":false,\"mounted\":false,\"visible\":false,\"reason\":null}".clone()
+priv fn admin_qam_default_json() -> str {
+    "{\"surface\":\"none\",\"phase\":\"waiting\",\"registered\":false,\"mounted\":false,\"visible\":false,\"reason\":null}"
 }
 
-fn admin_qam_json(qam: steam.QamStatus) -> str {
+priv fn admin_qam_json(qam: steam.QamStatus) -> str {
     let surface = match qam.surface {
-        .None => "none".clone(),
-        .Native => "native".clone(),
-        .Overlay => "overlay".clone(),
+        .None => "none",
+        .Native => "native",
+        .Overlay => "overlay",
     }
     let phase = match qam.phase {
-        .Waiting => "waiting".clone(),
-        .Prepared => "prepared".clone(),
-        .Ready => "ready".clone(),
-        .Degraded => "degraded".clone(),
-        .Failed => "failed".clone(),
+        .Waiting => "waiting",
+        .Prepared => "prepared",
+        .Ready => "ready",
+        .Degraded => "degraded",
+        .Failed => "failed",
     }
     "{\"surface\":${std.json.encode(surface)},\"phase\":${std.json.encode(phase)},\"registered\":${json_bool(qam.registered)},\"mounted\":${json_bool(qam.mounted)},\"visible\":${json_bool(qam.visible)},\"reason\":${admin_opt_str_json(qam.reason)}}"
 }
 
-fn admin_status_preview_json(public: std.json.Value) -> str {
+priv fn admin_status_preview_json(public: std.json.Value) -> str {
     let .Some(pv) = public.get_view("preview") else {
-        return "null".clone()
+        return "null"
     }
     if pv.is_null() || !pv.is_object() {
-        return "null".clone()
+        return "null"
     }
-    let .Some(prv) = pv.get_view("pr") else { return "null".clone() }
-    let .Some(pr) = prv.as_u64() else { return "null".clone() }
+    let .Some(prv) = pv.get_view("pr") else { return "null" }
+    let .Some(pr) = prv.as_u64() else { return "null" }
     let commit: str = match pv.get_view("tested_sha") {
         .Some(v) => match v.as_str() {
             .Some(s) => s.clone(),
             .None => match pv.get_view("commit") {
-                .Some(cv) => cv.as_str() ?? "".clone(),
-                .None => "".clone(),
+                .Some(cv) => cv.as_str() ?? "",
+                .None => "",
             },
         },
         .None => match pv.get_view("commit") {
-            .Some(cv) => cv.as_str() ?? "".clone(),
-            .None => "".clone(),
+            .Some(cv) => cv.as_str() ?? "",
+            .None => "",
         },
     }
     let scope: str = match pv.get_view("scope") {
         .Some(v) => match v.as_str() {
-            .Some(s) => if s == "full" { "full".clone() } else { "managed".clone() },
-            .None => "managed".clone(),
+            .Some(s) => if s == "full" { "full" } else { "managed" },
+            .None => "managed",
         },
-        .None => "managed".clone(),
+        .None => "managed",
     }
     "{\"pr\":${pr},\"commit\":${std.json.encode(commit)},\"scope\":${std.json.encode(scope)}}"
 }
 
-fn admin_status_available_json(public: std.json.Value) -> str {
+priv fn admin_status_available_json(public: std.json.Value) -> str {
     let .Some(uv) = public.get_view("update") else {
-        return "null".clone()
+        return "null"
     }
     if uv.is_null() || !uv.is_object() {
-        return "null".clone()
+        return "null"
     }
-    let .Some(vv) = uv.get_view("available_version") else { return "null".clone() }
-    let .Some(version) = vv.as_str() else { return "null".clone() }
+    let .Some(vv) = uv.get_view("available_version") else { return "null" }
+    let .Some(version) = vv.as_str() else { return "null" }
     let channel: Option<str> = match uv.get_view("channel") {
         .Some(v) => if v.is_null() { .None } else { match v.as_str() { .Some(s) => .Some(s.clone()), .None => .None } },
         .None => .None,
@@ -672,7 +681,7 @@ fn admin_status_available_json(public: std.json.Value) -> str {
 
 /// Builds the typed `SystemStatus` reply (`zerodeck/system/status`).
 pub fn admin_status_json(coord: CallCoordinator, mono_now_ns: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let public_opt: Option<std.json.Value> = match admin_read_text(admin_root_path(coord.update_root.clone(), "public-status.json".clone()), ADMIN_MAX_STATE_BYTES) {
+    let public_opt: Option<std.json.Value> = match admin_read_text(admin_root_path(coord.update_root, "public-status.json"), ADMIN_MAX_STATE_BYTES) {
         .Some(text) => admin_parse_public(text),
         .None => .None,
     }
@@ -683,8 +692,8 @@ pub fn admin_status_json(coord: CallCoordinator, mono_now_ns: u64) -> str needs 
     let installed_digest: Option<str> = .None
     let rollback_available = false
     let pinned = false
-    let preview_json = "null".clone()
-    let available_json = "null".clone()
+    let preview_json = "null"
+    let available_json = "null"
     if public is .Some(pub_obj) {
         match pub_obj.get_view("installed_version") {
             .Some(v) => match v.as_str() {
@@ -722,19 +731,19 @@ pub fn admin_status_json(coord: CallCoordinator, mono_now_ns: u64) -> str needs 
             .Some(v) => pinned = v.as_bool() ?? false,
             .None => {}
         }
-        preview_json = admin_status_preview_json(pub_obj.clone())
-        available_json = admin_status_available_json(pub_obj.clone())
+        preview_json = admin_status_preview_json(pub_obj)
+        available_json = admin_status_available_json(pub_obj)
     }
-    let operation_json = match admin_reconciled_operation(coord.clone(), .None, true) {
-        .Some(stored) => format_admin_operation_json(stored.clone(), stored.state.clone()),
-        .None => "null".clone(),
+    let operation_json = match admin_reconciled_operation(coord, .None, true) {
+        .Some(stored) => format_admin_operation_json(stored, stored.state),
+        .None => "null",
     }
-    let pending_plan_json = "null".clone()
-    match admin_read_text(admin_root_path(coord.update_root.clone(), ADMIN_PLAN_FILE.clone()), ADMIN_MAX_STATE_BYTES) {
-        .Some(raw) => match admin_parse_plan(raw.clone()) {
+    let pending_plan_json = "null"
+    match admin_read_text(admin_root_path(coord.update_root, ADMIN_PLAN_FILE.clone()), ADMIN_MAX_STATE_BYTES) {
+        .Some(raw) => match admin_parse_plan(raw) {
             .Ok(plan) => {
-                if !plan.consumed && admin.valid_plan_shape(plan.clone(), admin_now_ns()).is_ok() {
-                    pending_plan_json = std.json.encode(plan_to_raw_value(raw.clone()))
+                if !plan.consumed && admin.valid_plan_shape(plan, admin_now_ns()).is_ok() {
+                    pending_plan_json = std.json.encode(plan_to_raw_value(raw))
                 }
             }
             .Err(_) => {}
@@ -745,16 +754,16 @@ pub fn admin_status_json(coord: CallCoordinator, mono_now_ns: u64) -> str needs 
         .Some(machine) => admin_qam_json(machine.status(mono_now_ns).qam),
         .None => admin_qam_default_json(),
     }
-    let auth_value = if coord.admin_available { coord.admin_authorization.clone() } else { "unavailable".clone() }
+    let auth_value = if coord.admin_available { coord.admin_authorization.clone() } else { "unavailable" }
     let capabilities = if coord.admin_available {
-        "[\"qam-status-v2\",\"qam-admin-v1\"]".clone()
+        "[\"qam-status-v2\",\"qam-admin-v1\"]"
     } else {
-        "[\"qam-status-v2\"]".clone()
+        "[\"qam-status-v2\"]"
     }
     "{\"schema\":1,\"installed\":{\"version\":${std.json.encode(installed_version)},\"build_id\":${std.json.encode(installed_build)},\"channel\":${admin_opt_str_json(installed_channel)},\"digest\":${admin_opt_str_json(installed_digest)}},\"selected_channel\":${admin_opt_str_json(installed_channel)},\"available\":${available_json},\"rollback_available\":${json_bool(rollback_available)},\"pinned\":${json_bool(pinned)},\"preview\":${preview_json},\"operation\":${operation_json},\"pending_plan\":${pending_plan_json},\"qam\":${qam_json},\"admin_authorization\":${std.json.encode(auth_value)},\"capabilities\":${capabilities}}"
 }
 
-fn plan_to_raw_value(raw: str) -> std.json.Value {
+priv fn plan_to_raw_value(raw: str) -> std.json.Value {
     match (try std.json.Value.parse(raw)) {
         .Ok(v) => v,
         .Err(_) => std.json.Value.Null,
@@ -989,14 +998,14 @@ priv fn admin_start_check_job(
     mut coord: CallCoordinator,
     ipc_id: str,
     now_ns: u64,
-) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process } {
     if !coord.admin_available {
         return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
     }
     let update_args = Vec.new<str>()
     update_args.push("update".clone())
     update_args.push("--check-only".clone())
-    let (program, args) = admin_controller_program_args(coord.clone(), update_args)
+    let (program, args) = admin_controller_program_args(coord, update_args)
     let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
     let job = admin_spawn_job(
         ipc_id,
@@ -1017,12 +1026,12 @@ priv fn admin_start_check_stage2(
     coord: CallCoordinator,
     ipc_id: str,
     now_ns: u64,
-) -> Result<AdminJob, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<AdminJob, (str, str)> needs { std.sys.Fs, std.sys.Process } {
     let check_args = Vec.new<str>()
     check_args.push("admin".clone())
     check_args.push("check".clone())
     check_args.push("--json".clone())
-    let (program, args) = admin_controller_program_args(coord.clone(), check_args)
+    let (program, args) = admin_controller_program_args(coord, check_args)
     let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
     admin_spawn_job(
         ipc_id,
@@ -1042,12 +1051,12 @@ priv fn admin_start_plan_job(
     action: admin.Action,
     ipc_id: str,
     now_ns: u64,
-) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process } {
     let args = admin_action_cli_args(action)?
     let auth = if coord.admin_available { coord.admin_authorization.clone() } else { "unavailable".clone() }
     args.push("--authorization".clone())
     args.push(auth)
-    let (program, cargs) = admin_controller_program_args(coord.clone(), args)
+    let (program, cargs) = admin_controller_program_args(coord, args)
     let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
     let job = admin_spawn_job(
         ipc_id,
@@ -1069,7 +1078,7 @@ priv fn admin_start_cancel_job(
     plan_id: str,
     ipc_id: str,
     now_ns: u64,
-) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process } {
     if !coord.admin_available {
         return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
     }
@@ -1078,7 +1087,7 @@ priv fn admin_start_cancel_job(
     args.push("cancel".clone())
     args.push(plan_id.clone())
     args.push("--json".clone())
-    let (program, cargs) = admin_controller_program_args(coord.clone(), args)
+    let (program, cargs) = admin_controller_program_args(coord, args)
     let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
     let job = admin_spawn_job(
         ipc_id,
@@ -1099,9 +1108,9 @@ priv fn admin_validate_apply(coord: CallCoordinator, plan_id: str) -> Result<adm
     if !coord.admin_available {
         return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
     }
-    let loaded = admin_load_stored_plan(coord.clone(), plan_id)?
+    let loaded = admin_load_stored_plan(coord, plan_id)?
     let plan = loaded.1
-    match admin.valid_plan_shape(plan.clone(), admin_now_ns()) {
+    match admin.valid_plan_shape(plan, admin_now_ns()) {
         .Ok(_) => {}
         .Err(reason) => return .Err(("AdminRejected", "admin plan rejected: ${admin.PlanRejection.code(reason)}".clone())),
     }
@@ -1112,7 +1121,7 @@ priv fn admin_validate_apply(coord: CallCoordinator, plan_id: str) -> Result<adm
         return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
     }
     if plan.authorized_at_ns is .None {
-        let command = admin_authorization_command(coord.clone(), plan.clone())
+        let command = admin_authorization_command(coord, plan)
         return .Err(("AdminAuthorizationRequired", "administrative authorization is required: ${command}"))
     }
     .Ok(plan)
@@ -1124,7 +1133,7 @@ priv fn admin_start_apply_job(
     ipc_id: str,
     now_ns: u64,
 ) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let plan = admin_validate_apply(coord.clone(), plan_id.clone())?
+    let plan = admin_validate_apply(coord, plan_id.clone())?
     let verify_args = Vec.new<str>()
     verify_args.push("admin".clone())
     verify_args.push("verify".clone())
@@ -1132,7 +1141,7 @@ priv fn admin_start_apply_job(
     verify_args.push(plan_id.clone())
     verify_args.push("--require-authorization".clone())
     verify_args.push("--json".clone())
-    let (program, args) = admin_controller_program_args(coord.clone(), verify_args)
+    let (program, args) = admin_controller_program_args(coord, verify_args)
     let deadline = admin_sat_add(now_ns, ADMIN_COMMAND_DEADLINE_NS)
     let verify_job = admin_spawn_job(
         ipc_id.clone(),
@@ -1212,7 +1221,6 @@ pub fn start_admin_route(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
-    std.sys.Env,
 } {
     if route == "zerodeck/system/check" {
         match admin_start_check_job(mut coord, ipc_id, now_ns) {
@@ -1311,7 +1319,6 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
-    std.sys.Env,
 } {
     let out = Vec.new<OutboundWs>()
     if coord.admin_jobs.len() == 0u64 {
@@ -1326,7 +1333,7 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
                 .Some(raw) => match admin_parse_operation(raw) {
                     .Some(stored) => {
                         if stored.state.plan_id == job.plan_id {
-                            let result = format_admin_operation_json(stored.clone(), stored.state.clone())
+                            let result = format_admin_operation_json(stored, stored.state)
                             admin_complete_queued(mut out, mut coord, now_ns, job, .Ok(result))
                             true
                         } else {
@@ -1390,7 +1397,7 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
                         admin_complete_queued(mut out, mut coord, now_ns, job, .Err((n, m)))
                         continue
                     }
-                    match admin_start_check_stage2(coord.clone(), job.ipc_id.clone(), now_ns) {
+                    match admin_start_check_stage2(coord, job.ipc_id.clone(), now_ns) {
                         .Ok(next_job) => {
                             kept.push(next_job)
                         }
@@ -1561,14 +1568,14 @@ pub fn admin_shutdown_jobs(mut coord: CallCoordinator) needs { std.sys.Fs, std.s
     }
 }
 
-fn admin_output_ok(out: std.sys.Output) -> bool {
+priv fn admin_output_ok(out: std.sys.Output) -> bool {
     match out.status {
         .Code { code } => code == 0u8,
         _ => false,
     }
 }
 
-fn admin_rejected_from_output(out: std.sys.Output, fallback: str) -> (str, str) {
+priv fn admin_rejected_from_output(out: std.sys.Output, fallback: str) -> (str, str) {
     let err = out.stderr.trim().clone()
     if err.len() > 0u64 {
         ("AdminRejected", err)
@@ -1577,7 +1584,7 @@ fn admin_rejected_from_output(out: std.sys.Output, fallback: str) -> (str, str) 
     }
 }
 
-fn admin_action_cli_args(action: admin.Action) -> Result<Vec<str>, (str, str)> {
+priv fn admin_action_cli_args(action: admin.Action) -> Result<Vec<str>, (str, str)> {
     let args = Vec.new<str>()
     args.push("admin".clone())
     args.push("plan".clone())
@@ -1614,7 +1621,7 @@ fn admin_action_cli_args(action: admin.Action) -> Result<Vec<str>, (str, str)> {
     .Ok(args)
 }
 
-fn admin_authorization_command(coord: CallCoordinator, plan: admin.Plan) -> str {
+priv fn admin_authorization_command(coord: CallCoordinator, plan: admin.Plan) -> str {
     match plan.authorization {
         .Polkit => "pkexec ${coord.update_root}/bin/zerodeck-authorize admin authorize --plan ${plan.id}",
         .CliOnly => "sudo ${coord.controller_path} admin authorize --plan ${plan.id} --root ${coord.update_root}",
@@ -1622,7 +1629,7 @@ fn admin_authorization_command(coord: CallCoordinator, plan: admin.Plan) -> str 
     }
 }
 
-fn admin_load_stored_plan(coord: CallCoordinator, wanted_id: str) -> Result<(str, admin.Plan), (str, str)> needs { std.sys.Fs } {
+priv fn admin_load_stored_plan(coord: CallCoordinator, wanted_id: str) -> Result<(str, admin.Plan), (str, str)> needs { std.sys.Fs } {
     let raw = match admin_read_text(admin_root_path(coord.update_root.clone(), ADMIN_PLAN_FILE.clone()), ADMIN_MAX_STATE_BYTES) {
         .Some(t) => t,
         .None => return .Err(("AdminRejected", "no admin plan is stored".clone())),
@@ -1639,34 +1646,34 @@ fn admin_load_stored_plan(coord: CallCoordinator, wanted_id: str) -> Result<(str
 
 /// Records external authorization availability for a stored plan (`zerodeck/system/authorize`).
 pub fn admin_authorize_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs { std.sys.Fs, std.sys.Clock } {
-    let loaded = match admin_load_stored_plan(coord.clone(), plan_id) {
+    let loaded = match admin_load_stored_plan(coord, plan_id) {
         .Ok(v) => move v,
         .Err(err) => return .Err(err),
     }
     let raw = loaded.0
     let plan = loaded.1
-    match admin.valid_plan_shape(plan.clone(), admin_now_ns()) {
+    match admin.valid_plan_shape(plan, admin_now_ns()) {
         .Ok(_) => {}
         .Err(reason) => return .Err(("AdminRejected", "admin plan rejected: ${admin.PlanRejection.code(reason)}")),
     }
     if plan.consumed {
-        return .Err(("AdminRejected", "the plan was already consumed".clone()))
+        return .Err(("AdminRejected", "the plan was already consumed"))
     }
     if plan.authorized_at_ns is .Some(_) {
         return .Ok(raw.trim().clone())
     }
     if plan.authorization == .Unavailable {
-        return .Err(("AdminRejected", "no administrative authorization mechanism is available".clone()))
+        return .Err(("AdminRejected", "no administrative authorization mechanism is available"))
     }
-    let command = admin_authorization_command(coord.clone(), plan.clone())
+    let command = admin_authorization_command(coord, plan)
     .Err(("AdminAuthorizationRequired", "administrative authorization is required: ${command}"))
 }
 
 /// Returns one persisted operation by id, reconciled with the execution lease (`zerodeck/system/operation`).
 pub fn admin_operation_json(coord: CallCoordinator, operation_id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    match admin_reconciled_operation(coord.clone(), .Some(operation_id.clone()), false) {
-        .Some(stored) => format_admin_operation_json(stored.clone(), stored.state.clone()),
-        .None => "null".clone(),
+    match admin_reconciled_operation(coord, .Some(operation_id.clone()), false) {
+        .Some(stored) => format_admin_operation_json(stored, stored.state),
+        .None => "null",
     }
 }
 
@@ -1779,14 +1786,16 @@ priv fn admin_direct_ipc_id(coord: CallCoordinator) -> str {
 
 /// Legacy direct entry point: starts an asynchronous check and returns `AdminPending` immediately.
 pub fn admin_check_json(coord: CallCoordinator) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
 } {
     let local = coord.clone()
-    let ipc_id = admin_direct_ipc_id(local.clone())
+    let ipc_id = admin_direct_ipc_id(local)
     let now_ns = std.sys.Clock.now()
-    match start_admin_route(mut local, "zerodeck/system/check".clone(), "[]".clone(), ipc_id, now_ns) {
+    match start_admin_route(mut local, "zerodeck/system/check", "[]", ipc_id, now_ns) {
         .Ok(.Some(r)) => .Ok(r),
-        .Ok(.None) => .Err(("AdminPending", "administrative check started".clone())),
+        .Ok(.None) => .Err(("AdminPending", "administrative check started")),
         .Err(err) => .Err(err),
     }
 }
@@ -1797,7 +1806,8 @@ pub fn admin_plan_json(
     action_value: std.json.Value,
     now_ns: u64,
 ) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
 } {
     let action = match admin_parse_action_value(action_value) {
         .Ok(a) => a,
@@ -1805,47 +1815,51 @@ pub fn admin_plan_json(
     }
     let local = coord.clone()
     if !local.admin_available {
-        return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
+        return .Err(("AdminUnavailableError", "QAM administration is unavailable"))
     }
     if local.admin_last_plan_ns != 0u64 && now_ns >= local.admin_last_plan_ns && now_ns - local.admin_last_plan_ns < 1_000_000_000u64 {
-        return .Err(("AdminRejected", "a plan was created less than a second ago; wait before trying again".clone()))
+        return .Err(("AdminRejected", "a plan was created less than a second ago; wait before trying again"))
     }
     local.admin_last_plan_ns = now_ns
-    let ipc_id = admin_direct_ipc_id(local.clone())
+    let ipc_id = admin_direct_ipc_id(local)
     let next_id = local.next_ipc_id
     local.next_ipc_id = next_id + 1u64
     match admin_start_plan_job(mut local, action, ipc_id, now_ns) {
-        .Ok(()) => .Err(("AdminPending", "administrative plan started".clone())),
+        .Ok(()) => .Err(("AdminPending", "administrative plan started")),
         .Err(err) => .Err(err),
     }
 }
 
 /// Legacy direct entry point: starts an asynchronous apply and returns immediately.
 pub fn admin_apply_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
 } {
     let local = coord.clone()
-    let ipc_id = admin_direct_ipc_id(local.clone())
+    let ipc_id = admin_direct_ipc_id(local)
     let next_id = local.next_ipc_id
     local.next_ipc_id = next_id + 1u64
     let now_ns = std.sys.Clock.now()
     match admin_start_apply_job(mut local, plan_id, ipc_id, now_ns) {
-        .Ok(()) => .Err(("AdminPending", "administrative apply started".clone())),
+        .Ok(()) => .Err(("AdminPending", "administrative apply started")),
         .Err(err) => .Err(err),
     }
 }
 
 /// Legacy direct entry point: starts an asynchronous cancel and returns immediately.
 pub fn admin_cancel_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
 } {
     let local = coord.clone()
-    let ipc_id = admin_direct_ipc_id(local.clone())
+    let ipc_id = admin_direct_ipc_id(local)
     let next_id = local.next_ipc_id
     local.next_ipc_id = next_id + 1u64
     let now_ns = std.sys.Clock.now()
     match admin_start_cancel_job(mut local, plan_id, ipc_id, now_ns) {
-        .Ok(()) => .Err(("AdminPending", "administrative cancel started".clone())),
+        .Ok(()) => .Err(("AdminPending", "administrative cancel started")),
         .Err(err) => .Err(err),
     }
 }

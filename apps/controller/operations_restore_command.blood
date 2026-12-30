@@ -1,7 +1,7 @@
 /// Restore rollback helpers and the `restore` command entry.
 namespace controller
 
-fn ops_resolve_path(path: str) -> Result<str, OpError> needs { std.sys.Fs } {
+priv fn ops_resolve_path(path: str) -> Result<str, OpError> needs { std.sys.Fs } {
     let resolved: Result<str, std.sys.IoError> = try {
         .Ok(std.sys.Fs.resolve(path.clone())?)
     } catch {
@@ -13,7 +13,7 @@ fn ops_resolve_path(path: str) -> Result<str, OpError> needs { std.sys.Fs } {
     }
 }
 
-fn ops_managed_service_active(systemctl: str) -> bool needs { std.sys.Process } {
+priv fn ops_managed_service_active(systemctl: str) -> bool needs { std.sys.Process } {
     match host_fs.is_active(systemctl, "zerodeck.service".clone()) {
         .Ok(active) => active,
         .Err(_) => false,
@@ -21,7 +21,7 @@ fn ops_managed_service_active(systemctl: str) -> bool needs { std.sys.Process } 
 }
 
 @derive(Eq)
-struct OpsRestoreApplied {
+priv struct OpsRestoreApplied {
     root: str,
     target: str,
     previous: str,
@@ -29,7 +29,7 @@ struct OpsRestoreApplied {
     installed: bool,
 }
 
-fn ops_restore_rollback(homebrew: str, applied: Vec<OpsRestoreApplied>) needs { std.sys.Fs } {
+priv fn ops_restore_rollback(homebrew: str, applied: Vec<OpsRestoreApplied>) needs { std.sys.Fs } {
     let i = applied.len()
     while i > 0u64 {
         i = i - 1u64
@@ -44,7 +44,7 @@ fn ops_restore_rollback(homebrew: str, applied: Vec<OpsRestoreApplied>) needs { 
     let _ = homebrew
 }
 
-fn ops_remove_tree_quiet(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+pub fn ops_remove_tree_quiet(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.remove_tree(path.clone())?)
     } catch {
@@ -56,7 +56,7 @@ fn ops_remove_tree_quiet(path: str) -> Result<(), OpError> needs { std.sys.Fs } 
     }
 }
 
-fn ops_rename_quiet(from: str, to: str) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn ops_rename_quiet(from: str, to: str) -> Result<(), OpError> needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.rename(from.clone(), to.clone())?)
     } catch {
@@ -68,7 +68,7 @@ fn ops_rename_quiet(from: str, to: str) -> Result<(), OpError> needs { std.sys.F
     }
 }
 
-fn ops_sync_dir_quiet(dir: str) needs { std.sys.Fs } {
+priv fn ops_sync_dir_quiet(dir: str) needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir.clone()))?)
     } catch {
@@ -80,7 +80,7 @@ fn ops_sync_dir_quiet(dir: str) needs { std.sys.Fs } {
     }
 }
 
-fn ops_remove_path_if_exists(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn ops_remove_path_if_exists(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.remove(path.clone())?)
     } catch {
@@ -103,7 +103,9 @@ pub fn op_restore(
     systemctl: str,
     json: bool,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random
 } {
     let result: Result<str, OpError> = {
         let hb = match ops_resolve_path(homebrew.clone()) {
@@ -174,7 +176,7 @@ pub fn op_restore(
             w.end_object()
             .Ok(ops_json_writer_text(move w))
         } else {
-            let list = vec_join(replaced.clone(), ",".clone())
+            let list = vec_join(replaced, ",".clone())
             .Ok("restored: roots=${list}\n".clone())
         }
     }
@@ -182,7 +184,7 @@ pub fn op_restore(
     op_from_result(result)
 }
 
-fn ops_normalize_sha256(raw: str) -> Result<str, OpError> {
+priv fn ops_normalize_sha256(raw: str) -> Result<str, OpError> {
     let trimmed = raw.trim().clone()
     if trimmed.len() != 64u64 {
         return .Err(op_fail("the expected SHA-256 must be 64 hex characters"))

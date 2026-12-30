@@ -131,7 +131,7 @@ priv fn dispatch_invoke_plugin(
             break
         }
     }
-    match plugin_failure_reason(coord.clone(), plugin_name.clone()) {
+    match plugin_failure_reason(coord, plugin_name.clone()) {
         .Some(reason) => {
             return coord.fail_ipc(now_ns, ipc_id, "PluginBlockedError", "plugin `${plugin_name}` cannot start: ${reason}")
         }
@@ -166,7 +166,7 @@ priv fn process_ws_message_impl(
     token: std.sys.Token,
     text: str,
     async_install: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     let scope = scope_from_session(ws_loop.session_of(token))
     match parse_ws_inbound(text) {
         .Invalid { id, code: _, message } => {
@@ -187,9 +187,9 @@ priv fn process_ws_message_impl(
                 "[]"
             }
             let action = if call.route == "utilities/filepicker" {
-                handle_filepicker_call(mut coord, now_ns, token.raw, scope.clone(), replay.WS_CODE_CALL, call)
+                handle_filepicker_call(mut coord, now_ns, token.raw, scope, replay.WS_CODE_CALL, call)
             } else {
-                coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_CALL, call, plugins_json, health_json, .None, .None)
+                coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_CALL, call, plugins_json, health_json, .None, .None)
             }
             match action {
                 .SendNow { frame } => {
@@ -234,9 +234,9 @@ priv fn process_ws_message_impl(
                     "[]"
                 }
                 let action = if call.route == "utilities/filepicker" {
-                    handle_filepicker_call(mut coord, now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call)
+                    handle_filepicker_call(mut coord, now_ns, token.raw, scope, replay.WS_CODE_FULL_SYNC, call)
                 } else {
-                    coord.handle_call_with(now_ns, token.raw, scope.clone(), replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, .None, .None)
+                    coord.handle_call_with(now_ns, token.raw, scope, replay.WS_CODE_FULL_SYNC, call, plugins_json, health_json, .None, .None)
                 }
                 match action {
                     .SendNow { frame } => {
@@ -279,7 +279,7 @@ priv fn process_ws_message(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     let jobs = Vec.new_linear<PluginInstallJob>()
     process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, false)
     dispose_plugin_install_jobs(move jobs)
@@ -293,7 +293,7 @@ priv fn process_ws_message_with_jobs(
     now_ns: u64,
     token: std.sys.Token,
     text: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     process_ws_message_impl(mut ws_loop, mut workers, mut coord, mut jobs, now_ns, token, text, true)
 }
 
@@ -325,10 +325,10 @@ priv fn poll_workers(
     mut coord: CallCoordinator,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, tls.Tls } {
     let n = workers.len_linear()
     for i in 0u64..n {
-        if workers.items[i].state == "starting" {
+        if workers.items[i].state == plugins.PluginState.Starting {
             continue
         }
         let was_dead = workers.items[i].dead
@@ -351,7 +351,7 @@ priv fn poll_workers(
                 let lagged = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
                 if !lagged.is_empty() {
                     let revision = coord.inventory_revision
-                    let plugins_json = build_live_plugins_json(coord.clone(), workers)
+                    let plugins_json = build_live_plugins_json(coord, workers)
                     for item in lagged {
                         let resync_args = "[{\"source\":\"loader/plugin_event\",\"skipped\":${item.1},\"revision\":${revision},\"plugins\":${plugins_json}}]"
                         let resync_text = encode_ws_event("zerodeck/resync".clone(), resync_args)
@@ -397,7 +397,7 @@ priv fn poll_workers_with_jobs(
     mut jobs: Vec<PluginInstallJob>,
     mut ws_loop: gateway_http.WsLoop,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, processes.SpawnHost, storage.SafeFs, gateway_fetch.HostResolver, gateway_fetch.FetchTls, tls.Tls } {
     poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
     let outs = step_plugin_install_jobs(mut jobs, mut coord, mut workers, now_ns)
     for item in outs {
@@ -833,9 +833,9 @@ priv fn count_worker_states(workers: Vec<PluginWorker>) -> (u64, u64) {
         if workers.items[i].dead {
             continue
         }
-        if workers.items[i].state == "starting" {
+        if workers.items[i].state == plugins.PluginState.Starting {
             starting = starting + 1u64
-        } else if workers.items[i].state == "running" {
+        } else if workers.items[i].state == plugins.PluginState.Running {
             ready = ready + 1u64
         }
     }
@@ -875,7 +875,6 @@ priv fn spawn_initial_workers(
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
-    std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Stdio,
@@ -987,7 +986,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                     _ => {}
                 }
                 if probe_uid is .None {
-                    match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user.clone()) {
+                    match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user) {
                         .Ok(identity) => {
                             if identity.uid != 0u32 {
                                 probe_uid = .Some(identity.uid)
@@ -1037,7 +1036,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             cfg.plugins_dir.clone(),
             discovered.len(),
             python_host_ready,
-            cfg.frontend_dir.clone(),
+            cfg.frontend_dir,
             frontend_ready,
             cfg.python_host_dir.clone(),
             cfg.update_root.clone(),
@@ -1083,9 +1082,9 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.python_host_ready = false
     coord.invocation_id = cfg.invocation_id.clone()
     coord.settings_json = load_settings_json(cfg.settings_dir.clone())
-    init_update_status(mut coord, cfg.update_status_path.clone(), std.sys.Clock.now())
+    init_update_status(mut coord, cfg.update_status_path, std.sys.Clock.now())
     coord.filepicker_home = cfg.user_home.clone()
-    coord.filepicker_roots = filepicker_roots_for(cfg.clone())
+    coord.filepicker_roots = filepicker_roots_for(cfg)
     coord.plugins = discovered.clone()
     coord.plugin_manager_ready = true
     coord.plugins_dir = cfg.plugins_dir.clone()
@@ -1202,7 +1201,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         queue.release()
         return 1i32
     }
-    init_cef(mut rt_state.coord, cfg.clone(), bound_port)
+    init_cef(mut rt_state.coord, cfg, bound_port)
     phases.listener_ms = elapsed_ms_since(boot_start_ns, std.sys.Clock.now())
     std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
 
@@ -1385,19 +1384,22 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                         notified_ready = true
                         phases.workers_ready_ms = elapsed_ms_since(boot_start_ns, now_ns)
                         for i in 0u64..rt_state.workers.len_linear() {
-                            if rt_state.workers.items[i].state == "running" {
-                                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${rt_state.workers.items[i].info.name} pid=${rt_state.workers.items[i].pid}")
+                            match rt_state.workers.items[i].state {
+                                plugins.PluginState.Running => {
+                                    std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${rt_state.workers.items[i].info.name} pid=${rt_state.workers.items[i].pid}")
+                                }
+                                _ => {}
                             }
                         }
                         std.sys.Stdio.eprintln(startup_log_line(
-                            cfg.version.clone(),
-                            cfg.plugins_dir.clone(),
+                            cfg.version,
+                            cfg.plugins_dir,
                             discovered_count,
                             python_host_ready,
-                            cfg.frontend_dir.clone(),
+                            cfg.frontend_dir,
                             frontend_ready,
-                            cfg.python_host_dir.clone(),
-                            cfg.update_root.clone(),
+                            cfg.python_host_dir,
+                            cfg.update_root,
                         ))
                         let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
                         last_readiness = cur

@@ -43,7 +43,7 @@ pub struct ProcessResult {
     pub exit_code: i32,
 }
 
-struct HarnessSummary {
+priv struct HarnessSummary {
     status: str,
     g2: str,
     executed: u64,
@@ -54,7 +54,7 @@ struct HarnessSummary {
     g8: str,
 }
 
-struct BlockState {
+priv struct BlockState {
     active: bool,
     name: str,
     lines: Vec<str>,
@@ -82,7 +82,7 @@ priv fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
     let n: u64 = s.len() - needle.len()
     let i: u64 = from
     while i <= s.len() && i <= n {
-        if gg_lit_at(s.clone(), i, needle.clone()) {
+        if gg_lit_at(s, i, needle) {
             return .Some(i)
         }
         i = i + 1u64
@@ -113,7 +113,7 @@ priv fn has_root_privileges(reason_lower: str) -> bool {
         let from: u64 = 0u64
         let searching: bool = true
         while searching {
-            match find_sub(reason_lower.clone(), word.clone(), from) {
+            match find_sub(reason_lower, word, from) {
                 .Some(pos) => {
                     let after: u64 = pos + word.len()
                     let boundary_ok: bool = pos == 0u64 || !gg_is_word(reason_lower.byte(pos - 1u64))
@@ -122,7 +122,7 @@ priv fn has_root_privileges(reason_lower: str) -> bool {
                         while j < reason_lower.len() && gg_is_ws_byte(reason_lower.byte(j)) {
                             j = j + 1u64
                         }
-                        if gg_lit_at(reason_lower.clone(), j, "privilege".clone()) {
+                        if gg_lit_at(reason_lower, j, "privilege".clone()) {
                             let end: u64 = j + 9u64
                             if end < reason_lower.len() && reason_lower.byte(end) == 115u8 {
                                 let after_s: u64 = end + 1u64
@@ -160,9 +160,9 @@ priv fn has_platform_token(reason_lower: str) -> bool {
         let from: u64 = 0u64
         let searching: bool = true
         while searching {
-            match find_sub(reason_lower.clone(), word.clone(), from) {
+            match find_sub(reason_lower, word, from) {
                 .Some(pos) => {
-                    if matches_at_word(reason_lower.clone(), pos, word.clone()) {
+                    if matches_at_word(reason_lower, pos, word) {
                         return true
                     }
                     from = pos + 1u64
@@ -394,12 +394,11 @@ priv fn match_header(clean: str) -> Option<str> {
     let from: u64 = 0u64
     let searching: bool = true
     while searching {
-        match find_sub(clean.clone(), needle.clone(), from) {
+        match find_sub(clean, needle, from) {
             .Some(pos) => {
                 let prefix: str = clean[0u64..pos].clone()
                 let i0: u64 = pos + needle.len()
                 let mut_ok: bool = true
-                let i: u64 = i0
                 if i0 >= clean.len() || clean.byte(i0) < 48u8 || clean.byte(i0) > 57u8 {
                     mut_ok = false
                 }
@@ -413,13 +412,12 @@ priv fn match_header(clean: str) -> Option<str> {
                             break
                         }
                     }
-                    if !gg_lit_at(clean.clone(), mut_i, ", ".clone()) {
+                    if !gg_lit_at(clean, mut_i, ", ".clone()) {
                         mut_ok = false
                     } else {
                         mut_i = mut_i + 2u64
                         let content_start: u64 = mut_i
                         let close: u64 = mut_i
-                        let found_close: bool = false
                         while close < clean.len() {
                             if clean.byte(close) == 41u8 {
                                 break
@@ -440,7 +438,7 @@ priv fn match_header(clean: str) -> Option<str> {
                             modes.push("auto".clone())
                             let matched_mode: bool = false
                             for mode in modes {
-                                if gg_lit_at(clean.clone(), mode_at, mode.clone()) {
+                                if gg_lit_at(clean, mode_at, mode.clone()) {
                                     let tail_at: u64 = mode_at + mode.len()
                                     if tail_at == clean.len() {
                                         matched_mode = true

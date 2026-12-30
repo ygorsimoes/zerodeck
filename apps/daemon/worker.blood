@@ -11,6 +11,7 @@ priv const STARTUP_PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const IPC_READ_CHUNK: u64 = 65536u64
 /// Maximum bytes read from one worker IPC socket per poll turn (keeps the reactor responsive).
 priv const IPC_READ_BUDGET_PER_POLL: u64 = 262_144u64
+
 /// Maximum logical plugin log line length (matches Rust `MAX_LOG_LINE_BYTES`).
 priv const MAX_LOG_LINE_BYTES: u64 = 16_384u64
 priv const LOG_DRAIN_CHUNK: u64 = 4096u64
@@ -104,7 +105,7 @@ pub linear struct PluginWorker {
     pub info: DiscoveredPlugin,
     pub pid: i32,
     pub generation: str,
-    pub state: str,
+    pub state: plugins.PluginState,
     pub sock: std.os.Fd,
     pub out_fd: std.os.Fd,
     pub err_fd: std.os.Fd,
@@ -351,13 +352,11 @@ priv fn discover_single_plugin_with_manifest(
     let version: Option<str> = .None
     let load_type: u8 = 0u8
     let remote_binaries = Vec.new<contracts.plugin.RemoteBinarySpec>()
-    let has_package = false
     let pkg_exists = match (try std.sys.Fs.lstat(package_path.clone())) {
         .Ok(st) => if st.kind is .File { true } else if st.kind is .Dir { return .Err("package.json is a directory".clone()) } else { return .Err("package.json is not a regular file".clone()) },
         .Err(e) => if e.kind is .NotFound { false } else { return .Err("cannot inspect package.json".clone()) },
     }
     if pkg_exists {
-        has_package = true
         let pkg_raw = read_manifest_text(package_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
         let pkg_parsed = match (try std.json.Value.parse(pkg_raw)) {
             .Ok(v) => v,
@@ -607,7 +606,7 @@ pub fn classify_python_host_dir(root: str) -> PythonHostTrust needs { std.sys.Fs
                 .Err(err) => return .Unsafe { reason: "python_host_dir directory is unreadable: ${p} (${storage.io_error_detail(err)})" },
             }
             for entry in entries {
-                pending.push(plugin_join_child(p.clone(), entry.name.clone()))
+                pending.push(plugin_join_child(p, entry.name.clone()))
             }
         }
     }
@@ -1203,7 +1202,7 @@ priv fn collect_tree_facts(root: str) -> Vec<storage.TreeFact> needs { std.sys.F
                 .Ok(entries) => {
                     let children = Vec.new<str>()
                     for entry in entries {
-                        let child = plugin_join_child(path.clone(), entry.name.clone())
+                        let child = plugin_join_child(path, entry.name.clone())
                         children.push(child.clone())
                         pending.push(child.clone())
                     }
@@ -1283,11 +1282,11 @@ priv fn validate_root_plugin_trust(cfg: DaemonConfig, plugin: DiscoveredPlugin) 
         }
     }
     for entry in split_python_path(cfg.python_host_dir.clone()) {
-        match check_root_plugin_ancestors(entry.clone(), plugin.name.clone()) {
+        match check_root_plugin_ancestors(entry.clone(), plugin.name) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
-        match check_root_plugin_tree(entry, plugin.name.clone()) {
+        match check_root_plugin_tree(entry, plugin.name) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -1514,7 +1513,7 @@ priv fn cleanup_native_child(
     move err_fd: std.os.Fd,
     pid: i32,
     socket_path: str,
-) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Process } {
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
     std.sys.Net.close_quiet(move out_fd)
     std.sys.Net.close_quiet(move err_fd)
     if pid > 0i32 {
@@ -1529,7 +1528,7 @@ priv fn cleanup_native_spawn(
     move err_fd: std.os.Fd,
     pid: i32,
     socket_path: str,
-) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Process } {
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
     std.sys.Net.close_quiet(move listener)
     cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
 }
@@ -1556,7 +1555,6 @@ priv fn start_native_worker(
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
-    std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
     storage.SafeFs,
@@ -1564,7 +1562,7 @@ priv fn start_native_worker(
     let .Some(raw_backend) = plugin.backend.clone() else {
         return .Err("native worker requested for ${plugin.name} without a backend path")
     }
-    let facts = match native_backend_facts(plugin.clone(), raw_backend.clone()) {
+    let facts = match native_backend_facts(plugin, raw_backend.clone()) {
         .Ok(f) => f,
         .Err(msg) => return .Err("refusing to spawn native backend for ${plugin.name}: ${msg}"),
     }
@@ -1596,7 +1594,7 @@ priv fn start_native_worker(
         .Some(u) => u,
         .None => return .Err("native backend uid is unresolved".clone()),
     }
-    let socket_dir = match native_socket_dir(cfg.clone(), plugin.clone(), is_root, euid) {
+    let socket_dir = match native_socket_dir(cfg, plugin, is_root, euid) {
         .Ok(d) => d,
         .Err(msg) => return .Err(msg),
     }
@@ -1691,7 +1689,7 @@ priv fn start_native_worker(
         info: plugin.clone(),
         pid,
         generation: generation.clone(),
-        state: "starting",
+        state: plugins.PluginState.Starting,
         sock: listener,
         out_fd,
         err_fd,
@@ -1718,7 +1716,6 @@ pub fn start_plugin_worker(
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
-    std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
     storage.SafeFs,
@@ -1750,7 +1747,7 @@ pub fn start_plugin_worker(
         .Err(violation) => return .Err(root_launch_refusal(plugin.name.clone(), violation)),
     }
     if require_ownership {
-        match validate_root_plugin_trust(cfg.clone(), plugin.clone()) {
+        match validate_root_plugin_trust(cfg, plugin) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -1842,7 +1839,7 @@ pub fn start_plugin_worker(
         info: plugin.clone(),
         pid: spawned.pid,
         generation,
-        state: "starting",
+        state: plugins.PluginState.Starting,
         sock: parent_fd,
         out_fd,
         err_fd,
@@ -1857,8 +1854,8 @@ pub fn start_plugin_worker(
 }
 
 /// Advances one starting worker's readiness probe without ever sleeping or blocking the reactor.
-pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
-    if w.state == "running" {
+pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix } {
+    if w.state == plugins.PluginState.Running {
         return .Ready
     }
     if w.dead {
@@ -1885,7 +1882,7 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
                                 }
                                 match is_startup_ready(line, w.generation.clone()) {
                                     .Ok(true) => {
-                                        w.state = "running".clone()
+                                        w.state = plugins.PluginState.Running
                                         w.startup_phase = 0u8
                                         return .Ready
                                     }
@@ -1955,7 +1952,7 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
             }
         }
         if now_ns >= w.startup_observe_deadline_ns {
-            w.state = "running".clone()
+            w.state = plugins.PluginState.Running
             w.startup_phase = 0u8
             return .Ready
         }
@@ -2130,13 +2127,13 @@ priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
         let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { _ => false }
     }
     w.dead = true
-    w.state = "stopped"
+    w.state = plugins.PluginState.Stopped
     w.rx_buf.clear()
     w.tx_buf.clear()
     w.tx_off = 0u64
 }
 
-priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Net, std.sys.Process } {
+priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Process } {
     let max_bytes = contracts.limits.WORKER_MAX_IPC_LINE_BYTES
     loop {
         let view = w.rx_buf.view_of()
@@ -2201,7 +2198,7 @@ pub fn update_worker_degradation(
     coord.last_reactor_now_ns = now_ns
     let n = workers.len_linear()
     for i in 0u64..n {
-        if workers.items[i].state != "starting" {
+        if workers.items[i].state != plugins.PluginState.Starting {
             workers.items[i].refresh_io_readiness()
         }
     }
@@ -2298,7 +2295,7 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
             match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
                 .Ok(0u64) => {
                     w.dead = true
-                    w.state = "stopped"
+                    w.state = plugins.PluginState.Stopped
                     w.rx_buf.clear()
                     break
                 }
@@ -2311,7 +2308,7 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
                 .Err(err) => {
                     if !(err.kind is .WouldBlock) {
                         w.dead = true
-                        w.state = "stopped"
+                        w.state = plugins.PluginState.Stopped
                         w.rx_buf.clear()
                     }
                     break
@@ -2419,7 +2416,7 @@ pub fn PluginWorker.summary(w: PluginWorker) -> PluginSummaryDto {
         disabled: false,
         loadable: true,
         passive: w.info.passive,
-        state: w.state.clone(),
+        state: plugins.PluginState.as_str(w.state).clone(),
         failure_reason: .None,
         revision: .None,
     }
@@ -2433,18 +2430,13 @@ pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.F
         .None
     }
     let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
-    let state = if w.state == "running" {
-        "Running".clone()
-    } else if w.state == "starting" {
-        "Starting".clone()
-    } else if w.state == "backing_off" {
-        "BackingOff".clone()
-    } else if w.state == "failed" {
-        "Failed".clone()
-    } else if w.state == "stopping" {
-        "Stopping".clone()
-    } else {
-        "Stopped".clone()
+    let state = match w.state {
+        plugins.PluginState.Running => "Running".clone(),
+        plugins.PluginState.Starting => "Starting".clone(),
+        plugins.PluginState.BackingOff => "BackingOff".clone(),
+        plugins.PluginState.Failed => "Failed".clone(),
+        plugins.PluginState.Stopping => "Stopping".clone(),
+        plugins.PluginState.Stopped => "Stopped".clone(),
     }
     PluginHealthDto {
         name: w.info.name.clone(),

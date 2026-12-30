@@ -1,0 +1,380 @@
+/// Worker log drain, IO readiness, degradation tracking, IPC queueing, poll and stop methods.
+namespace daemon
+
+priv const IPC_QUERY_STARTUP_BUDGET: u64 = 65_536u64
+
+priv fn emit_log_line(plugin: str, stream: str, bytes: [u8], truncated: bool) needs { std.sys.Stdio } {
+    let text = std.text.from_utf8_lossy(bytes).trim()
+    if text.len() == 0u64 && !truncated {
+        return
+    }
+    let suffix = if truncated { " ... [truncated]" } else { "" }
+    std.sys.Stdio.eprintln("zerodeckd plugin=${plugin} stream=${stream} ${text}${suffix}")
+}
+
+priv fn flush_log_buffer(plugin: str, stream: str, mut buf: std.bytes.Bytes) needs { std.sys.Stdio } {
+    loop {
+        let view = buf.view_of()
+        match find_newline(view) {
+            .Some(nl) => {
+                let truncated = nl > MAX_LOG_LINE_BYTES
+                let take = if truncated { MAX_LOG_LINE_BYTES } else { nl }
+                emit_log_line(plugin, stream, view[0u64..take], truncated)
+                buf.consume(nl + 1u64)
+            }
+            .None => {
+                if buf.len() > MAX_LOG_LINE_BYTES {
+                    let view2 = buf.view_of()
+                    emit_log_line(plugin, stream, view2[0u64..MAX_LOG_LINE_BYTES], true)
+                    buf.consume(MAX_LOG_LINE_BYTES)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn drain_log_fd(mut w: PluginWorker, is_err: bool) needs { std.sys.Net, std.sys.Stdio } {
+    let stream = if is_err { "stderr" } else { "stdout" }
+    let chunks = 0u64
+    while chunks < LOG_DRAIN_MAX_CHUNKS {
+        w.scratch.clear()
+        let recv_res: Result<u64, std.sys.IoError> = if is_err {
+            try std.sys.Net.recv_upto(w.err_fd, mut w.scratch, LOG_DRAIN_CHUNK)
+        } else {
+            try std.sys.Net.recv_upto(w.out_fd, mut w.scratch, LOG_DRAIN_CHUNK)
+        }
+        match move recv_res {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if is_err {
+                    w.err_log_buf.push_bytes(w.scratch.view_of())
+                } else {
+                    w.out_log_buf.push_bytes(w.scratch.view_of())
+                }
+                chunks = chunks + 1u64
+            }
+            .Err(_) => break,
+        }
+    }
+    let plugin = w.info.name
+    if is_err {
+        flush_log_buffer(plugin, stream, mut w.err_log_buf)
+    } else {
+        flush_log_buffer(plugin, stream, mut w.out_log_buf)
+    }
+}
+
+priv fn PluginWorker.ensure_io_poller(mut w: PluginWorker) -> bool needs { std.sys.Poll } {
+    if w.io_poller is .Some(_) {
+        return true
+    }
+    let p = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    match (try std.sys.Poll.register(mut p, w.sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, interest)) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut p)
+            return false
+        }
+    }
+    match (try std.sys.Poll.register(mut p, w.out_fd.borrow().raw_fd(), std.sys.Token { raw: 2u64 }, interest)) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut p)
+            return false
+        }
+    }
+    match (try std.sys.Poll.register(mut p, w.err_fd.borrow().raw_fd(), std.sys.Token { raw: 3u64 }, interest)) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut p)
+            return false
+        }
+    }
+    w.io_poller = .Some(move p)
+    true
+}
+
+/// Refreshes the per-worker readiness mask with one zero-timeout poller wait. Idle workers then
+/// perform zero `recv` syscalls in `PluginWorker.poll` until a descriptor becomes readable.
+priv fn PluginWorker.refresh_io_readiness(mut w: PluginWorker) needs { std.sys.Poll } {
+    if !w.ensure_io_poller() {
+        w.io_ready = 0xFFu8
+        return
+    }
+    let p_opt = std.mem.replace<Option<std.sys.Poller>>(mut w.io_poller, .None)
+    let .Some(p) = p_opt else {
+        w.io_ready = 0xFFu8
+        return
+    }
+    w.io_events.clear()
+    match (try std.sys.Poll.wait(mut p, mut w.io_events, .Some(0u64))) {
+        .Ok(_) => {
+            let mask = 0u8
+            for i in 0u64..w.io_events.len() {
+                let raw = w.io_events[i].token.raw
+                if raw == 1u64 {
+                    mask = mask | 1u8
+                } else if raw == 2u64 {
+                    mask = mask | 2u8
+                } else if raw == 3u64 {
+                    mask = mask | 4u8
+                }
+            }
+            w.io_ready = mask
+        }
+        .Err(_) => {
+            w.io_ready = 0xFFu8
+        }
+    }
+    w.io_poller = .Some(move p)
+}
+
+priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
+    if w.pid > 0i32 {
+        let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { _ => false }
+    }
+    w.dead = true
+    w.state = plugins.PluginState.Stopped
+    w.rx_buf.clear()
+    w.tx_buf.clear()
+    w.tx_off = 0u64
+}
+
+priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Process } {
+    let max_bytes = contracts.limits.WORKER_MAX_IPC_LINE_BYTES
+    loop {
+        let view = w.rx_buf.view_of()
+        match find_newline(view) {
+            .Some(nl) => {
+                if nl > max_bytes {
+                    kill_bounded_worker(mut w)
+                    return false
+                }
+                let parsed: Option<IpcInbound> = if nl == 0u64 {
+                    .None
+                } else {
+                    parse_ipc_message_bytes(w.info.name, view[0u64..nl])
+                }
+                w.rx_buf.consume(nl + 1u64)
+                match parsed {
+                    .Some(.Reply(rep)) => {
+                        if w.in_flight_calls > 0u64 {
+                            w.in_flight_calls = w.in_flight_calls - 1u64
+                        }
+                        replies.push(rep)
+                    }
+                    .Some(.Event(ev)) => w.pending_events.push(ev),
+                    .None => {}
+                }
+            }
+            .None => {
+                if w.rx_buf.len() > max_bytes {
+                    kill_bounded_worker(mut w)
+                    return false
+                }
+                return true
+            }
+        }
+    }
+}
+
+/// Physical outstanding wire calls (unanswered IPC frames, including timed-out work).
+pub fn PluginWorker.physical_outstanding_calls(w: PluginWorker) -> u64 {
+    w.in_flight_calls
+}
+
+/// Timed-out physical wire work still outstanding after subtracting live-client calls.
+pub fn PluginWorker.timed_out_outstanding_calls(w: PluginWorker, live_client_calls: u64) -> u64 {
+    if live_client_calls > w.in_flight_calls {
+        return 0u64
+    }
+    w.in_flight_calls - live_client_calls
+}
+
+/// Updates the degraded/saturated observability state for every worker at `now_ns`.
+///
+/// This is observability only: coordinator admission (W4 P1-03) stays unchanged, timed-out calls
+/// are never replayed, and no worker is restarted here. A worker becomes degraded once timed-out
+/// wire work stays outstanding above `WORKER_SATURATION_HEADROOM` for
+/// `WORKER_DEGRADED_AFTER_NS`, logging the stable event/code exactly once per transition.
+pub fn update_worker_degradation(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Stdio } {
+    coord.last_reactor_now_ns = now_ns
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].state != plugins.PluginState.Starting {
+            workers.items[i].refresh_io_readiness()
+        }
+    }
+    for i in 0u64..n {
+        let name = workers.items[i].info.name.clone()
+        let wire = workers.items[i].physical_outstanding_calls()
+        let live = coord.live_client_calls(name.clone())
+        let orphaned = workers.items[i].timed_out_outstanding_calls(live)
+        let saturated = !workers.items[i].dead && orphaned > WORKER_SATURATION_HEADROOM
+        if !saturated {
+            workers.items[i].saturated_since_ns = 0u64
+            workers.items[i].degraded = false
+            continue
+        }
+        if workers.items[i].saturated_since_ns == 0u64 {
+            workers.items[i].saturated_since_ns = now_ns
+        }
+        let since = workers.items[i].saturated_since_ns
+        let elapsed = if now_ns > since { now_ns - since } else { 0u64 }
+        if !workers.items[i].degraded && elapsed >= WORKER_DEGRADED_AFTER_NS {
+            workers.items[i].degraded = true
+            coord.counters.worker_degraded_transitions = coord.counters.worker_degraded_transitions + 1u64
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_WORKER_DEGRADED} code=${CODE_WORKER_HUNG_SATURATION} plugin=${name} wire_in_flight=${wire} live_calls=${live} timed_out_outstanding=${orphaned} threshold_ms=${WORKER_DEGRADED_AFTER_NS / 1_000_000u64}")
+        }
+    }
+}
+
+/// Queues a plugin method IPC call onto `worker` (non-blocking).
+///
+/// `CallCoordinator` is the single source of truth for `WORKER_MAX_CONCURRENT_CALLS`: dropping a
+/// timed-out call's permit allows new calls while the old worker method finishes.
+/// `w.in_flight_calls` tracks physical unanswered wire IPC frames, and
+/// `WORKER_MAX_QUEUED_CALL_BYTES` bounds outbound socket buffering.
+pub fn PluginWorker.enqueue_call(
+    mut w: PluginWorker,
+    ipc_id: str,
+    method: str,
+    args_json: str,
+    legacy: bool = false,
+) -> bool needs { std.sys.Net, std.sys.Process } {
+    if w.dead {
+        return false
+    }
+    let legacy_tail = if legacy { ",\"legacy\":true" } else { "" }
+    let line = "{\"type\":0,\"id\":${std.json.encode(ipc_id)},\"method\":${std.json.encode(method)},\"args\":${args_json}${legacy_tail}}\n"
+    if line.len() > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+        return false
+    }
+    if w.tx_buf.len() + line.len() > contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES {
+        return false
+    }
+    w.tx_buf.push_str(line)
+    let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+    w.tx_off = next_off
+    if send_dead {
+        kill_bounded_worker(mut w)
+        return false
+    }
+    w.in_flight_calls = w.in_flight_calls + 1u64
+    true
+}
+
+/// Returns and clears pending `decky.emit` events parsed from this worker.
+pub fn PluginWorker.take_events(mut w: PluginWorker) -> Vec<PluginEvent> {
+    std.mem.replace<Vec<PluginEvent>>(mut w.pending_events, Vec.new<PluginEvent>())
+}
+
+/// Flushes queued IPC writes, logs bounded stdout/stderr lines, and drains completed worker IPC
+/// lines with the 4 MiB IPC line cap and per-turn read budget.
+pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.Net, std.sys.Stdio, std.sys.Process } {
+    let replies = Vec.new<IpcReply>()
+    if w.io_ready & 2u8 != 0u8 {
+        drain_log_fd(mut w, false)
+    }
+    if w.io_ready & 4u8 != 0u8 {
+        drain_log_fd(mut w, true)
+    }
+    if w.dead {
+        return replies
+    }
+    if w.tx_off < w.tx_buf.len() {
+        let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
+        w.tx_off = next_off
+        if send_dead {
+            kill_bounded_worker(mut w)
+            return replies
+        }
+    }
+    let read_total = 0u64
+    if w.io_ready & 1u8 != 0u8 {
+        while read_total < IPC_READ_BUDGET_PER_POLL && !w.dead {
+            let remaining = IPC_READ_BUDGET_PER_POLL - read_total
+            let want = if remaining < IPC_READ_CHUNK { remaining } else { IPC_READ_CHUNK }
+            match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
+                .Ok(0u64) => {
+                    w.dead = true
+                    w.state = plugins.PluginState.Stopped
+                    w.rx_buf.clear()
+                    break
+                }
+                .Ok(n) => {
+                    read_total = read_total + n
+                    if !process_buffered_lines(mut w, mut replies) {
+                        break
+                    }
+                }
+                .Err(err) => {
+                    if !(err.kind is .WouldBlock) {
+                        w.dead = true
+                        w.state = plugins.PluginState.Stopped
+                        w.rx_buf.clear()
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !w.dead && w.rx_buf.len() > 0u64 {
+        let _ = process_buffered_lines(mut w, mut replies)
+    }
+    replies
+}
+
+/// Gracefully shuts down the worker: closes IPC socket, removes a native socket path, sends
+/// `SIGTERM`, and reaps PID.
+pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+    let PluginWorker {
+        info: _,
+        pid,
+        generation: _,
+        state: _,
+        sock,
+        out_fd,
+        err_fd,
+        rx_buf: _,
+        tx_buf: _,
+        scratch: _,
+        tx_off: _,
+        dead: _,
+        crash_recorded: _,
+        pending_events: _,
+        in_flight_calls: _,
+        saturated_since_ns: _,
+        degraded: _,
+        out_log_buf: _,
+        err_log_buf: _,
+        socket_path,
+        startup_phase: _,
+        startup_deadline_ns: _,
+        startup_observe_deadline_ns: _,
+        startup_expected_uid: _,
+    } = move w
+    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    native_remove_path_quiet(socket_path)
+    if pid <= 0i32 {
+        return 0i32
+    }
+    match (try processes.wait_kill_timeout(pid, SIGTERM, WORKER_STOP_TIMEOUT_MS)) {
+        .Ok(code) => code,
+        .Err(_) => match (try processes.wait_kill(pid, SIGKILL)) {
+            .Ok(code) => code,
+            .Err(_) => -1i32,
+        },
+    }
+}

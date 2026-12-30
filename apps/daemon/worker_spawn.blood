@@ -1,0 +1,324 @@
+/// Native worker launch setup, socket directory validation and cleanup helpers.
+namespace daemon
+
+priv fn verify_dir_owner_mode(path: str, uid: u32, mode: u32) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let st = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("cannot inspect directory `${path}`: ${storage.io_error_detail(e)}"),
+    }
+    if !(st.kind is .Dir) {
+        return .Err("native socket path `${path}` is not a directory".clone())
+    }
+    let owner_uid = match storage.lstat_owner(path.clone()) {
+        .Ok(.Some(owner)) => owner.uid,
+        .Ok(.None) => return .Err("directory `${path}` has no owner metadata".clone()),
+        .Err(e) => return .Err("cannot inspect directory `${path}` owner: ${storage.platform_error_message(e)}"),
+    }
+    if owner_uid != uid {
+        return .Err("native socket directory `${path}` is owned by uid ${owner_uid}, expected ${uid}".clone())
+    }
+    let actual = st.mode.to_u32() & 0o777u32
+    let expected = mode & 0o777u32
+    if actual != expected {
+        return .Err("native socket directory `${path}` has mode ${actual}, expected ${expected}".clone())
+    }
+    .Ok(())
+}
+
+priv fn native_socket_dir(cfg: DaemonConfig, plugin: DiscoveredPlugin, is_root: bool, euid: u32) -> Result<str, str> needs { std.sys.Fs, storage.SafeFs } {
+    if is_root && !plugin.root_flag {
+        let uid = match cfg.host_uid {
+            .Some(v) => v,
+            .None => return .Err("refusing to spawn native backend ${plugin.name}: host uid is unresolved".clone()),
+        }
+        let base = "/run/zerodeck/ipc"
+        match storage.create_dir_mode(base.clone(), 0o711u32) {
+            .Ok(()) => {}
+            .Err(e) => return .Err("cannot create native IPC root: ${storage.platform_error_message(e)}"),
+        }
+        match verify_dir_owner_mode(base.clone(), 0u32, 0o711u32) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(msg),
+        }
+        let uid_dir = "${base}/${uid}"
+        match storage.create_dir_mode(uid_dir.clone(), 0o711u32) {
+            .Ok(()) => {}
+            .Err(e) => return .Err("cannot create native IPC user directory: ${storage.platform_error_message(e)}"),
+        }
+        match verify_dir_owner_mode(uid_dir.clone(), 0u32, 0o711u32) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(msg),
+        }
+        let hash = fnv1a_path_hash(plugin.directory.clone())
+        let dir = "${uid_dir}/p-${u64_hex16(hash)}"
+        match storage.create_dir_mode(dir.clone(), 0o711u32) {
+            .Ok(()) => {}
+            .Err(e) => return .Err("cannot create native IPC plugin directory: ${storage.platform_error_message(e)}"),
+        }
+        match verify_dir_owner_mode(dir.clone(), 0u32, 0o711u32) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(msg),
+        }
+        return .Ok(dir)
+    }
+    let dir = "${cfg.runtime_dir}/${plugin.directory}"
+    match storage.create_dir_mode(dir.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(e) => return .Err("cannot create native plugin data directory: ${storage.platform_error_message(e)}"),
+    }
+    match verify_dir_owner_mode(dir.clone(), euid, 0o700u32) {
+        .Ok(()) => {}
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(dir)
+}
+
+priv fn chown_path(uid: u32, gid: u32, path: str) -> Result<(), str> needs { std.sys.Process } {
+    let spec = "${uid}:${gid}"
+    let cmd = std.sys.argv_command(["/bin/chown", spec, path.clone()])
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => if code == 0u8 {
+                .Ok(())
+            } else {
+                .Err("chown `${path}` failed with exit code ${code}")
+            },
+            _ => .Err("chown `${path}` was terminated by a signal".clone()),
+        },
+        .Err(e) => .Err("cannot execute chown for `${path}`: ${storage.io_error_detail(e)}"),
+    }
+}
+
+priv fn is_socket_stat(st: std.sys.Stat) -> bool {
+    (st.mode.to_u32() & 0o170000u32) == 0o140000u32
+}
+
+priv fn verify_socket_file(path: str, uid: u32) -> Result<(), str> needs { std.sys.Fs, storage.SafeFs } {
+    let st = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("cannot inspect native socket `${path}`: ${storage.io_error_detail(e)}"),
+    }
+    if !is_socket_stat(st.clone()) {
+        return .Err("native socket `${path}` is not a socket".clone())
+    }
+    let owner_uid = match storage.lstat_owner(path.clone()) {
+        .Ok(.Some(owner)) => owner.uid,
+        .Ok(.None) => return .Err("native socket `${path}` has no owner metadata".clone()),
+        .Err(e) => return .Err("cannot inspect native socket `${path}` owner: ${storage.platform_error_message(e)}"),
+    }
+    if owner_uid != uid {
+        return .Err("native socket `${path}` is owned by uid ${owner_uid}, expected ${uid}".clone())
+    }
+    if (st.mode.to_u32() & 0o777u32) != 0o600u32 {
+        return .Err("native socket `${path}` does not have mode 0600".clone())
+    }
+    .Ok(())
+}
+
+priv fn native_remove_path_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() > 0u64 {
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))?; true } catch { _ => false }
+    }
+}
+
+priv fn cleanup_listener_socket(move listener: std.os.Fd, socket_path: str) needs { std.sys.Net, std.sys.Fs } {
+    std.sys.Net.close_quiet(move listener)
+    native_remove_path_quiet(socket_path)
+}
+
+priv fn cleanup_native_child(
+    move out_fd: std.os.Fd,
+    move err_fd: std.os.Fd,
+    pid: i32,
+    socket_path: str,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+    if pid > 0i32 {
+        let _ = try { processes.wait_kill_timeout(pid, SIGKILL, 1000u64)?; true } catch { _ => false }
+    }
+    native_remove_path_quiet(socket_path)
+}
+
+priv fn cleanup_native_spawn(
+    move listener: std.os.Fd,
+    move out_fd: std.os.Fd,
+    move err_fd: std.os.Fd,
+    pid: i32,
+    socket_path: str,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+    std.sys.Net.close_quiet(move listener)
+    cleanup_native_child(move out_fd, move err_fd, pid, socket_path)
+}
+
+/// Outcome of one non-blocking worker startup probe turn.
+pub enum WorkerStartupPoll {
+    Pending,
+    Ready,
+    Failed { reason: str },
+}
+
+priv fn startup_sat_add(a: u64, b: u64) -> u64 {
+    if b >= u64.MAX || a > u64.MAX - b { u64.MAX } else { a + b }
+}
+
+priv fn start_native_worker(
+    cfg: DaemonConfig,
+    plugin: DiscoveredPlugin,
+    generation: str,
+    euid: u32,
+    is_root: bool,
+    now_ns: u64,
+) -> Result<PluginWorker, str> needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Fs,
+    std.sys.Process,
+    storage.SafeFs,
+} {
+    let .Some(raw_backend) = plugin.backend.clone() else {
+        return .Err("native worker requested for ${plugin.name} without a backend path")
+    }
+    let facts = match native_backend_facts(plugin, raw_backend.clone()) {
+        .Ok(f) => f,
+        .Err(msg) => return .Err("refusing to spawn native backend for ${plugin.name}: ${msg}"),
+    }
+    match plugins.validate_manifest_backend(plugin.root_flag, raw_backend.clone(), facts) {
+        .Ok(()) => {}
+        .Err(_) => return .Err("refusing to spawn native backend for ${plugin.name}: unsafe backend path `${raw_backend}`"),
+    }
+    let components = match plugins.validate_manifest_backend_syntax(raw_backend.clone()) {
+        .Ok(c) => c,
+        .Err(_) => return .Err("invalid native backend path `${raw_backend}`"),
+    }
+    let backend_path = plugin.dir.clone()
+    for comp in components {
+        backend_path = native_backend_join(backend_path, comp)
+    }
+    let host_uid: Option<u32> = if is_root && !plugin.root_flag {
+        match cfg.host_uid {
+            .Some(u) => if u == 0u32 {
+                return .Err("refusing to run non-root plugin ${plugin.name} as uid 0")
+            } else {
+                .Some(u)
+            },
+            .None => return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid"),
+        }
+    } else {
+        .Some(euid)
+    }
+    let expected_uid = match host_uid {
+        .Some(u) => u,
+        .None => return .Err("native backend uid is unresolved".clone()),
+    }
+    let socket_dir = match native_socket_dir(cfg, plugin, is_root, euid) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg),
+    }
+    let socket_path = "${socket_dir}/plugin.sock"
+    match plugins.validate_socket_path(socket_path.clone()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err("native backend socket path is invalid or too long"),
+    }
+    match (try std.sys.Fs.lstat(socket_path.clone())) {
+        .Ok(st) => {
+            if is_socket_stat(st.clone()) {
+                match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(socket_path.clone()))) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err("cannot remove stale native socket: ${storage.io_error_detail(e)}"),
+                }
+            } else {
+                return .Err("native socket path `${socket_path}` exists and is not a socket".clone())
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Err("cannot inspect native socket path: ${storage.io_error_detail(e)}")
+            }
+        }
+    }
+    let listener = match (try std.sys.Unix.listen_with_mode(socket_path.clone(), NATIVE_SOCKET_BACKLOG, 0o600u32)) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("cannot listen for native backend ${plugin.name}: ${storage.io_error_detail(e)}"),
+    }
+    if is_root && !plugin.root_flag {
+        let gid = match cfg.host_gid {
+            .Some(g) => g,
+            .None => {
+                cleanup_listener_socket(move listener, socket_path)
+                return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid")
+            }
+        }
+        match chown_path(expected_uid, gid, socket_path.clone()) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                cleanup_listener_socket(move listener, socket_path)
+                return .Err(msg)
+            }
+        }
+    }
+    match verify_socket_file(socket_path.clone(), expected_uid) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            cleanup_listener_socket(move listener, socket_path)
+            return .Err(msg)
+        }
+    }
+
+    let req = processes.SpawnRequest.new(backend_path)
+    req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    req.env("HOME", cfg.user_home)
+    req.env("LANG", "C.UTF-8")
+    req.env("DECKY_PLUGIN_NAME", plugin.name)
+    req.env("DECKY_PLUGIN_DIR", plugin.dir)
+    req.env("DECKY_PLUGIN_RUNTIME_DIR", "${cfg.runtime_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_SETTINGS_DIR", "${cfg.settings_dir}/${plugin.name}")
+    req.env("DECKY_PLUGIN_LOG_DIR", "${cfg.log_dir}/${plugin.name}")
+    req.env("DECKY_USER_HOME", cfg.user_home)
+    req.env("DECKY_PLUGIN_SOCKET", socket_path.clone())
+    req.cwd(plugin.dir.clone())
+    req.new_pgroup()
+    req.pdeathsig(SIGTERM)
+    if is_root && !plugin.root_flag {
+        let gid = match cfg.host_gid {
+            .Some(g) => g,
+            .None => {
+                cleanup_listener_socket(move listener, socket_path)
+                return .Err("refusing to run non-root plugin ${plugin.name} as root without resolved host_uid/host_gid")
+            }
+        }
+        req.drop_privs(expected_uid, gid, cfg.host_groups.view_of())
+    }
+    let spawned = match (try req.spawn()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            cleanup_listener_socket(move listener, socket_path)
+            return .Err("native backend spawn failed for ${plugin.name}: ${storage.io_error_detail(e)}")
+        }
+    }
+    let out_fd = std.os.from_raw(spawned.out_fd)
+    let err_fd = std.os.from_raw(spawned.err_fd)
+    let _ = try std.sys.Net.set_nonblocking(out_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(err_fd, true)
+    let pid = spawned.pid
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    .Ok(PluginWorker {
+        info: plugin.clone(),
+        pid,
+        generation: generation.clone(),
+        state: plugins.PluginState.Starting,
+        sock: listener,
+        out_fd,
+        err_fd,
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.with_capacity(4096u64),
+        tx_off: 0u64,
+        dead: false,
+        socket_path,
+        startup_phase: 2u8,
+        startup_deadline_ns: startup_sat_add(now_ns, STARTUP_PROBE_TIMEOUT_NS),
+        startup_expected_uid: expected_uid,
+    })
+}

@@ -184,23 +184,20 @@ fn net_json_u64(value: std.json.Value, field: str) -> Option<u64> {
     }
 }
 
-fn net_json_obj_has_only(value: std.json.Value, allowed: Vec<str>) -> bool {
+fn net_json_obj_has_only(value: std.json.Value, allowed: [str]) -> bool {
     match value {
         std.json.Value.Object { keys, values: _ } => {
-            let i = 0u64
-            while i < keys.len() {
-                let key = keys[i].clone()
-                let found = false
-                for item in allowed.clone() {
-                    if key == item {
-                        found = true
-                        break
+            for i in 0u64..keys.len() {
+                let found = for item in allowed {
+                    if keys[i] == item {
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !found {
                     return false
                 }
-                i = i + 1u64
             }
             true
         }
@@ -505,7 +502,7 @@ pub fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs
     }
     let allowed = Vec.new<str>()
     allowed.push("keys".clone())
-    if !net_json_obj_has_only(value.clone(), allowed) {
+    if !net_json_obj_has_only(value.clone(), allowed.view_of()) {
         return .Err(op_fail("malformed trusted keys document"))
     }
     let .Some(keys_v) = value.get_view("keys") else {
@@ -614,7 +611,7 @@ pub fn net_parse_channel_document(
     ] {
         allowed.push(field.clone())
     }
-    if !net_json_obj_has_only(value.clone(), allowed) {
+    if !net_json_obj_has_only(value.clone(), allowed.view_of()) {
         return .Err(op_fail("malformed channel document: unknown or missing fields"))
     }
     let schema = match net_json_u64(value.clone(), "schema".clone()) {

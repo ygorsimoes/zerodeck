@@ -329,8 +329,7 @@ fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
     roots.push(std.path.join_in(.Posix, home.clone(), ".var/app/com.valvesoftware.Steam/.local/share/Steam"))
     let root_exists = false
     let marker_state = "unknown".clone()
-    let marker_found = false
-    for raw_root in roots {
+    let marker_found = for raw_root in roots {
         let root = host.trim_trailing_slashes(raw_root.clone())
         if !doc_dir_exists(root.clone()) {
             continue
@@ -346,23 +345,22 @@ fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
             .Ok(st) => {
                 if st.kind is .File {
                     marker_state = "present".clone()
-                    marker_found = true
-                    break
+                    break true
                 } else {
                     marker_state = "invalid".clone()
-                    marker_found = true
-                    break
+                    break true
                 }
             }
             .Err(e) => {
                 if e.kind is .NotFound {
                 } else {
                     marker_state = "invalid".clone()
-                    marker_found = true
-                    break
+                    break true
                 }
             }
         }
+    } else {
+        false
     }
     if root_exists && !marker_found {
         marker_state = "absent".clone()

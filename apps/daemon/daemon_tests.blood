@@ -648,3 +648,247 @@ test "PluginDirCache resolves by manifest name without rescanning on repeated lo
         assert cache.rebuild_count() == 2u64
     }
 }
+
+priv fn serializer_test_worker(name: str, state: str, pid: i32, dead: bool) -> PluginWorker {
+    PluginWorker {
+        info: DiscoveredPlugin {
+            name: name.clone(),
+            dir: "/var/tmp/${name}",
+            entrypoint: "/var/tmp/${name}/main.py",
+            version: .Some("1.0.0".clone()),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+            directory: "dir-${name}",
+            revision: .Some("rev-${name}".clone()),
+        },
+        pid,
+        generation: "gen-${name}",
+        state: state.clone(),
+        sock: std.os.from_raw(-1i32),
+        out_fd: std.os.from_raw(-1i32),
+        err_fd: std.os.from_raw(-1i32),
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        dead,
+    }
+}
+
+priv fn dispose_serializer_worker(move w: PluginWorker) needs { std.sys.Net } {
+    let PluginWorker { sock, out_fd, err_fd, .. } = move w
+    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+}
+
+priv fn dispose_serializer_workers(move workers: Vec<PluginWorker>) needs { std.sys.Net } {
+    for w in move workers {
+        dispose_serializer_worker(move w)
+    }
+}
+
+test "parse_ws_inbound and parse_plugin_rpc_args forward raw JSON slices" {
+    match parse_ws_inbound(" {\"type\":0,\"id\":7,\"route\":\"loader/call_plugin_method\",\"args\":[ \"a\" , {\"k\" : 1} ]} ") {
+        .Call { call } => {
+            assert call.id == 7u64
+            assert call.route == "loader/call_plugin_method"
+            assert call.args_json == "[ \"a\" , {\"k\" : 1} ]"
+        }
+        _ => assert false
+    }
+    match parse_ws_inbound("{\"type\":4,\"messages\":[{\"id\":3,\"route\":\"utilities/ping\",\"args\":[ 1 ]}]}") {
+        .FullSync { calls } => {
+            assert calls.len() == 1u64
+            assert calls[0u64].args_json == "[ 1 ]"
+        }
+        _ => assert false
+    }
+    match parse_plugin_rpc_args(false, "[\"Plug\",\"meth\", {\"a\" : 1},\t[2, 3]]") {
+        .Ok((plugin, method, forwarded, legacy)) => {
+            assert plugin == "Plug"
+            assert method == "meth"
+            assert forwarded == "[{\"a\" : 1},[2, 3]]"
+            assert !legacy
+        }
+        .Err(_) => assert false
+    }
+    match parse_plugin_rpc_args(true, "[\"Plug\",\"meth\", {\"x\" : 1} ]") {
+        .Ok((_plugin, _method, forwarded, legacy)) => {
+            assert forwarded == "{\"x\" : 1}"
+            assert legacy
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "parse_ipc_message forwards raw res and event args" {
+    match parse_ipc_message("Plug", "{\"type\":1,\"id\":\"9\",\"success\":true,\"res\": { \"a\" : 1 }}") {
+        .Some(.Reply(rep)) => {
+            assert rep.ipc_id == "9"
+            assert rep.success
+            assert rep.res_json == "{ \"a\" : 1 }"
+        }
+        _ => assert false
+    }
+    match parse_ipc_message("Plug", "{\"type\":2,\"event\":\"changed\",\"args\":[ 1 , {\"b\":2} ]}") {
+        .Some(.Event(ev)) => {
+            assert ev.plugin == "Plug"
+            assert ev.event == "changed"
+            assert ev.args_json == "[ 1 , {\"b\":2} ]"
+        }
+        _ => assert false
+    }
+}
+
+test "build_live_plugins_json and build_live_health_json match DTO wire bytes at P=20" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let coord = CallCoordinator.new()
+        coord.plugin_manager_ready = true
+        let plugins = Vec.with_capacity<DiscoveredPlugin>(20u64)
+        for i in 0u64..20u64 {
+            let directory = if i < 10u64 { "dir-0${i}" } else { "dir-${i}" }
+            plugins.push(DiscoveredPlugin {
+                name: "Plug${i}",
+                dir: "/var/tmp/${directory}",
+                entrypoint: "/var/tmp/${directory}/main.py",
+                version: if i % 2u64 == 0u64 { .Some("v${i}") } else { .None },
+                api_version: if i % 2u64 == 0u64 { 1i64 } else { 0i64 },
+                passive: i == 4u64,
+                root_flag: false,
+                directory,
+                load_type: if i % 2u64 == 0u64 { 1u8 } else { 0u8 },
+                revision: if i % 5u64 == 0u64 { .Some("r${i}") } else { .None },
+            })
+        }
+        coord.plugins = move plugins
+        coord.disabled_plugins.push("Plug1".clone())
+        coord.disabled_plugins.push("Plug3".clone())
+        coord.plugin_order.push("Plug19".clone())
+        coord.plugin_order.push("Plug0".clone())
+        coord.plugin_failures.push(("Plug5".clone(), "blocked".clone()))
+        coord.plugin_restarts.push(PluginRestartState {
+            plugin_name: "Plug7".clone(),
+            recent_crashes_ns: Vec.new<u64>(),
+            startup_failures: 1u64,
+            backoff_ns: 1_000_000_000u64,
+            next_retry_at_ns: 2_000_000_000u64,
+            tripped: false,
+            last_spawned_at_ns: 0u64,
+        })
+        coord.plugin_restarts.push(PluginRestartState {
+            plugin_name: "Plug9".clone(),
+            recent_crashes_ns: Vec.new<u64>(),
+            startup_failures: 5u64,
+            backoff_ns: 30_000_000_000u64,
+            next_retry_at_ns: 900_000_000_000u64,
+            tripped: true,
+            last_spawned_at_ns: 0u64,
+        })
+        let workers = Vec.new_linear<PluginWorker>()
+        workers.push_linear(serializer_test_worker("Plug2".clone(), "running".clone(), 0i32, false))
+        workers.push_linear(serializer_test_worker("Plug4".clone(), "running".clone(), 0i32, true))
+        workers.push_linear(serializer_test_worker("Plug6".clone(), "starting".clone(), 0i32, false))
+
+        let order = Vec.with_capacity<u64>(20u64)
+        order.push(19u64)
+        order.push(0u64)
+        for i in 1u64..19u64 {
+            order.push(i)
+        }
+
+        let expected_plugins = std.bytes.Bytes.with_capacity(4096u64)
+        expected_plugins.push_byte(91u8)
+        let expected_health = std.bytes.Bytes.with_capacity(4096u64)
+        expected_health.push_byte(91u8)
+        for pos in 0u64..20u64 {
+            if pos > 0u64 {
+                expected_plugins.push_byte(44u8)
+                expected_health.push_byte(44u8)
+            }
+            let idx = order[pos]
+            let name = "Plug${idx}"
+            let disabled = idx == 1u64 || idx == 3u64
+            let state = if idx == 2u64 {
+                "Running"
+            } else if idx == 6u64 {
+                "Starting"
+            } else if idx == 7u64 {
+                "BackingOff"
+            } else if idx == 5u64 || idx == 9u64 {
+                "Failed"
+            } else {
+                "Stopped"
+            }
+            let summary = PluginSummaryDto {
+                name: name.clone(),
+                version: if idx % 2u64 == 0u64 { .Some("v${idx}") } else { .None },
+                load_type: if idx % 2u64 == 0u64 { 1u8 } else { 0u8 },
+                disabled,
+                loadable: !disabled,
+                passive: idx == 4u64,
+                state: state.clone(),
+                failure_reason: if idx == 5u64 { .Some("blocked".clone()) } else { .None },
+                revision: if idx % 5u64 == 0u64 { .Some("r${idx}") } else { .None },
+            }
+            expected_plugins.push_str(std.json.encode(summary))
+            let health = PluginHealthDto {
+                name,
+                state: state.clone(),
+                pid: .None,
+                rss_bytes: .None,
+                cpu_seconds: .None,
+            }
+            expected_health.push_str(std.json.encode(health))
+        }
+        expected_plugins.push_byte(93u8)
+        expected_health.push_byte(93u8)
+        let expected_plugins_text = match (try expected_plugins.into_str()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let expected_health_text = match (try expected_health.into_str()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+
+        let plugins_json = build_live_plugins_json(coord.clone(), workers)
+        let health_json = build_live_health_json(coord.clone(), workers)
+        assert plugins_json == expected_plugins_text
+        assert health_json == expected_health_text
+        dispose_serializer_workers(move workers)
+    }
+}
+
+test "health RSS cache reuses a sample within TTL and refreshes after it" {
+    provide { storage.SafeFsHost, std.sys.Host } {
+        let coord = CallCoordinator.new()
+        coord.plugin_manager_ready = true
+        coord.last_reactor_now_ns = 5_000_000_000u64
+        coord.plugins.push(DiscoveredPlugin {
+            name: "Live".clone(),
+            dir: "/var/tmp/Live",
+            entrypoint: "/var/tmp/Live/main.py",
+            version: .Some("1.0.0".clone()),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+            directory: "Live".clone(),
+        })
+        let workers = Vec.new_linear<PluginWorker>()
+        let pid = std.os.current_pid().to_i32()
+        workers.push_linear(serializer_test_worker("Live".clone(), "running".clone(), pid, false))
+        let first = build_live_health_json(coord.clone(), workers)
+        assert first.contains("\"rss_bytes\":")
+        assert workers.items[0u64].rss_sample_pid.get() == pid.to_i64()
+        assert workers.items[0u64].rss_sample_ns.get() == 5_000_000_000u64
+        workers.items[0u64].rss_sample_bytes.set(987654321i64)
+        let cached = build_live_health_json(coord.clone(), workers)
+        assert cached.contains("\"rss_bytes\":987654321")
+        coord.last_reactor_now_ns = 7_000_000_000u64
+        let refreshed = build_live_health_json(coord.clone(), workers)
+        assert !refreshed.contains("\"rss_bytes\":987654321")
+        dispose_serializer_workers(move workers)
+    }
+}

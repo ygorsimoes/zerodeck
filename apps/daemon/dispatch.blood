@@ -8,19 +8,45 @@
 /// with `RouteNotFoundError`.
 namespace daemon
 
+priv fn dispatch_bytes_str(move out: std.bytes.Bytes) -> str {
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
 /// Encodes a `REPLY` (`type: 1`) envelope using the exact Rust wire format.
 pub fn encode_ws_reply(id: u64, result_json: str) -> str {
-    "{\"type\":${replay.WS_CODE_REPLY},\"id\":${id},\"result\":${result_json}}"
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 48u64)
+    out.push_str("{\"type\":${replay.WS_CODE_REPLY},\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    dispatch_bytes_str(move out)
 }
 
 /// Encodes an `ERROR` (`type: -1`) envelope matching `WsErrorDetail` (`{name,error,traceback}`).
 pub fn encode_ws_error(id: u64, name: str, message: str) -> str {
-    "{\"type\":${replay.WS_CODE_ERROR},\"id\":${id},\"error\":{\"name\":${std.json.encode(name)},\"error\":${std.json.encode(message)},\"traceback\":null}}"
+    let out = std.bytes.Bytes.with_capacity(64u64 + name.len() + message.len())
+    out.push_str("{\"type\":${replay.WS_CODE_ERROR},\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"error\":{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"traceback\":null}}")
+    dispatch_bytes_str(move out)
 }
 
 /// Encodes a `DISCARD` (`type: 2`) envelope.
 pub fn encode_ws_discard(id: u64) -> str {
-    "{\"type\":${replay.WS_CODE_DISCARD},\"id\":${id}}"
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"type\":${replay.WS_CODE_DISCARD},\"id\":")
+    out.push_u64(id)
+    out.push_byte(125u8)
+    dispatch_bytes_str(move out)
 }
 
 /// Renders a `replay.ReplyFrame` back into a wire JSON envelope.
@@ -50,51 +76,31 @@ pub enum ParsedInbound {
 }
 
 /// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message using
-/// `contracts.wire.parse_client_message` as the single wire-contract authority.
+/// `contracts.wire.parse_client_message_raw` as the single-pass wire authority; `args` are
+/// forwarded as raw JSON slices without re-encoding.
 pub fn parse_ws_inbound(text: str) -> ParsedInbound {
-    match contracts.wire.parse_client_message(text) {
-        .Ok(.Call { id, route, args }) => {
+    match contracts.wire.parse_client_message_raw(text) {
+        .Ok(.Call { id, route, args_json }) => {
             if route.len() == 0u64 {
                 return .Invalid { id, code: 0i16, message: "CALL missing route" }
             }
-            let args_json = std.json.encode(args)
             .Call { call: ParsedCall { id, route, args_json } }
         }
         .Ok(.ReceivedResponse { id }) => .Ack { id },
-        .Ok(.FullSync { messages }) => {
-            let calls = Vec.with_capacity<ParsedCall>(messages.len())
-            for item in messages {
+        .Ok(.FullSync { calls }) => {
+            let out = Vec.with_capacity<ParsedCall>(calls.len())
+            for item in move calls {
                 if item.route.len() == 0u64 {
                     return .Invalid { id: item.id, code: 4i16, message: "call payload missing route" }
                 }
-                calls.push(ParsedCall {
+                out.push(ParsedCall {
                     id: item.id,
-                    route: item.route.clone(),
-                    args_json: std.json.encode(item.args),
+                    route: item.route,
+                    args_json: item.args_json,
                 })
             }
-            .FullSync { calls }
+            .FullSync { calls: out }
         }
-        .Ok(.Error { id, .. }) => .Invalid {
-            id,
-            code: replay.WS_CODE_ERROR,
-            message: "unexpected message direction for type code: -1",
-        },
-        .Ok(.Reply { id, .. }) => .Invalid {
-            id,
-            code: replay.WS_CODE_REPLY,
-            message: "unexpected message direction for type code: 1",
-        },
-        .Ok(.Discard { id }) => .Invalid {
-            id,
-            code: replay.WS_CODE_DISCARD,
-            message: "unexpected message direction for type code: 2",
-        },
-        .Ok(.Event { .. }) => .Invalid {
-            id: 0u64,
-            code: replay.WS_CODE_EVENT,
-            message: "unexpected message direction for type code: 5",
-        },
         .Err(.InvalidJson(detail)) => .Invalid { id: 0u64, code: -1i16, message: detail },
         .Err(.MissingMessageType) => .Invalid { id: 0u64, code: -1i16, message: "missing or non-integer type" },
         .Err(.UnknownMessageType(code)) => .Invalid {
@@ -131,44 +137,56 @@ pub enum CallOrigin {
 /// Converts a `replay.ReplyFrame` into the legacy HTTP JSON status/body pair.
 pub fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
     match frame {
-        .Reply { id: _, result_json } => gateway_http.PluginCallHttpReply {
-            status: 200u16,
-            body: "{\"success\":true,\"result\":${result_json}}",
-        },
+        .Reply { id: _, result_json } => {
+            let out = std.bytes.Bytes.with_capacity(result_json.len() + 32u64)
+            out.push_str("{\"success\":true,\"result\":")
+            out.push_str(result_json)
+            out.push_byte(125u8)
+            gateway_http.PluginCallHttpReply {
+                status: 200u16,
+                body: dispatch_bytes_str(move out),
+            }
+        }
         .Error { id: _, name, message } => backend_error_reply(name, message),
         .Discard { id: _ } => gateway_http.PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}",
+            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}".clone(),
         },
     }
 }
 
+priv fn backend_error_body(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 40u64)
+    out.push_str("{\"success\":false,\"result\":")
+    std.json.push_str(mut out, message)
+    out.push_byte(125u8)
+    dispatch_bytes_str(move out)
+}
+
 /// Maps a typed RPC error `(name, message)` into the legacy HTTP status/body contract.
 pub fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
-    let msg_json = std.json.encode(message.clone())
-    let name_json = std.json.encode(name.clone())
     if name == "CallTimeoutError" {
         return gateway_http.PluginCallHttpReply {
             status: 504u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "PluginNotFoundError" {
         return gateway_http.PluginCallHttpReply {
             status: 404u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "ValueError" {
         return gateway_http.PluginCallHttpReply {
             status: 400u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "TooManyPendingCalls" {
         return gateway_http.PluginCallHttpReply {
             status: 413u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "PluginDisabledError"
@@ -181,13 +199,19 @@ pub fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHt
     {
         return gateway_http.PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     // Python plugin exception from the worker: Rust returns 200 with a typed failure object.
+    let out = std.bytes.Bytes.with_capacity(64u64 + name.len() + message.len())
+    out.push_str("{\"success\":false,\"result\":{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"traceback\":null}}")
     gateway_http.PluginCallHttpReply {
         status: 200u16,
-        body: "{\"success\":false,\"result\":{\"name\":${name_json},\"error\":${msg_json},\"traceback\":null}}",
+        body: dispatch_bytes_str(move out),
     }
 }
 
@@ -568,6 +592,8 @@ pub struct CallCoordinator {
     pub pending_waiting_count: u64,
     /// Minimal failure/saturation counters snapshot holder (F37).
     pub counters: DaemonCounters,
+    /// Monotonic timestamp of the latest reactor turn (updated by worker degradation tracking).
+    pub last_reactor_now_ns: u64,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -639,6 +665,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         pending_ipc_index: std.Map.new<str, u64>(),
         pending_waiting_count: 0u64,
         counters: DaemonCounters.new(),
+        last_reactor_now_ns: 0u64,
     }
 }
 
@@ -717,6 +744,7 @@ pub fn CallCoordinator.with_limits(
         pending_ipc_index: std.Map.new<str, u64>(),
         pending_waiting_count: 0u64,
         counters: DaemonCounters.new(),
+        last_reactor_now_ns: 0u64,
     }
 }
 
@@ -789,58 +817,141 @@ priv fn wants_include_revision(args_json: str) -> bool {
 
 /// Parses plugin RPC arguments for both `loader/call_plugin_method` (positional args array) and
 /// `loader/call_legacy_plugin_method` (optional kwargs object). Returns
-/// `(plugin_name, method_name, forwarded_args_json, legacy)`.
+/// `(plugin_name, method_name, forwarded_args_json, legacy)`. Uses a single-pass `Pull` parser
+/// and forwards the remaining argument values as raw JSON slices without re-encoding.
 pub fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
-    let parsed = match (try std.json.Value.parse(args_json)) {
-        .Ok(v) => v,
+    let p = std.json.Pull.new(args_json)
+    let root_kind = match (try p.peek_kind()) {
+        .Ok(k) => k,
         .Err(_) => return .Err(("ValueError", "invalid args JSON")),
     }
-    let .List(items) = parsed else {
+    if !(root_kind is .Array) {
+        match (try p.skip_value()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+        }
+        if !p.at_end() {
+            return .Err(("ValueError", "invalid args JSON"))
+        }
         return .Err(("ValueError", "args must be a JSON array"))
     }
-    if items.len() < 1u64 {
+    match (try p.enter_array()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+    }
+    let plugin_name = ""
+    let plugin_ok = false
+    let method_name = ""
+    let method_ok = false
+    let legacy_args = "{}"
+    let legacy_bad = false
+    let rest = std.bytes.Bytes.with_capacity(args_json.len() + 2u64)
+    if !legacy_call {
+        rest.push_byte(91u8)
+    }
+    let rest_count = 0u64
+    let index = 0u64
+    loop {
+        let next = match (try p.next_elem_kind()) {
+            .Ok(n) => n,
+            .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+        }
+        let .Some(kind) = next else {
+            break
+        }
+        if index == 0u64 {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        plugin_name = s
+                        plugin_ok = true
+                    }
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            }
+        } else if index == 1u64 {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        method_name = s
+                        method_ok = true
+                    }
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            }
+        } else if legacy_call {
+            if index == 2u64 {
+                if kind is .Null {
+                    match (try p.skip_value()) {
+                        .Ok(()) => {}
+                        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                    }
+                } else if kind is .Object {
+                    let raw = match (try p.read_raw()) {
+                        .Ok(r) => r,
+                        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                    }
+                    legacy_args = std.text.from_utf8_lossy(raw)
+                } else {
+                    legacy_bad = true
+                    match (try p.skip_value()) {
+                        .Ok(()) => {}
+                        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                    }
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            }
+        } else {
+            let raw = match (try p.read_raw()) {
+                .Ok(r) => r,
+                .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+            }
+            if rest_count > 0u64 {
+                rest.push_byte(44u8)
+            }
+            rest.push_bytes(raw)
+            rest_count = rest_count + 1u64
+        }
+        index = index + 1u64
+    }
+    if !p.at_end() {
+        return .Err(("ValueError", "invalid args JSON"))
+    }
+    if !plugin_ok {
         return .Err(("ValueError", "missing plugin_name argument"))
     }
-    let .Some(plugin_name) = items[0u64].as_str() else {
-        return .Err(("ValueError", "missing plugin_name argument"))
-    }
-    if items.len() < 2u64 {
-        return .Err(("ValueError", "missing method_name argument"))
-    }
-    let .Some(method_name) = items[1u64].as_str() else {
+    if !method_ok {
         return .Err(("ValueError", "missing method_name argument"))
     }
     if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
         return .Err(("PermissionError", "cannot call private or empty plugin method `${method_name}`"))
     }
     if legacy_call {
-        if items.len() < 3u64 {
-            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
+        if legacy_bad {
+            return .Err(("ValueError", "legacy plugin call kwargs must be a JSON object"))
         }
-        let third = items[2u64].clone()
-        if third is .Null {
-            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
-        }
-        if third is .Object { .. } {
-            return .Ok((plugin_name.clone(), method_name.clone(), std.json.encode(third), true))
-        }
-        return .Err(("ValueError", "legacy plugin call kwargs must be a JSON object"))
+        return .Ok((plugin_name, method_name, legacy_args, true))
     }
-    let rest = std.bytes.Bytes.new()
-    rest.push_byte(91u8) // '['
-    for i in 2u64..items.len() {
-        if i > 2u64 {
-            rest.push_byte(44u8) // ','
-        }
-        rest.push_str(std.json.encode(items[i]))
+    rest.push_byte(93u8)
+    let rest_json = match (try rest.into_str()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("ValueError", "invalid UTF-8 in args")),
     }
-    rest.push_byte(93u8) // ']'
-    let rest_json = try {
-        rest.into_str()?
-    } catch {
-        std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
-    }
-    .Ok((plugin_name.clone(), method_name.clone(), rest_json, false))
+    .Ok((plugin_name, method_name, rest_json, false))
 }
 
 /// Shared plugin-RPC admission for a replay-cache leader. Used by both WebSocket calls and the

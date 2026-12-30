@@ -249,6 +249,7 @@ test "F12 hung worker becomes degraded after threshold while healthy worker keep
             }
         }
         wd_send_reply(healthy_peer, healthy_id2, "\"pong\"".clone())
+        update_worker_degradation(mut coord, mut workers, t_after)
         let healthy_replies2 = workers.items[1u64].poll()
         assert healthy_replies2.len() == 1u64
         let healthy_outs2 = coord.complete_ipc(t_after, "HealthyPlug".clone(), healthy_replies2[0u64].clone())
@@ -263,6 +264,7 @@ test "F12 hung worker becomes degraded after threshold while healthy worker keep
         let late_outputs = 0u64
         let steps = 0u64
         while workers.items[0u64].physical_outstanding_calls() > 0u64 && steps < 100u64 {
+            update_worker_degradation(mut coord, mut workers, t_after)
             let replies = workers.items[0u64].poll()
             for rep in replies {
                 late_replies = late_replies + 1u64

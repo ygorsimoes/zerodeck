@@ -1,0 +1,100 @@
+/// CLI handlers for image packaging and release doctor commands.
+namespace release
+
+priv fn run_package_command(
+    cmd: str,
+    globals: GlobalOpts,
+    token: str,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    trust_crypto.SodiumHost,
+    std.sys.Random,
+} {
+    if cmd == "package" {
+        let mode_raw: str = require_arg(args, "--mode".clone())
+        let mode = match PackageMode.parse(mode_raw.clone()) {
+            .Some(m) => m,
+            .None => {
+                usage_and_exit("unknown packaging mode: ${mode_raw}")
+                PackageMode.Manual
+            }
+        }
+        let tag: str = require_arg(args, "--tag".clone())
+        let image: str = require_arg(args, "--image".clone())
+        let outdir: str = optional_arg(args, "--outdir".clone()).unwrap_or("dist".clone())
+        let opts = default_image_package_options(mode, tag, image, outdir.clone(), globals.root.clone())
+        let docker_bin: str = env_first(["ZERODECK_DOCKER_BIN".clone()], "docker".clone())
+        let node_bin: str = env_first(["ZERODECK_NODE_BIN".clone()], "node".clone())
+        let opts = ImagePackageOptions {
+            mode: opts.mode,
+            tag: opts.tag,
+            version: opts.version,
+            build_id: opts.build_id,
+            arch: opts.arch,
+            image: opts.image,
+            outdir: opts.outdir,
+            root: opts.root,
+            docker_bin,
+            node_bin,
+            workdir: "".clone(),
+        }
+        match package_image(opts) {
+            .Ok(names) => {
+                for name in names {
+                    write_stdout(path_join(outdir.clone(), name))
+                }
+            }
+            .Err(err) => fail_and_exit("package failed: ${err}"),
+        }
+    } else if cmd == "doctor" {
+        let dist: Option<str> = optional_arg(args, "--dist".clone())
+        let tag: Option<str> = optional_arg(args, "--tag".clone())
+        let descriptor: Option<str> = optional_arg(args, "--descriptor".clone())
+        let signature: Option<str> = optional_arg(args, "--signature".clone())
+        let trusted_root: Option<str> = match optional_arg(args, "--trusted-root".clone()) {
+            .Some(p) => .Some(p),
+            .None => optional_arg(args, "--keys".clone()),
+        }
+        if dist is .None && descriptor is .None && signature is .None && trusted_root is .None {
+            usage_and_exit("doctor requires --dist <DIR> --tag <TAG> or signature check arguments")
+        }
+        let now_secs: u64 = match parse_optional_u64_flag(args, "--now".clone()) {
+            .Some(n) => n,
+            .None => wall_secs(),
+        }
+        let opts = ReleaseDoctorOptions { dist, tag, descriptor, signature, trusted_root, now_secs }
+        match run_release_doctor(opts) {
+            .Ok(report) => {
+                let json: bool = arg_present(args, "--json".clone())
+                if json {
+                    let rendered: str = report.render_json()
+                    try {
+                        std.sys.Stdio.write_out(rendered)?
+                    } catch {
+                        std.sys.IoError { .. } => {}
+                    }
+                } else {
+                    let rendered: str = report.render()
+                    try {
+                        std.sys.Stdio.write_out(rendered)?
+                    } catch {
+                        std.sys.IoError { .. } => {}
+                    }
+                }
+                if !report.is_healthy() {
+                    std.sys.Process.exit(1u8)
+                }
+            }
+            .Err(err) => fail_and_exit("doctor failed: ${err}"),
+        }
+    }
+}

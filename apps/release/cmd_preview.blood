@@ -1,0 +1,173 @@
+/// CLI handlers for preview descriptor/index preparation, publication, revocation and signing commands.
+namespace release
+
+priv fn run_preview_command(
+    cmd: str,
+    globals: GlobalOpts,
+    token: str,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    trust_crypto.SodiumHost,
+    std.sys.Random,
+} {
+    if cmd == "preview-prepare" {
+        let pr: u64 = parse_u64_flag(args, "--pr".clone())
+        let head_sha: str = require_arg(args, "--head-sha".clone())
+        let tested_sha: str = require_arg(args, "--tested-sha".clone())
+        let base_sha: str = require_arg(args, "--base-sha".clone())
+        let run_id: u64 = parse_u64_flag(args, "--run-id".clone())
+        let run_attempt: u64 = match parse_optional_u64_flag(args, "--run-attempt".clone()) {
+            .Some(n) => n,
+            .None => 1u64,
+        }
+        let artifact_id: u64 = parse_u64_flag(args, "--artifact-id".clone())
+        let scope: str = require_arg(args, "--scope".clone())
+        let managed_path: str = require_arg(args, "--managed".clone())
+        let managed: PreviewAsset = match preview_asset_from_path(managed_path) {
+            .Ok(a) => a,
+            .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); PreviewAsset { name: "".clone(), digest: "".clone(), size: 0u64 } },
+        }
+        let manual_path: Option<str> = optional_arg(args, "--manual".clone())
+        let manual: Option<PreviewAsset> = match manual_path.clone() {
+            .Some(p) => match preview_asset_from_path(p.clone()) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let units: Option<str> = match manual_path.clone() {
+            .Some(p) => match preview_units_digest(p) {
+                .Ok(u) => .Some(u),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let installer: Option<PreviewAsset> = match optional_arg(args, "--installer".clone()) {
+            .Some(p) => match preview_asset_from_path(p) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let recover: Option<PreviewAsset> = match optional_arg(args, "--recover".clone()) {
+            .Some(p) => match preview_asset_from_path(p) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let qualification: Option<PreviewAsset> = match optional_arg(args, "--qualification".clone()) {
+            .Some(p) => match preview_asset_from_path(p) {
+                .Ok(a) => .Some(a),
+                .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
+            },
+            .None => .None,
+        }
+        let expires_days: u64 = match parse_optional_u64_flag(args, "--expires-days".clone()) {
+            .Some(n) => n,
+            .None => 14u64,
+        }
+        let now: u64 = wall_secs()
+        let key: str = require_arg(args, "--key".clone())
+        let output: str = require_arg(args, "--output".clone())
+        let input = DescriptorInput {
+            pr,
+            head_sha,
+            tested_sha,
+            base_sha,
+            run_id,
+            run_attempt,
+            artifact_id,
+            scope,
+            version: require_arg(args, "--version".clone()),
+            build_id: require_arg(args, "--build-id".clone()),
+            managed,
+            manual,
+            installer,
+            recover,
+            units,
+            qualification,
+            expires: now + expires_days * 86_400u64,
+        }
+        let input_path: str = preview_input_path(output.clone())
+        match write_descriptor_input_file(input_path.clone(), input) {
+            .Ok(()) => {}
+            .Err(err) => fail_and_exit("preview-prepare failed: ${err}"),
+        }
+        match prepare_preview(input_path, key, output.clone()) {
+            .Ok(outcome) => write_stdout("zerodeck-release: prepared ${outcome.descriptor} and ${outcome.signature} for ${outcome.tag}"),
+            .Err(err) => fail_and_exit("preview-prepare failed: ${err}"),
+        }
+    } else if cmd == "preview-publish" {
+        let cfg = make_api_config(globals.clone(), token)
+        require_api_token(cfg.clone(), "preview publication")
+        let assets: Vec<str> = collect_arg_values(args, "--asset".clone())
+        if assets.len() == 0u64 {
+            usage_and_exit("preview-publish requires at least one --asset <PATH>")
+        }
+        let opts = PreviewPublishOptions {
+            tag: require_arg(args, "--tag".clone()),
+            release_id: parse_optional_u64_flag(args, "--release-id".clone()),
+            descriptor: require_arg(args, "--descriptor".clone()),
+            signature: require_arg(args, "--signature".clone()),
+            assets,
+            index: optional_arg(args, "--index".clone()),
+            key: require_arg(args, "--key".clone()),
+            output_index: require_arg(args, "--output-index".clone()),
+            sequence: parse_u64_flag(args, "--sequence".clone()),
+            expires: parse_u64_flag(args, "--expires".clone()),
+        }
+        match publish_preview(cfg, opts) {
+            .Ok(outcome) => write_stdout("zerodeck-release: published ${outcome.tag} (release ${outcome.release_id}, index changed ${outcome.index_changed})"),
+            .Err(err) => fail_and_exit("preview-publish failed: ${err}"),
+        }
+    } else if cmd == "preview-revoke" {
+        let pr: u64 = parse_u64_flag(args, "--pr".clone())
+        let digest: str = require_arg(args, "--digest".clone())
+        let index: str = require_arg(args, "--index".clone())
+        let key: str = require_arg(args, "--key".clone())
+        let output_index: str = require_arg(args, "--output-index".clone())
+        let sequence: u64 = parse_u64_flag(args, "--sequence".clone())
+        match revoke_preview(index, pr, digest, key, output_index, sequence) {
+            .Ok(changed) => write_stdout("zerodeck-release: preview revocation changed=${changed}"),
+            .Err(err) => fail_and_exit("preview-revoke failed: ${err}"),
+        }
+    } else if cmd == "sign-preview-index" {
+        let input: str = require_arg(args, "--input".clone())
+        let key: str = require_arg(args, "--key".clone())
+        let output: str = require_arg(args, "--output".clone())
+        let text: str = read_text_file_or_fail(input.clone())
+        match parse_preview_index_text(text) {
+            .Ok(index) => match write_signed_index(index, key, output.clone()) {
+                .Ok(()) => write_stdout("zerodeck-release: signed preview index ${output}"),
+                .Err(err) => fail_and_exit("sign-preview-index failed: ${err}"),
+            },
+            .Err(err) => fail_and_exit("sign-preview-index failed: ${err}"),
+        }
+    } else if cmd == "verify-preview-index" {
+        let input: str = require_arg(args, "--input".clone())
+        let signature: str = require_arg(args, "--signature".clone())
+        let keys: str = require_arg(args, "--keys".clone())
+        let sequence_floor: u64 = match parse_optional_u64_flag(args, "--sequence-floor".clone()) {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        let now_secs: u64 = match parse_optional_u64_flag(args, "--now".clone()) {
+            .Some(n) => n,
+            .None => wall_secs(),
+        }
+        match verify_signed_index(input, signature, keys, sequence_floor, now_secs) {
+            .Ok(_) => write_stdout("zerodeck-release: preview index is valid"),
+            .Err(err) => fail_and_exit("verify-preview-index failed: ${err}"),
+        }
+    }
+}

@@ -66,7 +66,7 @@ pub fn plugin_restart_state(coord: CallCoordinator, name: str) -> Option<PluginR
 }
 
 /// Returns `true` when `name` is currently waiting in exponential crash backoff.
-pub fn plugin_is_backing_off(coord: CallCoordinator, name: str) -> bool {
+priv fn plugin_is_backing_off(coord: CallCoordinator, name: str) -> bool {
     match plugin_restart_state(coord, name) {
         .Some(st) => !st.tripped && st.next_retry_at_ns > 0u64,
         .None => false,
@@ -74,7 +74,7 @@ pub fn plugin_is_backing_off(coord: CallCoordinator, name: str) -> bool {
 }
 
 /// Returns `true` when `name` has tripped its crash-loop circuit breaker (`Failed`).
-pub fn plugin_is_tripped(coord: CallCoordinator, name: str) -> bool {
+priv fn plugin_is_tripped(coord: CallCoordinator, name: str) -> bool {
     match plugin_restart_state(coord, name) {
         .Some(st) => st.tripped,
         .None => false,
@@ -108,7 +108,7 @@ priv fn upsert_plugin_restart(mut coord: CallCoordinator, entry: PluginRestartSt
 /// Records the timestamp of a successful worker spawn without clearing crash history until
 /// `PLUGIN_STABILITY_WINDOW_NS` elapses.
 pub fn note_plugin_spawned(mut coord: CallCoordinator, name: str, now_ns: u64) {
-    let st = match plugin_restart_state(coord.clone(), name.clone()) {
+    let st = match plugin_restart_state(coord, name.clone()) {
         .Some(existing) => PluginRestartState {
             plugin_name: existing.plugin_name.clone(),
             recent_crashes_ns: existing.recent_crashes_ns.clone(),
@@ -141,7 +141,7 @@ pub fn record_plugin_crash(
     is_startup_failure: bool,
 ) {
     plugin_failure_set(mut coord, name.clone(), reason)
-    let st = match plugin_restart_state(coord.clone(), name.clone()) {
+    let st = match plugin_restart_state(coord, name.clone()) {
         .Some(existing) => existing,
         .None => PluginRestartState {
             plugin_name: name.clone(),
@@ -433,7 +433,6 @@ pub fn reconcile_plugin_workers_at(
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
-    std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
     storage.SafeFs,
@@ -549,10 +548,10 @@ pub fn reconcile_plugin_workers(
 } {
     let start = std.sys.Clock.now()
     let deadline = if start > u64.MAX - 12_000_000_000u64 { u64.MAX } else { start + 12_000_000_000u64 }
-    reconcile_plugin_workers_at(mut coord, mut workers, cfg.clone(), start)
+    reconcile_plugin_workers_at(mut coord, mut workers, cfg, start)
     while has_starting_workers(workers) && std.sys.Clock.now() < deadline {
         std.sys.Clock.sleep(std.time.millis(2i64))
-        reconcile_plugin_workers_at(mut coord, mut workers, cfg.clone(), std.sys.Clock.now())
+        reconcile_plugin_workers_at(mut coord, mut workers, cfg, std.sys.Clock.now())
     }
 }
 
@@ -568,19 +567,19 @@ test "W3-2.4 plugin_descriptor_changed detects revision, version, entrypoint, ap
         directory: "Demo",
         revision: .Some("aaaa"),
     }
-    assert !plugin_descriptor_changed(base.clone(), base.clone())
+    assert !plugin_descriptor_changed(base, base)
     let rev = base.clone()
     rev.revision = .Some("bbbb")
-    assert plugin_descriptor_changed(base.clone(), rev)
+    assert plugin_descriptor_changed(base, rev)
     let ver = base.clone()
     ver.version = .Some("1.0.1")
-    assert plugin_descriptor_changed(base.clone(), ver)
+    assert plugin_descriptor_changed(base, ver)
     let ep = base.clone()
     ep.entrypoint = "/plugins/Demo/alt.py"
-    assert plugin_descriptor_changed(base.clone(), ep)
+    assert plugin_descriptor_changed(base, ep)
     let api = base.clone()
     api.api_version = 2i64
-    assert plugin_descriptor_changed(base.clone(), api)
+    assert plugin_descriptor_changed(base, api)
     let root = base.clone()
     root.root_flag = true
     assert plugin_descriptor_changed(base, root)
@@ -591,19 +590,19 @@ test "W3-2.9 crash backoff escalates, resets after stability window, and trips b
     let t0: u64 = 1_000_000_000_000u64
 
     record_plugin_crash(mut coord, "Flaky", "boom 1", t0, false)
-    let s1 = match plugin_restart_state(coord.clone(), "Flaky") {
+    let s1 = match plugin_restart_state(coord, "Flaky") {
         .Some(s) => s,
         .None => { assert false; return }
     }
     assert !s1.tripped
     assert s1.next_retry_at_ns == t0 + 1_000_000_000u64
-    assert plugin_is_backing_off(coord.clone(), "Flaky")
-    assert plugin_failure_reason(coord.clone(), "Flaky") is .Some(_)
+    assert plugin_is_backing_off(coord, "Flaky")
+    assert plugin_failure_reason(coord, "Flaky") is .Some(_)
 
     // Stability window resets crash history and backoff.
     note_plugin_spawned(mut coord, "Flaky", t0 + 2_000_000_000u64)
     record_plugin_crash(mut coord, "Flaky", "after stable", t0 + 35_000_000_000u64, false)
-    let s_stable = match plugin_restart_state(coord.clone(), "Flaky") {
+    let s_stable = match plugin_restart_state(coord, "Flaky") {
         .Some(s) => s,
         .None => { assert false; return }
     }
@@ -616,7 +615,7 @@ test "W3-2.9 crash backoff escalates, resets after stability window, and trips b
         record_plugin_crash(mut coord, "Flaky", "crash ${i}", t0 + 35_000_000_000u64 + i * 1_000_000_000u64, false)
         i = i + 1u64
     }
-    assert plugin_is_tripped(coord.clone(), "Flaky")
-    assert !plugin_is_backing_off(coord.clone(), "Flaky")
+    assert plugin_is_tripped(coord, "Flaky")
+    assert !plugin_is_backing_off(coord, "Flaky")
     assert !plugin_retry_allowed(coord.plugin_restarts, "Flaky", t0 + 1_000_000_000_000u64)
 }

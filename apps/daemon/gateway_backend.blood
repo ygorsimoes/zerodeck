@@ -78,7 +78,7 @@ priv fn backend_start_plugin_locked(
     std.sys.Net,
     std.sys.Process,
 } {
-    let api_version = backend_plugin_api_version(coord.clone(), plugin_name.clone()) ?? 1i64
+    let api_version = backend_plugin_api_version(coord, plugin_name.clone()) ?? 1i64
     let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
     let now_ns = std.sys.Clock.now()
     let call_id = coord.http_call_seq + 1u64
@@ -118,7 +118,7 @@ priv fn backend_call_plugin_locked(
     std.sys.Process,
     std.sys.Stdio,
 } {
-    let api_version = backend_plugin_api_version(coord.clone(), plugin_name.clone()) ?? 1i64
+    let api_version = backend_plugin_api_version(coord, plugin_name.clone()) ?? 1i64
     let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
     let now_ns = std.sys.Clock.now()
     let call_id = coord.http_call_seq + 1u64
@@ -165,7 +165,7 @@ priv fn backend_call_plugin_locked(
             if !replies.is_empty() {
                 let pname = workers.items[i].info.name.clone()
                 for rep in replies {
-                    let outs = coord.complete_ipc(now, pname.clone(), rep)
+                    let outs = coord.complete_ipc(now, pname, rep)
                     queue_deferred_ws(mut coord, outs)
                 }
                 if coord.take_completed_http_rpc(call_id) is .Some(r) {
@@ -212,7 +212,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
             return .None
         }
         let now_ns = std.sys.Clock.now()
-        let out = cef_status_json(st.coord.clone(), now_ns)
+        let out = cef_status_json(st.coord, now_ns)
         runtime.put(st)
         out
     }
@@ -254,7 +254,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
             mut st.workers,
             plugin_name.clone(),
             method_name.clone(),
-            args_json.clone(),
+            args_json,
             legacy,
         )
         runtime.put(st)
@@ -280,7 +280,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
             mut st.workers,
             plugin_name.clone(),
             method_name.clone(),
-            args_json.clone(),
+            args_json,
             legacy,
         )
         runtime.put(st)

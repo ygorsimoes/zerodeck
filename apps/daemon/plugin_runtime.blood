@@ -12,7 +12,7 @@ priv const HASH_CHUNK_BYTES: u64 = 65_536u64
 priv fn opt_str_json(value: Option<str>) -> str {
     match value {
         .Some(s) => std.json.encode(s),
-        .None => "null".clone(),
+        .None => "null",
     }
 }
 
@@ -30,7 +30,7 @@ pub fn string_array_json(items: Vec<str>) -> str {
     try {
         out.into_str()?
     } catch {
-        std.Malformed { .. } => "[]".clone(),
+        std.Malformed { .. } => "[]",
     }
 }
 
@@ -49,7 +49,7 @@ priv fn parse_string_array(value: std.json.Value) -> Option<Vec<str>> {
     .Some(out)
 }
 
-fn field_of(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+priv fn field_of(obj: std.json.Value, key: str) -> Option<std.json.Value> {
     let found: Option<std.json.Value> = .None
     if obj is .Object { keys, values } {
         for i in 0u64..keys.len() {
@@ -159,12 +159,12 @@ pub fn write_loader_settings_json(
     if settings_dir.len() == 0u64 {
         return .Ok(())
     }
-    match storage.create_dir_mode(settings_dir.clone(), 0o755u32) {
+    match storage.create_dir_mode(settings_dir, 0o755u32) {
         .Ok(()) => {}
         .Err(err) => return .Err(("BackendError", "${CODE_SETTINGS_PERSIST_FAILED}: cannot create settings directory: ${storage.platform_error_message(err)}")),
     }
     let path = "${settings_dir}/loader.json"
-    let bytes = std.bytes.of_str(settings_json.clone())
+    let bytes = std.bytes.of_str(settings_json)
     match storage.write_durable_mode(path, bytes.view_of(), 0o644u32, .Stable) {
         .Ok(()) => .Ok(()),
         .Err(err) => {
@@ -252,12 +252,12 @@ priv fn prepare_strip_plugin_settings(coord: CallCoordinator, name: str) -> Prep
     } else {
         coord.settings_json.clone()
     }
-    let disabled_json = string_array_json(next_disabled.clone())
+    let disabled_json = string_array_json(next_disabled)
     let with_disabled = base_json.clone()
     if settings_set_json(base_json.clone(), plugins.DISABLED_PLUGINS_KEY.clone(), disabled_json) is .Ok(s) {
         with_disabled = s
     }
-    let order_json = string_array_json(next_order.clone())
+    let order_json = string_array_json(next_order)
     let with_order = with_disabled.clone()
     if settings_set_json(with_disabled, plugins.PLUGIN_ORDER_KEY.clone(), order_json) is .Ok(s) {
         with_order = s
@@ -288,7 +288,7 @@ pub fn find_known_plugin(coord: CallCoordinator, id: str) -> Option<DiscoveredPl
     .None
 }
 
-fn replace_plugin_entry(mut coord: CallCoordinator, plugin: DiscoveredPlugin) {
+pub fn replace_plugin_entry(mut coord: CallCoordinator, plugin: DiscoveredPlugin) {
     let next = Vec.new<DiscoveredPlugin>()
     for i in 0u64..coord.plugins.len() {
         let p = coord.plugins[i].clone()
@@ -305,7 +305,7 @@ fn replace_plugin_entry(mut coord: CallCoordinator, plugin: DiscoveredPlugin) {
     coord.plugin_mutation_dirty = true
 }
 
-fn remove_plugin_entry(mut coord: CallCoordinator, directory: str) {
+priv fn remove_plugin_entry(mut coord: CallCoordinator, directory: str) {
     let next = Vec.new<DiscoveredPlugin>()
     for i in 0u64..coord.plugins.len() {
         let p = coord.plugins[i].clone()
@@ -319,14 +319,14 @@ fn remove_plugin_entry(mut coord: CallCoordinator, directory: str) {
 }
 
 /// Distinguishes an absent path (`ENOENT` -> `.Ok(.None)`) from real stat failures.
-fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, std.sys.IoError> needs { std.sys.Fs } {
+priv fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, std.sys.IoError> needs { std.sys.Fs } {
     match (try std.sys.Fs.lstat(path)) {
         .Ok(st) => .Ok(.Some(st)),
         .Err(err) => if err.kind is .NotFound { .Ok(.None) } else { .Err(err) },
     }
 }
 
-fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
         .Ok(.Some(_)) => {
             let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
@@ -382,7 +382,7 @@ priv fn remove_path_verified(path: str) -> Result<(), str> needs { std.sys.Fs } 
     }
 }
 
-fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
         .Ok(.Some(st)) => {
             if st.kind is .Dir {
@@ -404,7 +404,7 @@ priv fn parent_dir(path: str) -> str {
     }
 }
 
-fn ensure_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn ensure_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
     let parent = parent_dir(path)
     if parent == "." {
         return .Ok(())
@@ -415,7 +415,7 @@ fn ensure_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
     }
 }
 
-fn write_extracted_file(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+priv fn write_extracted_file(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
     match ensure_parent_dir(path.clone()) {
         .Ok(()) => {}
         .Err(msg) => return .Err(msg),
@@ -434,7 +434,7 @@ fn write_extracted_file(path: str, bytes: [u8], mode: u32) -> Result<(), str> ne
     }
 }
 
-fn new_uuid_text() -> Result<str, (str, str)> needs { std.sys.Random } {
+priv fn new_uuid_text() -> Result<str, (str, str)> needs { std.sys.Random } {
     let res: Result<std.Uuid, std.os.Errno> = try {
         .Ok(std.Uuid.v4()?)
     } catch {
@@ -744,7 +744,7 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         if total > MAX_PLUGIN_EXTRACT_BYTES {
             return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
         }
-        let mode = normalize_zip_mode(entry.clone())
+        let mode = normalize_zip_mode(entry)
         match write_extracted_file(dest, content.view_of(), mode) {
             .Ok(()) => {}
             .Err(msg) => return .Err(("ArchiveError", msg)),
@@ -834,7 +834,7 @@ priv fn extract_verified_archive(move archive: VerifiedArchive, raw_dir: str) ->
     extract_tar_archive(move fd, raw_dir)
 }
 
-struct ExtractedStaging {
+priv struct ExtractedStaging {
     staging_root: str,
     staged_dir: str,
     wrapper_dir: Option<str>,
@@ -888,13 +888,13 @@ priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<
     })
 }
 
-fn install_reservation_conflict(plugin_name: str) -> (str, str) {
+priv fn install_reservation_conflict(plugin_name: str) -> (str, str) {
     ("OperationConflictError", "plugin `${plugin_name}` has an operation in progress".clone())
 }
 
 /// True when an in-flight install has reserved `name_or_directory` (canonical plugin name or
 /// target directory). Admin operations touching that identity must fail closed.
-fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) -> bool {
+pub fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) -> bool {
     if name_or_directory.len() == 0u64 {
         return false
     }
@@ -906,7 +906,7 @@ fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) ->
     false
 }
 
-fn reserve_plugin_install_name(
+pub fn reserve_plugin_install_name(
     mut coord: CallCoordinator,
     plugin_name: str,
     owner_ipc_id: str,
@@ -934,7 +934,7 @@ fn reserve_plugin_install_name(
     .Ok(())
 }
 
-fn reserve_plugin_install_directory(
+pub fn reserve_plugin_install_directory(
     mut coord: CallCoordinator,
     owner_ipc_id: str,
     directory: str,
@@ -969,7 +969,7 @@ fn reserve_plugin_install_directory(
     .Ok(())
 }
 
-fn release_plugin_install_reservation(mut coord: CallCoordinator, owner_ipc_id: str) {
+pub fn release_plugin_install_reservation(mut coord: CallCoordinator, owner_ipc_id: str) {
     let kept = Vec.new<PluginInstallReservation>()
     let old = std.mem.replace<Vec<PluginInstallReservation>>(
         mut coord.plugin_install_reservations,
@@ -1021,7 +1021,7 @@ priv fn occupied_directories(coord: CallCoordinator) -> Vec<str> needs { std.sys
     out
 }
 
-fn write_journal(path: str, journal: plugins.InstallJournal) -> Result<(), (str, str)> needs { std.sys.Fs } {
+priv fn write_journal(path: str, journal: plugins.InstallJournal) -> Result<(), (str, str)> needs { std.sys.Fs } {
     let bytes = plugins.journal_to_bytes(journal)
     match storage.write_durable_mode(path, bytes.view_of(), 0o600u32, .Stable) {
         .Ok(()) => .Ok(()),
@@ -1029,7 +1029,7 @@ fn write_journal(path: str, journal: plugins.InstallJournal) -> Result<(), (str,
     }
 }
 
-fn install_error_code(err: plugins.InstallError) -> (str, str) {
+priv fn install_error_code(err: plugins.InstallError) -> (str, str) {
     match err {
         .MissingSha256 => ("MissingSha256Error", "missing required SHA-256 digest for remote installation".clone()),
         .ConfirmationRequired => ("ConfirmationRequiredError", "local archive without SHA-256 requires explicit user confirmation".clone()),
@@ -1042,7 +1042,7 @@ fn install_error_code(err: plugins.InstallError) -> (str, str) {
     }
 }
 
-fn decode_file_uri(raw: str) -> Result<str, (str, str)> {
+priv fn decode_file_uri(raw: str) -> Result<str, (str, str)> {
     if !raw.starts_with("file://") {
         return .Ok(raw.clone())
     }
@@ -1113,7 +1113,7 @@ priv fn stage_remote_binaries(
         }
         let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = try {
             .Ok(gateway_fetch.open_upstream_pinned(
-                fetch_cfg.clone(),
+                fetch_cfg,
                 .Get,
                 spec.url.clone(),
                 Vec.new<network_policy.HeaderPair>(),
@@ -1320,7 +1320,7 @@ pub fn install_plugin_managed_with_workers(
         }
     }
     let verified_res: Result<VerifiedArchive, (str, str)> = if req.is_remote {
-        match plugins.validate_source_policy(.RemoteZip, req.sha256.clone(), false, allow_unverified) {
+        match plugins.validate_source_policy(.RemoteZip, req.sha256, false, allow_unverified) {
             .Ok(()) => {}
             .Err(err) => return .Err(install_error_code(err)),
         }
@@ -1330,7 +1330,7 @@ pub fn install_plugin_managed_with_workers(
         }
         let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = try {
             .Ok(gateway_fetch.open_upstream_pinned(
-                fetch_cfg.clone(),
+                fetch_cfg,
                 .Get,
                 req.url_or_path.clone(),
                 Vec.new<network_policy.HeaderPair>(),
@@ -1438,7 +1438,7 @@ pub fn install_plugin_managed_with_workers(
             .Ok(p) => p,
             .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots".clone())),
         }
-        match plugins.validate_source_policy(.LocalZip, req.sha256.clone(), req.user_confirmed, allow_unverified) {
+        match plugins.validate_source_policy(.LocalZip, req.sha256, req.user_confirmed, allow_unverified) {
             .Ok(()) => {}
             .Err(err) => return .Err(install_error_code(err)),
         }
@@ -1508,10 +1508,10 @@ pub fn install_plugin_managed_with_workers(
         }
     }
     match plugins.validate_expected_manifest(
-        req.expected_name.clone(),
+        req.expected_name,
         staged_plugin.name.clone(),
-        req.expected_version.clone(),
-        staged_plugin.version.clone(),
+        req.expected_version,
+        staged_plugin.version,
     ) {
         .Ok(()) => {}
         .Err(err) => {
@@ -1523,11 +1523,11 @@ pub fn install_plugin_managed_with_workers(
         remove_tree_quiet(staging_root)
         return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
     }
-    if install_reservation_blocks(coord.clone(), staged_plugin.name.clone()) {
+    if install_reservation_blocks(coord, staged_plugin.name.clone()) {
         remove_tree_quiet(staging_root)
         return .Err(install_reservation_conflict(staged_plugin.name.clone()))
     }
-    match stage_remote_binaries(coord.clone(), staged_dir.clone(), staged_plugin.remote_binary.clone(), req.is_remote, allow_unverified) {
+    match stage_remote_binaries(coord, staged_dir.clone(), staged_plugin.remote_binary, req.is_remote, allow_unverified) {
         .Ok(()) => {}
         .Err(err) => {
             remove_tree_quiet(staging_root)
@@ -1538,7 +1538,7 @@ pub fn install_plugin_managed_with_workers(
         .Some(uid) => uid == 0u32,
         .None => true,
     }
-    let existing = find_known_plugin(coord.clone(), staged_plugin.name.clone())
+    let existing = find_known_plugin(coord, staged_plugin.name.clone())
     let existing_root = match existing.clone() {
         .Some(p) => p.root_flag,
         .None => false,
@@ -1550,7 +1550,7 @@ pub fn install_plugin_managed_with_workers(
             return .Err(("PluginAdministrationRequiredError", "plugin `${staged_plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone()))
         }
     }
-    let hint = match plugins.normalize_directory_hint(req.directory_hint.clone()) {
+    let hint = match plugins.normalize_directory_hint(req.directory_hint) {
         .Ok(v) => v,
         .Err(err) => {
             remove_tree_quiet(staging_root)
@@ -1567,10 +1567,10 @@ pub fn install_plugin_managed_with_workers(
                     .None => plugins.sanitize_directory_name(staged_plugin.name.clone()),
                 },
             }
-            plugins.disambiguate_directory(base, occupied_directories(coord.clone()))
+            plugins.disambiguate_directory(base, occupied_directories(coord))
         }
     }
-    if install_reservation_blocks(coord.clone(), target_dir_name.clone()) {
+    if install_reservation_blocks(coord, target_dir_name.clone()) {
         remove_tree_quiet(staging_root)
         return .Err(install_reservation_conflict(target_dir_name.clone()))
     }
@@ -1626,7 +1626,7 @@ pub fn install_plugin_managed_with_workers(
         remove_tree_quiet(staging_root)
         return .Err(("BackendError", "cannot record plugin install identity".clone()))
     }
-    match write_journal(journal_path.clone(), journal.clone()) {
+    match write_journal(journal_path.clone(), journal) {
         .Ok(()) => {}
         .Err(err) => {
             remove_tree_quiet(staging_root)
@@ -1637,7 +1637,7 @@ pub fn install_plugin_managed_with_workers(
         .Some(p) => .Some(p.name.clone()),
         .None => .None,
     }
-    let eff_cfg = config_from_coord(coord.clone())
+    let eff_cfg = config_from_coord(coord)
     let had_running_worker = match existing_name.clone() {
         .Some(prev_name) => {
             let was_active = stop_worker_by_name(mut workers, prev_name.clone())
@@ -1718,13 +1718,13 @@ pub fn set_plugin_disabled(
     disable: bool,
     now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
-    if install_reservation_blocks(coord.clone(), plugin_name.clone()) {
+    if install_reservation_blocks(coord, plugin_name.clone()) {
         return .Err(install_reservation_conflict(plugin_name.clone()))
     }
-    let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
+    let .Some(plugin) = find_known_plugin(coord, plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
     }
-    if install_reservation_blocks(coord.clone(), plugin.name.clone()) || install_reservation_blocks(coord.clone(), plugin.directory.clone()) {
+    if install_reservation_blocks(coord, plugin.name.clone()) || install_reservation_blocks(coord, plugin.directory.clone()) {
         return .Err(install_reservation_conflict(plugin.name.clone()))
     }
     if !disable && coord.safe_mode {
@@ -1745,7 +1745,7 @@ pub fn set_plugin_disabled(
     if disable && !present {
         next.push(name.clone())
     }
-    let next_json = match prepare_disabled_settings(coord.settings_json.clone(), next.clone()) {
+    let next_json = match prepare_disabled_settings(coord.settings_json.clone(), next) {
         .Ok(json) => json,
         .Err(err) => return .Err(err),
     }
@@ -1770,11 +1770,11 @@ pub fn set_plugin_order_managed(
     order: Vec<str>,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
     for name in order.clone() {
-        if install_reservation_blocks(coord.clone(), name.clone()) {
+        if install_reservation_blocks(coord, name.clone()) {
             return .Err(install_reservation_conflict(name))
         }
     }
-    let next_json = match prepare_order_settings(coord.settings_json.clone(), order.clone()) {
+    let next_json = match prepare_order_settings(coord.settings_json.clone(), order) {
         .Ok(json) => json,
         .Err(err) => return .Err(err),
     }
@@ -1796,16 +1796,16 @@ pub fn reload_plugin_managed(
     plugin_name: str,
     now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
-    if install_reservation_blocks(coord.clone(), plugin_name.clone()) {
+    if install_reservation_blocks(coord, plugin_name.clone()) {
         return .Err(install_reservation_conflict(plugin_name.clone()))
     }
     if coord.safe_mode {
         return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
     }
-    let .Some(existing) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
+    let .Some(existing) = find_known_plugin(coord, plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
     }
-    if install_reservation_blocks(coord.clone(), existing.name.clone()) || install_reservation_blocks(coord.clone(), existing.directory.clone()) {
+    if install_reservation_blocks(coord, existing.name.clone()) || install_reservation_blocks(coord, existing.directory.clone()) {
         return .Err(install_reservation_conflict(existing.name.clone()))
     }
     let disabled = false
@@ -1916,13 +1916,13 @@ pub fn uninstall_plugin_managed(
     purge_data: bool,
     now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
-    if install_reservation_blocks(coord.clone(), plugin_name.clone()) {
+    if install_reservation_blocks(coord, plugin_name.clone()) {
         return .Err(install_reservation_conflict(plugin_name.clone()))
     }
-    let .Some(plugin) = find_known_plugin(coord.clone(), plugin_name.clone()) else {
+    let .Some(plugin) = find_known_plugin(coord, plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
     }
-    if install_reservation_blocks(coord.clone(), plugin.name.clone()) || install_reservation_blocks(coord.clone(), plugin.directory.clone()) {
+    if install_reservation_blocks(coord, plugin.name.clone()) || install_reservation_blocks(coord, plugin.directory.clone()) {
         return .Err(install_reservation_conflict(plugin.name.clone()))
     }
     let daemon_is_root = match std.os.current_euid() {
@@ -1953,7 +1953,7 @@ pub fn uninstall_plugin_managed(
         .Ok(entries) => {
             for i in 0u64..entries.len() {
                 let name = entries[i].clone().name
-                if name.starts_with(prefix.clone()) {
+                if name.starts_with(prefix) {
                     backups.push("${plugins_dir}/${name}")
                 }
             }
@@ -1998,7 +1998,7 @@ pub fn uninstall_plugin_managed(
             return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: ${std.text.join(data_failures, "; ")}"))
         }
     }
-    let prepared = prepare_strip_plugin_settings(coord.clone(), plugin.name.clone())
+    let prepared = prepare_strip_plugin_settings(coord, plugin.name.clone())
     if prepared.valid_root {
         match write_loader_settings_json(coord.settings_dir.clone(), prepared.settings_json.clone()) {
             .Ok(()) => {}
@@ -2235,7 +2235,7 @@ pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker
     w.finish()
 }
 
-fn install_state_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn install_state_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
         .Ok(.Some(_)) => .Ok(true),
         .Ok(.None) => .Ok(false),
@@ -2243,7 +2243,7 @@ fn install_state_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
     }
 }
 
-fn read_install_identity(target: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+priv fn read_install_identity(target: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let path = "${target}/${plugins.INSTALL_ID_FILE}"
     match lstat_optional(path.clone()) {
         .Ok(.Some(_)) => {}
@@ -2297,7 +2297,7 @@ pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs
     let referenced_backups = Vec.new<str>()
     for i in 0u64..entries.len() {
         let name = entries[i].clone().name
-        if !name.starts_with(prefix.clone()) || !name.ends_with(suffix.clone()) {
+        if !name.starts_with(prefix) || !name.ends_with(suffix) {
             continue
         }
         let journal_path = "${plugins_dir}/${name}"
@@ -2346,7 +2346,7 @@ pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs
             target_install_id,
             previous_exists,
         }
-        match plugins.recover(journal.clone(), disk) {
+        match plugins.recover(journal, disk) {
             .CleanupConfirmed { remove_previous, remove_journal } => {
                 let previous_clean = true
                 if remove_previous {
@@ -3073,7 +3073,6 @@ priv fn rollback_install_job_pending(
 ) needs {
     std.sys.Fs,
     std.sys.Net,
-    std.sys.Clock,
     std.sys.Unix,
     std.sys.Process,
     processes.SpawnHost,
@@ -3091,7 +3090,7 @@ priv fn rollback_install_job_pending(
     let .Some(pending) = pending_opt else {
         return
     }
-    let restored_ok = restore_pending_trees(pending.clone())
+    let restored_ok = restore_pending_trees(pending)
     if restored_ok {
         remove_path_quiet(pending.journal_path.clone())
     }
@@ -3106,16 +3105,16 @@ priv fn rollback_install_job_pending(
     match discover_single_plugin(pending.target_path.clone(), pending.directory.clone()) {
         .Ok(restored) => {
             let restored_name = restored.name.clone()
-            replace_plugin_entry(mut coord, restored.clone())
+            replace_plugin_entry(mut coord, restored)
             if job.had_running_worker
                 && !restored.passive
                 && !coord.safe_mode
-                && !coord_plugin_disabled(coord.clone(), restored_name.clone())
+                && !coord_plugin_disabled(coord, restored_name.clone())
                 && (coord.python_host_ready || restored.has_native_backend)
             {
                 coord.plugin_generation = coord.plugin_generation + 1u64
-                let eff_cfg = config_from_coord(coord.clone())
-                match start_plugin_worker(eff_cfg, restored.clone(), coord.plugin_generation, now_ns) {
+                let eff_cfg = config_from_coord(coord)
+                match start_plugin_worker(eff_cfg, restored, coord.plugin_generation, now_ns) {
                     .Ok(w) => {
                         plugin_failure_clear(mut coord, restored_name.clone())
                         workers.push_linear(move w)
@@ -3158,7 +3157,7 @@ priv fn finalize_install_job_success(
     }
     plugin_failure_clear(mut coord, discovered.name.clone())
     clear_plugin_restart(mut coord, discovered.name);
-    replace_plugin_entry(mut coord, discovered.clone())
+    replace_plugin_entry(mut coord, discovered)
 
     let cand = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .None)
     match move cand {
@@ -3174,7 +3173,7 @@ priv fn finalize_install_job_success(
     }
     let replaced = pending.replaced
     let actual_sha = job.actual_sha.clone()
-    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version.clone())},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(replaced)}}"
+    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version)},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(replaced)}}"
     .Ok(outcome)
 }
 
@@ -3253,7 +3252,7 @@ priv fn step_install_job(
                     .Ok(.Continue)
                 }
                 .Err(err) => {
-                    let msg = gateway_fetch.fetch_error_message(err.clone())
+                    let msg = gateway_fetch.fetch_error_message(err)
                     let status = gateway_fetch.fetch_error_status(err)
                     if status == 403u16 || status == 400u16 {
                         return .Err(("HttpPolicyError", msg))
@@ -3267,7 +3266,7 @@ priv fn step_install_job(
                 .Ok(v) => v,
                 .Err(err) => return .Err(err),
             }
-            let safe_set = match storage.SafePathSet.from_existing(coord.filepicker_roots.clone()) {
+            let safe_set = match storage.SafePathSet.from_existing(coord.filepicker_roots) {
                 .Ok(s) => s,
                 .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable".clone())),
             }
@@ -3342,7 +3341,7 @@ priv fn step_install_job(
                         .Ok(.Continue)
                     }
                     .Err(err) => {
-                        let msg = gateway_fetch.fetch_error_message(err.clone())
+                        let msg = gateway_fetch.fetch_error_message(err)
                         let status = gateway_fetch.fetch_error_status(err)
                         if status == 403u16 || status == 400u16 {
                             return .Err(("HttpPolicyError", msg))
@@ -3353,7 +3352,7 @@ priv fn step_install_job(
                 },
                 .Failed => match open.finish() {
                     .Err(err) => {
-                        let msg = gateway_fetch.fetch_error_message(err.clone())
+                        let msg = gateway_fetch.fetch_error_message(err)
                         let status = gateway_fetch.fetch_error_status(err)
                         if status == 403u16 || status == 400u16 {
                             return .Err(("HttpPolicyError", msg))
@@ -3603,7 +3602,7 @@ priv fn step_install_job(
                 put_job_zip_reader(mut job, move reader)
                 return .Ok(.Continue)
             }
-            let mode = zip_normalized_mode(entry.clone())
+            let mode = zip_normalized_mode(entry)
             let n = match extract_zip_entry_stream(reader, job.extract_index, dest, mode, job.extract_total) {
                 .Ok(n) => n,
                 .Err(err) => {
@@ -3694,7 +3693,7 @@ priv fn step_install_job(
                 job.req.expected_name.clone(),
                 staged_plugin.name.clone(),
                 job.req.expected_version.clone(),
-                staged_plugin.version.clone(),
+                staged_plugin.version,
             ) {
                 .Ok(()) => {}
                 .Err(err) => return .Err(install_error_code(err)),
@@ -3790,7 +3789,7 @@ priv fn step_install_job(
                     .Ok(.Continue)
                 }
                 .Err(err) => {
-                    let msg = gateway_fetch.fetch_error_message(err.clone())
+                    let msg = gateway_fetch.fetch_error_message(err)
                     let status = gateway_fetch.fetch_error_status(err)
                     if status == 403u16 || status == 400u16 {
                         return .Err(("HttpPolicyError", msg))
@@ -3833,7 +3832,7 @@ priv fn step_install_job(
                         .Ok(.Continue)
                     }
                     .Err(err) => {
-                        let msg = gateway_fetch.fetch_error_message(err.clone())
+                        let msg = gateway_fetch.fetch_error_message(err)
                         let status = gateway_fetch.fetch_error_status(err)
                         if status == 403u16 || status == 400u16 {
                             return .Err(("HttpPolicyError", msg))
@@ -3843,7 +3842,7 @@ priv fn step_install_job(
                 },
                 .Failed => match open.finish() {
                     .Err(err) => {
-                        let msg = gateway_fetch.fetch_error_message(err.clone())
+                        let msg = gateway_fetch.fetch_error_message(err)
                         let status = gateway_fetch.fetch_error_status(err)
                         if status == 403u16 || status == 400u16 {
                             return .Err(("HttpPolicyError", msg))
@@ -3986,7 +3985,7 @@ priv fn step_install_job(
             .Some(uid) => uid == 0u32,
             .None => true,
         }
-        let existing = find_known_plugin(coord.clone(), staged_plugin.name.clone())
+        let existing = find_known_plugin(coord, staged_plugin.name.clone())
         let existing_root = match existing.clone() {
             .Some(p) => p.root_flag,
             .None => false,
@@ -4020,7 +4019,7 @@ priv fn step_install_job(
                         .None => plugins.sanitize_directory_name(staged_plugin.name.clone()),
                     },
                 }
-                plugins.disambiguate_directory(base, occupied_directories(coord.clone()))
+                plugins.disambiguate_directory(base, occupied_directories(coord))
             }
         }
         match reserve_plugin_install_directory(mut coord, job.ipc_id.clone(), target_dir_name.clone()) {
@@ -4062,7 +4061,7 @@ priv fn step_install_job(
         if storage.write_durable_mode("${job.staged_dir}/${plugins.INSTALL_ID_FILE}", id_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
             return .Err(("BackendError", "cannot record plugin install identity".clone()))
         }
-        match write_journal(journal_path.clone(), journal.clone()) {
+        match write_journal(journal_path.clone(), journal) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
@@ -4070,7 +4069,7 @@ priv fn step_install_job(
             .Some(p) => .Some(p.name.clone()),
             .None => .None,
         };
-        let eff_cfg = config_from_coord(coord.clone())
+        let eff_cfg = config_from_coord(coord)
         let had_running_worker = match existing_name.clone() {
             .Some(prev_name) => {
                 let was_active = stop_worker_by_name(mut workers, prev_name.clone())
@@ -4116,7 +4115,7 @@ priv fn step_install_job(
                 return .Err(("BackendError", "cannot move the installed plugin into place".clone()))
             }
         }
-        let published = match plugins.on_published(journal.clone()) {
+        let published = match plugins.on_published(journal) {
             .Ok(j) => j,
             .Err(err) => return .Err(install_error_code(err)),
         }
@@ -4129,8 +4128,8 @@ priv fn step_install_job(
             replaced,
             journal: journal.clone(),
         };
-        if write_journal(journal_path.clone(), published.clone()) is .Err(_) {
-            let restored_ok = restore_pending_trees(pending.clone())
+        if write_journal(journal_path.clone(), published) is .Err(_) {
+            let restored_ok = restore_pending_trees(pending)
             if restored_ok {
                 remove_path_quiet(journal_path.clone())
             }
@@ -4148,7 +4147,7 @@ priv fn step_install_job(
         let discovered = match discover_single_plugin(target_path.clone(), target_dir_name.clone()) {
             .Ok(p) => p,
             .Err(msg) => {
-                let restored_ok = restore_pending_trees(published_pending.clone())
+                let restored_ok = restore_pending_trees(published_pending)
                 if restored_ok {
                     remove_path_quiet(journal_path.clone())
                 }
@@ -4167,11 +4166,11 @@ priv fn step_install_job(
         }
         let should_verify = !discovered.passive
             && !coord.safe_mode
-            && !coord_plugin_disabled(coord.clone(), discovered.name.clone())
+            && !coord_plugin_disabled(coord, discovered.name.clone())
             && (coord.python_host_ready || discovered.has_native_backend)
         if should_verify {
             coord.plugin_generation = coord.plugin_generation + 1u64
-            match start_plugin_worker(eff_cfg, discovered.clone(), coord.plugin_generation, now_ns) {
+            match start_plugin_worker(eff_cfg, discovered, coord.plugin_generation, now_ns) {
                 .Ok(w) => {
                     put_job_candidate_worker(mut job, move w)
                     job.phase = INSTALL_JOB_WAIT_WORKER
@@ -4220,14 +4219,14 @@ priv fn step_install_job(
         let .Some(discovered) = job.discovered.clone() else {
             return .Err(("BackendError", "missing discovered candidate".clone()))
         };
-        let confirmed = match plugins.on_confirmed(pending.journal.clone()) {
+        let confirmed = match plugins.on_confirmed(pending.journal) {
             .Ok(j) => j,
             .Err(err) => {
                 rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
                 return .Err(install_error_code(err))
             }
         };
-        match write_journal(pending.journal_path.clone(), confirmed.clone()) {
+        match write_journal(pending.journal_path.clone(), confirmed) {
             .Ok(()) => {}
             .Err(err) => {
                 rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
@@ -4319,12 +4318,8 @@ pub fn step_plugin_install_jobs(
 pub fn dispose_plugin_install_jobs(move jobs: Vec<PluginInstallJob>) needs {
     std.sys.Fs,
     std.sys.Net,
-    std.sys.Clock,
     std.sys.Poll,
-    std.sys.Unix,
-    std.sys.Process,
     processes.SpawnHost,
-    storage.SafeFs,
     gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {

@@ -154,14 +154,14 @@ pub fn parse_filepicker_query(args_json: str) -> Result<inventory.FilePickerQuer
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
         let obj = args[0u64].clone()
-        let path = opt_string_field(find_field(obj.clone(), "path"), "path")?
-        let include_files = opt_bool_field(find_field(obj.clone(), "include_files"), true, "include_files")?
-        let include_folders = opt_bool_field(find_field(obj.clone(), "include_folders"), true, "include_folders")?
-        let filter = opt_string_field(find_field(obj.clone(), "filter"), "filter")?
-        let extensions = opt_string_vec_field(find_field(obj.clone(), "extensions"), "extensions")?
-        let show_hidden = opt_bool_field(find_field(obj.clone(), "show_hidden"), false, "show_hidden")?
+        let path = opt_string_field(find_field(obj, "path"), "path")?
+        let include_files = opt_bool_field(find_field(obj, "include_files"), true, "include_files")?
+        let include_folders = opt_bool_field(find_field(obj, "include_folders"), true, "include_folders")?
+        let filter = opt_string_field(find_field(obj, "filter"), "filter")?
+        let extensions = opt_string_vec_field(find_field(obj, "extensions"), "extensions")?
+        let show_hidden = opt_bool_field(find_field(obj, "show_hidden"), false, "show_hidden")?
         let max_entries = opt_usize_field(
-            find_field(obj.clone(), "max_entries"),
+            find_field(obj, "max_entries"),
             inventory.DEFAULT_FILEPICKER_MAX_ENTRIES,
             "max_entries",
         )?
@@ -243,7 +243,7 @@ priv fn parse_install_type_hint(val: Option<std.json.Value>) -> Result<str, str>
     }
 }
 
-fn contains_nul(raw: str) -> bool {
+priv fn contains_nul(raw: str) -> bool {
     for i in 0u64..raw.len() {
         if raw.byte(i) == 0u8 {
             return true
@@ -264,32 +264,32 @@ pub fn parse_install_request(args_json: str) -> Result<InstallRequest, str> {
     let dir_hint: Option<str> = .None
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
         let obj = args[0u64].clone()
-        let mut_url = find_field(obj.clone(), "url_or_path")
+        let mut_url = find_field(obj, "url_or_path")
         if mut_url is .None {
-            mut_url = find_field(obj.clone(), "url")
+            mut_url = find_field(obj, "url")
         }
         if mut_url is .None {
-            mut_url = find_field(obj.clone(), "artifact")
+            mut_url = find_field(obj, "artifact")
         }
         if mut_url is .None {
-            mut_url = find_field(obj.clone(), "path")
+            mut_url = find_field(obj, "path")
         }
         let .Some(u) = opt_string_field(mut_url, "url_or_path")? else {
             return .Err("missing `url_or_path` argument")
         }
         url_or_path = .Some(u)
-        expected_name = opt_string_field(find_field(obj.clone(), "name"), "name")?
-        expected_version = opt_string_field(find_field(obj.clone(), "version"), "version")?
-        let mut_hash = find_field(obj.clone(), "sha256")
+        expected_name = opt_string_field(find_field(obj, "name"), "name")?
+        expected_version = opt_string_field(find_field(obj, "version"), "version")?
+        let mut_hash = find_field(obj, "sha256")
         if mut_hash is .None {
-            mut_hash = find_field(obj.clone(), "hash")
+            mut_hash = find_field(obj, "hash")
         }
         sha256 = opt_string_field(mut_hash, "sha256")?
-        install_type_val = find_field(obj.clone(), "install_type")
-        user_confirmed = opt_bool_field(find_field(obj.clone(), "user_confirmed"), false, "user_confirmed")?
-        let mut_dir = find_field(obj.clone(), "directory")
+        install_type_val = find_field(obj, "install_type")
+        user_confirmed = opt_bool_field(find_field(obj, "user_confirmed"), false, "user_confirmed")?
+        let mut_dir = find_field(obj, "directory")
         if mut_dir is .None {
-            mut_dir = find_field(obj.clone(), "directory_hint")
+            mut_dir = find_field(obj, "directory_hint")
         }
         dir_hint = opt_string_field(mut_dir, "directory")?
     } else {
@@ -351,9 +351,9 @@ pub fn parse_plugin_name_arg(args_json: str) -> Result<str, str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
         let obj = args[0u64].clone()
-        let mut_raw = find_field(obj.clone(), "plugin_name")
+        let mut_raw = find_field(obj, "plugin_name")
         if mut_raw is .None {
-            mut_raw = find_field(obj.clone(), "name")
+            mut_raw = find_field(obj, "name")
         }
         let name_opt = opt_string_field(mut_raw, "plugin_name")?
         let .Some(name) = name_opt else {
@@ -380,9 +380,9 @@ pub fn parse_uninstall_args(args_json: str) -> Result<(str, bool), str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
         let obj = args[0u64].clone()
-        let mut_raw = find_field(obj.clone(), "plugin_name")
+        let mut_raw = find_field(obj, "plugin_name")
         if mut_raw is .None {
-            mut_raw = find_field(obj.clone(), "name")
+            mut_raw = find_field(obj, "name")
         }
         let name_opt = opt_string_field(mut_raw, "plugin_name")?
         let .Some(name) = name_opt else {
@@ -391,7 +391,7 @@ pub fn parse_uninstall_args(args_json: str) -> Result<(str, bool), str> {
         if name.len() == 0u64 {
             return .Err("missing plugin_name argument")
         }
-        let purge = opt_bool_field(find_field(obj.clone(), "purge_data"), false, "purge_data")?
+        let purge = opt_bool_field(find_field(obj, "purge_data"), false, "purge_data")?
         return .Ok((name, purge))
     }
     let name_opt = opt_string_field(if args.len() > 0u64 { .Some(args[0u64].clone()) } else { .None }, "plugin_name")?
@@ -410,12 +410,12 @@ pub fn parse_plugin_order_args(args_json: str) -> Result<Vec<str>, str> {
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
         let obj = args[0u64].clone()
-        let mut_val = find_field(obj.clone(), "plugin_order")
+        let mut_val = find_field(obj, "plugin_order")
         if mut_val is .None {
-            mut_val = find_field(obj.clone(), "pluginOrder")
+            mut_val = find_field(obj, "pluginOrder")
         }
         if mut_val is .None {
-            mut_val = find_field(obj.clone(), "order")
+            mut_val = find_field(obj, "order")
         }
         let .Some(v) = mut_val else {
             return .Err("missing plugin_order argument")
@@ -446,7 +446,7 @@ pub fn parse_set_setting_args(args_json: str) -> Result<(str, std.json.Value), s
     let args = parse_args_array(args_json)?
     if args.len() == 1u64 && args[0u64] is .Object { .. } {
         let obj = args[0u64].clone()
-        let key_opt = opt_string_field(find_field(obj.clone(), "key"), "key")?
+        let key_opt = opt_string_field(find_field(obj, "key"), "key")?
         let .Some(key) = key_opt else {
             return .Err("missing setting key")
         }

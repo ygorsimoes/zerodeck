@@ -915,7 +915,7 @@ priv fn load_plugin_scope_with_dir_metadata(
 
 /// Metadata-only variant of `load_plugin_scope_file` that resolves the plugin directory by
 /// manifest name or directory name.
-pub fn load_plugin_scope_file_metadata(
+priv fn load_plugin_scope_file_metadata(
     plugins_dir: str,
     data_dir: str,
     name: str,
@@ -985,7 +985,7 @@ pub fn load_plugin_scope_file_cached(
 }
 
 /// Lists discovered plugin names (manifest `name`, falling back to directory name).
-pub fn discover_plugin_names(plugins_dir: str) -> Vec<str> needs { std.sys.Fs, storage.SafeFs } {
+priv fn discover_plugin_names(plugins_dir: str) -> Vec<str> needs { std.sys.Fs, storage.SafeFs } {
     let out = Vec.new<str>()
     let entries = match (try std.sys.Fs.list(plugins_dir)) {
         .Ok(l) => l,

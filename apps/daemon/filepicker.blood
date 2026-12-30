@@ -25,7 +25,7 @@ pub fn list_filepicker_for_args(
         .Ok(q) => q,
         .Err(msg) => return .Err(("ValueError", msg)),
     }
-    let normalized = match inventory.normalize_query(query.clone()) {
+    let normalized = match inventory.normalize_query(query) {
         .Ok(q) => q,
         .Err(.FilterTooLong { max, .. }) => {
             return .Err(("ValueError", "filepicker filter exceeds maximum length of ${max} characters"))
@@ -88,7 +88,7 @@ pub fn list_filepicker_for_args(
             size: if is_dir { 0u64 } else { st.len },
             modified_ms: u64_from_ns(st.modified.ns),
         }
-        let accepted = inventory.accepts_entry(normalized.clone(), fact.clone())
+        let accepted = inventory.accepts_entry(normalized, fact)
         facts.push(fact)
         // A zero budget lists nothing and one accepted entry already proves truncation; larger
         // budgets must scan the full directory so sorting selects the true top entry set instead
@@ -109,7 +109,7 @@ pub fn list_filepicker_for_args(
     for i in 0u64..kept.len() {
         let fact = kept[i].clone()
         let entry_path = "${canonical_dir}/${fact.name}"
-        let rp = find_realpath(realpaths.clone(), fact.name.clone())
+        let rp = find_realpath(realpaths, fact.name.clone())
         let secs = fact.modified_ms.to_f64() / 1000.0
         w.begin_object()
         w.field_str("name", fact.name.clone())
@@ -193,11 +193,11 @@ pub fn handle_filepicker_call(
             } else {
                 ""
             }
-            let frame = match list_filepicker_for_args(call.args_json.clone(), coord.filepicker_roots.clone(), home) {
+            let frame = match list_filepicker_for_args(call.args_json.clone(), coord.filepicker_roots, home) {
                 .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json },
                 .Err((ename, emsg)) => replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg },
             }
-            let _ = coord.cache.complete(now_ns, key, frame.clone())
+            let _ = coord.cache.complete(now_ns, key, frame)
             .SendNow { frame }
         }
     }

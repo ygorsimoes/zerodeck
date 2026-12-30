@@ -217,8 +217,8 @@ test "real repository package.lock and package-licenses.json pass" {
     provide { std.sys.SystemFs } {
         let report: LicenseReport = check_license_files("package.lock", "package-licenses.json")
         assert report.is_ok()
-        assert report.checked == 6u64
-        assert format_license_human_ok(report.checked) == "check-license: ok (6 locked dependencies, licenses and origins verified)"
+        assert report.checked == 9u64
+        assert format_license_human_ok(report.checked) == "check-license: ok (9 locked dependencies, licenses and origins verified)"
     }
 }
 

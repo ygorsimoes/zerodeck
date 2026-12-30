@@ -45,10 +45,32 @@ pub struct CpuWindow {
     pub percent: Option<f64>
 }
 
+/// One startup readiness-phase breakdown sample: client-observed probe stages in nanoseconds and
+/// daemon-advertised startup phases in milliseconds.
+@derive(Eq)
+pub struct StartupPhasesRaw {
+    pub healthz_ns: u64
+    pub auth_ns: u64
+    pub readyz_ns: u64
+    pub ws_open_ns: u64
+    pub ping_ns: u64
+    pub plugins_ns: u64
+    pub echo_ns: u64
+    pub daemon_preflight_ms: u64
+    pub daemon_discovery_ms: u64
+    pub daemon_listener_ms: u64
+    pub daemon_python_probe_ms: u64
+    pub daemon_workers_spawn_ms: u64
+    pub daemon_workers_ready_ms: u64
+    pub daemon_python_probe_done: bool
+}
+
 /// Raw per-scenario measurements and metadata serialized under `raw` in `results.json` so reports
 /// can be recomputed without rerunning the benchmark. Samples are in nanoseconds unless named.
 pub struct RawData {
     pub startup_ns: Vec<u64>
+    pub startup_phases: Vec<StartupPhasesRaw>
+    pub idle_plugin_count: u64
     pub pss_samples: Vec<PssPoint>
     pub fd_counts: Vec<u64>
     pub cpu_windows: Vec<CpuWindow>
@@ -87,6 +109,8 @@ pub struct ScenarioResult {
 pub fn empty_raw_data() -> RawData {
     RawData {
         startup_ns: [],
+        startup_phases: [],
+        idle_plugin_count: 0u64,
         pss_samples: [],
         fd_counts: [],
         cpu_windows: [],
@@ -109,6 +133,42 @@ pub fn selected_scenarios(selection: ScenarioSelection) -> Vec<Scenario> {
     match selection {
         .All => [.Startup, .Idle, .Rpc],
         .Only(s) => [s],
+    }
+}
+
+/// Builds the deterministic fixture plugin names for `count` installed echo fixtures.
+pub fn echo_plugin_names(count: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < count {
+        let index: u64 = i + 1u64
+        let suffix: str = if index < 10u64 { "0${index}" } else { "${index}" }
+        names.push("bench-echo-${suffix}")
+        i = i + 1u64
+    }
+    names
+}
+
+/// Parses `ZERODECK_BENCH_IDLE_PLUGINS`: unset defaults to one echo fixture; values are bounded
+/// to `0..=ECHO_MAX_COUNT` so an empty-plugin idle run is still selectable with `0`.
+pub fn parse_idle_plugin_count(raw: Option<str>) -> Result<u64, BenchError> {
+    match raw {
+        .None => .Ok(1u64),
+        .Some(text) => {
+            let trimmed: str = std.text.trim(text)
+            let parsed_opt: Option<u64> = try {
+                .Some(std.text.parse_u64(trimmed.clone())?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            let .Some(parsed) = parsed_opt else {
+                return .Err(BenchError.new(.Lifecycle, "invalid ZERODECK_BENCH_IDLE_PLUGINS '${text}': expected an integer 0..=${ECHO_MAX_COUNT}"))
+            }
+            if parsed > ECHO_MAX_COUNT {
+                return .Err(BenchError.new(.Lifecycle, "ZERODECK_BENCH_IDLE_PLUGINS=${parsed} exceeds maximum ${ECHO_MAX_COUNT}"))
+            }
+            .Ok(parsed)
+        }
     }
 }
 
@@ -261,6 +321,70 @@ pub fn build_startup_metrics(samples_ns: Vec<u64>, errors: Vec<ErrorCount>) -> V
     out
 }
 
+priv fn append_phase_metric_pair(mut out: Vec<MetricResult>, prefix: str, samples_ns: Vec<u64>) {
+    match summarize_u64(samples_ns) {
+        .Some(s) => {
+            out.push(metric_ok("${prefix}_p50", "ms", ns_to_ms_f64(s.p50), .Some(s.n)))
+            out.push(metric_ok("${prefix}_p95", "ms", ns_to_ms_f64(s.p95), .Some(s.n)))
+        }
+        .None => {}
+    }
+}
+
+/// Builds additive startup phase metrics (`startup_phase_*_ms_p50/p95` client probe stages and
+/// `startup_daemon_*_ms_p50/p95` daemon-reported phases) from per-repetition breakdown samples.
+pub fn build_startup_phase_metrics(phases: Vec<StartupPhasesRaw>) -> Vec<MetricResult> {
+    let out: Vec<MetricResult> = []
+    if phases.len() == 0u64 {
+        return out
+    }
+    let healthz: Vec<u64> = []
+    let auth: Vec<u64> = []
+    let readyz: Vec<u64> = []
+    let ws_open: Vec<u64> = []
+    let ping: Vec<u64> = []
+    let plugins: Vec<u64> = []
+    let echo: Vec<u64> = []
+    let preflight: Vec<u64> = []
+    let discovery: Vec<u64> = []
+    let listener: Vec<u64> = []
+    let python_probe: Vec<u64> = []
+    let workers_spawn: Vec<u64> = []
+    let workers_ready: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < phases.len() {
+        let p: StartupPhasesRaw = phases[i].clone()
+        healthz.push(p.healthz_ns)
+        auth.push(p.auth_ns)
+        readyz.push(p.readyz_ns)
+        ws_open.push(p.ws_open_ns)
+        ping.push(p.ping_ns)
+        plugins.push(p.plugins_ns)
+        echo.push(p.echo_ns)
+        preflight.push(p.daemon_preflight_ms * 1_000_000u64)
+        discovery.push(p.daemon_discovery_ms * 1_000_000u64)
+        listener.push(p.daemon_listener_ms * 1_000_000u64)
+        python_probe.push(p.daemon_python_probe_ms * 1_000_000u64)
+        workers_spawn.push(p.daemon_workers_spawn_ms * 1_000_000u64)
+        workers_ready.push(p.daemon_workers_ready_ms * 1_000_000u64)
+        i = i + 1u64
+    }
+    append_phase_metric_pair(mut out, "startup_phase_healthz_ms", healthz)
+    append_phase_metric_pair(mut out, "startup_phase_auth_ms", auth)
+    append_phase_metric_pair(mut out, "startup_phase_readyz_ms", readyz)
+    append_phase_metric_pair(mut out, "startup_phase_ws_open_ms", ws_open)
+    append_phase_metric_pair(mut out, "startup_phase_ping_ms", ping)
+    append_phase_metric_pair(mut out, "startup_phase_plugins_ms", plugins)
+    append_phase_metric_pair(mut out, "startup_phase_echo_ms", echo)
+    append_phase_metric_pair(mut out, "startup_daemon_preflight_ms", preflight)
+    append_phase_metric_pair(mut out, "startup_daemon_discovery_ms", discovery)
+    append_phase_metric_pair(mut out, "startup_daemon_listener_ms", listener)
+    append_phase_metric_pair(mut out, "startup_daemon_python_probe_ms", python_probe)
+    append_phase_metric_pair(mut out, "startup_daemon_workers_spawn_ms", workers_spawn)
+    append_phase_metric_pair(mut out, "startup_daemon_workers_ready_ms", workers_ready)
+    out
+}
+
 /// Builds idle metrics from PSS samples (complete samples only), optional cgroup CPU window and
 /// fd samples. Unavailable measurements are reported as `.Unsupported` with a reason, never zero.
 pub fn build_idle_metrics(
@@ -270,15 +394,20 @@ pub fn build_idle_metrics(
     cpu_reason: Option<str>,
     actual_duration_ms: u64,
     fd_counts: Vec<u64>,
+    idle_plugin_count: u64,
 ) -> Vec<MetricResult> {
     let out: Vec<MetricResult> = []
     let complete_pss: Vec<u64> = []
+    let max_processes: u64 = 0u64
     let incomplete_count: u64 = 0u64
     let i: u64 = 0u64
     while i < pss_samples.len() {
         let pt: PssPoint = pss_samples[i].clone()
         if pt.complete {
             complete_pss.push(pt.total_kib)
+            if pt.processes > max_processes {
+                max_processes = pt.processes
+            }
         } else {
             incomplete_count = incomplete_count + 1u64
         }
@@ -330,6 +459,12 @@ pub fn build_idle_metrics(
         }
     }
 
+    if complete_pss.len() > 0u64 {
+        out.push(metric_ok("pss_processes_max", "count", max_processes.to_f64(), .Some(complete_pss.len())))
+    } else {
+        out.push(metric_na("pss_processes_max", "count", .Unsupported, "no complete PSS samples", .Some(0u64)))
+    }
+    out.push(metric_ok("idle_plugin_count", "count", idle_plugin_count.to_f64(), .None))
     out.push(metric_ok("idle_duration_ms", "ms", actual_duration_ms.to_f64(), .None))
 
     match summarize_u64(fd_counts) {
@@ -459,7 +594,7 @@ priv fn run_startup_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let first_err_class: Option<str> = .None
     let first_err_detail: Option<str> = .None
@@ -501,7 +636,7 @@ priv fn run_startup_scenario(
                     first_err_class = .Some(cls)
                     first_err_detail = .Some(trim_detail(err.message))
                 }
-                cleanup_rep(scratch_root.clone(), home, label, true)
+                cleanup_rep(scratch_root, home, label, true)
                 rep = rep + 1u64
                 continue
             }
@@ -520,6 +655,22 @@ priv fn run_startup_scenario(
                 if t1 >= t0 {
                     raw.startup_ns.push(t1 - t0)
                 }
+                raw.startup_phases.push(StartupPhasesRaw {
+                    healthz_ns: info.phases.healthz_ns,
+                    auth_ns: info.phases.auth_ns,
+                    readyz_ns: info.phases.readyz_ns,
+                    ws_open_ns: info.phases.ws_open_ns,
+                    ping_ns: info.phases.ping_ns,
+                    plugins_ns: info.phases.plugins_ns,
+                    echo_ns: info.phases.echo_ns,
+                    daemon_preflight_ms: info.phases.daemon.preflight_ms,
+                    daemon_discovery_ms: info.phases.daemon.discovery_ms,
+                    daemon_listener_ms: info.phases.daemon.listener_ms,
+                    daemon_python_probe_ms: info.phases.daemon.python_probe_ms,
+                    daemon_workers_spawn_ms: info.phases.daemon.workers_spawn_ms,
+                    daemon_workers_ready_ms: info.phases.daemon.workers_ready_ms,
+                    daemon_python_probe_done: info.phases.daemon.python_probe_done,
+                })
                 if raw.ready_version is .None {
                     raw.ready_version = .Some(info.version)
                     raw.ready_build_id = .Some(info.build_id)
@@ -548,7 +699,7 @@ priv fn run_startup_scenario(
             }
         }
 
-        cleanup_rep(scratch_root.clone(), home, label, rep_failed)
+        cleanup_rep(scratch_root, home, label, rep_failed)
         rep = rep + 1u64
     }
 
@@ -558,6 +709,7 @@ priv fn run_startup_scenario(
         .Error
     }
     let metrics = build_startup_metrics(raw.startup_ns.clone(), raw.error_counts.clone())
+    append_metrics(mut metrics, build_startup_phase_metrics(raw.startup_phases.clone()))
     ScenarioResult {
         target,
         scenario: .Startup,
@@ -576,11 +728,30 @@ priv fn run_idle_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let target_name: str = TargetId.as_str(target)
     let home: str = "${scratch_root}/idle/${target_name}/0"
     let label: str = "idle-${target_name}-0"
+    let plugin_count_res = parse_idle_plugin_count(std.sys.Env.var_non_empty("ZERODECK_BENCH_IDLE_PLUGINS"))
+    let plugin_count: u64 = match plugin_count_res {
+        .Ok(n) => n,
+        .Err(err) => {
+            raw.error_counts = add_error_count(raw.error_counts, "config")
+            return ScenarioResult {
+                target,
+                scenario: .Idle,
+                profile: spec.profile,
+                attempt: 0u64,
+                status: .Error,
+                error_class: .Some("config"),
+                error_detail: .Some(trim_detail(err.message)),
+                metrics: build_idle_metrics([], .Some("invalid idle plugin configuration"), .None, .Some(NO_CGROUP_REASON), 0u64, [], 0u64),
+                raw,
+            }
+        }
+    }
+    raw.idle_plugin_count = plugin_count
 
     match prepare_scratch(home.clone()) {
         .Ok(()) => {}
@@ -594,7 +765,26 @@ priv fn run_idle_scenario(
                 status: .Error,
                 error_class: .Some("scratch"),
                 error_detail: .Some(trim_detail(err.message)),
-                metrics: build_idle_metrics([], .Some("scenario failed before sampling"), .None, .Some(NO_CGROUP_REASON), 0u64, []),
+                metrics: build_idle_metrics([], .Some("scenario failed before sampling"), .None, .Some(NO_CGROUP_REASON), 0u64, [], plugin_count),
+                raw,
+            }
+        }
+    }
+
+    match install_echo_fixtures("${home}/plugins", plugin_count) {
+        .Ok(_) => {}
+        .Err(err) => {
+            raw.error_counts = add_error_count(raw.error_counts, "fixture")
+            cleanup_rep(scratch_root, home, label, true)
+            return ScenarioResult {
+                target,
+                scenario: .Idle,
+                profile: spec.profile,
+                attempt: 0u64,
+                status: .Error,
+                error_class: .Some("fixture"),
+                error_detail: .Some(trim_detail(err.message)),
+                metrics: build_idle_metrics([], .Some("idle fixture installation failed"), .None, .Some(NO_CGROUP_REASON), 0u64, [], plugin_count),
                 raw,
             }
         }
@@ -623,7 +813,7 @@ priv fn run_idle_scenario(
                 status: .Error,
                 error_class: .Some(cls),
                 error_detail: .Some(trim_detail(err.message)),
-                metrics: build_idle_metrics([], .Some("daemon failed to launch"), .None, .Some(NO_CGROUP_REASON), 0u64, []),
+                metrics: build_idle_metrics([], .Some("daemon failed to launch"), .None, .Some(NO_CGROUP_REASON), 0u64, [], plugin_count),
                 raw,
             }
         }
@@ -632,7 +822,8 @@ priv fn run_idle_scenario(
     let port: u16 = launched.port
     let root_pid: u64 = launched.pid.to_u64()
     let root_starttime: u64 = launched.starttime
-    let probe_res = ready_probe(port, [], spec.startup_timeout_ms)
+    let expected_plugins: Vec<str> = echo_plugin_names(plugin_count)
+    let probe_res = ready_probe(port, expected_plugins, spec.startup_timeout_ms)
     match probe_res {
         .Ok(info) => {
             raw.ready_version = .Some(info.version)
@@ -651,7 +842,7 @@ priv fn run_idle_scenario(
                 status: .Error,
                 error_class: .Some(cls),
                 error_detail: .Some(trim_detail(err.message)),
-                metrics: build_idle_metrics([], .Some("daemon failed readiness probe"), .None, .Some(NO_CGROUP_REASON), 0u64, []),
+                metrics: build_idle_metrics([], .Some("daemon failed readiness probe"), .None, .Some(NO_CGROUP_REASON), 0u64, [], plugin_count),
                 raw,
             }
         }
@@ -851,6 +1042,7 @@ priv fn run_idle_scenario(
         cpu_reason,
         actual_duration_ms,
         raw.fd_counts.clone(),
+        plugin_count,
     )
     ScenarioResult {
         target,
@@ -870,7 +1062,7 @@ priv fn run_rpc_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
-) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let target_name: str = TargetId.as_str(target)
     let home: str = "${scratch_root}/rpc/${target_name}/0"
@@ -1175,6 +1367,9 @@ pub fn execute(
     std.sys.Process,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
 } {
     let checked: Config = preflight(config)?
     let daemon_bin: str = resolve_daemon_bin()
@@ -1189,9 +1384,9 @@ pub fn execute(
         while si < scenarios.len() {
             let scenario: Scenario = scenarios[si]
             let res: ScenarioResult = match scenario {
-                .Startup => run_startup_scenario(target, spec, daemon_bin.clone(), scratch_root.clone()),
-                .Idle => run_idle_scenario(target, spec, daemon_bin.clone(), scratch_root.clone()),
-                .Rpc => run_rpc_scenario(target, spec, daemon_bin.clone(), scratch_root.clone()),
+                .Startup => run_startup_scenario(target, spec, daemon_bin, scratch_root),
+                .Idle => run_idle_scenario(target, spec, daemon_bin, scratch_root),
+                .Rpc => run_rpc_scenario(target, spec, daemon_bin, scratch_root),
             }
             results.push(res)
             si = si + 1u64

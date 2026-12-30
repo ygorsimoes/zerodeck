@@ -6,9 +6,9 @@ never gate a merge or a channel.
 
 > **Historical pre-Blood baseline measurements (macOS arm64, not current runtime):** `zerodeckd`
 > release binary **9.5 MiB**, startup to first `/healthz` **62 ms p95**, idle RSS **9.4 MiB**,
-> measured on macOS arm64 with `ZERODECK_NATIVE=1 just perf` before the Blood rewrite. Treat these
-> as historical development reference measurements only, not a device guarantee or a current-runtime
-> result; re-run `just perf` on the target host to refresh them.
+> measured on macOS arm64 with the removed pre-Blood perf script before the Blood rewrite. Treat
+> these as historical development reference measurements only, not a device guarantee or a
+> current-runtime result; capture a current baseline with `just bench-baseline`.
 
 ## Historical pre-Blood baseline measurements (macOS arm64, not current runtime)
 
@@ -32,16 +32,18 @@ All seven release binaries from the container build, measured on Linux x86_64 wi
 | `zerodeck-recover` | **426 KiB** |
 | `zerodeck-signer` | **337 KiB** |
 
-Startup latency and idle RSS have not been re-measured for the Blood 0.0.26 Linux x86_64 build yet;
-re-run `just perf` on the target host to record them.
+Startup latency and idle PSS for the Blood 0.0.26 Linux x86_64 build were not captured with the
+current benchmark suite; do not invent replacement numbers. Capture the 0.0.26 and 0.0.28 baselines
+with `just bench-baseline` on the same host/cgroup (see Method) and commit only measured values with
+their recorded commit, binary digest and host fields.
 
 ## Budgets
 
 | Metric | Budget | Notes |
 |---|---:|---|
 | Daemon launch to first `/healthz` reply, p95 | **≤ 150 ms** | release build, empty plugin directory |
-| Idle daemon RSS | **≤ 16 MiB** | no plugin workers, CEF disabled for isolation |
-| Idle CPU | **≤ 1.0% of one core** | measured over 5 s after a 1 s settle |
+| Idle daemon PSS | **≤ 16 MiB** | `ZERODECK_BENCH_IDLE_PLUGINS=0` (no plugin workers), CEF disabled for isolation; with plugin workers record `idle_plugin_count` and `pss_processes_max` alongside the PSS |
+| Idle CPU | **≤ 1.0% of one core** | validated dedicated cgroup v2 `cpu.stat` delta over the idle window; otherwise reported `N/A` with a reason |
 | Release binary | **no regression without a recorded reason** | report bytes in the PR |
 | CEF context change to confirmed QAM, p95 | **≤ 2 s** | controlled simulated CDP, not Steam startup time |
 | First interactive panel with an active integration, p95 | **≤ 250 ms** | simulated host |
@@ -80,21 +82,42 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
 
 ## Method
 
-- `just perf` builds the release daemon (`blood build --release daemon.main -o .blood/bin/zerodeckd`)
-  and runs `deploy/perf/measure.sh`; for a manual native build run
-  `blood build --release daemon.main -o /tmp/zd-daemon` and then
-  `deploy/perf/measure.sh /tmp/zd-daemon`. Always pass `--release`; a debug binary is not comparable.
-  Running in Docker measures the container, not the host.
-- `just perf` and `just perf-workload` are budget smoke checks only; their output is not a published
-  benchmark comparison. `just perf-workload` runs the controlled fixture with a Python worker under
-  200 RPC calls and reports RPC latency percentiles, idle/peak RSS and file-descriptor counts. It
-  does not fabricate a CEF panel: CEF bookkeeping is covered by the supervisor soak test, and panel
-  rendering is only observable in Steam.
-- The script starts the daemon with `ZERODECK_DISABLE_CEF=1`, a temporary home and an empty plugin
-  directory. It reports startup p95 over 20 runs, idle RSS, idle CPU and binary size. Cold host
-  process starts (for example on macOS) are visible in the samples; 20 runs keep one outlier from
-  becoming the headline.
-- Budget breaches warn by default. Set `ZERODECK_PERF_STRICT=1` to fail the run.
+- One measurement path: the native `zerodeck-bench` binary built by `just bench`,
+  `just bench-smoke` and `just perf`. It uses a Blood `pkg/http` HTTP/WebSocket client over
+  loopback (no adapter process or JSON-Lines hop), measures RPC latency at the socket, reads PSS
+  from `/proc/<pid>/smaps_rollup` over the validated target process tree, and reports CPU only from
+  a validated dedicated cgroup v2 `cpu.stat` delta (otherwise `N/A` with a reason, never
+  `ps %cpu`). Always build with `--release`; a debug binary is not comparable. Running inside
+  Docker measures the container, not the host.
+- `just perf` and `just perf-workload` are compatibility aliases for the smoke benchmark profile
+  (`all` and `rpc` respectively). The legacy `deploy/perf/measure.sh` and `workload.py` were
+  retired instead of kept as a second implementation: they clocked Python startup inside startup
+  samples, used RSS and decaying `ps %cpu`, and opened a new HTTP connection per workload call.
+  Their methodology is replaced by `bench`'s monotonic in-process measurement, PSS attribution,
+  validated cgroup CPU policy and persistent WebSocket pipeline.
+- `just bench-smoke` runs the smoke profile (startup, idle, RPC) with no thresholds. Startup is
+  measured through the complete readiness probe (`/healthz`, `/auth/token`, `/readyz` waiting for
+  the Python host probe and expected workers, WebSocket open, `utilities/ping`,
+  `loader/get_plugins`, fixture echo when expected); the additive `startup_phases` raw samples and
+  `startup_phase_*` / `startup_daemon_*` metrics break that down per repetition. The startup
+  scenario installs no plugin fixture (empty-plugin startup), while the idle scenario installs
+  `ZERODECK_BENCH_IDLE_PLUGINS` echo fixtures (`0..=20`, default `1`) and waits for those workers
+  so idle PSS covers the validated daemon + worker process tree.
+- `just bench-baseline` captures a comparable baseline under
+  `bench/results/baseline-<label>/` (default label is the pinned Blood version) and writes the
+  seven release binary sizes plus SHA-256 digests to `binary-sizes.txt`. The run artifacts include
+  host fields (`/proc` kernel/OS/arch/CPUs/memory/hostname), source commit, measured daemon path
+  and BLAKE3 binary digest, so results are reproducible. To compare Blood 0.0.26 with 0.0.28, run
+  the same recipe on each respective checkout/toolchain image on the same host/cgroup with the
+  same `profile`, `ZERODECK_BENCH_IDLE_PLUGINS` and `ZERODECK_BENCH_CGROUP`; set
+  `ZERODECK_BENCH_LABEL=0.0.26` / `0.0.28` and pass `ZERODECK_BENCH_COMMIT` if `.git` is not
+  mounted in the build container. To measure a previously built 0.0.26 daemon with the current
+  bench binary, place it under the workspace and set `ZERODECK_BENCH_DAEMON` plus the matching
+  `ZERODECK_BENCH_LABEL`/`ZERODECK_BENCH_COMMIT`. Do not copy numbers across hosts or plugin
+  counts.
+- Budget breaches are reviewed manually from the report; the benchmark suite has no threshold
+  gate, no warning/strict environment switch, no composite score and no historical mixing. The
+  `ZERODECK_PERF_STRICT` switch belonged to the retired script and is no longer read.
 - CEF bookkeeping is covered by `packages/runtime/steam/machine_tests.blood` (`patch slot prevents
   duplicate wrapper and restores only owned reference`, `mount slot prevents duplicate root and
   ignores stale generation callbacks`, `repeated failures enter safe mode within the window`).
@@ -103,8 +126,9 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   RFC 6455 security checks, allowlist, and handshake timeout`).
 - The soak test exercises supervisor bookkeeping with a fake driver and counts descriptors; RSS
   under CEF is reported only where the fixture measures it.
-- Compare like with like: same host, release profile, empty plugin directory and no concurrent
-  builds. Record the host, commit and binary digest alongside any number used in a release note.
+- Compare like with like: same host, release profile, plugin count (`idle_plugin_count`), transport
+  backend (`native-pkg-http`) and no concurrent builds. Record the host, commit and binary digest
+  from `environment.json` alongside any number used in a release note.
 
 The budgets are deliberately not part of required CI: shared runners vary too much for stable
 millisecond thresholds. A release candidate records the measurement in its notes; a regression must

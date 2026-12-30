@@ -270,7 +270,7 @@ priv fn g_rules() -> GraphRuleSet {
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
         g_set("tools/dto-gen", []),
-        g_set("bench", gp_str_list(["contracts"])),
+        g_set("bench", gp_str_list(["contracts", "http"])),
         g_set("packages/contracts", []),
         g_set("packages/lifecycle/activation", gp_str_list([
             "state", "contracts", "journal", "selection", "trust",
@@ -340,7 +340,7 @@ priv fn g_rules() -> GraphRuleSet {
         ])),
         g_set("apps/signer", gp_str_list(["Stdio", "Fs", "Env", "Process", "Random"])),
         g_set("tools/dto-gen", gp_str_list(["Fs"])),
-        g_set("bench", gp_str_list(["Stdio", "Process", "Env", "Fs", "Clock"])),
+        g_set("bench", gp_str_list(["Stdio", "Process", "Env", "Fs", "Clock", "Net", "Random", "Scheduler"])),
         g_set("packages/lifecycle/boot_fs", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/journal_fs", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/host_fs", gp_str_list(["Fs", "Process", "Clock", "Env"])),
@@ -358,7 +358,7 @@ priv fn g_rules() -> GraphRuleSet {
     ]
 
     let test_cap_ceiling: Vec<GraphSet> = [
-        g_set("bench", gp_str_list(["Env", "Fs", "Process", "Clock"])),
+        g_set("bench", gp_str_list(["Env", "Fs", "Process", "Clock", "Net", "Random", "Scheduler"])),
         g_set("packages/lifecycle/journal", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/recover_reader", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/state", gp_str_list(["Fs"])),
@@ -543,8 +543,8 @@ priv fn g_check_dep(
         errors.push("${display} depends on unknown package '${dep.name}'")
         return
     }
-    if dep.name == "http" && !rel.starts_with("packages/runtime/gateway") {
-        errors.push("${display} depends on http: pkg/http is only allowed in packages/runtime/gateway*")
+    if dep.name == "http" && !(rel.starts_with("packages/runtime/gateway") || rel == "bench") {
+        errors.push("${display} depends on http: pkg/http is only allowed in packages/runtime/gateway* and non-shipped bench")
     }
     if dep.name == "http" && dep.allow_ffi {
         errors.push("${display} uses allow_ffi on pkg/http")
@@ -878,7 +878,7 @@ priv fn g_reachable_crypto(
                             if dep == "http" {
                                 match g_package_dir_by_name(packages, node_name.clone()) {
                                     .Some(dir) => {
-                                        if dir.starts_with("packages/runtime/gateway") {
+                                        if dir.starts_with("packages/runtime/gateway") || dir == "bench" {
                                             next_exception = true
                                         }
                                     }

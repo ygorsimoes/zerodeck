@@ -129,7 +129,7 @@ test "build_idle_metrics keeps unavailable PSS and CPU as unsupported N/A never 
     let incomplete_points: Vec<PssPoint> = [
         PssPoint { timestamp_ns: 1u64, total_kib: 5000u64, processes: 1u64, complete: false, missing_pids: [99u64] },
     ]
-    let na_metrics = build_idle_metrics(incomplete_points, .None, .None, .None, 3000u64, [])
+    let na_metrics = build_idle_metrics(incomplete_points, .None, .None, .None, 3000u64, [], 0u64)
     match find_metric(na_metrics.clone(), "pss_kib_p50") {
         .Some(m) => {
             assert m.status == .Unsupported
@@ -161,7 +161,7 @@ test "build_idle_metrics keeps unavailable PSS and CPU as unsupported N/A never 
         elapsed_ns: 1_000_000_000u64,
         percent: .Some(10.0),
     }
-    let ok_metrics = build_idle_metrics(good_points, .None, .Some(cpu_win), .None, 3005u64, [12u64, 14u64])
+    let ok_metrics = build_idle_metrics(good_points, .None, .Some(cpu_win), .None, 3005u64, [12u64, 14u64], 1u64)
     match find_metric(ok_metrics.clone(), "pss_kib_p50") {
         .Some(m) => {
             assert m.status == .Ok
@@ -177,10 +177,98 @@ test "build_idle_metrics keeps unavailable PSS and CPU as unsupported N/A never 
         }
         .None => assert false,
     }
-    match find_metric(ok_metrics, "fd_count_max") {
+    match find_metric(ok_metrics.clone(), "fd_count_max") {
         .Some(m) => assert m.value == .Some(14.0),
         .None => assert false,
     }
+    match find_metric(ok_metrics.clone(), "pss_processes_max") {
+        .Some(m) => assert m.value == .Some(2.0),
+        .None => assert false,
+    }
+    match find_metric(ok_metrics, "idle_plugin_count") {
+        .Some(m) => assert m.value == .Some(1.0),
+        .None => assert false,
+    }
+}
+
+test "idle fixture names and plugin count parsing cover bounds and invalid input" {
+    let none = echo_plugin_names(0u64)
+    assert none.len() == 0u64
+    let one = echo_plugin_names(1u64)
+    assert one.len() == 1u64
+    assert one[0u64] == "bench-echo-01"
+    let twelve = echo_plugin_names(12u64)
+    assert twelve.len() == 12u64
+    assert twelve[1u64] == "bench-echo-02"
+    assert twelve[11u64] == "bench-echo-12"
+
+    match parse_idle_plugin_count(.None) {
+        .Ok(n) => assert n == 1u64,
+        .Err(_) => assert false,
+    }
+    match parse_idle_plugin_count(.Some("0".clone())) {
+        .Ok(n) => assert n == 0u64,
+        .Err(_) => assert false,
+    }
+    match parse_idle_plugin_count(.Some(" 4 ".clone())) {
+        .Ok(n) => assert n == 4u64,
+        .Err(_) => assert false,
+    }
+    assert parse_idle_plugin_count(.Some("bogus".clone())) is .Err { .. }
+    assert parse_idle_plugin_count(.Some("21".clone())) is .Err { .. }
+}
+
+test "startup phase metrics aggregate client and daemon phase breakdowns" {
+    let p0 = StartupPhasesRaw {
+        healthz_ns: 2_000_000u64,
+        auth_ns: 1_000_000u64,
+        readyz_ns: 10_000_000u64,
+        ws_open_ns: 3_000_000u64,
+        ping_ns: 500_000u64,
+        plugins_ns: 400_000u64,
+        echo_ns: 0u64,
+        daemon_preflight_ms: 1u64,
+        daemon_discovery_ms: 2u64,
+        daemon_listener_ms: 3u64,
+        daemon_python_probe_ms: 4u64,
+        daemon_workers_spawn_ms: 5u64,
+        daemon_workers_ready_ms: 6u64,
+        daemon_python_probe_done: true,
+    }
+    let p1 = StartupPhasesRaw {
+        healthz_ns: 4_000_000u64,
+        auth_ns: 2_000_000u64,
+        readyz_ns: 20_000_000u64,
+        ws_open_ns: 5_000_000u64,
+        ping_ns: 1_500_000u64,
+        plugins_ns: 600_000u64,
+        echo_ns: 0u64,
+        daemon_preflight_ms: 2u64,
+        daemon_discovery_ms: 4u64,
+        daemon_listener_ms: 5u64,
+        daemon_python_probe_ms: 8u64,
+        daemon_workers_spawn_ms: 9u64,
+        daemon_workers_ready_ms: 10u64,
+        daemon_python_probe_done: true,
+    }
+    let metrics = build_startup_phase_metrics([p0.clone(), p1])
+    match find_metric(metrics.clone(), "startup_phase_healthz_ms_p50") {
+        .Some(m) => assert m.value == .Some(2.0),
+        .None => assert false,
+    }
+    match find_metric(metrics.clone(), "startup_phase_readyz_ms_p95") {
+        .Some(m) => assert m.value == .Some(20.0),
+        .None => assert false,
+    }
+    match find_metric(metrics.clone(), "startup_daemon_python_probe_ms_p50") {
+        .Some(m) => assert m.value == .Some(4.0),
+        .None => assert false,
+    }
+    match find_metric(metrics, "startup_daemon_workers_ready_ms_p95") {
+        .Some(m) => assert m.value == .Some(10.0),
+        .None => assert false,
+    }
+    assert build_startup_phase_metrics([]).len() == 0u64
 }
 
 test "build_rpc_metrics computes throughput from successful pipeline replies and counts errors" {

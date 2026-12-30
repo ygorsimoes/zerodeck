@@ -471,12 +471,12 @@ smoke *flags="--build":
 dist tag image="zerodeck:runtime":
     just _dist all "{{ tag }}" "{{ image }}"
 
-# Measure release startup, idle RSS/CPU and binary size against the documented budgets
+# Compatibility alias: run the smoke benchmark (startup, idle PSS, RPC) on ZeroDeck
 [group('release')]
 perf:
     just _perf
 
-# Measure one Python worker under repeated RPCs (latency, RSS, descriptors)
+# Compatibility alias: run the smoke RPC workload (ping, echo, pipeline) on ZeroDeck
 [group('release')]
 perf-workload:
     just _perf-workload
@@ -491,6 +491,11 @@ bench profile="quick" targets="zerodeck" scenario="all":
 [group('release')]
 bench-smoke:
     just _bench "smoke" "zerodeck" "all"
+
+# Capture a comparable baseline (commit, binary digest, host, startup/idle/rpc) under bench/results/baseline-<label>
+[group('release')]
+bench-baseline profile="quick" label="":
+    just _bench-baseline "{{ profile }}" "{{ label }}"
 
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('release')]
@@ -595,9 +600,7 @@ _dist mode tag image: _blood-build-release
 
 [private]
 _perf:
-    mkdir -p .blood/bin
-    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
-    bash deploy/perf/measure.sh .blood/bin/zerodeckd
+    just _bench "smoke" "zerodeck" "all"
 
 [private]
 _bench-build:
@@ -607,10 +610,9 @@ _bench-build:
     {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
 
 [private]
-_bench profile targets scenario: _bench-build
+_bench profile targets scenario out="bench/results": _bench-build
     #!/usr/bin/env bash
     set -euo pipefail
-    out="bench/results"
     mkdir -p "${out}"
     if [[ "{{ native }}" == "true" ]]; then
         if [[ "$(id -u)" -eq 0 ]]; then
@@ -620,7 +622,7 @@ _bench profile targets scenario: _bench-build
         exec ./bench/run.sh run --profile "{{ profile }}" --targets "{{ targets }}" --scenario "{{ scenario }}" --output "${out}"
     fi
     env_args=()
-    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_TRANSPORT ZERODECK_BENCH_CGROUP ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
         if [[ -n "${!name:-}" ]]; then
             env_args+=(-e "${name}=${!name}")
         fi
@@ -647,9 +649,43 @@ _bench profile targets scenario: _bench-build
 
 [private]
 _perf-workload:
-    mkdir -p .blood/bin
-    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
-    python3 deploy/perf/workload.py .blood/bin/zerodeckd
+    just _bench "smoke" "zerodeck" "rpc"
+
+[private]
+_bench-baseline profile label: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    lbl="${label:-${ZERODECK_BENCH_LABEL:-$(sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n1)}}"
+    if [[ -z "${lbl}" ]]; then
+        lbl="baseline"
+    fi
+    out="bench/results/baseline-${lbl}"
+    mkdir -p "${out}"
+    if [[ -z "${ZERODECK_BENCH_COMMIT:-}" ]]; then
+        ZERODECK_BENCH_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
+    fi
+    export ZERODECK_BENCH_COMMIT
+    export ZERODECK_BENCH_IDLE_PLUGINS="${ZERODECK_BENCH_IDLE_PLUGINS:-1}"
+    just _bench "{{ profile }}" "zerodeck" "all" "${out}"
+    sizes="${out}/binary-sizes.txt"
+    : > "${sizes}"
+    for pair in \
+        "daemon.main:zerodeckd" \
+        "controller.main:zerodeckctl" \
+        "release.main:zerodeck-release" \
+        "installer.main:zerodeck-install" \
+        "cli.main:zerodeck" \
+        "recover.main:zerodeck-recover" \
+        "signer.main:zerodeck-signer"; do
+        entry="${pair%%:*}"
+        name="${pair##*:}"
+        mkdir -p .blood/bin
+        {{ blood }} blood build --release "${entry}" -o ".blood/bin/${name}" >/dev/null
+        bytes="$(wc -c < ".blood/bin/${name}" | tr -d ' ')"
+        digest="$(sha256sum ".blood/bin/${name}" | awk '{print $1}')"
+        printf '%s\t%s\t%s\n' "${name}" "${bytes}" "${digest}" >> "${sizes}"
+    done
+    cat "${sizes}"
 
 [private]
 _test-release-package archive:

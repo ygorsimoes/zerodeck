@@ -263,17 +263,17 @@ pub fn install_echo_fixtures(
         }
         write_text_mode(
             "${dir}/main.py",
-            std.text.replace(template_main.clone(), ECHO_NAME_TOKEN, name.clone()),
+            std.text.replace(template_main, ECHO_NAME_TOKEN, name),
             0o644u32,
         )?
         write_text_mode(
             "${dir}/plugin.json",
-            std.text.replace(template_plugin.clone(), ECHO_NAME_TOKEN, name.clone()),
+            std.text.replace(template_plugin, ECHO_NAME_TOKEN, name),
             0o644u32,
         )?
         write_text_mode(
             "${dir}/package.json",
-            std.text.replace(template_package.clone(), ECHO_NAME_TOKEN, name.clone()),
+            std.text.replace(template_package, ECHO_NAME_TOKEN, name),
             0o644u32,
         )?
         installed.push(dir)
@@ -286,7 +286,7 @@ pub fn install_echo_fixtures(
 // Scratch directories
 // ---------------------------------------------------------------------------
 
-fn chmod_dir(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+priv fn chmod_dir(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow)?
     } catch {
@@ -1058,7 +1058,7 @@ pub fn launch_daemon(
     }
     let stat_opt: Option<ProcStat> = read_proc_stat(pid)
     let .Some(initial_stat) = stat_opt else {
-        let tail: str = read_log_tail(spec.log_path.clone())
+        let tail: str = read_log_tail(spec.log_path)
         std.sys.IoChild.abort(move child)
         return .Err(lifecycle_error("cannot read /proc/${pid}/stat after spawn; log tail:\n${tail}"))
     }
@@ -1078,12 +1078,12 @@ pub fn launch_daemon(
             }
         }
         if exited is .Some(_) {
-            let tail: str = read_log_tail(spec.log_path.clone())
+            let tail: str = read_log_tail(spec.log_path)
             std.sys.IoChild.abort(move child)
             return .Err(lifecycle_error("daemon exited before listening; log tail:\n${tail}"))
         }
         let log_text: str = try {
-            std.sys.Fs.read_text(spec.log_path.clone())?
+            std.sys.Fs.read_text(spec.log_path)?
         } catch {
             _ => "",
         }
@@ -1104,7 +1104,7 @@ pub fn launch_daemon(
         }
         let now_ns: u64 = std.sys.Clock.now()
         if now_ns >= deadline_ns {
-            let tail: str = read_log_tail(spec.log_path.clone())
+            let tail: str = read_log_tail(spec.log_path)
             std.sys.IoChild.abort(move child)
             return .Err(lifecycle_error("daemon startup timed out after ${startup_timeout_ms}ms; log tail:\n${tail}"))
         }

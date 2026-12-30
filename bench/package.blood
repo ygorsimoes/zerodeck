@@ -1,16 +1,17 @@
 /// `bench`: ZeroDeck benchmark suite v1 (non-shipped workspace package).
 ///
 /// `Stdio`/`Process` serve CLI output and exit; `Env`/`Fs`/`Clock` are used for run dirs, logs,
-/// monotonic timing and environment capture. Network/FFI stay outside Blood (stdlib adapter process).
-/// The package depends only on pure `contracts` for the declared version constant. Tests use
-/// `Env`/`Fs`/`Process`/`Clock` as declared by `test_caps`.
+/// monotonic timing and environment capture. `pkg/http` provides the native loopback HTTP/WebSocket
+/// transport (non-shipped dev tooling, no FFI); `pkg/http`'s declared capability set is mirrored in
+/// `caps`/`test_caps`. `contracts` supplies the declared version constant.
 Package {
     name: "bench"
     version: "0.1.0"
     entry: "bench.main"
-    caps: [.Stdio, .Process, .Env, .Fs, .Clock]
-    test_caps: [.Env, .Fs, .Process, .Clock]
+    caps: [.Stdio, .Process, .Env, .Fs, .Clock, .Net, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "contracts", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: false }
     ]
 }

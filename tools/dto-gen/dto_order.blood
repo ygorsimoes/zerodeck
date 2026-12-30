@@ -18,21 +18,9 @@ pub fn str_lt(a: str, b: str) -> bool {
     a.len() < b.len()
 }
 
-/// Sorts strings in place using `str_lt` (insertion sort; input lists are small).
+/// Sorts strings in place with the standard byte-wise `str` ordering.
 pub fn sort_strings(mut items: Vec<str>) {
-    let n = items.len()
-    if n < 2 {
-        return
-    }
-    for i in 1u64..n {
-        let j = i
-        while j > 0 && str_lt(items[j], items[j - 1]) {
-            let tmp = items[j - 1].clone()
-            items[j - 1] = items[j].clone()
-            items[j] = tmp
-            j = j - 1
-        }
-    }
+    std.slice.sort(mut items.view_of_mut())
 }
 
 priv fn push_unique_sorted(mut items: Vec<str>, value: str) {
@@ -46,55 +34,25 @@ priv fn push_unique_sorted(mut items: Vec<str>, value: str) {
 }
 
 priv fn sort_files(mut files: Vec<GeneratedFile>) {
-    let n = files.len()
-    if n < 2 {
-        return
-    }
-    for i in 1u64..n {
-        let j = i
-        while j > 0 && str_lt(files[j].name, files[j - 1].name) {
-            let a = files[j - 1].name.clone()
-            let ac = files[j - 1].content.clone()
-            let b = files[j].name.clone()
-            let bc = files[j].content.clone()
-            files[j - 1] = GeneratedFile { name: b, content: bc }
-            files[j] = GeneratedFile { name: a, content: ac }
-            j = j - 1
-        }
+    std.slice.sort_by(mut files.view_of_mut(), |a: GeneratedFile, b: GeneratedFile| -> std.Ordering {
+        str_compare(a.name, b.name)
+    })
+}
+
+priv fn str_compare(a: str, b: str) -> std.Ordering {
+    if str_lt(a, b) {
+        std.Ordering.Less
+    } else if str_lt(b, a) {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
     }
 }
 
 priv fn sort_dtos(mut dtos: Vec<DtoSpec>) {
-    let n = dtos.len()
-    if n < 2 {
-        return
-    }
-    // Selection-sort by name into a fresh Vec; copies via `clone_dto` avoid aliasing owned fields.
-    let used = Vec.with_capacity<bool>(n)
-    for _i in 0u64..n {
-        used.push(false)
-    }
-    let out = Vec.with_capacity<DtoSpec>(n)
-    for _k in 0u64..n {
-        let best = 0u64
-        let found = false
-        for i in 0u64..n {
-            if !used[i] {
-                if !found || str_lt(dtos[i].name, dtos[best].name) {
-                    best = i
-                    found = true
-                }
-            }
-        }
-        if found {
-            used[best] = true
-            out.push(clone_dto(dtos[best]))
-        }
-    }
-    dtos.clear()
-    for i in 0u64..out.len() {
-        dtos.push(clone_dto(out[i]))
-    }
+    std.slice.sort_by(mut dtos.view_of_mut(), |a: DtoSpec, b: DtoSpec| -> std.Ordering {
+        str_compare(a.name, b.name)
+    })
 }
 
 priv fn clone_strings(src: [str]) -> Vec<str> {

@@ -1,6 +1,11 @@
 /// Release signing/attestation, GitHub HTTP client against loopback servers, and doctor tests.
 namespace release
 
+priv fn try_run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+    try { .Ok(run_release_doctor(opts)?) } catch { e => .Err(DoctorError.message(e)) }
+}
+
+
 priv fn r13_write_file(path: str, bytes: [u8]) needs { std.sys.Fs, std.test.Asserts } {
     let dir: str = parent_dir(path.clone())
     if dir != "." && dir != "/" {
@@ -292,7 +297,7 @@ test "release doctor checks layout, digests, candidate manifest and signature" {
                 AttestOutcome { descriptor: "".clone(), signature: "".clone() }
             },
         }
-        let report = match run_release_doctor(ReleaseDoctorOptions {
+        let report = match try_run_release_doctor(ReleaseDoctorOptions {
             dist: .Some(dist.clone()),
             tag: .Some(tag.clone()),
             descriptor: .Some(attest.descriptor.clone()),
@@ -322,7 +327,7 @@ test "release doctor checks layout, digests, candidate manifest and signature" {
         }
         let wrong_root = path_join(dir.clone(), "wrong-root.json".clone())
         r13_write_text(wrong_root.clone(), "{\"keys\":[\"${std.enc.hex_str(wrong_pk)}\"]}\n")
-        let bad_sig_report = match run_release_doctor(ReleaseDoctorOptions {
+        let bad_sig_report = match try_run_release_doctor(ReleaseDoctorOptions {
             dist: .None,
             tag: .Some(tag.clone()),
             descriptor: .Some(attest.descriptor.clone()),
@@ -340,7 +345,7 @@ test "release doctor checks layout, digests, candidate manifest and signature" {
 
         // Tampering a checked file makes the digest check fail.
         r13_write_text(path_join(dist.clone(), INSTALL.clone()), "tampered")
-        let tampered_report = match run_release_doctor(ReleaseDoctorOptions {
+        let tampered_report = match try_run_release_doctor(ReleaseDoctorOptions {
             dist: .Some(dist.clone()),
             tag: .Some(tag.clone()),
             descriptor: .None,
@@ -358,7 +363,7 @@ test "release doctor checks layout, digests, candidate manifest and signature" {
 
         // Removing an asset makes the layout check fail.
         let _ = try { std.sys.Fs.remove(path_join(dist.clone(), LAUNCHER.clone()))?; () } catch { _ => () }
-        let missing_report = match run_release_doctor(ReleaseDoctorOptions {
+        let missing_report = match try_run_release_doctor(ReleaseDoctorOptions {
             dist: .Some(dist),
             tag: .Some(tag),
             descriptor: .None,
@@ -444,7 +449,7 @@ test "candidate manifest generation hashes the manual archive systemd units" {
         r13_write_text(candidate_path.clone(), generated.clone())
         assert generated.contains("\"unitsSha256\"")
         assert validate_dist(dist.clone(), tag.clone(), 1u64) is .Ok(_)
-        let report = match run_release_doctor(ReleaseDoctorOptions {
+        let report = match try_run_release_doctor(ReleaseDoctorOptions {
             dist: .Some(dist),
             tag: .Some(tag),
             descriptor: .None,

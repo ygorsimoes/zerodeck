@@ -171,6 +171,22 @@ priv fn write_pair(dir: str) -> (str, str) needs { std.sys.Fs, std.test.Asserts 
     (manual_path, managed_path)
 }
 
+priv fn try_parse_checksums_text(text: str, required_name: str) -> Result<Vec<ChecksumEntry>, str> {
+    try { .Ok(parse_checksums_text(text, required_name)?) } catch { e => .Err(ManifestError.message(e)) }
+}
+
+priv fn try_normalize_arch_for_mode(mode: PackageMode, arch: str) -> Result<str, str> {
+    try { .Ok(normalize_arch_for_mode(mode, arch)?) } catch { e => .Err(ManifestError.message(e)) }
+}
+
+priv fn try_verify_tag_matches_version(tag: str, version: str) -> Result<(), str> {
+    try { verify_tag_matches_version(tag, version)?; .Ok(()) } catch { e => .Err(ManifestError.message(e)) }
+}
+
+priv fn try_verify_build_id_for_tag(tag: str, build_id: str) -> Result<(), str> {
+    try { verify_build_id_for_tag(tag, build_id)?; .Ok(()) } catch { e => .Err(ManifestError.message(e)) }
+}
+
 test "deterministic tar strips junk, sorts entries, and normalizes modes" {
     let e1: Vec<TarWriteEntry> = []
     push_file(mut e1, "z/file.txt", 0o666u32, "hello")
@@ -330,11 +346,11 @@ test "rejects missing, malformed, tampered, and escaping checksums" {
 
         // Parent traversal and absolute path entries
         let valid_digest = sha256_hex(manual_gz.view_of())
-        match parse_checksums_text("${valid_digest}  ${FIXTURE_MANUAL_NAME}\n${zero64}  ../outside\n", FIXTURE_MANUAL_NAME) {
+        match try_parse_checksums_text("${valid_digest}  ${FIXTURE_MANUAL_NAME}\n${zero64}  ../outside\n", FIXTURE_MANUAL_NAME) {
             .Err(msg) => assert msg.contains("checksum entry must stay inside the release directory"),
             .Ok(_) => std.test.fail_msg("expected parent traversal rejection"),
         }
-        match parse_checksums_text("${valid_digest}  ${FIXTURE_MANUAL_NAME}\n${zero64}  /etc/passwd\n", FIXTURE_MANUAL_NAME) {
+        match try_parse_checksums_text("${valid_digest}  ${FIXTURE_MANUAL_NAME}\n${zero64}  /etc/passwd\n", FIXTURE_MANUAL_NAME) {
             .Err(msg) => assert msg.contains("checksum entry must stay inside the release directory"),
             .Ok(_) => std.test.fail_msg("expected absolute path rejection"),
         }
@@ -363,14 +379,14 @@ test "current manual requires docs/README.md" {
 
 test "package_from_stages enforces arch rules, emits candidate.json, and validates units_digest" {
     // Arch rules
-    assert normalize_arch_for_mode(.All, "amd64") is .Ok("x86_64")
-    assert normalize_arch_for_mode(.Manual, "arm64") is .Ok("aarch64")
-    assert normalize_arch_for_mode(.Managed, "arm64") is .Err(_)
-    assert normalize_arch_for_mode(.All, "mips") is .Err(_)
-    assert verify_tag_matches_version("v0.1.7", "0.1.7") is .Ok(())
-    assert verify_tag_matches_version("v0.1.8", "0.1.7") is .Err(_)
-    assert verify_build_id_for_tag("v0.1.7", "dev") is .Err(_)
-    assert verify_build_id_for_tag("v0.1.7", "ci-42-abc") is .Ok(())
+    assert try_normalize_arch_for_mode(.All, "amd64") is .Ok("x86_64")
+    assert try_normalize_arch_for_mode(.Manual, "arm64") is .Ok("aarch64")
+    assert try_normalize_arch_for_mode(.Managed, "arm64") is .Err(_)
+    assert try_normalize_arch_for_mode(.All, "mips") is .Err(_)
+    assert try_verify_tag_matches_version("v0.1.7", "0.1.7") is .Ok(())
+    assert try_verify_tag_matches_version("v0.1.8", "0.1.7") is .Err(_)
+    assert try_verify_build_id_for_tag("v0.1.7", "dev") is .Err(_)
+    assert try_verify_build_id_for_tag("v0.1.7", "ci-42-abc") is .Ok(())
 
     // Deterministic units_digest is order-independent.
     let u_a = units_digest_from_entries(

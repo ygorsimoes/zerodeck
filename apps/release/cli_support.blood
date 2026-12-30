@@ -57,7 +57,7 @@ priv fn arg_value(args: [str], name: str) -> Result<Option<str>, str> {
             i = i + 2u64
             continue
         }
-        if a.starts_with(prefix.clone()) {
+        if a.starts_with(prefix) {
             let v: str = a[prefix.len..a.len].clone()
             if v.len == 0u64 {
                 return .Err("a non-empty value is required for '${name}'")
@@ -118,7 +118,7 @@ priv fn collect_arg_values(args: [str], name: str) -> Vec<str> {
                 continue
             }
         }
-        if a.starts_with(prefix.clone()) {
+        if a.starts_with(prefix) {
             let v: str = a[prefix.len..a.len].clone()
             if v.len > 0u64 {
                 out.push(v)
@@ -335,8 +335,8 @@ priv fn strip_release_separator(cmd: str, args: [str]) -> Vec<str> {
         }
         out.push(a.clone())
         if !saw_sep && std.text.starts_with(a.clone(), "--".clone()) {
-            let (name, has_eq) = release_flag_name(a.clone())
-            if !has_eq && release_command_allows_flag(cmd.clone(), name.clone())
+            let (name, has_eq) = release_flag_name(a)
+            if !has_eq && release_command_allows_flag(cmd, name)
                 && release_flag_takes_value(name) && i + 1u64 < args.len()
             {
                 out.push(args[i + 1u64].clone())
@@ -351,7 +351,7 @@ priv fn strip_release_separator(cmd: str, args: [str]) -> Vec<str> {
 
 /// Returns the first unknown flag in `args` for a known release subcommand.
 pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
-    if !is_known_release_command(cmd.clone()) {
+    if !is_known_release_command(cmd) {
         return .None
     }
     let i: u64 = 0u64
@@ -361,8 +361,8 @@ pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
             break
         }
         if std.text.starts_with(a.clone(), "--".clone()) {
-            let (name, has_eq) = release_flag_name(a.clone())
-            if !release_command_allows_flag(cmd.clone(), name.clone()) {
+            let (name, has_eq) = release_flag_name(a)
+            if !release_command_allows_flag(cmd, name) {
                 return .Some(name)
             }
             if !has_eq && release_flag_takes_value(name) {
@@ -411,7 +411,7 @@ priv fn require_assets_args(args: [str]) needs { std.sys.Stdio, std.sys.Process 
 }
 
 /// Global option scan result: resolved globals plus command tokens left for flag validation.
-struct ReleaseGlobalArgs {
+priv struct ReleaseGlobalArgs {
     /// Parsed global options with their defaults applied.
     pub globals: GlobalOpts,
     /// Remaining tokens starting at the subcommand, preserving any `--` separator.

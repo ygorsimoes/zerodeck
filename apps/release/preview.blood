@@ -164,7 +164,7 @@ priv fn prv_write_text(path: str, text: str) -> Result<(), str> needs { std.sys.
     .Ok(())
 }
 
-fn prv_asset_to_json(mut w: std.json.Writer, a: PreviewAsset) {
+priv fn prv_asset_to_json(mut w: std.json.Writer, a: PreviewAsset) {
     w.begin_object()
     w.key("name")
     w.str(a.name)
@@ -175,7 +175,7 @@ fn prv_asset_to_json(mut w: std.json.Writer, a: PreviewAsset) {
     w.end_object()
 }
 
-fn prv_assets_to_json(mut w: std.json.Writer, a: PreviewAssets) {
+priv fn prv_assets_to_json(mut w: std.json.Writer, a: PreviewAssets) {
     w.begin_object()
     w.key("managed")
     prv_asset_to_json(mut w, a.managed)
@@ -623,7 +623,7 @@ pub fn verify_descriptor_with_key(
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
     let seed: [u8; 32] = read_private_key_secure(key)?
-    let pk_opt = trust_crypto.public_key(seed.clone())
+    let pk_opt = trust_crypto.public_key(seed)
     std.mem.volatile_zero(mut seed)
     let .Some(pk) = pk_opt else { return .Err("invalid preview signing key") }
     let keys: Vec<[u8; 32]> = [pk]
@@ -860,7 +860,7 @@ pub fn verify_index_with_key(index: str, key: str, now: u64) -> Result<PreviewIn
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
     let seed: [u8; 32] = read_private_key_secure(key)?
-    let pk_opt = trust_crypto.public_key(seed.clone())
+    let pk_opt = trust_crypto.public_key(seed)
     std.mem.volatile_zero(mut seed)
     let .Some(pk) = pk_opt else { return .Err("invalid preview signing key") }
     let keys: Vec<[u8; 32]> = [pk]
@@ -1065,7 +1065,7 @@ pub fn verify_descriptor_assets(
         return .Err("the uploaded assets do not match the signed descriptor set")
     }
     for asset in expected {
-        let _ = prv_verify_one_asset(asset, paths.clone())?
+        let _ = prv_verify_one_asset(asset, paths)?
     }
     .Ok(())
 }
@@ -1186,7 +1186,7 @@ pub fn publish_preview(
         match release.asset(name.clone()) {
             .Some(asset) => {
                 let expected: str = sha256_file(file.clone())?
-                let bytes: Vec<u8> = download_asset(cfg.clone(), asset.id)?
+                let bytes: Vec<u8> = download_asset(cfg, asset.id)?
                 if sha256_hex(bytes.view_of()) != expected {
                     return .Err("existing preview asset ${name} has different bytes")
                 }
@@ -1200,7 +1200,7 @@ pub fn publish_preview(
                 } catch {
                     err => return .Err("cannot read preview asset ${file}: ${err.kind}"),
                 }
-                let _ = upload_asset(cfg.clone(), release.upload_url.clone(), name, bytes.view_of())?
+                let _ = upload_asset(cfg, release.upload_url, name, bytes.view_of())?
             }
         }
     }

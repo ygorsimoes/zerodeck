@@ -101,8 +101,8 @@ priv fn pkg_copy_tree(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs 
         err => return .Err("cannot list ${src}: ${err.kind}"),
     }
     for it in items {
-        let from: str = path_join(src.clone(), it.name.clone())
-        let to: str = path_join(dst.clone(), it.name.clone())
+        let from: str = path_join(src, it.name.clone())
+        let to: str = path_join(dst, it.name.clone())
         let st = try {
             std.sys.Fs.lstat(from.clone())?
         } catch {
@@ -193,7 +193,7 @@ priv fn pkg_make_temp_dir(label: str) -> Result<str, str> needs { std.sys.Env, s
 priv fn pkg_verify_frontend(frontend_dir: str, work: str, node_bin: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let files: [str; 3] = ["index.js".clone(), "bootstrap.js".clone(), "fallback.js".clone()]
     for file in files {
-        let path: str = path_join(frontend_dir.clone(), file.clone())
+        let path: str = path_join(frontend_dir, file.clone())
         let st = try {
             std.sys.Fs.lstat(path.clone())?
         } catch {
@@ -202,10 +202,10 @@ priv fn pkg_verify_frontend(frontend_dir: str, work: str, node_bin: str) -> Resu
         if !(st.kind is .File) || st.len == 0u64 {
             return .Err("frontend bundle is missing or empty: ${file}")
         }
-        let syntax: str = path_join(work.clone(), "frontend-${file}.mjs")
+        let syntax: str = path_join(work, "frontend-${file}.mjs")
         let _ = pkg_copy_file(path, syntax.clone(), 0o600u32)?
         let args: Vec<str> = ["--check".clone(), syntax]
-        let out: ProcOutput = run_program(node_bin.clone(), args)?
+        let out: ProcOutput = run_program(node_bin, args)?
         if !out.success() {
             let detail: str = out.stderr.trim().clone()
             if detail.len > 0u64 {
@@ -275,7 +275,7 @@ priv fn pkg_stage_manual(
 {
     for directory in ["bin", "python", "frontend", "systemd", "polkit", "docs/guides"] {
         try {
-            std.sys.Fs.make_dir_all(path_join(stage.clone(), directory.clone()))?
+            std.sys.Fs.make_dir_all(path_join(stage, directory.clone()))?
         } catch {
             err => return .Err("cannot create staging directory ${directory}: ${err.kind}"),
         }
@@ -292,12 +292,12 @@ priv fn pkg_stage_manual(
         ["/opt/zerodeck/frontend/.".clone(), "frontend".clone()],
     ]
     for pair in copies {
-        let dest: str = path_join(stage.clone(), pair[1].clone())
-        pkg_docker_cp(opts.docker_bin.clone(), container.clone(), pair[0].clone(), dest)?
+        let dest: str = path_join(stage, pair[1].clone())
+        pkg_docker_cp(opts.docker_bin, container, pair[0].clone(), dest)?
     }
 
     // Systemd units (service/timer only) and polkit policy files.
-    let systemd_src: str = pkg_join_root(opts.root.clone(), "deploy/systemd".clone())
+    let systemd_src: str = pkg_join_root(opts.root, "deploy/systemd".clone())
     let systemd_items = try {
         std.sys.Fs.list(systemd_src.clone())?
     } catch {
@@ -307,20 +307,20 @@ priv fn pkg_stage_manual(
         let name: str = it.name.clone()
         if name.ends_with(".service") || name.ends_with(".timer") {
             let st = try {
-                std.sys.Fs.lstat(path_join(systemd_src.clone(), name.clone()))?
+                std.sys.Fs.lstat(path_join(systemd_src, name.clone()))?
             } catch {
                 err => return .Err("cannot stat ${name}: ${err.kind}"),
             }
             if st.kind is .File {
                 let _ = pkg_copy_file(
-                    path_join(systemd_src.clone(), name.clone()),
-                    path_join(stage.clone(), "systemd/${name}".clone()),
+                    path_join(systemd_src, name.clone()),
+                    path_join(stage, "systemd/${name}".clone()),
                     0o644u32,
                 )?
             }
         }
     }
-    let polkit_src: str = pkg_join_root(opts.root.clone(), "deploy/polkit".clone())
+    let polkit_src: str = pkg_join_root(opts.root, "deploy/polkit".clone())
     let polkit_exists: bool = try { std.sys.Fs.exists(polkit_src.clone())? } catch { _ => false }
     if polkit_exists {
         let polkit_items = try {
@@ -330,14 +330,14 @@ priv fn pkg_stage_manual(
         }
         for it in polkit_items {
             let st = try {
-                std.sys.Fs.lstat(path_join(polkit_src.clone(), it.name.clone()))?
+                std.sys.Fs.lstat(path_join(polkit_src, it.name.clone()))?
             } catch {
                 err => return .Err("cannot stat ${it.name}: ${err.kind}"),
             }
             if st.kind is .File {
                 let _ = pkg_copy_file(
-                    path_join(polkit_src.clone(), it.name.clone()),
-                    path_join(stage.clone(), "polkit/${it.name}".clone()),
+                    path_join(polkit_src, it.name.clone()),
+                    path_join(stage, "polkit/${it.name}".clone()),
                     0o644u32,
                 )?
             }
@@ -345,14 +345,14 @@ priv fn pkg_stage_manual(
     }
 
     let _ = pkg_copy_file(
-        pkg_join_root(opts.root.clone(), "deploy/update/trusted-root.json".clone()),
-        path_join(stage.clone(), "trusted-root.json".clone()),
+        pkg_join_root(opts.root, "deploy/update/trusted-root.json".clone()),
+        path_join(stage, "trusted-root.json".clone()),
         0o644u32,
     )?
-    let preview_root_src: str = pkg_join_root(opts.root.clone(), "deploy/update/preview-root.json".clone())
+    let preview_root_src: str = pkg_join_root(opts.root, "deploy/update/preview-root.json".clone())
     let preview_exists: bool = try { std.sys.Fs.exists(preview_root_src.clone())? } catch { _ => false }
     if preview_exists {
-        let _ = pkg_copy_file(preview_root_src, path_join(stage.clone(), "preview-root.json".clone()), 0o644u32)?
+        let _ = pkg_copy_file(preview_root_src, path_join(stage, "preview-root.json".clone()), 0o644u32)?
     } else {
         match std.sys.Env.var("ZERODECK_PREVIEW_PUBLIC_KEY") {
             .Some(raw) => {
@@ -363,7 +363,7 @@ priv fn pkg_stage_manual(
                     }
                     let content: str = "{\"schema\":1,\"keys\":[\"${key}\"]}\n"
                     let bytes: [u8] = content
-                    let _ = pkg_write_file(path_join(stage.clone(), "preview-root.json".clone()), bytes, 0o644u32)?
+                    let _ = pkg_write_file(path_join(stage, "preview-root.json".clone()), bytes, 0o644u32)?
                 }
             }
             .None => {}
@@ -394,8 +394,8 @@ priv fn pkg_stage_manual(
     ]
     for pair in docs_copy {
         let _ = pkg_copy_file(
-            pkg_join_root(opts.root.clone(), pair[0].clone()),
-            path_join(stage.clone(), pair[1].clone()),
+            pkg_join_root(opts.root, pair[0].clone()),
+            path_join(stage, pair[1].clone()),
             0o644u32,
         )?
     }
@@ -403,7 +403,7 @@ priv fn pkg_stage_manual(
     // docs/RELEASE.md in the archive. Ship both repo-relative and archive-relative copies so the
     // Steam Deck guide's link resolves unchanged, and rewrite the two repo-relative guide links in
     // the archive copy for its docs/ location.
-    let release_src: str = pkg_join_root(opts.root.clone(), "deploy/update/RELEASE.md".clone())
+    let release_src: str = pkg_join_root(opts.root, "deploy/update/RELEASE.md".clone())
     let release_text: str = try {
         std.sys.Fs.read_text(release_src.clone())?
     } catch {
@@ -412,21 +412,21 @@ priv fn pkg_stage_manual(
     }
     let release_bytes: [u8] = release_text.clone()
     let _ = pkg_write_file(
-        path_join(stage.clone(), "deploy/update/RELEASE.md".clone()),
+        path_join(stage, "deploy/update/RELEASE.md".clone()),
         release_bytes,
         0o644u32,
     )?
     let archive_release: str = release_text.replace("](../../docs/guides/", "](guides/")
     let archive_release_bytes: [u8] = archive_release
     let _ = pkg_write_file(
-        path_join(stage.clone(), "docs/RELEASE.md".clone()),
+        path_join(stage, "docs/RELEASE.md".clone()),
         archive_release_bytes,
         0o644u32,
     )?
 
     let keys: str = pkg_trusted_keys_joined(opts.root.clone())?
-    let installer_digest: str = sha256_file(path_join(stage.clone(), "bin/zerodeck-install".clone()))?
-    let install_src: str = pkg_join_root(opts.root.clone(), "deploy/update/install.sh".clone())
+    let installer_digest: str = sha256_file(path_join(stage, "bin/zerodeck-install".clone()))?
+    let install_src: str = pkg_join_root(opts.root, "deploy/update/install.sh".clone())
     let installer_source: str = try {
         std.sys.Fs.read_text(install_src.clone())?
     } catch {
@@ -438,13 +438,13 @@ priv fn pkg_stage_manual(
         .replace("__ZERODECK_TAG__", opts.tag.clone())
         .replace("__ZERODECK_INSTALLER_SHA256__", installer_digest)
     let installer_bytes: [u8] = installer
-    let _ = pkg_write_file(path_join(stage.clone(), "install.sh".clone()), installer_bytes, 0o755u32)?
+    let _ = pkg_write_file(path_join(stage, "install.sh".clone()), installer_bytes, 0o755u32)?
     let _ = pkg_copy_file(
-        pkg_join_root(opts.root.clone(), "deploy/update/uninstall.sh".clone()),
-        path_join(stage.clone(), "uninstall.sh".clone()),
+        pkg_join_root(opts.root, "deploy/update/uninstall.sh".clone()),
+        path_join(stage, "uninstall.sh".clone()),
         0o755u32,
     )?
-    let launcher_src: str = pkg_join_root(opts.root.clone(), "deploy/update/ZeroDeck-Install.desktop.in".clone())
+    let launcher_src: str = pkg_join_root(opts.root, "deploy/update/ZeroDeck-Install.desktop.in".clone())
     let launcher_source: str = try {
         std.sys.Fs.read_text(launcher_src.clone())?
     } catch {
@@ -453,19 +453,19 @@ priv fn pkg_stage_manual(
     }
     let launcher: str = launcher_source.replace("__ZERODECK_TAG__", opts.tag.clone())
     let launcher_bytes: [u8] = launcher
-    let _ = pkg_write_file(path_join(stage.clone(), "ZeroDeck-Install.desktop".clone()), launcher_bytes, 0o644u32)?
+    let _ = pkg_write_file(path_join(stage, "ZeroDeck-Install.desktop".clone()), launcher_bytes, 0o644u32)?
 
     for file in ["bin/zerodeckd", "bin/zerodeckctl", "bin/zerodeck-install", "bin/zerodeck-recover", "bin/zerodeck", "install.sh", "uninstall.sh"] {
-        let _ = pkg_chmod(path_join(stage.clone(), file.clone()), 0o755u32)?
+        let _ = pkg_chmod(path_join(stage, file.clone()), 0o755u32)?
     }
-    pkg_verify_frontend(path_join(stage.clone(), "frontend".clone()), work.clone(), opts.node_bin.clone())?
+    pkg_verify_frontend(path_join(stage, "frontend".clone()), work.clone(), opts.node_bin.clone())?
     for required in CURRENT_MANUAL_DOCS {
-        pkg_require_nonempty(path_join(stage.clone(), required.clone()), required.clone())?
+        pkg_require_nonempty(path_join(stage, required.clone()), required.clone())?
     }
     for required in [
         "README.md", "LICENSE", "install.sh", "uninstall.sh", "ZeroDeck-Install.desktop",
     ] {
-        pkg_require_nonempty(path_join(stage.clone(), required.clone()), required.clone())?
+        pkg_require_nonempty(path_join(stage, required.clone()), required.clone())?
     }
     .Ok(())
 }
@@ -474,7 +474,7 @@ priv fn pkg_stage_managed(opts: ImagePackageOptions, work: str, stage: str) -> R
     needs { std.sys.Fs, std.sys.Process }
 {
     try {
-        std.sys.Fs.make_dir_all(path_join(stage.clone(), "bin".clone()))?
+        std.sys.Fs.make_dir_all(path_join(stage, "bin".clone()))?
     } catch {
         err => return .Err("cannot create managed staging directory: ${err.kind}"),
     }
@@ -487,14 +487,14 @@ priv fn pkg_stage_managed(opts: ImagePackageOptions, work: str, stage: str) -> R
     ]
     for pair in copies {
         pkg_docker_cp(
-            opts.docker_bin.clone(),
-            container.clone(),
+            opts.docker_bin,
+            container,
             pair[0].clone(),
-            path_join(stage.clone(), pair[1].clone()),
+            path_join(stage, pair[1].clone()),
         )?
     }
-    let _ = pkg_chmod(path_join(stage.clone(), "bin/zerodeckd".clone()), 0o755u32)?
-    pkg_verify_frontend(path_join(stage.clone(), "frontend".clone()), work.clone(), opts.node_bin.clone())?
+    let _ = pkg_chmod(path_join(stage, "bin/zerodeckd".clone()), 0o755u32)?
+    pkg_verify_frontend(path_join(stage, "frontend".clone()), work.clone(), opts.node_bin.clone())?
     .Ok(())
 }
 
@@ -503,17 +503,17 @@ pub fn package_image_in(opts_in: ImagePackageOptions) -> Result<Vec<str>, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env }
 {
     let opts = opts_in.clone()
-    verify_tag_matches_version(opts.tag.clone(), opts.version.clone())?
-    verify_build_id_for_tag(opts.tag.clone(), opts.build_id.clone())?
-    let arch_name: str = normalize_arch_for_mode(opts.mode, opts.arch.clone())?
+    let _ = try { verify_tag_matches_version(opts.tag.clone(), opts.version.clone())? } catch { e => return .Err(ManifestError.message(e)) }
+    let _ = try { verify_build_id_for_tag(opts.tag.clone(), opts.build_id.clone())? } catch { e => return .Err(ManifestError.message(e)) }
+    let arch_name: str = try { normalize_arch_for_mode(opts.mode, opts.arch.clone())? } catch { e => return .Err(ManifestError.message(e)) }
     let work: str = opts.workdir.clone()
     try {
         std.sys.Fs.make_dir_all(work.clone())?
     } catch {
         err => return .Err("cannot create work directory ${work}: ${err.kind}"),
     }
-    let manual_stage: str = path_join(work.clone(), "manual".clone())
-    let managed_stage: str = path_join(work.clone(), "managed".clone())
+    let manual_stage: str = path_join(work, "manual".clone())
+    let managed_stage: str = path_join(work, "managed".clone())
     let need_manual: bool = (opts.mode is .Manual) || (opts.mode is .All)
     let need_managed: bool = ((opts.mode is .Managed) || (opts.mode is .All)) && arch_name == "x86_64"
     if need_manual {
@@ -553,13 +553,13 @@ pub fn package_image(opts_in: ImagePackageOptions) -> Result<Vec<str>, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
 {
     let opts = opts_in.clone()
-    let version: str = resolve_authoritative_version(opts.root.clone())?
+    let version: str = try { resolve_authoritative_version(opts.root.clone())? } catch { e => return .Err(SyncError.message(e)) }
     let build_id: str = match std.sys.Env.var("ZERODECK_BUILD_ID") {
         .Some(v) => if v.len > 0u64 { v } else { "dev".clone() },
         .None => "dev".clone(),
     }
-    verify_tag_matches_version(opts.tag.clone(), version.clone())?
-    verify_build_id_for_tag(opts.tag.clone(), build_id.clone())?
+    let _ = try { verify_tag_matches_version(opts.tag.clone(), version.clone())? } catch { e => return .Err(ManifestError.message(e)) }
+    let _ = try { verify_build_id_for_tag(opts.tag.clone(), build_id.clone())? } catch { e => return .Err(ManifestError.message(e)) }
     let arch: str = pkg_docker_arch(opts.docker_bin.clone(), opts.image.clone())?
     let work: str = if opts.workdir.len > 0u64 { opts.workdir.clone() } else { pkg_make_temp_dir("package".clone())? }
     defer {

@@ -207,7 +207,7 @@ priv fn read_release_json_from(members: [ArchiveMember], prefix: str) -> Result<
     } catch {
         std.Malformed { .. } => return .Err("${name} is not valid JSON"),
     }
-    validate_release_json_text(name, text)
+    try { .Ok(validate_release_json_text(name, text)?) } catch { e => .Err(ManifestError.message(e)) }
 }
 
 priv fn check_identity(
@@ -268,7 +268,7 @@ priv fn validate_checksums_file(archive_path: str) -> Result<(), str> needs { st
         std.Malformed { .. } => return .Err("checksum manifest is not valid UTF-8"),
     }
     let leaf: str = base_name(archive_path)
-    let entries: Vec<ChecksumEntry> = parse_checksums_text(text, leaf)?
+    let entries: Vec<ChecksumEntry> = try { parse_checksums_text(text, leaf)? } catch { e => return .Err(ManifestError.message(e)) }
     for e in entries {
         let target: str = path_join(dir, e.name)
         let ok_file: bool = try { std.sys.Fs.exists(target)? } catch { _ => false }

@@ -74,7 +74,7 @@ pub struct UpdateChannelsOutcome {
     pub changed: bool,
 }
 
-struct VerifiedRelease {
+priv struct VerifiedRelease {
     tag: str,
     version: str,
     build_id: str,
@@ -125,7 +125,7 @@ priv fn ch_is_regular(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn ch_write_text(path: str, text: str) -> Result<(), ProvenanceError> needs { std.sys.Fs } {
+priv fn ch_write_text(path: str, text: str) -> Result<(), ProvenanceError> needs { std.sys.Fs } {
     let parent: str = parent_dir(path.clone())
     if parent != "." && parent != "/" {
         try {
@@ -366,7 +366,7 @@ pub fn ch_read_verified_descriptor(path: str, keys: Vec<[u8; 32]>) -> Result<Opt
     }
 }
 
-fn ch_read_text(path: str) -> Result<str, ProvenanceError> needs { std.sys.Fs } {
+priv fn ch_read_text(path: str) -> Result<str, ProvenanceError> needs { std.sys.Fs } {
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
     } catch {
@@ -973,7 +973,7 @@ priv fn ch_sign_from_release(
         std.sys.Stdio, trust_crypto.SodiumHost,
     }
 {
-    let release_opt: Option<GithubRelease> = match get_release_by_tag(cfg.clone(), tag.clone()) {
+    let release_opt: Option<GithubRelease> = match get_release_by_tag(cfg, tag) {
         .Ok(r) => r,
         .Err(err) => return .Err(ch_err(err)),
     }
@@ -993,7 +993,7 @@ priv fn ch_sign_from_release(
     let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
     let managed: str = ch_download_release_asset(cfg.clone(), release.clone(), managed_name, work.clone())?
     let manual: str = ch_download_release_asset(cfg.clone(), release.clone(), manual_name, work.clone())?
-    let source_sha: str = match get_commit_sha(cfg.clone(), tag.clone()) {
+    let source_sha: str = match get_commit_sha(cfg, tag) {
         .Ok(s) => s,
         .Err(err) => return .Err(ch_err(err)),
     }
@@ -1231,9 +1231,9 @@ priv fn ch_refresh_descriptors(
             continue
         }
         let tag: str = entry.name.clone()
-        let directory: str = path_join(releases_dir.clone(), tag.clone())
+        let directory: str = path_join(releases_dir, tag)
         let path: str = path_join(directory, "install-release.json".clone())
-        let existing_opt: Option<ReleaseDescriptor> = ch_read_verified_descriptor(path.clone(), keys.clone())?
+        let existing_opt: Option<ReleaseDescriptor> = ch_read_verified_descriptor(path.clone(), keys)?
         let .Some(document) = existing_opt else { continue }
         if document.tag != tag {
             return .Err(ch_err("descriptor in releases/${tag} names ${document.tag}"))
@@ -1248,7 +1248,7 @@ priv fn ch_refresh_descriptors(
         if u64_saturating_sub(document.expires, now) > CHANNEL_DESCRIPTOR_RENEW {
             continue
         }
-        let release_opt: Option<GithubRelease> = match get_release_by_tag(cfg.clone(), tag.clone()) {
+        let release_opt: Option<GithubRelease> = match get_release_by_tag(cfg, tag) {
             .Ok(r) => r,
             .Err(err) => return .Err(ch_err(err)),
         }
@@ -1263,7 +1263,7 @@ priv fn ch_refresh_descriptors(
             std.sys.Stdio.eprintln("update-channels: ${tag} is draft or mutable; refusing renewal")
             continue
         }
-        let source_sha: str = match get_commit_sha(cfg.clone(), tag.clone()) {
+        let source_sha: str = match get_commit_sha(cfg, tag) {
             .Ok(s) => s,
             .Err(err) => return .Err(ch_err(err)),
         }
@@ -1277,7 +1277,7 @@ priv fn ch_refresh_descriptors(
         let next_seq: u64 = if document.sequence == std.u64.MAX { document.sequence } else { document.sequence + 1u64 }
         document.sequence = if now > next_seq { now } else { next_seq }
         ch_write_text(path.clone(), document.to_json())?;
-        let _ = sign_channel_document(path, opts.key.clone())?;
+        let _ = sign_channel_document(path, opts.key)?;
         changed = true
         std.sys.Stdio.eprintln("update-channels: renewed install descriptor for ${tag}")
     }
@@ -1308,7 +1308,7 @@ pub fn update_channels(
         .Ok(s) => s,
         .Err(err) => return .Err(ch_err(err)),
     }
-    let pk_opt = trust_crypto.public_key(seed.clone())
+    let pk_opt = trust_crypto.public_key(seed)
     std.mem.volatile_zero(mut seed)
     let .Some(pk) = pk_opt else {
         return .Err(ch_err("the channel signing key is not present in trusted-root.json"))
@@ -1339,7 +1339,7 @@ pub fn update_channels(
     let changed: bool = false
     let stable_signed: Option<str> = .None
     for tag in stable_tags {
-        match ch_sign_from_release(cfg.clone(), opts.clone(), gh_bin.clone(), tag.clone(), "stable".clone(), sequence, allowlist.clone(), keys.clone()) {
+        match ch_sign_from_release(cfg, opts, gh_bin, tag, "stable".clone(), sequence, allowlist, keys) {
             .Ok(wrote) => {
                 stable_signed = .Some(tag.clone())
                 if wrote { changed = true }
@@ -1359,7 +1359,7 @@ pub fn update_channels(
     }
     let beta_signed: Option<str> = .None
     for tag in beta_tags {
-        match ch_sign_from_release(cfg.clone(), opts.clone(), gh_bin.clone(), tag.clone(), "beta".clone(), sequence, allowlist.clone(), keys.clone()) {
+        match ch_sign_from_release(cfg, opts, gh_bin, tag, "beta".clone(), sequence, allowlist, keys) {
             .Ok(wrote) => {
                 beta_signed = .Some(tag.clone())
                 if wrote { changed = true }

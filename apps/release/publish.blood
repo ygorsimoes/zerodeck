@@ -38,7 +38,7 @@ priv fn contains_name(names: [str], target: str) -> bool {
 }
 
 priv fn file_exists(dist: str, name: str) -> bool needs { std.sys.Fs } {
-    let path: str = path_join(dist.clone(), name.clone())
+    let path: str = path_join(dist, name)
     match (try { std.sys.Fs.lstat(path)? } catch { _ => return false }) {
         st => st.kind is .File,
     }
@@ -66,7 +66,7 @@ pub fn build_asset_table(dist: str, tag: str) -> Result<Vec<AssetRecord>, str> n
         if name == CANDIDATE {
             continue
         }
-        let path: str = path_join(dist.clone(), name.clone())
+        let path: str = path_join(dist, name)
         let st: std.sys.Stat = try {
             std.sys.Fs.lstat(path.clone())?
         } catch {
@@ -174,7 +174,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
     let _ = ReleaseTag.parse(tag.clone())?
     let names: Vec<str> = expected_asset_names(dist.clone(), tag.clone())
     for name in names {
-        let path: str = path_join(dist.clone(), name.clone())
+        let path: str = path_join(dist, name)
         let st: std.sys.Stat = try {
             std.sys.Fs.lstat(path.clone())?
         } catch {
@@ -192,7 +192,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
         std.Malformed { .. } => return .Err("checksum manifest ${sums_path} is not UTF-8"),
     }
     let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
-    let entries: Vec<ChecksumEntry> = parse_checksums_text(sums_text, manual_name)?
+    let entries: Vec<ChecksumEntry> = try { parse_checksums_text(sums_text, manual_name)? } catch { e => return .Err(ManifestError.message(e)) }
     let expected_checksums: Vec<str> = []
     for name in names {
         if name != SUMS && name != CANDIDATE {
@@ -206,7 +206,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
         if !contains_name(expected_checksums.view_of(), entry.name.clone()) {
             return .Err("SHA256SUMS.txt lists an unexpected asset: ${entry.name}")
         }
-        let path: str = path_join(dist.clone(), entry.name.clone())
+        let path: str = path_join(dist, entry.name)
         let actual: str = sha256_file(path)?
         if actual != entry.digest {
             return .Err("local checksum mismatch for ${entry.name}")
@@ -286,7 +286,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
         if !contains_name(expected_table.view_of(), rec.name.clone()) {
             return .Err("candidate.json asset table does not match the release asset set")
         }
-        let path: str = path_join(dist.clone(), rec.name.clone())
+        let path: str = path_join(dist, rec.name)
         let st: std.sys.Stat = try {
             std.sys.Fs.lstat(path.clone())?
         } catch {
@@ -383,8 +383,8 @@ priv fn remote_matches(cfg: ApiConfig, release: GithubRelease, dist: str, names:
             .Some(a) => a,
             .None => return .Err("release asset set is not exactly the release assets"),
         }
-        let expected: str = sha256_file(path_join(dist.clone(), name.clone()))?
-        if !download_matches(cfg.clone(), asset.id, expected)? {
+        let expected: str = sha256_file(path_join(dist, name))?
+        if !download_matches(cfg, asset.id, expected)? {
             return .Ok(false)
         }
     }
@@ -394,7 +394,7 @@ priv fn remote_matches(cfg: ApiConfig, release: GithubRelease, dist: str, names:
 priv fn upload_one(cfg: ApiConfig, release: GithubRelease, dist: str, name: str) -> Result<(), str>
     needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
-    let path: str = path_join(dist.clone(), name.clone())
+    let path: str = path_join(dist, name)
     let bytes: Vec<u8> = try {
         std.sys.Fs.read(path.clone())?
     } catch {
@@ -435,15 +435,15 @@ pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOu
         },
     }
     let changed: bool = opts.from_draft
-    let release: GithubRelease = fetch_release(cfg.clone(), opts.release_id)?
+    let release: GithubRelease = fetch_release(cfg, opts.release_id)?
     assert_tag(release.clone(), opts.tag.clone())?
 
     match opts.body_text {
         .Some(body_text) => {
-            assert_draft(release.clone(), opts.tag.clone())?
+            assert_draft(release.clone(), opts.tag)?
             let payload: str = patch_body_payload(opts.tag.clone(), body_text)
             let _ = patch_release(cfg.clone(), opts.release_id, payload)?
-            release = fetch_release(cfg.clone(), opts.release_id)?
+            release = fetch_release(cfg, opts.release_id)?
             assert_tag(release.clone(), opts.tag.clone())?
             changed = true
         }
@@ -457,8 +457,8 @@ pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOu
                 .Some(a) => a,
                 .None => return .Err("release ${opts.tag} has no asset ${name}"),
             }
-            let path: str = path_join(opts.dist.clone(), name.clone())
-            download_asset_to(cfg.clone(), asset.id, path)?
+            let path: str = path_join(opts.dist, name)
+            download_asset_to(cfg, asset.id, path)?
         }
     }
     let names: Vec<str> = validate_dist(opts.dist.clone(), opts.tag.clone(), opts.release_id)?
@@ -474,27 +474,27 @@ pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOu
     }
 
     for name in names.clone() {
-        let expected: str = sha256_file(path_join(opts.dist.clone(), name.clone()))?
-        release = fetch_release(cfg.clone(), opts.release_id)?
-        assert_draft(release.clone(), opts.tag.clone())?
+        let expected: str = sha256_file(path_join(opts.dist, name))?
+        release = fetch_release(cfg, opts.release_id)?
+        assert_draft(release.clone(), opts.tag)?
         match release.asset(name.clone()) {
             .Some(asset) => {
-                if download_matches(cfg.clone(), asset.id, expected.clone())? {
+                if download_matches(cfg, asset.id, expected.clone())? {
                     continue
                 }
-                delete_asset(cfg.clone(), asset.id)?
+                delete_asset(cfg, asset.id)?
                 changed = true
             }
             .None => {}
         }
-        release = fetch_release(cfg.clone(), opts.release_id)?
-        assert_draft(release.clone(), opts.tag.clone())?
-        upload_one(cfg.clone(), release, opts.dist.clone(), name.clone())?
+        release = fetch_release(cfg, opts.release_id)?
+        assert_draft(release.clone(), opts.tag)?
+        upload_one(cfg, release, opts.dist, name)?
         changed = true
     }
 
-    release = fetch_release(cfg.clone(), opts.release_id)?
-    assert_draft(release.clone(), opts.tag.clone())?
+    release = fetch_release(cfg, opts.release_id)?
+    assert_draft(release.clone(), opts.tag)?
     assert_remote_asset_set(release.clone(), names.view_of())?
     if !remote_matches(cfg.clone(), release, opts.dist.clone(), names.view_of())? {
         return .Err("the draft does not match the local bytes after upload")
@@ -514,9 +514,9 @@ pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOu
         return .Err("${opts.tag} prerelease flag does not match the tag")
     }
     let payload: str = publish_payload(opts.tag.clone(), opts.prerelease)
-    assert_draft(release.clone(), opts.tag.clone())?
+    assert_draft(release.clone(), opts.tag)?
     let _ = patch_release(cfg.clone(), opts.release_id, payload)?
-    let published: GithubRelease = fetch_release(cfg.clone(), opts.release_id)?
+    let published: GithubRelease = fetch_release(cfg, opts.release_id)?
     if published.draft {
         return .Err("release ${opts.tag} is still a draft after the publish request")
     }

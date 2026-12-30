@@ -4,6 +4,19 @@
 /// `pkg/semver`.
 namespace release
 
+/// Why parsing a version marker failed.
+@derive(Eq, Show)
+pub enum VersionError {
+    Invalid { message: str },
+}
+
+/// Human-readable message for a version-marker failure.
+pub fn VersionError.message(e: VersionError) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+    }
+}
+
 /// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`:
 /// `alpha` -> `a`, `beta` -> `b`, `rc` -> `rc`.
 pub fn python_version(value: str) -> str {
@@ -106,33 +119,33 @@ priv fn toml_bool(text: str, path: [str]) -> Option<bool> {
 }
 
 /// Parses and validates a `VERSION` file's contents (single source of truth).
-pub fn parse_version_file(text: str) -> Result<str, str> {
+pub fn parse_version_file(text: str) -> str fails { VersionError } {
     let v: str = text.trim()
     if v.len == 0u64 {
-        return .Err("VERSION file is empty")
+        fail VersionError.Invalid { message: "VERSION file is empty" }
     }
     let parsed: Option<semver.Version> = try { .Some(semver.Version.parse(v)?) } catch { _ => .None }
     let .Some(version) = parsed else {
-        return .Err("VERSION is invalid SemVer: '${v}'")
+        fail VersionError.Invalid { message: "VERSION is invalid SemVer: '${v}'" }
     }
     if semver.Version.has_build(version) {
-        return .Err("VERSION is invalid SemVer: '${v}'")
+        fail VersionError.Invalid { message: "VERSION is invalid SemVer: '${v}'" }
     }
-    .Ok(v)
+    v
 }
 
 /// Reads `[workspace.package].version` from `Cargo.toml` text.
-pub fn parse_cargo_workspace_version(text: str) -> Result<str, str> {
+pub fn parse_cargo_workspace_version(text: str) -> str fails { VersionError } {
     let .Some(v) = toml_string(text, ["workspace", "package", "version"]) else {
-        return .Err("Cargo.toml has no [workspace.package].version")
+        fail VersionError.Invalid { message: "Cargo.toml has no [workspace.package].version" }
     }
     if v.len == 0u64 {
-        return .Err("Cargo.toml has an empty [workspace.package].version")
+        fail VersionError.Invalid { message: "Cargo.toml has an empty [workspace.package].version" }
     }
     if !is_valid_semver(v) {
-        return .Err("Cargo.toml [workspace.package].version is invalid SemVer: '${v}'")
+        fail VersionError.Invalid { message: "Cargo.toml [workspace.package].version is invalid SemVer: '${v}'" }
     }
-    .Ok(v)
+    v
 }
 
 /// Checks `[workspace.dependencies]` path entries in `Cargo.toml` text against `expected`.
@@ -178,36 +191,35 @@ pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
 }
 
 /// Reads `[project].version` from `hosts/python/pyproject.toml` text.
-pub fn parse_pyproject_version(text: str) -> Result<str, str> {
+pub fn parse_pyproject_version(text: str) -> str fails { VersionError } {
     let .Some(v) = toml_string(text, ["project", "version"]) else {
-        return .Err("hosts/python/pyproject.toml has no [project].version")
+        fail VersionError.Invalid { message: "hosts/python/pyproject.toml has no [project].version" }
     }
     if v.len == 0u64 {
-        return .Err("hosts/python/pyproject.toml has an empty version")
+        fail VersionError.Invalid { message: "hosts/python/pyproject.toml has an empty version" }
     }
-    .Ok(v)
+    v
 }
 
 /// Reads top-level `"version"` from `frontend/package.json` text via `std.json.Value`.
-pub fn parse_package_json_version(text: str) -> Result<str, str> {
+pub fn parse_package_json_version(text: str) -> str fails { VersionError } {
     let doc: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
-        std.json.Bad { .. } => return .Err("frontend/package.json is not valid JSON"),
+        std.json.Bad { .. } => fail VersionError.Invalid { message: "frontend/package.json is not valid JSON" },
     }
     let val: std.json.Value = match doc.get_view("version") {
         .Some(v) => v.to_owned(),
-        .None => return .Err("frontend/package.json has no version field"),
+        .None => fail VersionError.Invalid { message: "frontend/package.json has no version field" },
     }
     match val {
         std.json.Value.Str(s) => {
             if s.len == 0u64 {
-                .Err("frontend/package.json has an empty version")
-            } else {
-                .Ok(s.clone())
+                fail VersionError.Invalid { message: "frontend/package.json has an empty version" }
             }
+            s.clone()
         }
-        _ => .Err("frontend/package.json version must be a string"),
+        _ => fail VersionError.Invalid { message: "frontend/package.json version must be a string" },
     }
 }
 

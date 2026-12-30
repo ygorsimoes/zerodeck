@@ -1,6 +1,25 @@
 /// Filesystem-backed version resolution, checking, syncing, and bumping.
 namespace release
 
+/// Why version resolution, checking, syncing or bumping failed.
+@derive(Eq, Show)
+pub enum SyncError {
+    Io { message: str },
+    Version { message: str },
+    Marker { message: str },
+    Problems { problems: Vec<str> },
+}
+
+/// Human-readable message for a version-sync failure.
+pub fn SyncError.message(e: SyncError) -> str {
+    match e {
+        .Io { message } => message.clone(),
+        .Version { message } => message.clone(),
+        .Marker { message } => message.clone(),
+        .Problems { problems } => std.text.join(problems, "; "),
+    }
+}
+
 /// Joins `base` and `rel` with `/` unless `base` is `"."` or ends with `/`.
 priv fn join_path(base: str, rel: str) -> str {
     if base.len == 0u64 || base == "." {
@@ -12,99 +31,96 @@ priv fn join_path(base: str, rel: str) -> str {
     }
 }
 
-priv fn read_text_opt(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { SyncError } {
     let exists: bool = try {
         std.sys.Fs.exists(path)?
     } catch {
-        e => return .Err("cannot stat ${path}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${path}: ${e.kind}" },
     }
     if !exists {
-        return .Ok(.None)
+        return .None
     }
     try {
-        .Ok(.Some(std.sys.Fs.read_text(path)?))
+        .Some(std.sys.Fs.read_text(path)?)
     } catch {
-        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind}"),
-        std.Malformed { .. } => .Err("${path} is not valid UTF-8"),
+        std.sys.IoError { kind, .. } => fail SyncError.Version { message: "cannot read ${path}: ${kind}" },
+        std.Malformed { .. } => fail SyncError.Version { message: "${path} is not valid UTF-8" },
     }
 }
 
-priv fn write_text_durable(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn write_text_durable(path: str, text: str) needs { std.sys.Fs } fails { SyncError } {
     let bytes: [u8] = text
     try {
         std.sys.Fs.write_durable(path, bytes, .Stable)?
-        .Ok(())
     } catch {
-        e => .Err("cannot write ${path}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot write ${path}: ${e.kind}" },
     }
 }
 
-priv fn collect_package_manifests_rel(root: str, base_rel: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn collect_package_manifests_rel(root: str, base_rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { SyncError } {
     let base: str = join_path(root, base_rel)
     let exists: bool = try {
         std.sys.Fs.exists(base)?
     } catch {
-        e => return .Err("cannot stat ${base}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${base}: ${e.kind}" },
     }
     if !exists {
-        return .Ok(())
+        return
     }
     let st: std.sys.Stat = try {
         std.sys.Fs.lstat(base)?
     } catch {
-        e => return .Err("cannot stat ${base}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${base}: ${e.kind}" },
     }
     if !(st.kind is .Dir) {
-        return .Ok(())
+        return
     }
     let entries = try {
         std.sys.Fs.list(base)?
     } catch {
-        e => return .Err("cannot list ${base}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot list ${base}: ${e.kind}" },
     }
     for entry in entries {
-        let rel: str = join_path(base_rel.clone(), entry.name.clone())
+        let rel: str = join_path(base_rel, entry.name.clone())
         if entry.kind is .Dir {
             collect_package_manifests_rel(root, rel, mut out)?
         } else if entry.kind is .File && entry.name == "package.blood" {
             out.push(rel)
         }
     }
-    .Ok(())
 }
 
-priv fn collect_blood_files_rel(root: str, base_rel: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn collect_blood_files_rel(root: str, base_rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { SyncError } {
     let base: str = join_path(root, base_rel)
     let exists: bool = try {
         std.sys.Fs.exists(base)?
     } catch {
-        e => return .Err("cannot stat ${base}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${base}: ${e.kind}" },
     }
     if !exists {
-        return .Ok(())
+        return
     }
     let st: std.sys.Stat = try {
         std.sys.Fs.lstat(base)?
     } catch {
-        e => return .Err("cannot stat ${base}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${base}: ${e.kind}" },
     }
     if !(st.kind is .Dir) {
-        return .Ok(())
+        return
     }
     let entries = try {
         std.sys.Fs.list(base)?
     } catch {
-        e => return .Err("cannot list ${base}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot list ${base}: ${e.kind}" },
     }
     for entry in entries {
-        let rel: str = join_path(base_rel.clone(), entry.name.clone())
+        let rel: str = join_path(base_rel, entry.name.clone())
         if entry.kind is .Dir {
             collect_blood_files_rel(root, rel, mut out)?
         } else if entry.kind is .File && entry.name.ends_with(".blood") {
             out.push(rel)
         }
     }
-    .Ok(())
 }
 
 priv fn base_filename(rel: str) -> str {
@@ -228,7 +244,7 @@ priv fn line_has_forbidden_version_pattern(code_line: str) -> Option<str> {
         "read_text(\"../../${word}\")",
     ]
     for pat in patterns {
-        if std.text.contains(code_line.clone(), pat.clone()) {
+        if std.text.contains(code_line, pat) {
             return .Some(pat.clone())
         }
     }
@@ -239,7 +255,7 @@ priv fn extract_const_str_value(text: str, name: str) -> Option<str> {
     let needle: str = "pub const ${name}: str = \""
     for line in split_lines(text) {
         let trimmed: str = line.trim()
-        if trimmed.starts_with(needle.clone()) {
+        if trimmed.starts_with(needle) {
             let start: u64 = needle.len
             let close: u64 = std.bytes.find_byte(trimmed, start, trimmed.len, 34u8)
             if close < trimmed.len {
@@ -250,31 +266,31 @@ priv fn extract_const_str_value(text: str, name: str) -> Option<str> {
     .None
 }
 
-priv fn package_manifest_version_checked(text: str) -> Result<str, str> {
+priv fn package_manifest_version_checked(text: str) -> str fails { SyncError } {
     let found: Option<str> = .None
     for line in split_lines(text) {
         if line.trim().starts_with("version:") {
             if found is .Some(_) {
-                return .Err("duplicate top-level version fields")
+                fail SyncError.Version { message: "duplicate top-level version fields" }
             }
             let open: u64 = std.bytes.find_byte(line, 0u64, line.len, 34u8)
             if open >= line.len {
-                return .Err("version field has no quoted value")
+                fail SyncError.Version { message: "version field has no quoted value" }
             }
             let close: u64 = std.bytes.find_byte(line, open + 1u64, line.len, 34u8)
             if close >= line.len {
-                return .Err("version field has an unterminated string")
+                fail SyncError.Version { message: "version field has an unterminated string" }
             }
             found = .Some(line[open + 1u64..close].clone())
         }
     }
     match found {
-        .Some(v) => .Ok(v),
-        .None => .Err("missing top-level version field"),
+        .Some(v) => v,
+        .None => fail SyncError.Version { message: "missing top-level version field" },
     }
 }
 
-priv fn rewrite_package_manifest_text(text: str, version: str) -> Result<(str, bool), str> {
+priv fn rewrite_package_manifest_text(text: str, version: str) -> (str, bool) fails { SyncError } {
     let lines: Vec<str> = split_lines(text)
     if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
         try {
@@ -288,15 +304,15 @@ priv fn rewrite_package_manifest_text(text: str, version: str) -> Result<(str, b
     for line in lines {
         if line.trim().starts_with("version:") {
             if replaced {
-                return .Err("package.blood has duplicate top-level version fields")
+                fail SyncError.Version { message: "package.blood has duplicate top-level version fields" }
             }
             let open: u64 = std.bytes.find_byte(line, 0u64, line.len, 34u8)
             if open >= line.len {
-                return .Err("package.blood version field has no quoted value: ${line}")
+                fail SyncError.Version { message: "package.blood version field has no quoted value: ${line}" }
             }
             let close: u64 = std.bytes.find_byte(line, open + 1u64, line.len, 34u8)
             if close >= line.len {
-                return .Err("package.blood version field has an unterminated string: ${line}")
+                fail SyncError.Version { message: "package.blood version field has an unterminated string: ${line}" }
             }
             let updated: str = "${line[0u64..open + 1u64]}${version}${line[close..line.len]}"
             out.push(updated)
@@ -306,15 +322,15 @@ priv fn rewrite_package_manifest_text(text: str, version: str) -> Result<(str, b
         out.push(line.clone())
     }
     if !replaced {
-        return .Err("package.blood has no top-level version field")
+        fail SyncError.Version { message: "package.blood has no top-level version field" }
     }
     let rebuilt: str = std.text.join(out, "\n")
     rebuilt.push("\n")
     let changed: bool = rebuilt != text
-    .Ok((rebuilt, changed))
+    (rebuilt, changed)
 }
 
-priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str) -> Result<str, str> {
+priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str) -> str fails { SyncError } {
     let out: Vec<str> = []
     let in_block: bool = false
     let saw_start: bool = false
@@ -324,13 +340,15 @@ priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str)
         let trimmed: str = line.trim()
         if trimmed == "// x-zerodeck-version-start" {
             if saw_start {
-                return .Err("packages/contracts/version.blood has duplicate version start markers")
+                fail SyncError.Version { message: "packages/contracts/version.blood has duplicate version start markers" }
             }
             saw_start = true
             in_block = true
             out.push(line.clone())
             if !emitted {
+                out.push("/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.")
                 out.push("pub const DECLARED_VERSION: str = \"${version}\"")
+                out.push("/// PEP 440 translation of `DECLARED_VERSION`; generated by `zerodeck-release versions sync`.")
                 out.push("pub const DECLARED_PYTHON_VERSION: str = \"${py_version}\"")
                 emitted = true
             }
@@ -338,7 +356,7 @@ priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str)
         }
         if trimmed == "// x-zerodeck-version-end" {
             if !in_block {
-                return .Err("packages/contracts/version.blood has an unmatched version end marker")
+                fail SyncError.Version { message: "packages/contracts/version.blood has an unmatched version end marker" }
             }
             in_block = false
             saw_end = true
@@ -351,29 +369,29 @@ priv fn rewrite_contracts_version_text(text: str, version: str, py_version: str)
         out.push(line.clone())
     }
     if !saw_start || !saw_end || !emitted {
-        return .Err("packages/contracts/version.blood is missing the generated version markers")
+        fail SyncError.Version { message: "packages/contracts/version.blood is missing the generated version markers" }
     }
-    .Ok(std.text.join(out, "\n"))
+    std.text.join(out, "\n")
 }
 
 priv fn generated_recover_version(version: str) -> str {
-    "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\npub const DECLARED_VERSION: str = \"${version}\"\n"
+    "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${version}\"\n"
 }
 
-priv fn local_crate_names(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+priv fn local_crate_names(root: str) -> Vec<str> needs { std.sys.Fs } fails { SyncError } {
     let crates_dir: str = join_path(root, "crates")
     let exists: bool = try {
         std.sys.Fs.exists(crates_dir)?
     } catch {
-        e => return .Err("cannot stat ${crates_dir}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${crates_dir}: ${e.kind}" },
     }
     if !exists {
-        return .Ok(Vec.new<str>())
+        return Vec.new<str>()
     }
     let entries = try {
         std.sys.Fs.list(crates_dir)?
     } catch {
-        e => return .Err("cannot list ${crates_dir}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot list ${crates_dir}: ${e.kind}" },
     }
     let names: Vec<str> = []
     for entry in entries {
@@ -389,7 +407,7 @@ priv fn local_crate_names(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs
             }
         }
     }
-    .Ok(names)
+    names
 }
 
 /// Resolves the authoritative version for `root`.
@@ -397,41 +415,41 @@ priv fn local_crate_names(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs
 /// Rule: when `VERSION` exists it is authoritative and must be valid SemVer; if `Cargo.toml` also
 /// exists they must agree. When only `Cargo.toml` exists (historical fixture), its
 /// `[workspace.package].version` is used.
-pub fn resolve_authoritative_version(root: str) -> Result<str, str> needs { std.sys.Fs } {
+pub fn resolve_authoritative_version(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
     let version_opt = read_text_opt(join_path(root, "VERSION"))?
     let cargo_opt = read_text_opt(join_path(root, "Cargo.toml"))?
     match (version_opt, cargo_opt) {
         (.Some(vtext), .Some(ctext)) => {
-            let v: str = parse_version_file(vtext)?
-            let cv: str = parse_cargo_workspace_version(ctext)?
+            let v: str = try { parse_version_file(vtext)? } catch { e => fail SyncError.Version { message: VersionError.message(e) } }
+            let cv: str = try { parse_cargo_workspace_version(ctext)? } catch { e => fail SyncError.Version { message: VersionError.message(e) } }
             if v != cv {
-                return .Err("VERSION says ${v}, Cargo.toml says ${cv}")
+                fail SyncError.Version { message: "VERSION says ${v}, Cargo.toml says ${cv}" }
             }
-            .Ok(v)
+            v
         }
-        (.Some(vtext), .None) => parse_version_file(vtext),
-        (.None, .Some(ctext)) => parse_cargo_workspace_version(ctext),
-        (.None, .None) => .Err("VERSION is missing at ${root}"),
+        (.Some(vtext), .None) => try { parse_version_file(vtext)? } catch { e => fail SyncError.Version { message: VersionError.message(e) } },
+        (.None, .Some(ctext)) => try { parse_cargo_workspace_version(ctext)? } catch { e => fail SyncError.Version { message: VersionError.message(e) } },
+        (.None, .None) => fail SyncError.Version { message: "VERSION is missing at ${root}" },
     }
 }
 
-priv fn check_app_sources_and_consumption(root: str, version: str, mut problems: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn check_app_sources_and_consumption(root: str, version: str, mut problems: Vec<str>) needs { std.sys.Fs } fails { SyncError } {
     let apps_dir: str = join_path(root, "apps")
     let has_apps: bool = try {
         std.sys.Fs.exists(apps_dir)?
     } catch {
-        e => return .Err("cannot stat ${apps_dir}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${apps_dir}: ${e.kind}" },
     }
     if !has_apps {
-        return .Ok(())
+        return
     }
     let apps_st: std.sys.Stat = try {
         std.sys.Fs.lstat(apps_dir)?
     } catch {
-        e => return .Err("cannot stat ${apps_dir}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot stat ${apps_dir}: ${e.kind}" },
     }
     if !(apps_st.kind is .Dir) {
-        return .Ok(())
+        return
     }
 
     let app_sources: Vec<str> = []
@@ -457,13 +475,13 @@ priv fn check_app_sources_and_consumption(root: str, version: str, mut problems:
         for line in split_lines(text) {
             let code: str = strip_line_comment(line)
             if saw_forbidden is .None {
-                saw_forbidden = line_has_forbidden_version_pattern(code.clone())
+                saw_forbidden = line_has_forbidden_version_pattern(code)
             }
             if !is_pkg && !is_recover_gen {
-                if !saw_const && line_declares_version_const(code.clone()) {
+                if !saw_const && line_declares_version_const(code) {
                     saw_const = true
                 }
-                if !saw_literal && std.text.contains(code, quoted_version.clone()) {
+                if !saw_literal && std.text.contains(code, quoted_version) {
                     saw_literal = true
                 }
             }
@@ -482,7 +500,7 @@ priv fn check_app_sources_and_consumption(root: str, version: str, mut problems:
     let entries = try {
         std.sys.Fs.list(apps_dir)?
     } catch {
-        e => return .Err("cannot list ${apps_dir}: ${e.kind}"),
+        e => fail SyncError.Io { message: "cannot list ${apps_dir}: ${e.kind}" },
     }
     let app_names: Vec<str> = []
     for entry in entries {
@@ -493,7 +511,7 @@ priv fn check_app_sources_and_consumption(root: str, version: str, mut problems:
     let app_names = sorted_strings(mut app_names)
     if app_names.len() == 0u64 {
         problems.push("no app found in apps/")
-        return .Ok(())
+        return
     }
     for app in app_names {
         if app == "recover" {
@@ -533,126 +551,106 @@ priv fn check_app_sources_and_consumption(root: str, version: str, mut problems:
             }
         }
     }
-    .Ok(())
+}
+
+priv fn collect_read_opt(path: str, mut problems: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        read_text_opt(path)?
+    } catch {
+        e => {
+            problems.push(SyncError.message(e))
+            .None
+        }
+    }
 }
 
 /// Cross-checks `VERSION`, Blood manifests/generated constants/app sources,
 /// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile` and legacy Cargo
 /// manifests/lockfiles when present, returning every mismatch found.
-pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
-    let version: str = match resolve_authoritative_version(root) {
-        .Ok(v) => v,
-        .Err(err) => {
-            let errs: Vec<str> = []
-            errs.push(err)
-            return .Err(errs)
-        }
-    }
+pub fn check_versions_all(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
+    let version: str = resolve_authoritative_version(root)?
     let py_expected: str = python_version(version)
     let problems: Vec<str> = []
 
-    match read_text_opt(join_path(root, "Cargo.toml")) {
-        .Ok(.Some(cargo_text)) => {
-            for p in check_cargo_workspace_deps(cargo_text, version) {
-                problems.push(p.clone())
+    let cargo_opt: Option<str> = collect_read_opt(join_path(root, "Cargo.toml"), mut problems)
+    if cargo_opt is .Some(cargo_text) {
+        for p in check_cargo_workspace_deps(cargo_text, version) {
+            problems.push(p.clone())
+        }
+    }
+
+    let py_opt: Option<str> = collect_read_opt(join_path(root, "hosts/python/pyproject.toml"), mut problems)
+    if py_opt is .Some(py_text) {
+        let parsed: Option<str> = try { .Some(parse_pyproject_version(py_text)?) } catch { e => { problems.push(VersionError.message(e)); .None } }
+        if parsed is .Some(py_actual) {
+            if py_actual != py_expected {
+                problems.push("hosts/python/pyproject.toml version '${py_actual}' disagrees with expected PEP 440 '${py_expected}'")
             }
         }
-        .Ok(.None) => {}
-        .Err(err) => problems.push(err),
     }
 
-    match read_text_opt(join_path(root, "hosts/python/pyproject.toml")) {
-        .Ok(.Some(py_text)) => match parse_pyproject_version(py_text) {
-            .Ok(py_actual) => {
-                if py_actual != py_expected {
-                    problems.push("hosts/python/pyproject.toml version '${py_actual}' disagrees with expected PEP 440 '${py_expected}'")
-                }
+    let pkg_opt: Option<str> = collect_read_opt(join_path(root, "frontend/package.json"), mut problems)
+    if pkg_opt is .Some(pkg_text) {
+        let parsed: Option<str> = try { .Some(parse_package_json_version(pkg_text)?) } catch { e => { problems.push(VersionError.message(e)); .None } }
+        if parsed is .Some(pkg_actual) {
+            if pkg_actual != version {
+                problems.push("frontend/package.json version '${pkg_actual}' disagrees with '${version}'")
             }
-            .Err(err) => problems.push(err),
-        },
-        .Ok(.None) => {}
-        .Err(err) => problems.push(err),
+        }
     }
 
-    match read_text_opt(join_path(root, "frontend/package.json")) {
-        .Ok(.Some(pkg_text)) => match parse_package_json_version(pkg_text) {
-            .Ok(pkg_actual) => {
-                if pkg_actual != version {
-                    problems.push("frontend/package.json version '${pkg_actual}' disagrees with '${version}'")
-                }
-            }
-            .Err(err) => problems.push(err),
-        },
-        .Ok(.None) => {}
-        .Err(err) => problems.push(err),
-    }
-
-    match read_text_opt(join_path(root, "Dockerfile")) {
-        .Ok(.Some(df_text)) => match parse_dockerfile_version(df_text) {
+    let df_opt: Option<str> = collect_read_opt(join_path(root, "Dockerfile"), mut problems)
+    if df_opt is .Some(df_text) {
+        match parse_dockerfile_version(df_text) {
             .Some(df_actual) => {
                 if df_actual != version {
                     problems.push("Dockerfile ARG VERSION '${df_actual}' disagrees with '${version}'")
                 }
             }
             .None => problems.push("Dockerfile has no ARG VERSION= marker"),
-        },
-        .Ok(.None) => {}
-        .Err(err) => problems.push(err),
+        }
     }
 
     let crates_dir: str = join_path(root, "crates")
     let has_crates: bool = try { std.sys.Fs.exists(crates_dir)? } catch { _ => false }
     let local_names: Vec<str> = []
     if has_crates {
-        let entries_res: Result<Vec<std.sys.DirEntry>, str> = try {
-            .Ok(std.sys.Fs.list(crates_dir)?)
-        } catch {
-            e => .Err("cannot list ${crates_dir}: ${e.kind}"),
-        }
-        match entries_res {
-            .Ok(entries) => {
-                for entry in entries {
-                    if !(entry.kind is .Dir) {
-                        continue
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(crates_dir)?) } catch { e => { problems.push("cannot list ${crates_dir}: ${e.kind}"); .None } }
+        if entries_opt is .Some(entries) {
+            for entry in entries {
+                if !(entry.kind is .Dir) {
+                    continue
+                }
+                let manifest: str = join_path(join_path(crates_dir, entry.name), "Cargo.toml")
+                let manifest_opt: Option<str> = collect_read_opt(manifest, mut problems)
+                if manifest_opt is .Some(text) {
+                    let info = parse_crate_manifest(text)
+                    if info.name is .Some(name) {
+                        local_names.push(name)
                     }
-                    let manifest: str = join_path(join_path(crates_dir, entry.name), "Cargo.toml")
-                    match read_text_opt(manifest) {
-                        .Ok(.Some(text)) => {
-                            let info = parse_crate_manifest(text)
-                            if info.name is .Some(name) {
-                                local_names.push(name)
-                            }
-                            if !info.version_workspace {
-                                match info.version {
-                                    .Some(cv) => {
-                                        if cv != version {
-                                            problems.push("crates/${entry.name}/Cargo.toml version '${cv}' disagrees with '${version}'")
-                                        }
-                                    }
-                                    .None => {}
+                    if !info.version_workspace {
+                        match info.version {
+                            .Some(cv) => {
+                                if cv != version {
+                                    problems.push("crates/${entry.name}/Cargo.toml version '${cv}' disagrees with '${version}'")
                                 }
                             }
+                            .None => {}
                         }
-                        .Ok(.None) => {}
-                        .Err(err) => problems.push(err),
                     }
                 }
             }
-            .Err(err) => problems.push(err),
         }
     }
 
     if local_names.len() > 0u64 {
         let locks: [str; 2] = ["Cargo.lock", "fuzz/Cargo.lock"]
         for rel in locks {
-            match read_text_opt(join_path(root, rel)) {
-                .Ok(.Some(lock_text)) => {
-                    for p in check_lockfile_text(rel, lock_text, local_names.view_of(), version) {
-                        problems.push(p.clone())
-                    }
+            let lock_opt: Option<str> = collect_read_opt(join_path(root, rel), mut problems)
+            if lock_opt is .Some(lock_text) {
+                for p in check_lockfile_text(rel, lock_text, local_names.view_of(), version) {
+                    problems.push(p.clone())
                 }
-                .Ok(.None) => {}
-                .Err(err) => problems.push(err),
             }
         }
     }
@@ -661,29 +659,14 @@ pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs
     // and app source rules must agree with VERSION.
     let manifests: Vec<str> = []
     for base in ["apps", "packages", "tools/dto-gen", "bench"] {
-        match collect_package_manifests_rel(root, base, mut manifests) {
-            .Ok(()) => {}
-            .Err(err) => problems.push(err),
-        }
+        let _ = try { collect_package_manifests_rel(root, base, mut manifests)?; () } catch { e => problems.push(SyncError.message(e)) }
     }
     let manifests = sorted_strings(mut manifests)
 
     let contracts_rel: str = "packages/contracts/version.blood"
-    let contracts_opt: Option<str> = match read_text_opt(join_path(root, contracts_rel)) {
-        .Ok(v) => v,
-        .Err(err) => {
-            problems.push(err)
-            .None
-        }
-    }
+    let contracts_opt: Option<str> = collect_read_opt(join_path(root, contracts_rel), mut problems)
     let recover_rel: str = "apps/recover/version.blood"
-    let recover_opt: Option<str> = match read_text_opt(join_path(root, recover_rel)) {
-        .Ok(v) => v,
-        .Err(err) => {
-            problems.push(err)
-            .None
-        }
-    }
+    let recover_opt: Option<str> = collect_read_opt(join_path(root, recover_rel), mut problems)
 
     let blood_present: bool = manifests.len() > 0u64 || contracts_opt is .Some(_) || recover_opt is .Some(_)
     if blood_present {
@@ -691,55 +674,52 @@ pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs
             problems.push("no Blood package.blood found")
         }
         for rel in manifests {
-            match read_text_opt(join_path(root, rel.clone())) {
-                .Ok(.Some(text)) => match package_manifest_version_checked(text) {
-                    .Ok(declared) => {
-                        if declared != version {
-                            problems.push("${rel} version '${declared}' disagrees with '${version}'")
-                        }
+            let manifest_opt: Option<str> = collect_read_opt(join_path(root, rel.clone()), mut problems)
+            if manifest_opt is .Some(text) {
+                let declared_opt: Option<str> = try { .Some(package_manifest_version_checked(text)?) } catch { e => { problems.push("${rel}: ${SyncError.message(e)}"); .None } }
+                if declared_opt is .Some(declared) {
+                    if declared != version {
+                        problems.push("${rel} version '${declared}' disagrees with '${version}'")
                     }
-                    .Err(err) => problems.push("${rel}: ${err}"),
-                },
-                .Ok(.None) => problems.push("cannot read ${rel}"),
-                .Err(err) => problems.push(err),
+                }
+            } else {
+                problems.push("cannot read ${rel}")
             }
         }
 
         match contracts_opt {
             .None => problems.push("packages/contracts/version.blood missing"),
             .Some(contracts_text) => {
-                match rewrite_contracts_version_text(contracts_text.clone(), version, py_expected) {
-                    .Err(err) => problems.push(err),
-                    .Ok(expected) => {
-                        if expected != contracts_text {
-                            let reported: bool = false
-                            match extract_const_str_value(contracts_text.clone(), "DECLARED_VERSION") {
-                                .Some(actual) => {
-                                    if actual != version {
-                                        problems.push("packages/contracts/version.blood DECLARED_VERSION '${actual}' disagrees with '${version}'")
-                                        reported = true
-                                    }
-                                }
-                                .None => {
-                                    problems.push("packages/contracts/version.blood is missing DECLARED_VERSION (expected '${version}')")
+                let expected_opt: Option<str> = try { .Some(rewrite_contracts_version_text(contracts_text.clone(), version, py_expected)?) } catch { e => { problems.push(SyncError.message(e)); .None } }
+                if expected_opt is .Some(expected) {
+                    if expected != contracts_text {
+                        let reported: bool = false
+                        match extract_const_str_value(contracts_text.clone(), "DECLARED_VERSION") {
+                            .Some(actual) => {
+                                if actual != version {
+                                    problems.push("packages/contracts/version.blood DECLARED_VERSION '${actual}' disagrees with '${version}'")
                                     reported = true
                                 }
                             }
-                            match extract_const_str_value(contracts_text.clone(), "DECLARED_PYTHON_VERSION") {
-                                .Some(actual) => {
-                                    if actual != py_expected {
-                                        problems.push("packages/contracts/version.blood DECLARED_PYTHON_VERSION '${actual}' disagrees with '${py_expected}'")
-                                        reported = true
-                                    }
-                                }
-                                .None => {
-                                    problems.push("packages/contracts/version.blood is missing DECLARED_PYTHON_VERSION (expected '${py_expected}')")
+                            .None => {
+                                problems.push("packages/contracts/version.blood is missing DECLARED_VERSION (expected '${version}')")
+                                reported = true
+                            }
+                        }
+                        match extract_const_str_value(contracts_text.clone(), "DECLARED_PYTHON_VERSION") {
+                            .Some(actual) => {
+                                if actual != py_expected {
+                                    problems.push("packages/contracts/version.blood DECLARED_PYTHON_VERSION '${actual}' disagrees with '${py_expected}'")
                                     reported = true
                                 }
                             }
-                            if !reported {
-                                problems.push("packages/contracts/version.blood generated version block disagrees with expected '${version}' / '${py_expected}'")
+                            .None => {
+                                problems.push("packages/contracts/version.blood is missing DECLARED_PYTHON_VERSION (expected '${py_expected}')")
+                                reported = true
                             }
+                        }
+                        if !reported {
+                            problems.push("packages/contracts/version.blood generated version block disagrees with expected '${version}' / '${py_expected}'")
                         }
                     }
                 }
@@ -766,32 +746,26 @@ pub fn check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs
         }
     }
 
-    match check_app_sources_and_consumption(root, version, mut problems) {
-        .Ok(()) => {}
-        .Err(err) => problems.push(err),
-    }
+    let _ = try { check_app_sources_and_consumption(root, version, mut problems)?; () } catch { e => problems.push(SyncError.message(e)) }
 
     if problems.len() == 0u64 {
-        .Ok(version)
+        version
     } else {
-        .Err(problems)
+        fail SyncError.Problems { problems }
     }
 }
 
 /// Cross-checks `VERSION`, Blood manifests/generated constants/app sources,
 /// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile` and legacy Cargo
 /// manifests/lockfiles purely as text.
-pub fn check_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
-    match check_versions_all(root) {
-        .Ok(v) => .Ok(v),
-        .Err(problems) => .Err(std.text.join(problems, "; ")),
-    }
+pub fn check_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
+    check_versions_all(root)?
 }
 
 /// Rewrites every Blood version declaration (`package.blood`, `packages/contracts/version.blood`
 /// and the independent `apps/recover/version.blood`) to match the authoritative version. Legacy
 /// `Cargo.lock`/`fuzz/Cargo.lock` fixtures are still synchronized when present.
-pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
+pub fn sync_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
     let version: str = resolve_authoritative_version(root)?
     let py_version: str = python_version(version)
 
@@ -810,7 +784,7 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
     // Validate all Blood targets before mutating disk so partial writes never occur.
     let pending_manifests: Vec<(str, str)> = []
     if blood_present && manifests.len() == 0u64 {
-        return .Err("no Blood package.blood found")
+        fail SyncError.Version { message: "no Blood package.blood found" }
     }
     for rel in manifests {
         let full: str = join_path(root, rel.clone())
@@ -821,7 +795,7 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
                     pending_manifests.push((full, res.0))
                 }
             }
-            .None => return .Err("cannot read ${rel}"),
+            .None => fail SyncError.Version { message: "cannot read ${rel}" },
         }
     }
 
@@ -836,7 +810,7 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
         }
         .None => {
             if blood_present {
-                return .Err("packages/contracts/version.blood missing")
+                fail SyncError.Version { message: "packages/contracts/version.blood missing" }
             }
             .None
         }
@@ -863,7 +837,7 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
         try {
             std.sys.Fs.make_dir_all(recover_dir)?
         } catch {
-            e => return .Err("cannot create ${recover_dir}: ${e.kind}"),
+            e => fail SyncError.Io { message: "cannot create ${recover_dir}: ${e.kind}" },
         }
         write_text_durable(recover_path, recover_expected)?
     }
@@ -881,14 +855,14 @@ pub fn sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
             }
         }
     }
-    .Ok(version)
+    version
 }
 
 /// Validates and bumps every version marker (`VERSION` when present, `Cargo.toml`, `Dockerfile`,
 /// `hosts/python/pyproject.toml`, `frontend/package.json`) and synchronizes both lockfiles.
-pub fn bump_version(root: str, version: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn bump_version(root: str, version: str) needs { std.sys.Fs } fails { SyncError } {
     if !is_valid_release_version(version) {
-        return .Err("expected a SemVer like 1.2.3 or 1.2.3-beta.1, got '${version}'")
+        fail SyncError.Version { message: "expected a SemVer like 1.2.3 or 1.2.3-beta.1, got '${version}'" }
     }
     // Validate and prepare every present marker before mutating anything on disk.
     let v_path: str = join_path(root, "VERSION")
@@ -896,25 +870,37 @@ pub fn bump_version(root: str, version: str) -> Result<(), str> needs { std.sys.
 
     let cargo_path: str = join_path(root, "Cargo.toml")
     let next_cargo: Option<str> = match read_text_opt(cargo_path)? {
-        .Some(text) => .Some(bump_cargo_toml_text(text, version)?),
+        .Some(text) => match bump_cargo_toml_text(text, version) {
+            .Ok(v) => .Some(v),
+            .Err(e) => fail SyncError.Marker { message: e },
+        },
         .None => .None,
     }
 
     let df_path: str = join_path(root, "Dockerfile")
     let next_df: Option<str> = match read_text_opt(df_path)? {
-        .Some(text) => .Some(bump_dockerfile_text(text, version)?),
+        .Some(text) => match bump_dockerfile_text(text, version) {
+            .Ok(v) => .Some(v),
+            .Err(e) => fail SyncError.Marker { message: e },
+        },
         .None => .None,
     }
 
     let py_path: str = join_path(root, "hosts/python/pyproject.toml")
     let next_py: Option<str> = match read_text_opt(py_path)? {
-        .Some(text) => .Some(bump_pyproject_text(text, version)?),
+        .Some(text) => match bump_pyproject_text(text, version) {
+            .Ok(v) => .Some(v),
+            .Err(e) => fail SyncError.Marker { message: e },
+        },
         .None => .None,
     }
 
     let pkg_path: str = join_path(root, "frontend/package.json")
     let next_pkg: Option<str> = match read_text_opt(pkg_path)? {
-        .Some(text) => .Some(bump_package_json_text(text, version)?),
+        .Some(text) => match bump_package_json_text(text, version) {
+            .Ok(v) => .Some(v),
+            .Err(e) => fail SyncError.Marker { message: e },
+        },
         .None => .None,
     }
 
@@ -934,5 +920,4 @@ pub fn bump_version(root: str, version: str) -> Result<(), str> needs { std.sys.
         write_text_durable(pkg_path, text)?
     }
     let _ = sync_versions(root)?
-    .Ok(())
 }

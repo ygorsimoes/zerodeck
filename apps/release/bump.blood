@@ -137,7 +137,7 @@ pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
 /// Updates `"version": "..."` in `frontend/package.json` text, preserving formatting.
 pub fn bump_package_json_text(text: str, version: str) -> Result<str, str> {
     // Validate JSON first so invalid input always aborts cleanly.
-    let _ = parse_package_json_version(text)?
+    let _ = try { parse_package_json_version(text)? } catch { e => return .Err(VersionError.message(e)) }
     let needle: str = "\"version\": \""
     let .Some(pos) = find_substr(text, needle, 0u64) else {
         // Fallback for compact JSON (`"version":"..."`).

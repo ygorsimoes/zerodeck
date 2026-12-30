@@ -180,7 +180,7 @@ priv fn validate_candidate_manifest(
         ["qualificationProfile", profile.clone()],
     ]
     for pair in checks {
-        let got: str = str_field(manifest.clone(), pair[0].clone()).unwrap_or("".clone())
+        let got: str = str_field(manifest, pair[0]).unwrap_or("".clone())
         if got != pair[1] {
             return .Err("candidate.json ${pair[0]} is ${got}, expected ${pair[1]}")
         }
@@ -306,7 +306,7 @@ pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Res
             let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64".clone())
             let checksum_names: Vec<str> = checksum_assets(opts.tag.clone(), "x86_64".clone())
             for name in checksum_names {
-                let declared: str = asset_table_digest(manifest.clone(), name.clone())
+                let declared: str = asset_table_digest(manifest, name)
                 if declared.len == 0u64 || release.asset(name).is_none() {
                     return .Err("candidate.json or draft is missing ${name}")
                 }

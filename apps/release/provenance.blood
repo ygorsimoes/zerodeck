@@ -353,10 +353,10 @@ pub fn verify_qualification_provenance(
             ]
             for entry in entries {
                 let _ = pv_asset_digest_matches(
-                    predicate.clone(),
+                    predicate,
                     entry.0,
                     entry.1,
-                    release.clone(),
+                    release,
                     entry.2,
                 )?
             }

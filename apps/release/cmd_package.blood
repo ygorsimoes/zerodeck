@@ -11,11 +11,7 @@ priv fn run_package_command(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Env,
-    std.sys.Net,
-    std.sys.Poll,
     std.sys.Clock,
-    gateway_fetch.HostResolver,
-    tls_native.TlsClient,
     trust_crypto.SodiumHost,
     std.sys.Random,
 } {
@@ -50,7 +46,7 @@ priv fn run_package_command(
         match package_image(opts) {
             .Ok(names) => {
                 for name in names {
-                    write_stdout(path_join(outdir.clone(), name))
+                    write_stdout(path_join(outdir, name))
                 }
             }
             .Err(err) => fail_and_exit("package failed: ${err}"),
@@ -72,7 +68,8 @@ priv fn run_package_command(
             .None => wall_secs(),
         }
         let opts = ReleaseDoctorOptions { dist, tag, descriptor, signature, trusted_root, now_secs }
-        match run_release_doctor(opts) {
+        let doctor_res: Result<DoctorReport, str> = try { .Ok(run_release_doctor(opts)?) } catch { e => .Err(DoctorError.message(e)) }
+        match doctor_res {
             .Ok(report) => {
                 let json: bool = arg_present(args, "--json".clone())
                 if json {

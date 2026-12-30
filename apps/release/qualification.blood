@@ -164,7 +164,7 @@ pub fn q_validate_scenarios(profile: str, scenarios: [str]) -> Result<(), str> {
                 return .Err("duplicate qualification scenario: ${scenario}")
             }
         }
-        if !q_scenario_allowed(profile.clone(), scenario.clone()) {
+        if !q_scenario_allowed(profile, scenario) {
             return .Err("unknown qualification scenario: ${scenario}")
         }
         seen.push(scenario.clone())
@@ -263,7 +263,7 @@ priv fn q_verify_candidate_assets(
     for i in 0u64..names.len {
         let name: str = names[i]
         let actual: str = digests[i]
-        let expected: str = match q_candidate_asset_sha(document.clone(), name.clone()) {
+        let expected: str = match q_candidate_asset_sha(document, name) {
             .Some(v) => v,
             .None => return .Err("invalid candidate manifest: candidate.json does not list ${name}"),
         }
@@ -275,7 +275,7 @@ priv fn q_verify_candidate_assets(
         .Some(pair) => {
             let name: str = pair.0
             let actual: str = pair.1
-            let expected: str = match q_candidate_asset_sha(document.clone(), name.clone()) {
+            let expected: str = match q_candidate_asset_sha(document, name) {
                 .Some(v) => v,
                 .None => return .Err("invalid candidate manifest: candidate.json does not list ${name}"),
             }
@@ -668,7 +668,7 @@ pub fn find_json_key(value: std.json.Value, key: str) -> Option<std.json.Value> 
             .Object { keys, values } => {
                 let i: u64 = 0u64
                 while i < keys.len() && i < values.len() {
-                    match find_json_key(values[i].clone(), key.clone()) {
+                    match find_json_key(values[i].clone(), key) {
                         .Some(found) => return .Some(found),
                         .None => {}
                     }
@@ -685,7 +685,7 @@ pub fn find_json_key(value: std.json.Value, key: str) -> Option<std.json.Value> 
             let .Some(item) = value.at_view(i) else {
                 break
             }
-            match find_json_key(item.to_owned(), key.clone()) {
+            match find_json_key(item.to_owned(), key) {
                 .Some(found) => return .Some(found),
                 .None => {}
             }

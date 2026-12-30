@@ -610,7 +610,7 @@ priv fn tag_is_release(tag_text: str) -> bool {
 
 priv fn declared_version_at(root: str, source: str) -> Result<str, str> needs { std.sys.Process } {
     match git_show(root.clone(), source.clone(), "VERSION".clone()) {
-        .Ok(text) => parse_version_file(text),
+        .Ok(text) => try { .Ok(parse_version_file(text)?) } catch { e => .Err(VersionError.message(e)) },
         .Err(_) => {
             let text: str = git_show(root, source.clone(), "Cargo.toml".clone())?
             for line in ops_lines(text) {
@@ -940,7 +940,7 @@ priv fn draft_source(cfg: ApiConfig, draft: GithubRelease, root: str) -> Result<
     }
     for reference in refs {
         let endpoint: str = "repos/${cfg.repo}/commits/${reference}"
-        match api_json_optional(cfg.clone(), .Get, endpoint)? {
+        match api_json_optional(cfg, .Get, endpoint)? {
             .Some(body) => {
                 let doc: std.json.Value = match ops_parse_json_bytes(body.view_of(), "commit".clone()) {
                     .Ok(v) => v,
@@ -1479,7 +1479,7 @@ priv fn find_draft(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result<Opt
         if release.prerelease != (channel == "beta") {
             continue
         }
-        match tag.clone() {
+        match tag {
             .Some(t) => if release.tag_name != t { continue },
             .None => {}
         }
@@ -1511,7 +1511,7 @@ priv fn find_published(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result
         if release.prerelease != (channel == "beta") {
             continue
         }
-        match tag.clone() {
+        match tag {
             .Some(t) => if release.tag_name != t { continue },
             .None => {}
         }
@@ -1699,7 +1699,7 @@ priv fn read_highlights(root: str, source: str, version: str) -> str needs { std
         "docs/releases/${base}.md".clone(),
     ]
     for path in candidates {
-        match git_show(root.clone(), source.clone(), path) {
+        match git_show(root, source, path) {
             .Ok(text) => return text.trim().clone(),
             .Err(_) => {}
         }
@@ -1836,7 +1836,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
     ]
     let _ = git_run(opts.root.clone(), clone_args)?
     let _ = git_run(clone.clone(), ["checkout".clone(), "--quiet".clone(), source.clone()])?
-    bump_version(clone.clone(), plan.version.clone())?
+    try { bump_version(clone.clone(), plan.version.clone())? } catch { e => return .Err(SyncError.message(e)) }
     if opts.channel == "stable" {
         let base_changelog: str = git_show(opts.root.clone(), plan.changelog_base_ref.clone(), "CHANGELOG.md".clone())?
         let previous_ref: str = match changelog_top(base_changelog.clone()) {
@@ -1876,7 +1876,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         if name.len == 0u64 {
             continue
         }
-        if !allowed_release_file(name.clone(), opts.channel.clone()) {
+        if !allowed_release_file(name, opts.channel) {
             return .Err("the release commit changed unexpected files: ${name}")
         }
         changed_files.push(name)
@@ -1917,7 +1917,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
     let visible: bool = false
     let attempt: u64 = 0u64
     while attempt < 15u64 {
-        visible = tag_exists(cfg.clone(), plan.tag.clone())?
+        visible = tag_exists(cfg, plan.tag)?
         if visible {
             break
         }
@@ -2017,15 +2017,15 @@ pub fn verify_postconditions(
 priv fn write_merged_value(mut w: std.json.Writer, value: std.json.Value) {
     match value {
         std.json.Value.Null => w.null(),
-        std.json.Value.Bool { value } => w.bool(value),
-        std.json.Value.Number { value } => {
-            let parsed: Option<u64> = try { .Some(std.num.parse_u64(value.text.clone())?) } catch { _ => .None }
+        std.json.Value.Bool { value: flag } => w.bool(flag),
+        std.json.Value.Number { value: num } => {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(num.text.clone())?) } catch { _ => .None }
             match parsed {
                 .Some(n) => w.u64(n),
-                .None => w.str(value.text.clone()),
+                .None => w.str(num.text.clone()),
             }
         }
-        std.json.Value.Str { value } => w.str(value),
+        std.json.Value.Str { value: s } => w.str(s),
         std.json.Value.Object { keys, values } => {
             w.begin_object()
             let i: u64 = 0u64

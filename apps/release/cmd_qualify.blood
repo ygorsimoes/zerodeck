@@ -11,13 +11,8 @@ priv fn run_qualify_command(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Env,
-    std.sys.Net,
-    std.sys.Poll,
     std.sys.Clock,
-    gateway_fetch.HostResolver,
-    tls_native.TlsClient,
     trust_crypto.SodiumHost,
-    std.sys.Random,
 } {
     if cmd == "qualify" {
         let dist: str = require_arg(args, "--dist".clone())

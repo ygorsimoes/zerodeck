@@ -74,7 +74,7 @@ priv fn dl_strip_lines_block(text: str, marker: str) -> str {
             while spaces < line.len && spaces < 4u64 && line.byte(spaces) == 32u8 {
                 spaces += 1u64
             }
-            let is_fence: bool = spaces <= 3u64 && dl_starts_with_at(line, spaces, marker.clone())
+            let is_fence: bool = spaces <= 3u64 && dl_starts_with_at(line, spaces, marker)
             if is_fence {
                 in_fence = !in_fence
             } else if !in_fence {
@@ -97,7 +97,7 @@ priv fn dl_strip_comments(text: str) -> str {
     while i < text.len {
         if dl_starts_with_at(text, i, "<!--".clone()) {
             out.push_str(text[start..i].clone())
-            match dl_find_sub(text.clone(), "-->".clone(), i + 4u64) {
+            match dl_find_sub(text, "-->".clone(), i + 4u64) {
                 .Some(close) => {
                     i = close + 3u64
                     start = i
@@ -203,7 +203,7 @@ priv fn dl_extract_markdown_links(stripped: str, mut refs: Vec<DocsReference>) {
                 }
                 if has_close {
                     let raw: str = stripped[start..mut_pos].clone()
-                    refs.push(DocsReference { line: dl_line_number(stripped.clone(), start), raw })
+                    refs.push(DocsReference { line: dl_line_number(stripped, start), raw })
                 }
             }
             i = mut_pos
@@ -243,7 +243,7 @@ priv fn dl_extract_reference_defs(stripped: str, mut refs: Vec<DocsReference>) {
                     }
                     if q > dstart {
                         let raw: str = line[dstart..q].clone()
-                        refs.push(DocsReference { line: dl_line_number(stripped.clone(), start + dstart), raw })
+                        refs.push(DocsReference { line: dl_line_number(stripped, start + dstart), raw })
                     }
                 }
             }
@@ -262,7 +262,7 @@ priv fn dl_extract_html_attrs(stripped: str, mut refs: Vec<DocsReference>) {
     for attr in attrs {
         let search_from: u64 = 0u64
         loop {
-            let .Some(pos) = dl_find_sub(stripped.clone(), attr.clone(), search_from) else { break }
+            let .Some(pos) = dl_find_sub(stripped, attr, search_from) else { break }
             search_from = pos + attr.len
             if pos > 0u64 && dl_is_word_byte(stripped.byte(pos - 1u64)) {
                 continue
@@ -310,7 +310,7 @@ priv fn dl_extract_html_attrs(stripped: str, mut refs: Vec<DocsReference>) {
                 value = value[0u64..cut].clone()
             }
             if value.len > 0u64 {
-                refs.push(DocsReference { line: dl_line_number(stripped.clone(), start), raw: value })
+                refs.push(DocsReference { line: dl_line_number(stripped, start), raw: value })
             }
         }
     }
@@ -353,7 +353,7 @@ priv fn dl_strip_html_tags(text: str) -> str {
     let i: u64 = 0u64
     while i < text.len {
         if text.byte(i) == 60u8 {
-            match dl_find_sub(text.clone(), ">".clone(), i + 1u64) {
+            match dl_find_sub(text, ">".clone(), i + 1u64) {
                 .Some(close) => {
                     i = close + 1u64
                     continue
@@ -482,8 +482,8 @@ priv fn dl_percent_decode(value: str) -> str {
     let i: u64 = 0u64
     while i < value.len {
         if value.byte(i) == 37u8 && i + 2u64 < value.len {
-            let hi: Option<u8> = dl_hex_digit(value.byte(i + 1u64))
-            let lo: Option<u8> = dl_hex_digit(value.byte(i + 2u64))
+            let hi: Option<u8> = std.enc.hex_nibble(value.byte(i + 1u64))
+            let lo: Option<u8> = std.enc.hex_nibble(value.byte(i + 2u64))
             if hi is .Some(h) && lo is .Some(l) {
                 out.push_byte((h << 4u8) | l)
                 i += 3u64
@@ -494,18 +494,6 @@ priv fn dl_percent_decode(value: str) -> str {
         i += 1u64
     }
     dl_bytes_to_str(out)
-}
-
-priv fn dl_hex_digit(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some(b - 48u8)
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some(b - 97u8 + 10u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some(b - 65u8 + 10u8)
-    } else {
-        .None
-    }
 }
 
 priv fn dl_normalize_path(path: str) -> str {
@@ -761,7 +749,7 @@ pub fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport
                 let joined: str = if target.starts_with("/") {
                     "${root}/${target}"
                 } else {
-                    "${dl_parent_path(source.clone())}/${target}"
+                    "${dl_parent_path(source)}/${target}"
                 }
                 dl_resolve_target(joined)
             }

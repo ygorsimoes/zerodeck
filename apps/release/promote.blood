@@ -8,25 +8,6 @@ priv fn promote_trimmed(text: str) -> str {
     text.trim().clone()
 }
 
-priv fn promote_ascii_lower(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
-    let i: u64 = 0u64
-    while i < text.len {
-        let b: u8 = text.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-        i += 1u64
-    }
-    try {
-        std.bytes.to_str(out.into_vec().view_of())?
-    } catch {
-        std.Malformed { .. } => text.clone(),
-    }
-}
-
 priv fn promote_is_hex_ascii(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
 }
@@ -138,7 +119,7 @@ pub fn alias_promotion_args(
     releases: [GithubRelease],
 ) -> Result<Vec<str>, str> {
     validate_image_digest(digest.clone())?
-    let image: str = "ghcr.io/${promote_ascii_lower(repo)}".clone()
+    let image: str = "ghcr.io/${std.text.ascii_lower_str(repo)}".clone()
     let plus: u64 = match find_char(tag.clone(), 43u8) {
         .Some(pos) => pos,
         .None => tag.len,

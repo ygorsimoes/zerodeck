@@ -366,9 +366,9 @@ pub struct LocalPackageOptions {
 /// Produces the deterministic release archive pair, `install.sh.sha256` and `SHA256SUMS.txt`
 /// using the shared release layout and asset names.
 pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    verify_tag_matches_version(opts.tag, opts.version)?
-    verify_build_id_for_tag(opts.tag, opts.build_id)?
-    let arch_name: str = normalize_arch_for_mode(opts.mode, opts.arch)?
+    let _ = try { verify_tag_matches_version(opts.tag, opts.version)? } catch { e => return .Err(ManifestError.message(e)) }
+    let _ = try { verify_build_id_for_tag(opts.tag, opts.build_id)? } catch { e => return .Err(ManifestError.message(e)) }
+    let arch_name: str = try { normalize_arch_for_mode(opts.mode, opts.arch)? } catch { e => return .Err(ManifestError.message(e)) }
     try {
         std.sys.Fs.make_dir_all(opts.outdir)?
     } catch {

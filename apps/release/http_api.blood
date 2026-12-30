@@ -270,7 +270,7 @@ priv fn api_url(cfg: ApiConfig, endpoint: str) -> str {
     }
 }
 
-fn auth_headers(cfg: ApiConfig, accept: str, content_type: str) -> Vec<network_policy.HeaderPair> {
+priv fn auth_headers(cfg: ApiConfig, accept: str, content_type: str) -> Vec<network_policy.HeaderPair> {
     let headers: Vec<network_policy.HeaderPair> = []
     headers.push(network_policy.HeaderPair { name: "Accept".clone(), value: accept.clone() })
     headers.push(network_policy.HeaderPair { name: "User-Agent".clone(), value: "zerodeck-release".clone() })
@@ -309,8 +309,7 @@ pub fn api_call(
     endpoint: str,
     body_json: Option<str>,
 ) -> Result<ApiResponse, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let method_name: str = network_policy.method_name(method)
-    let url: str = api_url(cfg.clone(), endpoint)
+    let url: str = api_url(cfg, endpoint)
     let content_type: str = if body_json is .Some(_) { "application/json".clone() } else { "".clone() }
     let headers = auth_headers(cfg, "application/vnd.github+json".clone(), content_type)
     let body_bytes: Vec<u8> = match body_json {
@@ -332,7 +331,7 @@ pub fn api_json(
     body_json: Option<str>,
 ) -> Result<Vec<u8>, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let method_name: str = network_policy.method_name(method)
-    let url: str = api_url(cfg.clone(), endpoint)
+    let url: str = api_url(cfg, endpoint)
     let resp = api_call(cfg, method, endpoint, body_json)?
     if resp.status >= 200u16 && resp.status < 300u16 {
         return .Ok(resp.body)
@@ -347,7 +346,7 @@ pub fn api_json_optional(
     endpoint: str,
 ) -> Result<Option<Vec<u8>>, str> needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let method_name: str = network_policy.method_name(method)
-    let url: str = api_url(cfg.clone(), endpoint)
+    let url: str = api_url(cfg, endpoint)
     let resp = api_call(cfg, method, endpoint, .None)?
     if resp.status >= 200u16 && resp.status < 300u16 {
         return .Ok(.Some(resp.body))
@@ -379,7 +378,7 @@ pub fn list_releases(cfg: ApiConfig) -> Result<Vec<GithubRelease>, str>
         } else {
             "repos/${cfg.repo}/releases?per_page=100&page=${page}"
         }
-        let body: Vec<u8> = api_json(cfg.clone(), .Get, endpoint, .None)?
+        let body: Vec<u8> = api_json(cfg, .Get, endpoint, .None)?
         let batch: Vec<GithubRelease> = decode_body<Vec<GithubRelease>>(body.view_of(), "release list")?
         let n: u64 = batch.len()
         for item in move batch {

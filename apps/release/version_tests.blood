@@ -71,6 +71,31 @@ priv fn seed_fixture(root: str, version: str, with_version_file: bool) needs { s
     write_file("${root}/fuzz/Cargo.lock", sample_lockfile(version))
 }
 
+priv fn try_check_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(check_versions(root)?) } catch { e => .Err(SyncError.message(e)) }
+}
+
+priv fn try_check_versions_all(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
+    try { .Ok(check_versions_all(root)?) } catch {
+        e => match e {
+            SyncError.Problems { problems } => .Err(problems),
+            other => {
+                let errors: Vec<str> = []
+                errors.push(SyncError.message(other))
+                .Err(errors)
+            }
+        }
+    }
+}
+
+priv fn try_sync_versions(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(sync_versions(root)?) } catch { e => .Err(SyncError.message(e)) }
+}
+
+priv fn try_bump_version(root: str, version: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { bump_version(root, version)?; .Ok(()) } catch { e => .Err(SyncError.message(e)) }
+}
+
 test "pep440 labels are stable" {
     assert python_version("0.1.8-beta.1") == "0.1.8b1"
     assert python_version("0.1.8-alpha.3") == "0.1.8a3"
@@ -143,7 +168,7 @@ test "rejects invalid versions" {
         for bad in bad_list {
             let root = std.r#test.TempDir.join(td, "case-${bad}")?
             seed_fixture(root, "0.1.7", true)
-            match bump_version(root, bad) {
+            match try_bump_version(root, bad) {
                 .Err(msg) => assert msg.contains("expected a SemVer"),
                 .Ok(()) => std.test.fail_msg("expected rejection for ${bad}"),
             }
@@ -158,7 +183,7 @@ test "bumps stable and beta versions across every marker" {
 
         let stable = std.r#test.TempDir.join(td, "stable")?
         seed_fixture(stable, "0.1.7", true)
-        match bump_version(stable, "1.2.3") {
+        match try_bump_version(stable, "1.2.3") {
             .Ok(()) => {}
             .Err(e) => std.test.fail_msg("bump stable: ${e}"),
         }
@@ -172,20 +197,20 @@ test "bumps stable and beta versions across every marker" {
         assert read_file("${stable}/fuzz/Cargo.lock").contains("name = \"zerodeck-platform\"\nversion = \"1.2.3\"")
         // External crate version untouched.
         assert read_file("${stable}/Cargo.lock").contains("name = \"serde\"\nversion = \"1.0.229\"")
-        assert check_versions(stable) is .Ok("1.2.3")
-        assert sync_versions(stable) is .Ok("1.2.3")
+        assert try_check_versions(stable) is .Ok("1.2.3")
+        assert try_sync_versions(stable) is .Ok("1.2.3")
 
         let beta = std.r#test.TempDir.join(td, "beta")?
         seed_fixture(beta, "0.1.7", true)
-        match bump_version(beta, "1.2.4-beta.1") {
+        match try_bump_version(beta, "1.2.4-beta.1") {
             .Ok(()) => {}
             .Err(e) => std.test.fail_msg("bump beta: ${e}"),
         }
         assert read_file("${beta}/VERSION").trim() == "1.2.4-beta.1"
         assert read_file("${beta}/hosts/python/pyproject.toml").contains("version = \"1.2.4b1\"")
         assert read_file("${beta}/frontend/package.json").contains("\"version\": \"1.2.4-beta.1\"")
-        assert check_versions(beta) is .Ok("1.2.4-beta.1")
-        assert sync_versions(beta) is .Ok("1.2.4-beta.1")
+        assert try_check_versions(beta) is .Ok("1.2.4-beta.1")
+        assert try_sync_versions(beta) is .Ok("1.2.4-beta.1")
     }
 }
 
@@ -198,7 +223,7 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         let diverge = std.r#test.TempDir.join(td, "diverge")?
         seed_fixture(diverge, "0.1.7", true)
         write_file("${diverge}/VERSION", "0.2.0\n")
-        match check_versions(diverge) {
+        match try_check_versions(diverge) {
             .Err(msg) => assert msg.contains("VERSION says 0.2.0, Cargo.toml says 0.1.7"),
             .Ok(v) => std.test.fail_msg("expected divergence error, got ${v}"),
         }
@@ -207,7 +232,7 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         let bad_ver = std.r#test.TempDir.join(td, "bad-ver")?
         seed_fixture(bad_ver, "0.1.7", true)
         write_file("${bad_ver}/VERSION", "not-a-semver\n")
-        match check_versions(bad_ver) {
+        match try_check_versions(bad_ver) {
             .Err(msg) => assert msg.contains("invalid SemVer"),
             .Ok(v) => std.test.fail_msg("expected invalid VERSION error, got ${v}"),
         }
@@ -215,13 +240,13 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         // Historical tree with only Cargo.toml (no VERSION) still validates.
         let legacy = std.r#test.TempDir.join(td, "legacy")?
         seed_fixture(legacy, "0.1.7", false)
-        assert check_versions(legacy) is .Ok("0.1.7")
+        assert try_check_versions(legacy) is .Ok("0.1.7")
 
         // Missing # x-zerodeck-version marker -> bump aborts without mutating VERSION.
         let missing_marker = std.r#test.TempDir.join(td, "missing-marker")?
         seed_fixture(missing_marker, "0.1.7", true)
         write_file("${missing_marker}/Cargo.toml", "[workspace.package]\nversion = \"0.1.7\"\n")
-        match bump_version(missing_marker, "0.2.0") {
+        match try_bump_version(missing_marker, "0.2.0") {
             .Err(msg) => assert msg.contains("x-zerodeck-version"),
             .Ok(()) => std.test.fail_msg("expected missing marker error"),
         }
@@ -231,7 +256,7 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         let bad_py = std.r#test.TempDir.join(td, "bad-py")?
         seed_fixture(bad_py, "0.1.8-beta.1", true)
         write_file("${bad_py}/hosts/python/pyproject.toml", sample_pyproject("0.1.8-beta.1"))
-        match check_versions(bad_py) {
+        match try_check_versions(bad_py) {
             .Err(msg) => assert msg.contains("0.1.8b1"),
             .Ok(v) => std.test.fail_msg("expected PEP 440 mismatch, got ${v}"),
         }
@@ -247,12 +272,12 @@ priv fn seed_blood_fixture(root: str, version: str) needs { std.sys.Fs, std.test
     write_file("${root}/apps/recover/cli.blood", "namespace recover\npub fn ver() -> str { DECLARED_VERSION }\n")
     write_file(
         "${root}/apps/recover/version.blood",
-        "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\npub const DECLARED_VERSION: str = \"${version}\"\n",
+        "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${version}\"\n",
     )
     write_file("${root}/packages/contracts/package.blood", "Package {\n    name: \"contracts\"\n    version: \"${version}\"\n}\n")
     write_file(
         "${root}/packages/contracts/version.blood",
-        "namespace contracts.version\n// x-zerodeck-version-start\npub const DECLARED_VERSION: str = \"${version}\"\npub const DECLARED_PYTHON_VERSION: str = \"${py_ver}\"\n// x-zerodeck-version-end\n",
+        "namespace contracts.version\n// x-zerodeck-version-start\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${version}\"\n/// PEP 440 translation of `DECLARED_VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_PYTHON_VERSION: str = \"${py_ver}\"\n// x-zerodeck-version-end\n",
     )
     write_file("${root}/tools/dto-gen/package.blood", "Package {\n    name: \"dto_gen\"\n    version: \"${version}\"\n}\n")
     write_file("${root}/bench/package.blood", "Package {\n    name: \"bench\"\n    version: \"${version}\"\n}\n")
@@ -275,12 +300,12 @@ test "syncs every Blood version declaration without Cargo" {
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.join(td, "blood")?
         seed_blood_fixture(root, "0.1.7")
-        assert check_versions(root) is .Ok("0.1.7")
+        assert try_check_versions(root) is .Ok("0.1.7")
         write_file("${root}/VERSION", "1.2.4-beta.1\n")
         write_file("${root}/hosts/python/pyproject.toml", sample_pyproject("1.2.4b1"))
         write_file("${root}/frontend/package.json", sample_package_json("1.2.4-beta.1"))
-        assert check_versions(root) is .Err(_)
-        assert sync_versions(root) is .Ok("1.2.4-beta.1")
+        assert try_check_versions(root) is .Err(_)
+        assert try_sync_versions(root) is .Ok("1.2.4-beta.1")
         assert read_file("${root}/apps/controller/package.blood").contains("version: \"1.2.4-beta.1\"")
         assert read_file("${root}/apps/recover/package.blood").contains("version: \"1.2.4-beta.1\"")
         assert read_file("${root}/packages/contracts/package.blood").contains("version: \"1.2.4-beta.1\"")
@@ -290,13 +315,13 @@ test "syncs every Blood version declaration without Cargo" {
         assert read_file("${root}/packages/contracts/version.blood").contains("DECLARED_PYTHON_VERSION: str = \"1.2.4b1\"")
         assert read_file("${root}/apps/recover/version.blood").contains("DECLARED_VERSION: str = \"1.2.4-beta.1\"")
         assert read_file("${root}/apps/recover/version.blood").contains("Generated by `zerodeck-release versions sync`")
-        assert check_versions(root) is .Ok("1.2.4-beta.1")
+        assert try_check_versions(root) is .Ok("1.2.4-beta.1")
 
         // Idempotent second sync keeps files identical.
         let contracts_before: str = read_file("${root}/packages/contracts/version.blood")
         let recover_before: str = read_file("${root}/apps/recover/version.blood")
         let pkg_before: str = read_file("${root}/apps/controller/package.blood")
-        assert sync_versions(root) is .Ok("1.2.4-beta.1")
+        assert try_sync_versions(root) is .Ok("1.2.4-beta.1")
         assert read_file("${root}/packages/contracts/version.blood") == contracts_before
         assert read_file("${root}/apps/recover/version.blood") == recover_before
         assert read_file("${root}/apps/controller/package.blood") == pkg_before
@@ -314,11 +339,11 @@ test "versions check fails closed on missing or invalid VERSION" {
         } catch {
             e => std.test.fail_msg("mkdir ${missing}: ${e.kind}"),
         }
-        match check_versions_all(missing) {
+        match try_check_versions_all(missing) {
             .Err(errs) => assert errs_contain(errs.view_of(), "VERSION is missing"),
             .Ok(v) => std.test.fail_msg("expected missing VERSION error, got ${v}"),
         }
-        assert sync_versions(missing) is .Err(_)
+        assert try_sync_versions(missing) is .Err(_)
 
         let invalid_cases: [str; 3] = ["not-a-semver\n", "0.1.7+build.1\n", "0.1.7-\n"]
         let idx: u64 = 0u64
@@ -326,8 +351,8 @@ test "versions check fails closed on missing or invalid VERSION" {
             let root = std.r#test.TempDir.join(td, "bad-${idx}")?
             seed_blood_fixture(root, "0.1.7")
             write_file("${root}/VERSION", bad)
-            assert check_versions_all(root) is .Err(_)
-            assert sync_versions(root) is .Err(_)
+            assert try_check_versions_all(root) is .Err(_)
+            assert try_sync_versions(root) is .Err(_)
             idx += 1u64
         }
     }
@@ -346,15 +371,15 @@ test "versions check reports every mismatch class" {
         write_file("${multi}/bench/package.blood", "Package {\n    name: \"bench\"\n    version: \"0.1.1\"\n}\n")
         write_file(
             "${multi}/packages/contracts/version.blood",
-            "namespace contracts.version\n// x-zerodeck-version-start\npub const DECLARED_VERSION: str = \"0.1.6\"\npub const DECLARED_PYTHON_VERSION: str = \"0.1.6\"\n// x-zerodeck-version-end\n",
+            "namespace contracts.version\n// x-zerodeck-version-start\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"0.1.6\"\n/// PEP 440 translation of `DECLARED_VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_PYTHON_VERSION: str = \"0.1.6\"\n// x-zerodeck-version-end\n",
         )
         write_file(
             "${multi}/apps/recover/version.blood",
-            "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\npub const DECLARED_VERSION: str = \"0.1.4\"\n",
+            "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"0.1.4\"\n",
         )
         write_file("${multi}/hosts/python/pyproject.toml", sample_pyproject("0.1.3"))
         write_file("${multi}/frontend/package.json", sample_package_json("0.1.2"))
-        match check_versions_all(multi) {
+        match try_check_versions_all(multi) {
             .Ok(v) => std.test.fail_msg("expected mismatches, got ${v}"),
             .Err(errs) => {
                 assert errs_contain(errs.view_of(), "apps/controller/package.blood")
@@ -380,7 +405,7 @@ test "versions check reports every mismatch class" {
             "${src}/apps/controller/main.blood",
             "namespace controller\n// const IGNORED_VERSION: str = \"0.1.7\"\npub fn ver() -> str { contracts.version.DECLARED_VERSION }\n",
         )
-        assert check_versions_all(src) is .Ok("0.1.7")
+        assert try_check_versions_all(src) is .Ok("0.1.7")
 
         // A URL containing `//` inside a string must not mask a hardcoded version on the same line.
         let url_src = std.r#test.TempDir.join(td, "url-src")?
@@ -389,7 +414,7 @@ test "versions check reports every mismatch class" {
             "${url_src}/apps/controller/url.blood",
             "namespace controller\npub fn pair() -> str { \"https://example.com/docs\"; \"0.1.7\" }\n",
         )
-        match check_versions_all(url_src) {
+        match try_check_versions_all(url_src) {
             .Ok(v) => std.test.fail_msg("expected URL-adjacent hardcoded version error, got ${v}"),
             .Err(errs) => assert errs_contain(errs.view_of(), "hardcodes version '0.1.7'"),
         }
@@ -401,7 +426,7 @@ test "versions check reports every mismatch class" {
         write_file("${src}/apps/recover/cli.blood", "namespace recover\npub fn ver() -> str { \"none\" }\n")
         write_file("${src}/apps/orphan/package.blood", "Package {\n    name: \"orphan\"\n    version: \"0.1.7\"\n}\n")
         write_file("${src}/apps/orphan/main.blood", "namespace orphan\npub fn f() {}\n")
-        match check_versions_all(src) {
+        match try_check_versions_all(src) {
             .Ok(v) => std.test.fail_msg("expected app source errors, got ${v}"),
             .Err(errs) => {
                 assert errs_contain(errs.view_of(), "forbidden version reference 'VERSION_TEXT'")
@@ -422,9 +447,9 @@ test "versions check reports every mismatch class" {
         write_file("${empty_apps}/VERSION", "0.1.7\n")
         write_file(
             "${empty_apps}/packages/contracts/version.blood",
-            "namespace contracts.version\n// x-zerodeck-version-start\npub const DECLARED_VERSION: str = \"0.1.7\"\npub const DECLARED_PYTHON_VERSION: str = \"0.1.7\"\n// x-zerodeck-version-end\n",
+            "namespace contracts.version\n// x-zerodeck-version-start\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"0.1.7\"\n/// PEP 440 translation of `DECLARED_VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_PYTHON_VERSION: str = \"0.1.7\"\n// x-zerodeck-version-end\n",
         )
-        match check_versions_all(empty_apps) {
+        match try_check_versions_all(empty_apps) {
             .Ok(v) => std.test.fail_msg("expected empty apps error, got ${v}"),
             .Err(errs) => assert errs_contain(errs.view_of(), "no app found in apps/"),
         }
@@ -434,7 +459,7 @@ test "versions check reports every mismatch class" {
         seed_blood_fixture(bad_marker, "0.1.7")
         write_file("${bad_marker}/VERSION", "0.2.0\n")
         write_file("${bad_marker}/packages/contracts/version.blood", "namespace contracts.version\n")
-        assert sync_versions(bad_marker) is .Err(_)
+        assert try_sync_versions(bad_marker) is .Err(_)
         assert read_file("${bad_marker}/apps/controller/package.blood").contains("version: \"0.1.7\"")
 
         // Missing apps/recover/version.blood is flagged by check and recreated by sync.
@@ -445,11 +470,11 @@ test "versions check reports every mismatch class" {
         } catch {
             e => std.test.fail_msg("remove recover version: ${e.kind}"),
         }
-        match check_versions_all(missing_rec) {
+        match try_check_versions_all(missing_rec) {
             .Ok(v) => std.test.fail_msg("expected missing recover version error, got ${v}"),
             .Err(errs) => assert errs_contain(errs.view_of(), "apps/recover/version.blood missing"),
         }
-        assert sync_versions(missing_rec) is .Ok("0.1.7")
-        assert check_versions_all(missing_rec) is .Ok("0.1.7")
+        assert try_sync_versions(missing_rec) is .Ok("0.1.7")
+        assert try_check_versions_all(missing_rec) is .Ok("0.1.7")
     }
 }

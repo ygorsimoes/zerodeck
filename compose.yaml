@@ -14,9 +14,9 @@ x-dev: &dev
     context: .
     target: dev
     args:
-      # Match the host user so files written into the checkout are not owned by root.
-      DEV_UID: ${DEV_UID:-1000}
-      DEV_GID: ${DEV_GID:-1000}
+      # Match the host user so files written into the checkout are not owned by root; clamp root.
+      DEV_UID: ${ZERODECK_BUILD_UID:-1000}
+      DEV_GID: ${ZERODECK_BUILD_GID:-1000}
   image: zerodeck-dev:local
   profiles: ["dev"]
   init: true
@@ -116,8 +116,8 @@ services:
       context: .
       target: fuzz
       args:
-        DEV_UID: ${DEV_UID:-1000}
-        DEV_GID: ${DEV_GID:-1000}
+        DEV_UID: ${ZERODECK_BUILD_UID:-1000}
+        DEV_GID: ${ZERODECK_BUILD_GID:-1000}
     image: zerodeck-fuzz:local
     profiles: ["fuzz"]
 

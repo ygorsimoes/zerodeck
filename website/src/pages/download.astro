@@ -29,12 +29,18 @@ const uninstallScript =
       <code>main</code> branch in Konsole on Desktop Mode as your normal desktop user.
     </p>
     <p class="mt-3 rounded-lg border border-fd-border bg-fd-muted/40 px-4 py-3 text-base leading-7 text-fd-muted-foreground">
-      The checked-in <code>scripts/dev.sh</code> requires Docker or Blood <code>{bloodVersion}</code>,
-      <code>git</code>, <code>curl</code> or <code>wget</code>, and Python <code>3.10+</code>; the
-      frontend uses host <code>pnpm@12.29.0</code> (Node <code>26+</code>) or the pinned Docker dev
-      image. It builds <code>zerodeckd</code>, <code>zerodeck</code>, <code>zerodeckctl</code> and
-      <code>frontend/dist</code>, keeps its state in <code>./.dev-home</code> and runs
-      <code>zerodeckd</code> on <code>http://127.0.0.1:1337</code> without root.
+      Stock SteamOS ships neither Docker nor Blood <code>{bloodVersion}</code>; do not run
+      <code>steamos-readonly disable</code> or <code>pacman -S</code>. Building from source requires
+      Docker or Blood <code>{bloodVersion}</code> (with Clang, <code>lld</code>,
+      <code>libsodium-dev</code>, <code>libssl-dev</code>, <code>git</code>, <code>curl</code> or
+      <code>wget</code>, and Python <code>3.10+</code>; Docker builds use the Blood image
+      (~1.54 GB) plus the lightweight <code>frontend-build</code> image (~456 MB displayed /
+      115 MB content), while the native frontend path downloads the pinned Node.js tarball from
+      <code>tools/node-toolchain.env</code> and installs <code>pnpm@12.29.0</code> in user space).
+      Without a compiler or
+      Docker on the Deck, copy a prebuilt <code>x86_64</code> bundle into
+      <code>~/.local/share/zerodeck</code>. The daemon keeps its state in
+      <code>./.dev-home</code> and runs on <code>http://127.0.0.1:1337</code> without root.
     </p>
 
     <div class="mt-8">
@@ -50,7 +56,7 @@ const uninstallScript =
         are produced only by release packaging, so there is no Blood-era graphical installer or
         one-line install download today.
       </p>
-      <a class="zd-outline-action mt-4" href={DEV_SCRIPT_URL}>View scripts/dev.sh</a>
+      <a class="zd-outline-action mt-4" href={DEV_SCRIPT_URL}>View scripts/dev</a>
     </section>
 
     <section class="mt-8 space-y-3 text-base leading-7 text-fd-muted-foreground">
@@ -67,9 +73,9 @@ const uninstallScript =
         port and cannot operate simultaneously. Keep at most one loader active at a time: disable or
         uninstall Decky Loader before starting ZeroDeck, and review the
         <a class="underline" href={steamDeckGuide}>compatibility notes</a>
-        and recovery instructions first. A main build from <code>scripts/dev.sh</code> is not
+        and recovery instructions first. A main build from <code>scripts/dev</code> is not
         installed system-wide; stop it with <code>Ctrl-C</code> or remove local state with
-        <code>./scripts/dev.sh clean</code>. The managed
+        <code>./scripts/dev clean</code>. The managed
         <a class="underline break-words" href={uninstallScript}>deploy/update/uninstall.sh</a>
         helper applies only once a packaged installation exists.
       </p>

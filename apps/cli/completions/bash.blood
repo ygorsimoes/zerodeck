@@ -128,7 +128,7 @@ priv const BASH: str = r##"_zerodeck() {
 
     case "${cmd}" in
         zerodeck)
-            opts="-h -V --json --quiet --no-color --check --yes --offline --root --controller --help --version qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help"
+            opts="-h -V --json --quiet --no-color --color --check --yes --offline --root --controller --help --version qam status restart reset-cef update upgrade switch rollback repair doctor dashboard logs backup restore uninstall completions help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -150,7 +150,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__backup)
-            opts="-h --output --homebrew --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --output --homebrew --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -180,7 +180,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__completions)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help bash elvish fish powershell zsh"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help bash elvish fish powershell zsh"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -202,7 +202,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__dashboard)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -224,7 +224,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__doctor)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -498,7 +498,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__logs)
-            opts="-h --install --follow --lines --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --install --follow --lines --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -524,7 +524,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__qam)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help status off auto on"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help status off auto on"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -546,7 +546,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__repair)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -568,7 +568,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__reset__subcmd__cef)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -590,7 +590,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__restart)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -612,7 +612,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__restore)
-            opts="-h --archive --sha256 --homebrew --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --archive --sha256 --homebrew --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -646,7 +646,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__rollback)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -668,7 +668,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__status)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -690,7 +690,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__switch)
-            opts="-h --full --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --full --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -712,7 +712,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__uninstall)
-            opts="-h --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -734,7 +734,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__update)
-            opts="-h --channel --check-only --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --channel --check-only --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -760,7 +760,7 @@ priv const BASH: str = r##"_zerodeck() {
             return 0
             ;;
         zerodeck__subcmd__upgrade)
-            opts="-h --channel --json --quiet --no-color --check --yes --offline --root --controller --help"
+            opts="-h --channel --json --quiet --no-color --color --check --yes --offline --root --controller --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

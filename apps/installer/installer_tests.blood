@@ -1103,6 +1103,67 @@ test "DXC-10 installer root and subcommand help print Usage and real flags" {
     }
 }
 
+test "DXB-20 --no-color is accepted by verify plan and host and listed in help" {
+    let verify_args = Vec.new<str>()
+    verify_args.push("verify".clone())
+    verify_args.push("--manifest".clone())
+    verify_args.push("/m.json".clone())
+    verify_args.push("--signature".clone())
+    verify_args.push("/m.json.sig".clone())
+    verify_args.push("--keys".clone())
+    verify_args.push("/keys.json".clone())
+    verify_args.push("--no-color".clone())
+    match parse(verify_args) {
+        .Ok(.Verify(cli)) => assert cli.no_color,
+        _ => assert false,
+    }
+    let plan_args = Vec.new<str>()
+    plan_args.push("plan".clone())
+    plan_args.push("--manifest".clone())
+    plan_args.push("/m.json".clone())
+    plan_args.push("--signature".clone())
+    plan_args.push("/m.json.sig".clone())
+    plan_args.push("--keys".clone())
+    plan_args.push("/keys.json".clone())
+    plan_args.push("--free-bytes".clone())
+    plan_args.push("1024".clone())
+    plan_args.push("--no-color".clone())
+    match parse(plan_args) {
+        .Ok(.Plan(cli)) => assert cli.no_color,
+        _ => assert false,
+    }
+    let host_args = Vec.new<str>()
+    host_args.push("host".clone())
+    host_args.push("--package".clone())
+    host_args.push("/m.tar".clone())
+    host_args.push("--sha256".clone())
+    host_args.push("aaaa".clone())
+    host_args.push("--generation".clone())
+    host_args.push("/g.tar".clone())
+    host_args.push("--generation-sha256".clone())
+    host_args.push("bbbb".clone())
+    host_args.push("--no-color".clone())
+    match parse(host_args) {
+        .Ok(.Host(cli)) => assert cli.no_color,
+        _ => assert false,
+    }
+    let install_args = Vec.new<str>()
+    install_args.push("install".clone())
+    install_args.push("--keys".clone())
+    install_args.push("/keys.json".clone())
+    install_args.push("--no-color".clone())
+    match parse(install_args) {
+        .Ok(.Install(cli)) => assert cli.no_color,
+        _ => assert false,
+    }
+    let verify_help = subcommand_help_text("verify")
+    let plan_help = subcommand_help_text("plan")
+    let host_help = subcommand_help_text("host")
+    assert std.text.contains(verify_help.clone(), "--no-color")
+    assert std.text.contains(plan_help.clone(), "--no-color")
+    assert std.text.contains(host_help.clone(), "--no-color")
+}
+
 test "DXB-19 --no-sudo authorization failure hint does not tell user to approve sudo" {
     let mapped_in = map_fs_error(.NotRoot)
     assert std.text.contains(mapped_in.next_step.clone(), "Approve the sudo prompt")

@@ -52,12 +52,16 @@ runs:
           echo "ZERODECK_BLOOD_WORKSPACE_CACHE=${blood_build}"
           echo "ZERODECK_PNPM_STORE=${pnpm_store}"
         } >>"${GITHUB_ENV}"
+        uid="$(id -u)"
+        gid="$(id -g)"
+        if [[ "${uid}" == "0" ]]; then uid=1000; fi
+        if [[ "${gid}" == "0" ]]; then gid=1000; fi
         {
           echo "blood_cache=${blood_cache}"
           echo "blood_build=${blood_build}"
           echo "pnpm_store=${pnpm_store}"
-          echo "uid=$(id -u)"
-          echo "gid=$(id -g)"
+          echo "uid=${uid}"
+          echo "gid=${gid}"
         } >>"${GITHUB_OUTPUT}"
 
     - name: Resolve build cache scopes

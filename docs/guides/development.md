@@ -1,20 +1,20 @@
 # Development guide
 
 This page is the full contributor reference for running ZeroDeck locally, choosing Docker vs native
-Blood `0.0.25`, running focused checks, using the Blood policy tools, regenerating DTO bindings,
+Blood `0.0.26`, running focused checks, using the Blood policy tools, regenerating DTO bindings,
 probing Steam CEF, and testing plugins. If you only want a first local run, start with the
 [Contributor quickstart](quickstart.md).
 
 ## Container vs native runtime matrix
 
-By default, `just` runs recipes inside pinned containers; `scripts/dev.sh` auto-detects host Blood
-`0.0.25` first and falls back to Docker.
+By default, `just` runs recipes inside pinned containers; `./scripts/dev` auto-detects host Blood
+`0.0.26` first and falls back to Docker.
 
 | Mode | How to select | Toolchain / image | Typical use |
 |---|---|---|---|
-| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB) | Full checks (`just check`, Python, frontend, website, `docs-links`) |
-| Docker Blood-only | Default for `just check-blood` / `scripts/dev.sh --docker` | `zerodeck-blood-dev:0.0.25` (`tools/blood/Dockerfile`, ~1.54 GB) | Fast Blood checks, tests, builds, policy tools, release helpers |
-| Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev.sh --native` | Host Blood `0.0.25`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
+| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB before build cache/volumes) | Full checks (`just check`, Python, frontend, website, `docs-links`) |
+| Docker Blood-only | Default for `just check-blood` / `./scripts/dev --docker` | `zerodeck-blood-dev:0.0.26` (`tools/blood/Dockerfile`, ~1.49 GB before build cache/volumes) | Fast Blood checks, tests, builds, policy tools, release helpers |
+| Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev --native` | Host Blood `0.0.26`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
 | Inside container | `just shell` (sets `ZERODECK_IN_CONTAINER=1`) | `zerodeck-dev:local` | Interactive shell where `just` runs natively automatically |
 | Privileged tests | `just test-privileged` (always Docker outside a container) | Compose `privileged-test` service (isolated cache volume) | Root-only privilege-drop and cwd-probe tests |
 
@@ -23,104 +23,141 @@ Key environment variables:
 | Variable | Purpose | Default |
 |---|---|---|
 | `ZERODECK_NATIVE` | Set to `1`/`true`/`yes` to run `just` recipes natively | unset (Docker) |
-| `ZERODECK_DEV_RUNTIME` | `scripts/dev.sh` runtime mode: `auto`, `native`, or `docker` | `auto` |
-| `ZERODECK_BLOOD_CACHE` | Host Blood package/workspace cache directory used by `just` and `scripts/dev.sh` | `$HOME/.cache/blood` |
-| `ZERODECK_BLOOD_IMAGE` | Override the Blood Docker image tag | `zerodeck-blood-dev:0.0.25` |
+| `ZERODECK_DEV_RUNTIME` | `./scripts/dev` runtime mode: `auto`, `native`, or `docker` | `auto` |
+| `ZERODECK_BLOOD_CACHE` | Host Blood package/workspace cache directory used by `just` and `./scripts/dev` | `$HOME/.cache/blood` |
+| `ZERODECK_BLOOD_IMAGE` | Override the Blood Docker image tag | `zerodeck-blood-dev:0.0.26` |
+| `ZERODECK_FRONTEND_IMAGE` | Override the lightweight frontend Docker image tag | `zerodeck-frontend-build:local` |
 | `ZERODECK_DEV_IMAGE` | Override the full dev Docker image tag | `zerodeck-dev:local` |
-| `SERVER_PORT` | Default loopback port for `scripts/dev.sh` and `zerodeckd` | `1337` |
+| `ZERODECK_READY_URL` | Loopback daemon base URL exported in `dev.env` and read by `zerodeck url`/`token`/`reset-cef` | `http://127.0.0.1:<port>` |
+| `ZERODECK_DEV_PORT` | Fallback port read by `zerodeck url`/`token`/`reset-cef` when `ZERODECK_READY_URL` is unset | unset (`1337`) |
+| `SERVER_PORT` | Default loopback port for `./scripts/dev` and `zerodeckd` | `1337` |
 | `ZERODECK_PORT` | Port override for `just smoke` and `just check-runtime` | `1337` |
 | `ZERODECK_WEBSITE_PORT` | Host port for `just website` | `4321` |
 
 Important notes:
 
-- Both Blood Docker images (`zerodeck-dev:local` and `zerodeck-blood-dev:0.0.25`) are `linux/amd64`
+- Both Blood Docker images (`zerodeck-dev:local` and `zerodeck-blood-dev:0.0.26`) are `linux/amd64`
   only and link against a pinned Debian bookworm glibc 2.36 sysroot.
-- Blood `0.0.25` rejects a cache inside the checkout and refuses a cache owned by another UID.
-  `scripts/dev.sh` honors `ZERODECK_BLOOD_CACHE`, then `${XDG_CACHE_HOME:-$HOME/.cache}/blood`,
+- Blood `0.0.26` rejects a cache inside the checkout and refuses a cache owned by another UID.
+  `./scripts/dev` honors `ZERODECK_BLOOD_CACHE`, then `${XDG_CACHE_HOME:-$HOME/.cache}/blood`,
   and takes a `flock` lock beside the cache (`${base}/zerodeck-dev.lock`) so concurrent dev builds
   do not race on the cache.
-- Native prerequisites (when running with `ZERODECK_NATIVE=1` or `--native`): Blood `0.0.25` (with
+- Native prerequisites (when running with `ZERODECK_NATIVE=1` or `--native`): Blood `0.0.26` (with
   `BLOOD_STD_STORE`), Clang >= 16, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `python3` >= 3.10,
-  Node >= 26 with `pnpm@12.29.0`, and `just` >= 1.59.0. Docker-only recipes (`lint-infra`,
+  and Node >= 26 with `pnpm@12.29.0`. `just` >= 1.59.0 is optional for `./scripts/dev` and required
+  only for `just <recipe>`. Docker-only recipes (`lint-infra`,
   `py-test-on`, `py-matrix`, `smoke`, `up`, `dist`) still require Docker. See
   [`tools/blood/README.md`](../../tools/blood/README.md) for image details.
 
-## `scripts/dev.sh` reference
+## `./scripts/dev` reference
 
-`scripts/dev.sh` is the unified local contributor entrypoint (`scripts/dev-run.sh` is a
-compatibility shim that calls `./scripts/dev.sh run`). Global options may appear before or after
-the subcommand; flags that do not apply to the selected subcommand are rejected with exit code 2.
+`./scripts/dev` is the canonical local contributor entrypoint. Global options may appear before or
+after the subcommand; flags that do not apply to the selected subcommand are rejected with exit
+code 2.
+
+> **Entrypoint:** `./scripts/dev` is the canonical command (a thin wrapper that `exec`s
+> `scripts/dev.sh`). Prefer `./scripts/dev` in all docs and scripts.
+
+### Script layout
+
+`./scripts/dev` is a thin wrapper around `scripts/dev.sh`, which owns argument parsing, usage,
+lifecycle dispatch (`run`/`setup`/`doctor`/`logs`/`clean`/`check`/`bootstrap`) and launch. Shared
+helpers live in `scripts/lib/`:
+
+| Module | Responsibility |
+|---|---|
+| `scripts/lib/dev-terminal.sh` | Color policy, `NO_COLOR`/`CI`/`TERM=dumb`/TTY handling, terminal width detection (`COLUMNS`/`stty`/`tput`), token-safe wrapping, `ui_heading`/`ui_stage`/`ui_row` formatting, stage timing, reuse summary, and the minimal download spinner |
+| `scripts/lib/dev-runtime.sh` | Blood/Docker detection, `choose_runtime`, library/header probes, and frontend toolchain checks |
+| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads with TTY timing/spinner, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution |
+| `scripts/lib/dev-build.sh` | Preflight checks, build plan, binary builds with reuse markers/timing, frontend staging/build with state tracking, dev home and `dev.env` generation |
+| `scripts/lib/dev-doctor.sh` | Grouped `doctor` report, `fix:` lines, `Next step` guidance, color-TTY `Start here` on failing runs (plain/pipe output keeps the summary only), and exit status |
+
+Both `scripts/dev.sh` and `scripts/lib/*.sh` keep `set -euo pipefail`; module paths are resolved
+from `BASH_SOURCE` so `./scripts/dev` works from any working directory.
 
 ### Subcommands
 
 | Subcommand | Description |
 |---|---|
-| `./scripts/dev.sh [run] [options]` | Build, prepare the dev home, run CEF preflight, and launch `zerodeckd` |
-| `./scripts/dev.sh setup [options]` | Prepare cache, binaries, frontend, demo plugin, `dev.env`, and `bin/zd` without launching |
-| `./scripts/dev.sh doctor` | Print environment, prerequisite, port, CEF, dev-home, and git diagnostics |
-| `./scripts/dev.sh logs [-f]` | Show the last 100 lines of `<home>/logs/daemon.log` (or `-f` to follow) |
-| `./scripts/dev.sh clean [--yes]` | Stop any running `zerodeckd` recorded in `daemon.pid` and remove `<home>` |
-| `./scripts/dev.sh check` | Run `blood pkg fetch`, `blood check`, `zerodeck-policy graph`, `zerodeck-policy license`, and `zerodeck-release versions check` |
-| `./scripts/dev.sh --help` | Print usage |
+| `./scripts/dev [run] [options]` | Build, prepare the dev home, run CEF preflight, and launch `zerodeckd` |
+| `./scripts/dev bootstrap [options]` | Resolve or install a runtime without root (checks compiler prereqs, SHA-256-verified Blood and optional `--native` Node/pnpm), then build and run |
+| `./scripts/dev setup [options]` | Prepare cache, binaries, frontend, demo plugin, `dev.env`, and `bin/zd` without launching |
+| `./scripts/dev doctor` | Print a grouped diagnostics report (`[ok]`/`[warn]`/`[fail]`/`[info]` with `fix:` lines; non-zero exit on `[fail]`) |
+| `./scripts/dev logs [-f]` | Show the last 100 lines of `<home>/logs/daemon.log` (or `-f` to follow) |
+| `./scripts/dev clean [--yes]` | Stop any running `zerodeckd` recorded in `daemon.pid` and remove `<home>` (keeps the shared Blood cache) |
+| `./scripts/dev check` | Run `blood pkg fetch`, `blood check`, `zerodeck-policy graph`, `zerodeck-policy license`, and `zerodeck-release versions check` |
+| `./scripts/dev --help` | Print usage |
 
 ### Flags
 
 | Flag | Applies to | Effect |
 |---|---|---|
-| `--port N` | `run`, `setup`, `doctor` | Loopback port for `zerodeckd` (`1`–`65535`, default `1337` or `$SERVER_PORT`) |
-| `--home DIR` | all | Dev home directory (default: `<repo>/.dev-home`) |
+| `--port N` | `run`, `setup`, `bootstrap`, `doctor` | Loopback port for `zerodeckd` (`1`–`65535`, default `1337` or `$SERVER_PORT`) |
+| `--home DIR` | all | Dev home directory (default: `<repo>/.dev-home` when writable, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/workspaces/<id>/dev-home`, where `<id>` hashes the canonical checkout path) |
 | `--root DIR` | all | Repository root containing `workspace.blood` (default: script parent) |
-| `--no-frontend` | `run`, `setup` | Skip building `frontend/dist` |
-| `--no-demo-plugin` | `run`, `setup` | Do not install `ci-echo` into `<home>/plugins` |
-| `--no-cef-check` | `run`, `setup` | Skip the Steam/CEF preflight line before launch |
-| `--build-only` | `run` | Prepare everything and exit without launching `zerodeckd` |
-| `--force-rebuild`, `--rebuild` | `run`, `setup` | Rebuild binaries and frontend even when timestamps look up to date |
-| `--docker` | `run`, `setup`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.25` even if host Blood exists |
-| `--native` | `run`, `setup`, `check`, `doctor` | Use host Blood `0.0.25` and never start Docker |
-| `--check` | `run` | Legacy `dev-run.sh` alias: runs `check` instead of launching |
+| `--no-frontend` | `run`, `setup`, `bootstrap` | Skip building `frontend/dist` |
+| `--no-demo-plugin` | `run`, `setup`, `bootstrap` | Do not install `ci-echo` into `<home>/plugins` |
+| `--no-cef-check` | `run`, `setup`, `bootstrap` | Skip the Steam/CEF preflight line before launch |
+| `--build-only` | `run`, `bootstrap` | Prepare everything and exit without launching `zerodeckd`; does not require a free port |
+| `--force-rebuild`, `--rebuild` | `run`, `setup`, `bootstrap` | Rebuild binaries and frontend even when timestamps look up to date |
+| `--docker` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use `zerodeck-blood-dev:0.0.26` even if host Blood exists |
+| `--native` | `run`, `setup`, `bootstrap`, `check`, `doctor` | Use host/user-space Blood `0.0.26` and never start Docker |
+| `--yes`, `-y` | `run`, `bootstrap`, `clean` | Non-interactive (bootstrap downloads, clean removal) |
+| `--no-color` | all | Disable developer terminal styling and export `NO_COLOR=1` (colors are also off when piped, in `CI`, for `TERM=dumb`, or when `NO_COLOR` is set) |
+| `--color` | all | Force developer terminal styling even when stdout is not a terminal |
 | `-f`, `--follow` | `logs` | Follow `<home>/logs/daemon.log` |
-| `-y`, `--yes` | `clean` | Remove `<home>` without prompting |
 | `-h`, `--help` | all | Show help |
+
+The loopback port is checked before builds only when `run` or `bootstrap` will launch
+`zerodeckd`; `--build-only` never binds or probes the port.
 
 ## Dev home layout
 
-`scripts/dev.sh` creates `./.dev-home/` (gitignored):
+`./scripts/dev` creates `./.dev-home/` (gitignored):
 
 | Path | Contents |
 |---|---|
 | `.dev-home/bin/` | Built `zerodeckd`, `zerodeck`, `zerodeckctl`, and the generated `zd` wrapper |
-| `.dev-home/dev.env` | Generated env exports (`ZERODECK_DEV_HOME`, `UNPRIVILEGED_PATH`, `PRIVILEGED_PATH`, `DECKY_USER_HOME`, `ZERODECK_PYTHON_HOST`, `PYTHONPATH`, `ZERODECK_CONTROLLER`, `ZERODECK_UPDATE_ROOT`, `ZERODECK_DEV_PORT`, `PYTHONDONTWRITEBYTECODE`, and `ZERODECK_FRONTEND_DIR` when built) |
+| `.dev-home/dev.env` | Generated env exports (`ZERODECK_DEV_HOME`, `UNPRIVILEGED_PATH`, `PRIVILEGED_PATH`, `DECKY_USER_HOME`, `ZERODECK_PYTHON_HOST`, `PYTHONPATH`, `ZERODECK_PYTHON_BIN`, `ZERODECK_CONTROLLER`, `ZERODECK_UPDATE_ROOT`, `ZERODECK_READY_URL`, `PYTHONDONTWRITEBYTECODE`, and `ZERODECK_FRONTEND_DIR` when built) |
 | `.dev-home/bin/zd` | Sources `../dev.env` and `exec`s `zerodeck` with all arguments |
 | `.dev-home/logs/daemon.log` | Foreground daemon stdout/stderr written directly by `zerodeckd` |
 | `.dev-home/plugins/` | Local plugin directories (includes `ci-echo/` unless `--no-demo-plugin`) |
-| `.dev-home/homebrew/` | Compatibility directory in the dev home |
 | `.dev-home/data/`, `settings/` | Plugin runtime data and settings |
 | `.dev-home/update-root/` | Dev update root passed as `ZERODECK_UPDATE_ROOT` |
-| `.dev-home/daemon.pid` | PID file written while `scripts/dev.sh` is running |
-| `.dev-home/frontend-dist/` | Built frontend when the checkout root is read-only (temporary `frontend-src/` staging is removed) |
+| `.dev-home/daemon.pid` | PID file written while `./scripts/dev` is running |
+| `.dev-home/frontend-dist/` | Built frontend when `--home` is set or the checkout root is read-only (temporary `frontend-src/` staging is removed) |
 
 Note the difference between local workflows:
 
-- `./scripts/dev.sh` and `just dev` both use `./.dev-home/`.
+- `./scripts/dev` and `just dev` both use `./.dev-home/`.
 - `just up` and `just smoke` run the hardened `zerodeck:runtime` compose service, which mounts
   `./.dev-homebrew/`.
 - `just logs` follows the compose `zerodeckd` runtime container (`just up`), **not**
-  `./scripts/dev.sh`; use `./scripts/dev.sh logs -f` for a dev run, and `zerodeck logs` for a
+  `./scripts/dev`; use `./scripts/dev logs -f` for a dev run, and `zerodeck logs` for a
   managed systemd install (`journalctl`).
-- `just clean` runs `./scripts/dev.sh clean --yes`, stops compose services/volumes, and removes
+- `just clean` runs `./scripts/dev clean --yes`, stops compose services/volumes, and removes
   `.blood` and `.dev-homebrew`.
 
 ## Frontend build path
 
-`scripts/dev.sh` builds the React/QAM bundle into `frontend/dist` (or `<home>/frontend-dist` if
-the checkout is read-only):
+`./scripts/dev` builds the React/QAM bundle into `frontend/dist` (or `<home>/frontend-dist` when
+`--home` is set or the checkout is read-only):
 
-1. If host `node` and exact `pnpm@12.29.0` are installed (and the checkout is writable), it runs
+1. If host `node` and exact `pnpm@12.29.0` are installed, it runs
    `pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false`
-   (only if `frontend/node_modules` is missing) followed by `pnpm --dir frontend build`.
-2. Otherwise, it stages frontend sources into `<home>/frontend-src`, builds inside
-   `zerodeck-dev:local` (building the image first if absent), copies `dist/` to the output
-   directory, and removes the temporary staging tree.
+   (only if `frontend/node_modules` is missing) followed by `pnpm --dir frontend build` (staging
+   into `<home>/frontend-src` when building outside the checkout).
+2. Otherwise, if a matching user-space Node.js/pnpm toolchain already exists under
+   `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`, it activates and reuses it.
+3. Otherwise, in `--native` mode, it downloads the SHA-256-verified Node.js tarball pinned in
+   `tools/node-toolchain.env` (`26.15.1`) and installs `pnpm@12.29.0` via its npm into user space
+   (requires `--yes` non-interactively; never invokes Docker).
+4. Otherwise (Docker mode), it builds or reuses the lightweight `zerodeck-frontend-build:local`
+   image (`Dockerfile` target `frontend-build`, `~456 MB` displayed / `~115 MB` content), stages
+   frontend sources into `<home>/frontend-src`, runs `/usr/local/bin/frontend-build`
+   (`tools/frontend-build.sh`) with a persistent pnpm store mounted at
+   `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm`, copies `dist/` to the output directory, and removes the
+   temporary staging tree.
 
 At runtime, `zerodeckd` resolves the frontend directory in `apps/daemon/config.blood`:
 
@@ -144,13 +181,13 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 
 | Recipe | What it runs |
 |---|---|
-| `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.25`, installs workspace deps |
+| `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.26`, installs workspace deps |
 | `just blood-pin` | Prints the pinned Blood version, SHA-256 digests, commit and image tag from `tools/blood/toolchain.env` |
 | `just blood-upgrade <version>` | Upgrades the Blood pin, `workspace.blood` and prose allowlist, then prints the follow-up steps |
 | `just blood-pin-check` | Verifies every Blood toolchain pin consumer matches `tools/blood/toolchain.env` |
 | `just check` | Full PR gate: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend, website, release script checks |
 | `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` |
-| `just dev [args]` | Calls `./scripts/dev.sh run [args]` (e.g. `just dev --port 1400`) |
+| `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |
 | `just dev-smoke` | Runs `scripts/tests/dev-smoke.sh` (verifies build-only outputs, `/healthz`, `/readyz`, `/frontend/index.js`, `zd status`/`doctor`, graceful `SIGTERM`) |
 | `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-release versions check`, `tools/test-check-symbol-floor.py`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` harness), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
 | `just check-policy` | `_policy-check` + `node website/scripts/generate-badge.mjs --check` |
@@ -170,7 +207,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `git_cliff_baseline.sh`, `release.sh --self-test` |
 | `just check-release-versions` | `zerodeck-release versions check` |
 | `just lint-infra` | Blood pin check, stdlib tool unit tests, toolchain pin sync, `tools/check-sysroot-sync.sh`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
-| `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and `packages/lifecycle/*` |
+| `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and 13 of 14 `packages/lifecycle/*` packages (omits `packages/lifecycle/state`; does not consume `ci-package`) |
 | `just test-recovery` | Native Blood suites for `apps/recover`, `recover_reader`, `journal`, `journal_fs` |
 | `just test-privileged` | Root-only Docker tests (privilege drop, `security_w4_p0_02_cwd_probe.sh`, full native suite) |
 | `just test-qualification` | Packaged archive qualification (requires root + archive env vars; `linux/x86_64`) |
@@ -184,10 +221,10 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 you must export `ZERODECK_EXPECTED_BUILD_ID` matching the `ZERODECK_BUILD_ID` baked into that image.
 See [Troubleshooting](troubleshooting.md#just-check-runtime-asks-for-zerodeck_expected_build_id).
 
-Note that `blood lint` is advisory only on Blood `0.0.25` (exits non-zero on style advisories) and
+Note that `blood lint` is advisory only on Blood `0.0.26` (exits non-zero on style advisories) and
 is not part of any gate.
 
-In Blood `0.0.25`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined in a single
+In Blood `0.0.26`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined in a single
 `blood test` invocation: `(seed: u64)` tests are seed-only (`--seeds`), while `(seed: u64, word: u64)`
 / `(seed: u64, mut t: std.Tape)` tests run under VM `--fuzz` (and `--seeds` for fixed seeds).
 `just fuzz-all` therefore runs both lanes for `packages/platform/archives` (which includes both
@@ -215,7 +252,7 @@ removed.
 | `zerodeck-release` (`apps/release`) | `zerodeck-release versions bump <root> <version>` | Bumps declared version markers (used by release automation) |
 
 Run them via `just check-policy`, `just check-release-versions`, `just sync-release-locks`, or
-`./scripts/dev.sh check` (which builds `zerodeck-policy` and `zerodeck-release` into
+`./scripts/dev check` (which builds `zerodeck-policy` and `zerodeck-release` into
 `<home>/bin` and runs all three checks). Two shell gates remain for infrastructure
 and ABI checks:
 
@@ -234,7 +271,7 @@ just check-protocol    # regenerate into .blood/dto-gen-out and diff byte-for-by
 just update-protocol   # regenerate and copy .blood/dto-gen-out/*.ts into frontend/src/protocol/generated/
 ```
 
-Prefix with `ZERODECK_NATIVE=1` when using host Blood `0.0.25`. See
+Prefix with `ZERODECK_NATIVE=1` when using host Blood `0.0.26`. See
 [`frontend/src/protocol/README.md`](../../frontend/src/protocol/README.md) for runtime validation
 details.
 
@@ -272,7 +309,7 @@ the safety contract and hardware acceptance matrix.
 
 ## Local plugin testing
 
-By default, `./scripts/dev.sh` installs the `ci-echo` fixture into `.dev-home/plugins/ci-echo/`.
+By default, `./scripts/dev` installs the `ci-echo` fixture into `.dev-home/plugins/ci-echo/`.
 Available test fixtures under `deploy/update/tests/fixtures/`:
 
 - `ci-echo` — minimal Python backend answering echo RPCs.
@@ -283,8 +320,8 @@ To test another fixture or your own plugin:
 
 1. Copy the plugin directory into `.dev-home/plugins/<name>/` (or pass `--no-demo-plugin` if you do
    not want `ci-echo`).
-2. Restart `./scripts/dev.sh` (or call `loader/reload_plugin` over WebSocket).
-3. Inspect `./scripts/dev.sh logs -f` to verify discovery and Python worker startup.
+2. Restart `./scripts/dev` (or call `loader/reload_plugin` over WebSocket).
+3. Inspect `./scripts/dev logs -f` to verify discovery and Python worker startup.
 
 Useful HTTP vs WebSocket note: `/healthz`, `/readyz`, `/auth/token`, `/cef/status`, and
 `POST /cef/reset` are HTTP endpoints on `127.0.0.1:<port>`. Update status (`zerodeck/update_status`)

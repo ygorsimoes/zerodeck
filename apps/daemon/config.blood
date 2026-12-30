@@ -121,7 +121,7 @@ fn join_path(base: str, child: str) -> str {
 
 fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(key) {
-        .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+        .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
     }
 }
@@ -150,7 +150,7 @@ pub fn resolve_python_host_dir(override_dir: Option<str>) -> str needs { std.sys
     "/opt/zerodeck/python"
 }
 
-/// Resolves the Python 3 interpreter path.
+/// Resolves the Python 3 interpreter path from explicit override or standard locations.
 pub fn resolve_python_bin(override_bin: Option<str>) -> str needs { std.sys.Fs } {
     if override_bin is .Some(b) {
         if b.len() > 0u64 {
@@ -164,6 +164,83 @@ pub fn resolve_python_bin(override_bin: Option<str>) -> str needs { std.sys.Fs }
         }
     }
     "/usr/bin/python3"
+}
+
+/// Resolves the Python 3 interpreter from an override, then PATH entries (`~/.local/bin`, pyenv, uv),
+/// then standard locations.
+fn resolve_python_bin_with_path(override_bin: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if override_bin is .Some(b) {
+        if b.len() > 0u64 {
+            return b.clone()
+        }
+    }
+    match std.sys.which("python3".clone(), .BinaryOnly) {
+        .Some(path) => return path,
+        .None => resolve_python_bin(.None),
+    }
+}
+
+fn daemon_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn daemon_user_data_zerodeck() -> str needs { std.sys.Env } {
+    match daemon_nonempty(std.sys.Env.var("XDG_DATA_HOME")) {
+        .Some(base) => "${base}/zerodeck",
+        .None => match daemon_nonempty(std.sys.Env.var("HOME")) {
+            .Some(home) => "${home}/.local/share/zerodeck",
+            .None => "/home/.zerodeck".clone(),
+        },
+    }
+}
+
+fn daemon_resolve_update_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    match daemon_nonempty(std.sys.Env.var("ZERODECK_UPDATE_ROOT")) {
+        .Some(root) => return root,
+        .None => {}
+    }
+    match daemon_nonempty(std.sys.Env.var("ZERODECK_DEV_HOME")) {
+        .Some(dev) => return "${dev}/update-root",
+        .None => {}
+    }
+    let euid: u32 = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 1000u32,
+    }
+    let managed_exists: bool = match (try std.sys.Fs.exists("/home/.zerodeck".clone())) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+    if managed_exists || euid == 0u32 {
+        return "/home/.zerodeck".clone()
+    }
+    daemon_user_data_zerodeck()
+}
+
+fn daemon_resolve_unpriv(user_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match daemon_nonempty(std.sys.Env.var("UNPRIVILEGED_PATH")) {
+        .Some(path) => return path,
+        .None => {}
+    }
+    match daemon_nonempty(std.sys.Env.var("ZERODECK_DEV_HOME")) {
+        .Some(dev) => return dev,
+        .None => {}
+    }
+    let euid: u32 = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 1000u32,
+    }
+    let managed_exists: bool = match (try std.sys.Fs.exists("/home/.zerodeck".clone())) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+    if managed_exists || euid == 0u32 {
+        return join_path(user_home, "homebrew")
+    }
+    daemon_user_data_zerodeck()
 }
 
 priv fn resolve_frontend_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
@@ -182,8 +259,7 @@ priv fn resolve_frontend_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } 
     .None
 }
 
-priv fn resolve_update_status_path() -> Option<str> needs { std.sys.Env } {
-    let root = env_nonempty("ZERODECK_UPDATE_ROOT") ?? "/home/.zerodeck"
+priv fn resolve_update_status_path(root: str) -> Option<str> {
     .Some("${root}/state/update-check.json")
 }
 
@@ -192,14 +268,13 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     let user_home = env_nonempty("DECKY_USER_HOME")
         ?? env_nonempty("HOME")
         ?? "/home/deck"
-    let default_unpriv = join_path(user_home, "homebrew")
-    let unpriv = env_nonempty("UNPRIVILEGED_PATH") ?? default_unpriv
+    let unpriv = daemon_resolve_unpriv(user_home.clone())
     let priv_path = env_nonempty("PRIVILEGED_PATH") ?? unpriv.clone()
     let host = env_nonempty("SERVER_HOST") ?? DEFAULT_HOST
     let port: u16 = match env_nonempty("SERVER_PORT") {
         .Some(raw) => match parse_port(raw) {
             .Some(p) => p,
-            .None => return .Err("invalid SERVER_PORT: ${raw}"),
+            .None => return .Err("invalid SERVER_PORT: ${raw} (expected 1..65535, or 0 for an ephemeral port)"),
         },
         .None => DEFAULT_PORT,
     }
@@ -252,14 +327,14 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
             let raw = args[i + 1u64]
             match parse_port(raw) {
                 .Some(p) => port = p,
-                .None => return .Err("invalid --port: ${raw}"),
+                .None => return .Err("invalid --port: ${raw}; --port expects 1..65535 (or 0 for an ephemeral port)"),
             }
             i = i + 2u64
         } else if arg.len() > 7u64 && std.bytes.eq(arg[0u64..7u64], "--port=") {
             let raw = arg[7u64..arg.len()]
             match parse_port(raw) {
                 .Some(p) => port = p,
-                .None => return .Err("invalid --port: ${raw}"),
+                .None => return .Err("invalid --port: ${raw}; --port expects 1..65535 (or 0 for an ephemeral port)"),
             }
             i = i + 1u64
         } else if arg == "--python-host" {
@@ -291,11 +366,11 @@ pub fn load_config(args: [str]) -> Result<DaemonConfig, str> needs { std.sys.Env
     let settings_dir = join_path(unpriv, "settings")
     let runtime_dir = join_path(unpriv, "data")
     let log_dir = join_path(unpriv, "logs")
-    let python_bin = resolve_python_bin(py_bin_opt)
+    let python_bin = resolve_python_bin_with_path(py_bin_opt)
     let python_host_dir = resolve_python_host_dir(py_host_opt)
     let frontend_dir = resolve_frontend_dir()
-    let update_status_path = resolve_update_status_path()
-    let update_root = env_nonempty("ZERODECK_UPDATE_ROOT") ?? "/home/.zerodeck"
+    let update_root = daemon_resolve_update_root()
+    let update_status_path = resolve_update_status_path(update_root.clone())
     let controller_path = env_nonempty("ZERODECK_CONTROLLER") ?? join_path(update_root.clone(), "bin/zerodeckctl")
     let cef_debugger_base_url = env_nonempty("ZERODECK_CDP_URL") ?? "http://127.0.0.1:8080"
     let cef_frontend_base_url = env_nonempty("ZERODECK_FRONTEND_BASE_URL") ?? ""
@@ -362,7 +437,7 @@ pub fn generate_auth_token() -> str needs { std.sys.Random } fails { std.os.Errn
 
 /// Usage text printed by `zerodeckd --help`.
 pub fn help_text() -> str {
-    "ZeroDeck local plugin loader daemon\n\nUsage: zerodeckd [OPTIONS]\n\nOptions:\n  --host <HOST>          Bind host (default 127.0.0.1; env SERVER_HOST)\n  --port <PORT>          Bind port (default 1337; env SERVER_PORT)\n  --python-host <DIR>    Python host directory (env ZERODECK_PYTHON_HOST)\n  --python-bin <PATH>    Python 3 interpreter (default /usr/bin/python3)\n  --safe-mode            Start without loading plugin workers\n  --check-config         Validate configuration and python host, then exit\n  --healthcheck          Probe GET /healthz on the configured host/port, then exit\n  -h, --help             Print this help\n  -V, --version          Print the daemon version\n"
+    "ZeroDeck local plugin loader daemon\n\nUsage: zerodeckd [OPTIONS]\n\nOptions:\n  --host <HOST>          Bind host (default 127.0.0.1; env SERVER_HOST)\n  --port <PORT>          Bind port 1..=65535, or 0 for an ephemeral port (default 1337; env SERVER_PORT)\n  --python-host <DIR>    Python host directory (env ZERODECK_PYTHON_HOST)\n  --python-bin <PATH>    Python 3 interpreter (resolved from PATH; env ZERODECK_PYTHON_BIN)\n  --safe-mode            Start without loading plugin workers\n  --check-config         Validate configuration and python host, then exit\n  --healthcheck          Probe GET /healthz on the configured host/port, then exit\n  -h, --help             Print this help\n  -V, --version          Print the daemon version\n\nExit codes:\n  0  Success / help / version / healthcheck ok\n  1  Runtime, healthcheck or check-config failure\n  2  Usage or invalid configuration error\n"
 }
 
 /// Exit code for meta flags (`-h/--help`, `-V/--version`), or `None` when the daemon should start.

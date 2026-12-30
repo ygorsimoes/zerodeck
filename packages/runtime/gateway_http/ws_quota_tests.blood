@@ -93,6 +93,19 @@ priv fn wq_server_config() -> GatewayServerConfig {
 
 test "WS connection ceiling counts refusals, keeps healthy session and healthz responsive, restores FDs" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, NoPluginAssets, NoGatewayBackend } {
+        // Blood 0.0.26 lazily creates a process-wide loopback-connect wake eventfd on the first
+        // `std.sys.Net.connect`; warm it before taking the baseline so this test measures only the
+        // server, WebSocket loop and connection resources under test.
+        scope {
+            let warm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move warm_listener)
+            let warm_port = std.sys.Net.local_port(warm_listener)?
+            let warm_client = std.sys.Net.connect(std.sys.SocketAddr.localhost(warm_port), .None)?
+            defer std.sys.Net.close_quiet(move warm_client)
+            // Hold the accepted socket until the client closes so the connect path is exercised.
+            let warm_peer = std.sys.Net.accept(warm_listener)?
+            defer std.sys.Net.close_quiet(move warm_peer)
+        }
         let before_fds = wq_fd_count()?
         scope {
             let queue = WsDetachQueue.new()

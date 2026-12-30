@@ -10,9 +10,17 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Build the dev image as the host user, so files written into the checkout keep their owner.
-export DEV_UID := `id -u`
-export DEV_GID := `id -g`
+# Container process ownership matches the invoking host user, so files written into the checkout
+# keep their owner. Host identity is never used for the image's `dev` user when it is root: build
+# arguments clamp 0 to 1000:1000 (the Dockerfiles also refuse DEV_UID/DEV_GID=0 defensively).
+host_uid := `id -u`
+host_gid := `id -g`
+export DEV_UID := host_uid
+export DEV_GID := host_gid
+build_uid := if host_uid == "0" { "1000" } else { host_uid }
+build_gid := if host_gid == "0" { "1000" } else { host_gid }
+export ZERODECK_BUILD_UID := build_uid
+export ZERODECK_BUILD_GID := build_gid
 
 # `true` when recipes must run here: opted in, or already inside the dev container.
 native := if env("ZERODECK_NATIVE", "") =~ '^(1|true|yes)$' { "true" } else if env("ZERODECK_IN_CONTAINER", "") != "" { "true" } else { "false" }
@@ -38,6 +46,17 @@ blood := if native == "true" { "" } else { "bash -c 'mkdir -p \"$0\" && exec doc
 # Python versions the worker host supports: 3.10 is the `requires-python` floor; the rest cover
 # SteamOS and newer hosts.
 python_versions := "3.10 3.11 3.12 3.13"
+
+# Third-party CI/build images are digest-pinned (`just _toolchain-sync` enforces the format and the
+# Debian digest shared with Dockerfile). Keep in step with the Dockerfile base images.
+debian_bookworm_slim_image := "debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c"
+actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
+zizmor_image := "ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
+hadolint_image := "hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d"
+python_3_10_image := "python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370"
+python_3_11_image := "python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+python_3_12_image := "python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+python_3_13_image := "python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7"
 
 [private]
 default:
@@ -66,7 +85,7 @@ blood-upgrade version *args:
 setup:
     mkdir -p "${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     {{ if native == "true" { "true" } else { "docker compose build dev" } }}
-    {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${DEV_UID}\" --build-arg DEV_GID=\"${DEV_GID}\" -t " + blood_image + " -f tools/blood/Dockerfile tools/blood" } }}
+    {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${ZERODECK_BUILD_UID}\" --build-arg DEV_GID=\"${ZERODECK_BUILD_GID}\" -t " + blood_image + " -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
 # Core checks before a PR: Blood checks/tests/builds, policy tools, Python, frontend, website and release checks
@@ -74,12 +93,12 @@ setup:
 check:
     {{ dev }} just _check
 
-# Build and run zerodeckd via scripts/dev.sh (dev home ./.dev-home; extra args pass to dev.sh, e.g. --port 1400)
+# Build and run zerodeckd via scripts/dev (dev home ./.dev-home; extra args pass to scripts/dev, e.g. --port 1400)
 [group('dev')]
 dev *args:
-    ./scripts/dev.sh run {{ args }}
+    ./scripts/dev run {{ args }}
 
-# Smoke-test scripts/dev.sh end to end: build, startup, /healthz, /readyz/frontend and zd status/doctor
+# Smoke-test scripts/dev end to end: build, startup, /healthz, /readyz/frontend and zd status/doctor
 [group('dev')]
 dev-smoke:
     {{ dev }} just _dev-smoke
@@ -87,7 +106,7 @@ dev-smoke:
 # Stop the dev daemon and remove local dev state, containers, volumes and build outputs
 [group('dev')]
 clean:
-    ./scripts/dev.sh clean --yes
+    ./scripts/dev clean --yes
     docker compose --profile dev --profile fuzz --profile privileged down --volumes --remove-orphans
     rm -rf .blood .dev-homebrew
 
@@ -212,10 +231,19 @@ test-website:
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('ci')]
 py-test-on version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ version }}" in
+        3.10) image="{{ python_3_10_image }}" ;;
+        3.11) image="{{ python_3_11_image }}" ;;
+        3.12) image="{{ python_3_12_image }}" ;;
+        3.13) image="{{ python_3_13_image }}" ;;
+        *) echo "error: unsupported Python version {{ version }}" >&2; exit 2 ;;
+    esac
     docker run --rm --read-only --tmpfs /tmp --user "$DEV_UID:$DEV_GID" \
         -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/src/hosts/python \
         -v "$PWD/hosts/python:/src/hosts/python:ro" -w /src \
-        "python:{{ version }}-slim-bookworm" \
+        "${image}" \
         python -m unittest discover -s hosts/python/tests -v
 
 # Python worker host tests on every supported interpreter
@@ -345,11 +373,46 @@ lint-infra: _toolchain-sync _tools-tests
     bash tools/check-sysroot-sync.sh
     docker compose config --quiet
     # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
-    docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
+    docker run --rm -v "$PWD:/repo:ro" -w /repo {{ actionlint_image }} -color \
         -ignore 'unexpected key "queue" for "concurrency" section'
-    docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1 --offline --no-progress .
-    docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" hadolint/hadolint:v2.15.1 \
+    docker run --rm -v "$PWD:/repo:ro" -w /repo {{ zizmor_image }} --offline --no-progress .
+    docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" {{ hadolint_image }} \
         hadolint --config /hadolint.yaml - < Dockerfile
+
+# Clean-host diagnostics smoke: bare non-root Debian container, minimal PATH, no Blood/Docker
+[group('ci')]
+clean-host-smoke:
+    just _clean-host-smoke
+
+[private]
+_clean-host-smoke:
+    #!/usr/bin/env bash
+    # Runs as Debian's non-root `nobody` (65534) so `id -un` resolves in a passwd-less scratch setup.
+    set -euo pipefail
+    work="$(mktemp -d "${TMPDIR:-/tmp}/zd-clean-host.XXXXXX")"
+    trap 'rm -rf "${work}"' EXIT
+    mkdir -p "${work}/include/openssl"
+    : > "${work}/include/openssl/ssl.h"
+    : > "${work}/include/sodium.h"
+    : > "${work}/libssl.so.3"
+    : > "${work}/libcrypto.so.3"
+    : > "${work}/libsodium.so.23"
+    chmod -R a+rX "${work}"
+    docker run --rm --network none --user 65534:65534 \
+        -e HOME=/tmp/zerodeck-clean-home -e PATH=/usr/bin:/bin \
+        -v "$PWD:/repo:ro" -w /repo \
+        {{ debian_bookworm_slim_image }} \
+        bash tools/clean-host-smoke.sh
+    docker run --rm --network none --user 65534:65534 \
+        -e HOME=/tmp/zerodeck-clean-bootstrap-home -e PATH=/usr/bin:/bin \
+        -v "$PWD:/repo:ro" -w /repo \
+        -v "${work}/include/openssl:/usr/include/openssl:ro" \
+        -v "${work}/include/sodium.h:/usr/include/sodium.h:ro" \
+        -v "${work}/libssl.so.3:/usr/lib/x86_64-linux-gnu/libssl.so.3:ro" \
+        -v "${work}/libcrypto.so.3:/usr/lib/x86_64-linux-gnu/libcrypto.so.3:ro" \
+        -v "${work}/libsodium.so.23:/usr/lib/x86_64-linux-gnu/libsodium.so.23:ro" \
+        {{ debian_bookworm_slim_image }} \
+        bash tools/clean-host-smoke.sh bootstrap
 
 # Root-only tests (privilege drop, parent-death signal, root cwd probe) in the privileged container
 [group('ci')]
@@ -565,7 +628,16 @@ _bench profile targets scenario: _bench-build
     done
     cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
     mkdir -p "${cache_dir}"
-    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" \
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the measured daemon as the
+        # unprivileged build user and hand over the results directory it writes.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    exec docker run --rm --user "${run_uid}:${run_gid}" \
         -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
         "${env_args[@]+${env_args[@]}}" \
         -v "$PWD:/workspace" \
@@ -993,6 +1065,51 @@ _toolchain-sync:
         "$(sed -n 's/^  "@playwright\/test": \^//p' pnpm-workspace.yaml)"
     expect "git-cliff in workflows vs Dockerfile GIT_CLIFF_VERSION" "$(sed -n 's/^ARG GIT_CLIFF_VERSION=//p' Dockerfile)" \
         $(grep -rhoE 'git-cliff@[0-9][0-9.]*' .github | cut -d@ -f2)
+    # Node.js tarball pin: tools/node-toolchain.env is the source for `scripts/dev` user-space
+    # downloads and must match the ARGs checked by the frontend-build stage.
+    node_env="tools/node-toolchain.env"
+    if [[ ! -f "${node_env}" ]]; then
+        echo "error: missing ${node_env}" >&2
+        fail=1
+    else
+        node_version="$(sed -n 's/^NODE_VERSION=//p' "${node_env}" | head -n1)"
+        node_amd64="$(sed -n 's/^NODE_SHA256_AMD64=//p' "${node_env}" | head -n1)"
+        node_arm64="$(sed -n 's/^NODE_SHA256_ARM64=//p' "${node_env}" | head -n1)"
+        expect "Dockerfile frontend-build NODE_VERSION vs ${node_env}" "${node_version}" \
+            "$(sed -n 's/^ARG NODE_VERSION=//p' Dockerfile | head -n1)"
+        expect "Dockerfile frontend-build NODE_SHA256_AMD64 vs ${node_env}" "${node_amd64}" \
+            "$(sed -n 's/^ARG NODE_SHA256_AMD64=//p' Dockerfile | head -n1)"
+        expect "Dockerfile frontend-build NODE_SHA256_ARM64 vs ${node_env}" "${node_arm64}" \
+            "$(sed -n 's/^ARG NODE_SHA256_ARM64=//p' Dockerfile | head -n1)"
+        for digest in "${node_amd64}" "${node_arm64}"; do
+            if [[ ! "${digest}" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "error: ${node_env} has an invalid Node SHA-256 digest: ${digest}" >&2
+                fail=1
+            fi
+        done
+        expect "web-deps Node major vs ${node_env}" "${node_version%%.*}" \
+            "$(sed -nE 's/^[[:space:]]*node-version:[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' .github/actions/web-deps/action.yml | head -n1)"
+        expect "web-deps pnpm version vs package.json packageManager" "${pnpm}" \
+            "$(sed -nE 's/^[[:space:]]*version:[[:space:]]*([0-9][0-9.]*)[[:space:]]*$/\1/p' .github/actions/web-deps/action.yml | head -n1)"
+    fi
+    # Every pinned third-party image in this justfile must carry a sha256 digest, and the Debian
+    # image must match the Dockerfile glibc-sysroot base.
+    while IFS= read -r pinned; do
+        if [[ ! "${pinned}" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "error: justfile image pin is not digest-pinned: ${pinned}" >&2
+            fail=1
+        fi
+    done < <(sed -nE 's/^[a-z0-9_]+_image := "([^"]+)"$/\1/p' justfile)
+    debian_just="$(sed -nE 's/^debian_bookworm_slim_image := "([^"]+)"$/\1/p' justfile | head -n1)"
+    debian_df="$(sed -nE 's/^FROM[[:space:]]+(debian:bookworm-slim@sha256:[0-9a-f]+)[[:space:]]+AS[[:space:]]+glibc-sysroot$/\1/p' Dockerfile | head -n1)"
+    expect "justfile Debian image vs Dockerfile glibc-sysroot base" "${debian_df}" "${debian_just}"
+    # ARM64 native images are not supported yet; both Dockerfiles must say so plainly.
+    for df in Dockerfile tools/blood/Dockerfile; do
+        if ! grep -q 'linux/arm64 native images are not supported yet' "${df}"; then
+            echo "error: ${df} must state that linux/arm64 native images are not supported yet" >&2
+            fail=1
+        fi
+    done
     # Every external base image is pinned by digest; stage-to-stage references have no `:` or `/`.
     for df in Dockerfile tools/blood/Dockerfile; do
         while read -r image; do
@@ -1002,7 +1119,7 @@ _toolchain-sync:
             fi
         done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "${df}")
     done
-    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, ${ubuntu_main})"
+    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, ${ubuntu_main})"
     exit "${fail}"
 
 # Unit tests for the stdlib-only repository tools (pin, fuzz gate, test harness)

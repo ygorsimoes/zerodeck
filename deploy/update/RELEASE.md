@@ -150,7 +150,7 @@ transaction and pins it; a later channel upgrade does not move it.
 
 Users install and remove with the `install.sh` and `uninstall.sh` release assets. No Blood-era
 ZeroDeck release has been published yet; legacy pre-Blood `v0.1.x` builds are historical only.
-Pre-release users build from `main` with `./scripts/dev.sh` (see the
+Pre-release users build from `main` with `./scripts/dev` (see the
 [Steam Deck guide](../../docs/guides/steamdeck.md) and the
 [Contributor quickstart](../../docs/guides/quickstart.md)).
 

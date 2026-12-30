@@ -43,6 +43,48 @@ priv fn write_exec_file(path: str, contents: str) needs { std.sys.Fs } fails { s
     std.sys.Fs.write_all(fd, data.view_of())?
 }
 
+/// Forwards to the active `Stdio` layer while detecting whether the first follow line arrived
+/// before the fake controller's bounded wait expired; the flag file proves streaming.
+priv layer FollowProbeStdio(release: str, flag: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.text.contains(std.text.from_utf8_lossy(bytes), "follow-one") {
+            let exists = match (try std.sys.Fs.exists(release.clone())) {
+                .Ok(v) => v,
+                .Err(_) => true,
+            }
+            if !exists {
+                let wrote_flag: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write(flag.clone(), std.bytes.of_str("streamed\n"))?
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                let _ = wrote_flag
+                let wrote_release: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write(release.clone(), std.bytes.of_str("go\n"))?
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                let _ = wrote_release
+            }
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn eprintln(s: str) {
+        std.sys.Stdio.eprintln(s)
+    }
+    fn is_tty(fd: i32) -> bool {
+        std.sys.Stdio.is_tty(fd)
+    }
+}
+
 // --- 1. Pure target selection snapshots (all commands) ---
 
 test "resolve_target snapshots direct controller argv without sudo" {
@@ -266,7 +308,7 @@ test "resolve_target maps direct local actions without external processes" {
 // --- 2. Real execution through std.sys.Process with fake binaries in TempDir ---
 
 test "execute_command propagates controller exit 75 and captures stdout/stderr" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-75")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -287,7 +329,7 @@ test "execute_command propagates controller exit 75 and captures stdout/stderr" 
 }
 
 test "execute_command quiet suppresses non-keeps_stdout stdout but preserves stderr and exit code" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-quiet")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -336,7 +378,7 @@ test "execute_command forwards NO_COLOR for controller and installer children" {
 }
 
 test "execute_command repair enforces pin/confirmation and propagates installer exit code" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-repair")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -392,7 +434,7 @@ test "execute_command repair enforces pin/confirmation and propagates installer 
 }
 
 test "execute_command restart runs fake systemctl and maps failure to exit 1" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-systemd")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -423,7 +465,7 @@ test "execute_command restart runs fake systemctl and maps failure to exit 1" {
 }
 
 test "execute_command logs install reads the newest report and formats JSON" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-logs")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -449,19 +491,20 @@ test "execute_command logs install reads the newest report and formats JSON" {
         let empty_paths = TargetPaths {
             config_dir: "/etc/zerodeck",
             systemctl: "/usr/bin/systemctl",
-            logs_dir: empty_dir,
+            logs_dir: empty_dir.clone(),
         }
         let empty_out: ExecOutcome = execute_command(cmd, empty_paths, test_env(0u32))
         assert empty_out.exit_code == 1u8
         let msg: str = empty_out.error_message ?? ""
-        assert msg == "no installation report"
+        assert msg.contains("no installation report under ${empty_dir}")
+        assert msg.contains("next:")
     }
 }
 
 test "execute_command completions emits the exact captured scripts" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let cases: [Shell] = [.Bash, .Zsh, .Fish, .Elvish, .PowerShell]
-        let lengths: [u64] = [27742u64, 26482u64, 31655u64, 19632u64, 36564u64]
+        let lengths: [u64] = [27878u64, 27536u64, 33858u64, 20924u64, 39097u64]
         let default_cmd = cmd_of(["completions"])
         let default_out: ExecOutcome = execute_command(default_cmd, test_paths(), test_env(1000u32))
         assert default_out.exit_code == 0u8
@@ -484,7 +527,7 @@ test "execute_command completions emits the exact captured scripts" {
 }
 
 test "execute_command dashboard guards non-tty and reset-cef delegates to controller" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-exec-reset")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -531,7 +574,7 @@ test "execute_command dashboard guards non-tty and reset-cef delegates to contro
 }
 
 test "execute_command json passthrough matrix emits valid JSON on stdout and keeps stderr separate" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-json-matrix")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -567,8 +610,89 @@ test "execute_command json passthrough matrix emits valid JSON on stdout and kee
     }
 }
 
+test "url --json escapes hostile endpoint characters as valid JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let hostile = "http://127.0.0.1:1400/\"q\\x"
+        let env = TargetEnv {
+            euid: 1000u32,
+            ready_url: hostile.clone(),
+            metadata_url: .None,
+            targets_url: .None,
+            stdin_tty: false,
+            stdout_tty: false,
+            dev_home: .None,
+        }
+        let paths = TargetPaths { config_dir: "/etc/zerodeck", systemctl: "/usr/bin/systemctl", logs_dir: "" }
+        let outcome: ExecOutcome = execute_command(dx_parse_ok(["url", "--json"]), paths, env)
+        assert outcome.exit_code == 0u8
+        let parsed = match (try std.json.Value.parse(outcome.stdout.clone())) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("url --json emitted malformed JSON: ${outcome.stdout}")
+                return
+            }
+        }
+        let url_value = match parsed.get_view("url") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        assert url_value == hostile
+        let schema = match parsed.get_view("schema") {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        assert schema == 1u64
+    }
+}
+
+test "logs --follow streams controller stdout before it exits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-follow-stream")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let controller = std.path.join(dir, "zerodeckctl")
+        let release = std.path.join(dir, "release")
+        let flag = std.path.join(dir, "streamed.flag")
+        let body = "printf 'follow-one\\n'\nn=0\nwhile [ ! -f '${release}' ]; do\n  n=$$((n+1))\n  if [ \"$$n\" -ge 100 ]; then : > '${release}'; break; fi\n  sleep 0.02\ndone\nprintf 'follow-two\\n'\nexit 0\n"
+        write_exec_file(controller.clone(), "#!/bin/sh\n${body}")?
+        provide { FollowProbeStdio(release.clone(), flag.clone()) } {
+            let cmd = cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "logs", "--follow"])
+            let outcome: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
+            assert outcome.exit_code == 0u8
+            assert outcome.error_message is .None
+            let captured: str = std.sys.Stdio.Capture.stdout_text()?
+            assert captured.contains("follow-one")
+            assert captured.contains("follow-two")
+            assert std.sys.Fs.exists(flag.clone())?
+        }
+    }
+}
+
+test "logs --follow --json passes controller NDJSON through verbatim" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-cli-follow-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let controller = std.path.join(dir, "zerodeckctl")
+        let release = std.path.join(dir, "release")
+        let flag = std.path.join(dir, "streamed.flag")
+        let body = "printf '{\"line\":\"follow-one\"}\\n'\nn=0\nwhile [ ! -f '${release}' ]; do\n  n=$$((n+1))\n  if [ \"$$n\" -ge 100 ]; then : > '${release}'; break; fi\n  sleep 0.02\ndone\nprintf '{\"line\":\"follow-two\"}\\n'\nexit 0\n"
+        write_exec_file(controller.clone(), "#!/bin/sh\n${body}")?
+        provide { FollowProbeStdio(release.clone(), flag.clone()) } {
+            let cmd = cmd_of(["--controller", controller.clone(), "--root", dir.clone(), "logs", "--follow", "--json"])
+            let outcome: ExecOutcome = execute_command(cmd, test_paths(), test_env(0u32))
+            assert outcome.exit_code == 0u8
+            assert outcome.error_message is .None
+            let captured: str = std.sys.Stdio.Capture.stdout_text()?
+            assert captured == "{\"line\":\"follow-one\"}\n{\"line\":\"follow-two\"}\n"
+            assert !captured.contains("\"lines\"")
+            assert std.sys.Fs.exists(flag.clone())?
+        }
+    }
+}
+
 test "execute_command skips sudo for qam status on readable dev root and deduplicates spawn errors" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-cli-devroot")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -586,7 +710,9 @@ test "execute_command skips sudo for qam status on readable dev root and dedupli
         let miss_out: ExecOutcome = execute_command(miss, test_paths(), test_env(1000u32))
         assert miss_out.exit_code == 1u8
         let msg: str = miss_out.error_message ?? ""
-        assert msg == "cannot run ${missing_ctl}: No such file or directory"
+        assert msg.contains("cannot run ${missing_ctl}: No such file or directory")
+        assert msg.contains("next: run ./scripts/dev bootstrap")
+        assert msg.contains("hint: pass `--controller <PATH>`")
     }
 }
 

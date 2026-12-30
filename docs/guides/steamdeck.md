@@ -7,7 +7,7 @@ path.
 > [!IMPORTANT]
 > **Pre-release — No Blood-era ZeroDeck release has been published yet; legacy pre-Blood `v0.1.x`
 > builds are historical only.** There are no Blood-era signed release archives or channel installers.
-> Build and run [`main`](https://github.com/ygorsimoes/zerodeck) with `./scripts/dev.sh`; see
+> Build and run [`main`](https://github.com/ygorsimoes/zerodeck) with `./scripts/dev`; see
 > [Install](#install). ZeroDeck is also pre-alpha: the native QAM adapter is implemented but not yet
 > verified on a physical Steam client, and the visible-document overlay is the fallback. Read
 > [Compatibility and known limits](#compatibility-and-known-limits) before building, and keep Decky
@@ -20,7 +20,7 @@ path.
 ## Before you start
 
 - **Desktop Mode:** press **STEAM**, open **Power**, then **Switch to Desktop**.
-- **Administrator access:** `./scripts/dev.sh` runs as your normal desktop user and needs no root. A
+- **Administrator access:** `./scripts/dev` runs as your normal desktop user and needs no root. A
   packaged Blood-era release installer (not yet available) asks once for the password of your
   desktop account (usually `deck`) and the input stays invisible. If you never set one, cancel, run
   `passwd` in Konsole and start again. ZeroDeck never creates or changes your password and never
@@ -39,29 +39,39 @@ path.
 ### Build from main (pre-release)
 
 No Blood-era ZeroDeck release has been published yet; legacy pre-Blood `v0.1.x` builds are historical
-only. There are no Blood-era release archives, signed channels or `install.sh` downloads. Install
-ZeroDeck by building the current `main` checkout. Open **Konsole** in Desktop Mode as your normal
-desktop user, stop Decky Loader, and run:
+only. There are no Blood-era release archives, signed channels or `install.sh` downloads. Run
+ZeroDeck from the current `main` checkout. Open **Konsole** in Desktop Mode as your normal
+desktop user, stop Decky Loader (or add `--port 1338`), and run:
 
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-./scripts/dev.sh
+./scripts/dev
 ```
 
-`scripts/dev.sh` requires Docker or Blood `0.0.25` on `PATH`, `git`, `curl` or `wget`, and
-`python3` 3.10 or newer; building `frontend/dist` needs host `pnpm@12.29.0` (Node >= 26) or Docker
-for the pinned `zerodeck-dev:local` image. The script detects the host, uses host Blood or the
-pinned `zerodeck-blood-dev:0.0.25` Docker image, builds `zerodeckd`, `zerodeck`, `zerodeckctl` and
-`frontend/dist`, installs the `ci-echo` demo plugin, and runs `zerodeckd` in the foreground on
-`http://127.0.0.1:1337` after `/healthz` and `/readyz` checks. Plugins, settings, data, logs,
-binaries, `dev.env` and the `bin/zd` CLI wrapper live in `./.dev-home` inside the checkout; no root
-is required and nothing is installed system-wide. Press `Ctrl-C` to stop the daemon. Use
-`./scripts/dev.sh doctor` for diagnostics, `./scripts/dev.sh logs` for the daemon log,
-`./scripts/dev.sh check` for the Blood checks and policy/version gates, `--build-only` to prepare and
-exit, or `--port 1338` if port `1337` is busy. The legacy `./scripts/dev-run.sh` entry point remains
-a compatibility shim that forwards to `./scripts/dev.sh run`. See the [Quickstart](quickstart.md) for
-all flags and the [Troubleshooting guide](troubleshooting.md) for common setup issues.
+> **Warning:** Do **not** run `steamos-readonly disable` or `pacman -S` on SteamOS; system packages
+> are wiped across SteamOS updates.
+
+**What works on stock SteamOS without root:**
+
+- Stock SteamOS ships neither Docker nor Blood `0.0.26` nor Clang/lld/OpenSSL/libsodium dev headers.
+  Building from source requires a compiler toolchain or Docker (`linux/amd64` images); without
+  either, use a prebuilt user-space runtime payload (`~7.7 MB`: `zerodeckd`, `zerodeck`,
+  `zerodeckctl`, `hosts/python`, `frontend/dist`) built on another Linux `x86_64` host.
+- Use `./scripts/dev bootstrap` to verify compiler prerequisites and install the pinned,
+  SHA-256-verified user-space Blood tarball (and, with `--native`, the pinned Node.js tarball and
+  `pnpm@12.29.0`), `./scripts/dev doctor` for grouped diagnostics (`[ok]`/`[warn]`/`[fail]`/`[info]`
+  with `fix:` lines), `--docker` to force container mode, `--native` to never start Docker,
+  `--port 1338` to coexist with Decky Loader, and `./scripts/dev logs -f` to follow the daemon log.
+- HTTP/WS endpoints run without Steam; the in-Steam QAM tab requires Steam CEF debugging
+  (`~/.steam/steam/.cef-enable-remote-debugging`) and a Steam restart.
+- Plugins, settings, data, logs, binaries, `dev.env` and the `bin/zd` CLI wrapper live in
+  `./.dev-home` inside the checkout (no root, nothing installed system-wide). Press `Ctrl-C` to
+  stop, or `./scripts/dev clean --yes` to remove local dev state.
+
+See the [Quickstart](quickstart.md) for the complete self-contained guide, prerequisites, disk
+footprint and `doctor` format, and the [Troubleshooting guide](troubleshooting.md) for common
+setup issues.
 
 ### Release installer (not yet available)
 
@@ -98,6 +108,8 @@ a usage error and `75` when a staged update requires starting the service.
 | Command | Needs `sudo`? | Effect |
 |---|---|---|
 | `zerodeck status`, `zerodeck status --json` | No | Read-only summary; private state is reported as not verified instead of guessed. |
+| `zerodeck url`, `zerodeck url --json` | No | Prints the resolved loopback daemon URL and health/ready/token endpoints (`ZERODECK_READY_URL`, then `ZERODECK_DEV_PORT`, then `http://127.0.0.1:1337`). |
+| `zerodeck token`, `zerodeck token --json` | No | Fetches the live daemon's ephemeral `X-Decky-Auth` token from `/auth/token`. |
 | `zerodeck restart` | Yes | Restarts the installed `zerodeck.service` through systemd. |
 | `zerodeck reset-cef`, `zerodeck reset-cef --json` | No | Resets CEF safe mode through the local daemon; accepts `--quiet` and `--json`. |
 | `zerodeck doctor`, `zerodeck doctor --json` | No | Read-only diagnostics; exits `1` only when a check fails. |
@@ -263,7 +275,7 @@ Do not paste the `X-Decky-Auth` token or a URL carrying `?auth=` into an issue.
 
 These commands apply to a managed installation created by the release installer. No Blood-era
 ZeroDeck release has been published yet; legacy pre-Blood `v0.1.x` builds are historical only, so a
-main build from `./scripts/dev.sh` has no signed channel to check.
+main build from `./scripts/dev` has no signed channel to check.
 
 The default channel is **Stable**. Beta is the continuous prerelease channel; `testing` remains for
 older installations. Previews are explicit, approved PR builds and are not a sandbox in Full scope.
@@ -360,8 +372,8 @@ sudo /home/.zerodeck/bin/zerodeckctl recover --discard-request   # only when not
 
 ### Remove a main build
 
-`./scripts/dev.sh` does not install anything system-wide. Stop it with `Ctrl-C`; run
-`./scripts/dev.sh clean` (pass `--yes` to skip the prompt) to stop the dev daemon and remove
+`./scripts/dev` does not install anything system-wide. Stop it with `Ctrl-C`; run
+`./scripts/dev clean` (pass `--yes` to skip the prompt) to stop the dev daemon and remove
 `./.dev-home`, including its dev plugins, settings and data.
 
 ### Release uninstall helper
@@ -434,7 +446,7 @@ The installer and `doctor` never change your SteamOS or Steam update channel.
    keep the output.
 2. Collect `sudo journalctl -u zerodeck -n 200 --no-pager`.
 3. Open an issue with the SteamOS version, Steam client channel, ZeroDeck version and what you
-   expected to happen. For a main build, include `./scripts/dev.sh doctor` output.
+   expected to happen. For a main build, include `./scripts/dev doctor` output.
 
 Security reports go through [GitHub Security Advisories](https://github.com/ygorsimoes/zerodeck/security/advisories/new),
 not public issues. See [SECURITY.md](../../SECURITY.md).

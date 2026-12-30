@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Smoke test for scripts/dev.sh:
 #   - `dev.sh --build-only` produces all three binaries, frontend/dist, dev.env and bin/zd
+#   - dev-cli-contracts.sh checks the delegated CLI contracts against the built binaries
 #   - a short `dev.sh run` session serves /healthz, /readyz (python_host_ready + frontend_ready)
 #     and /frontend/index.js; `zd status` and `zd doctor` run against the dev home
 #
 # Runtime selection: `ZERODECK_SMOKE_RUNTIME=auto|native|docker` or argv[1] = native|docker.
 #
 # Runnable from a checkout inside the pinned images:
-#   # Host with Docker and zerodeck-blood-dev:<pin>-verify + zerodeck-dev:local images:
+#   # Host with Docker and zerodeck-blood-dev:0.0.26 + zerodeck-frontend-build:local images:
 #   ZERODECK_SMOKE_RUNTIME=docker bash scripts/tests/dev-smoke.sh
 #   # Inside the dev image (native Blood + Node/pnpm; writable checkout mount for frontend/dist):
 #   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
@@ -47,6 +48,8 @@ cleanup() {
 trap cleanup EXIT
 
 bash "${ROOT}/scripts/tests/dev-options.sh"
+python3 "${ROOT}/scripts/tests/dev-terminal.py"
+bash "${ROOT}/scripts/tests/dev-bootstrap.sh"
 
 find_free_port() {
   local port=$((18000 + ($$ % 10000))) attempt=0
@@ -108,13 +111,21 @@ done
 [[ -f "${HOME_DIR}/dev.env" ]] || fail "missing ${HOME_DIR}/dev.env"
 [[ -x "${HOME_DIR}/bin/zd" ]] || fail "missing executable ${HOME_DIR}/bin/zd"
 [[ -f "${HOME_DIR}/plugins/ci-echo/plugin.json" ]] || fail "demo plugin ci-echo was not installed"
-for dir in bin plugins homebrew data settings logs update-root; do
+for dir in bin plugins data settings logs update-root; do
   [[ -d "${HOME_DIR}/${dir}" ]] || fail "missing dev-home directory ${HOME_DIR}/${dir}"
 done
+[[ ! -e "${HOME_DIR}/homebrew" ]] || fail "unused homebrew directory should not be created"
 FRONTEND_DIR="$(. "${HOME_DIR}/dev.env"; printf '%s' "${ZERODECK_FRONTEND_DIR:-}")"
 [[ -n "${FRONTEND_DIR}" ]] || fail "dev.env does not export ZERODECK_FRONTEND_DIR"
 [[ -f "${FRONTEND_DIR}/index.js" ]] || fail "missing built frontend bundle at ${FRONTEND_DIR}/index.js"
+[[ "${FRONTEND_DIR}" == "${HOME_DIR}/frontend-dist" ]] || fail "--home frontend leaked outside the dev home: ${FRONTEND_DIR}"
+grep -q '^export ZERODECK_READY_URL=' "${HOME_DIR}/dev.env" || fail "dev.env does not export ZERODECK_READY_URL"
+grep -q "http://127.0.0.1:${PORT}" "${HOME_DIR}/dev.env" || fail "dev.env ZERODECK_READY_URL does not use port ${PORT}"
+grep -q '^export ZERODECK_PYTHON_BIN=' "${HOME_DIR}/dev.env" || fail "dev.env does not export ZERODECK_PYTHON_BIN"
+if grep -q 'ZERODECK_DEV_PORT' "${HOME_DIR}/dev.env"; then fail "dev.env still exports dead ZERODECK_DEV_PORT"; fi
 [[ ! -e "${HOME_DIR}/frontend-src" ]] || fail "staged frontend-src was not removed after build"
+
+bash "${ROOT}/scripts/tests/dev-cli-contracts.sh" "${HOME_DIR}"
 
 "${ROOT}/scripts/dev.sh" run --home "${HOME_DIR}" --port "${PORT}" --no-cef-check "${DEV_ARGS[@]}" >"${RUN_LOG}" 2>&1 &
 DEV_PID=$!

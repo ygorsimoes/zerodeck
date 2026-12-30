@@ -1,0 +1,139 @@
+/// DX bootstrap daemon tests: PATH Python resolution, port validation, help exit codes, health
+/// and check-config next-step hints.
+namespace daemon
+
+priv fn dx_write_exec(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.bytes.of_str(contents)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path),
+        .ReadWriteCreateTrunc,
+        0o755u32,
+    )?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of())?
+}
+
+test "daemon help lists exit codes and port range; invalid port names the range" {
+    let env_map = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin".clone())])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env_map) } {
+        let help = help_text()
+        assert std.text.contains(help.clone(), "Exit codes:")
+        assert std.text.contains(help.clone(), "1  Runtime, healthcheck or check-config failure")
+        assert std.text.contains(help.clone(), "1..=65535")
+        match load_config(["--port", "99999"]) {
+            .Err(msg) => {
+                assert std.text.contains(msg.clone(), "1..65535")
+                assert std.text.contains(msg.clone(), "99999")
+            }
+            .Ok(_) => assert false,
+        }
+        match load_config(["--port=0"]) {
+            .Ok(cfg) => assert cfg.port == 0u16,
+            .Err(_) => assert false,
+        }
+        match load_config(["--port", "0"]) {
+            .Ok(cfg) => assert cfg.port == 0u16,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "healthcheck failure text names endpoint and next step" {
+    let text = healthcheck_failure_text("connect".clone(), "127.0.0.1:1337".clone(), "127.0.0.1:1337".clone())
+    assert std.text.contains(text.clone(), "http://127.0.0.1:1337/healthz")
+    assert std.text.contains(text.clone(), "next: is zerodeckd running?")
+    assert std.text.contains(text.clone(), "Decky Loader")
+    assert std.text.contains(text.clone(), "--port 1338")
+    assert std.text.contains(text.clone(), "./scripts/dev")
+    assert !std.text.contains(text.clone(), "./scripts/dev.sh")
+}
+
+test "python interpreter resolution searches PATH before standard locations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-daemon-pypath")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let custom = std.path.join(base, "custom-bin")
+        std.sys.Fs.make_dir_all(custom.clone())?
+        let py = std.path.join(custom.clone(), "python3")
+        dx_write_exec(py.clone(), "#!/bin/sh\nexit 0\n")?
+        let env_map = std.sys.EnvMap.from([("PATH", custom.clone())])?
+        let found: str = provide { std.sys.Env.Fixed(move env_map) } {
+            resolve_python_bin_with_path(.None)
+        }
+        assert found == py
+        let override: str = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", custom)])?) } {
+            resolve_python_bin_with_path(.Some("/custom/python".clone()))
+        }
+        assert override == "/custom/python"
+    }
+}
+
+test "check-config failure prints a next line and no startup summary" {
+    provide {
+        storage.SafeFsHost,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.Unix.Live,
+        processes.SpawnHost,
+        notify.NotifyHost,
+        gateway_fetch.LiteralResolver,
+        tls_native.TlsHost,
+        tls_native.NativeTls,
+    } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-daemon-checkcfg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let cfg = DaemonConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            unprivileged_path: base.clone(),
+            privileged_path: base.clone(),
+            user_home: base.clone(),
+            plugins_dir: "${base}/plugins",
+            settings_dir: "${base}/settings",
+            runtime_dir: "${base}/data",
+            log_dir: "${base}/logs",
+            python_bin: "/usr/bin/python3",
+            python_host_dir: "${base}/no-such-host",
+            version: "0.1.7",
+            build_id: "dx-check-config",
+            invocation_id: "",
+            safe_mode: false,
+            check_config: true,
+            healthcheck: false,
+            host_uid: .None,
+            host_gid: .None,
+        }
+        let code = run_daemon_with_ready(cfg, -1i32)
+        assert code == 1i32
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert std.text.contains(err.clone(), "check-config failed:")
+        assert std.text.contains(err.clone(), "next: set ZERODECK_PYTHON_HOST")
+        assert std.text.contains(err.clone(), "--python-host")
+        assert !std.text.contains(err.clone(), "zerodeckd starting")
+    }
+}
+
+test "daemon user-space data default honors XDG_DATA_HOME and HOME" {
+    let env_xdg = std.sys.EnvMap.from([
+        ("XDG_DATA_HOME", "/xdg/data".clone()),
+        ("HOME", "/home/deck".clone()),
+    ])?
+    let xdg: str = provide { std.sys.Env.Fixed(move env_xdg) } {
+        daemon_user_data_zerodeck()
+    }
+    assert xdg == "/xdg/data/zerodeck"
+    let env_home = std.sys.EnvMap.from([("HOME", "/home/deck".clone())])?
+    let home: str = provide { std.sys.Env.Fixed(move env_home) } {
+        daemon_user_data_zerodeck()
+    }
+    assert home == "/home/deck/.local/share/zerodeck"
+}

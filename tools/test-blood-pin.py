@@ -27,6 +27,8 @@ OLD_COMMIT = "3" * 40
 NEW_AMD64 = "a" * 64
 NEW_ARM64 = "b" * 64
 NEW_COMMIT = "4" * 40
+PNPM_VERSION = "12.29.0"
+PNPM_SHA256 = "c" * 64
 
 
 def write_file(root: Path, relative: str, content: str) -> Path:
@@ -60,8 +62,23 @@ def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def node_toolchain_text(
+    pnpm_version: str = PNPM_VERSION,
+    pnpm_sha: str = PNPM_SHA256,
+) -> str:
+    return (
+        "# node toolchain pin\n"
+        "NODE_VERSION=26.15.1\n"
+        "NODE_SHA256_AMD64=" + "d" * 64 + "\n"
+        "NODE_SHA256_ARM64=" + "e" * 64 + "\n"
+        f"PNPM_VERSION={pnpm_version}\n"
+        f"PNPM_SHA256={pnpm_sha}\n"
+    )
+
+
 def make_check_fixture(root: Path) -> None:
     write_file(root, "tools/blood/toolchain.env", pin_text())
+    write_file(root, "tools/node-toolchain.env", node_toolchain_text())
     write_file(
         root,
         "workspace.blood",
@@ -69,10 +86,20 @@ def make_check_fixture(root: Path) -> None:
     )
     write_file(
         root,
+        "package.json",
+        '{\n  "name": "zerodeck",\n  "private": true,\n  "packageManager": "pnpm@12.29.0"\n}\n',
+    )
+    write_file(
+        root,
         "Dockerfile",
         "FROM ubuntu:26.04 AS blood\n"
+        "ARG PNPM_VERSION=12.29.0\n"
+        f"ARG PNPM_SHA256={PNPM_SHA256}\n"
         "COPY tools/blood/toolchain.env /tmp/blood-toolchain.env\n"
-        "RUN set -eu; . /tmp/blood-toolchain.env; echo ${BLOOD_VERSION}\n",
+        "RUN set -eu; . /tmp/blood-toolchain.env; echo ${BLOOD_VERSION}\n"
+        "RUN tarball=/tmp/pnpm-${PNPM_VERSION}.tgz; "
+        'echo "${PNPM_SHA256}  ${tarball}" | sha256sum -c -; '
+        'npm install --global "${tarball}"\n',
     )
     write_file(
         root,
@@ -91,9 +118,14 @@ def make_check_fixture(root: Path) -> None:
         root,
         "scripts/dev.sh",
         "#!/usr/bin/env bash\n"
+        'PNPM_VERSION="12.29.0"\n'
+        'PNPM_SHA256="__PNPM_SHA__"\n'
+        'pnpm_tarball="pnpm-${PNPM_VERSION}.tgz"\n'
         'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
         'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n'
-        'BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:${BLOOD_VERSION}}"\n',
+        'BLOOD_IMAGE="${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:${BLOOD_VERSION}}"\n'.replace(
+            "__PNPM_SHA__", PNPM_SHA256
+        ),
     )
     write_file(
         root,
@@ -446,6 +478,171 @@ class CheckTests(unittest.TestCase):
         text = action.read_text(encoding="utf-8")
         action.write_text(text.replace("steps.pin.outputs.version", "steps.other.outputs.version"))
         self.assert_fails("steps.pin.outputs.version")
+
+    def test_dockerfile_pnpm_drift_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("ARG PNPM_VERSION=12.29.0", "ARG PNPM_VERSION=12.28.0"))
+        self.assert_fails("Dockerfile PNPM_VERSION", "does not match package.json")
+
+    def test_dockerfile_pnpm_sha_drift_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(
+            text.replace(
+                f"ARG PNPM_SHA256={PNPM_SHA256}",
+                f"ARG PNPM_SHA256={'d' * 64}",
+            )
+        )
+        self.assert_fails("Dockerfile PNPM_SHA256", "does not match tools/node-toolchain.env")
+
+    def test_dockerfile_missing_pnpm_sha_arg_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace(f"ARG PNPM_SHA256={PNPM_SHA256}\n", ""))
+        self.assert_fails("Dockerfile must declare ARG PNPM_SHA256")
+
+    def test_dockerfile_missing_pnpm_tarball_download_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("pnpm-${PNPM_VERSION}.tgz", "pnpm.tgz"))
+        self.assert_fails("Dockerfile must download the pinned pnpm-${PNPM_VERSION}.tgz tarball")
+
+    def test_dockerfile_missing_pnpm_checksum_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("sha256sum -c -", "true"))
+        self.assert_fails("Dockerfile must verify the pnpm tarball")
+
+    def test_dockerfile_npm_registry_pnpm_install_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        with dockerfile.open("a", encoding="utf-8") as handle:
+            handle.write('RUN npm install --global "pnpm@${PNPM_VERSION}"\n')
+        self.assert_fails("Dockerfile must install pnpm from the verified tarball")
+
+    def test_dev_script_pnpm_drift_fails(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        text = script.read_text(encoding="utf-8")
+        script.write_text(text.replace('PNPM_VERSION="12.29.0"', 'PNPM_VERSION="12.28.0"'))
+        self.assert_fails("scripts/dev.sh PNPM_VERSION", "does not match package.json")
+
+    def test_dev_script_reading_package_json_passes(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'PNPM_VERSION=""\n'
+            'PNPM_VERSION="$(sed -n \'s/.*"packageManager".*"pnpm@\\([^"]*\\)".*/\\1/p\' package.json)"\n'
+            f'PNPM_SHA256="{PNPM_SHA256}"\n'
+            'pnpm_tarball="pnpm-${PNPM_VERSION}.tgz"\n'
+            'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
+            'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n',
+            encoding="utf-8",
+        )
+        result = run_cli("check", "--repo-root", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_dev_script_without_pnpm_pin_check_fails(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'PNPM_VERSION="12.29.0"\n'
+            'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
+            'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n',
+            encoding="utf-8",
+        )
+        self.assert_fails("scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256")
+
+    def test_dev_script_without_pnpm_tarball_download_fails(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'PNPM_VERSION="12.29.0"\n'
+            f'PNPM_SHA256="{PNPM_SHA256}"\n'
+            'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
+            'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n',
+            encoding="utf-8",
+        )
+        self.assert_fails("scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball")
+
+    def test_dev_script_lib_module_pnpm_drift_fails(self) -> None:
+        write_file(
+            self.root,
+            "scripts/lib/dev-bootstrap.sh",
+            '#!/usr/bin/env bash\nPNPM_VERSION="12.28.0"\n',
+        )
+        self.assert_fails("scripts/dev.sh PNPM_VERSION", "12.28.0")
+
+    def test_dev_script_lib_module_pnpm_tarball_split_passes_and_fails_closed(self) -> None:
+        script = self.root / "scripts/dev.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'PNPM_VERSION=""\n'
+            'PNPM_VERSION="$(sed -n \'s/.*"packageManager".*"pnpm@\\([^"]*\\)".*/\\1/p\' package.json)"\n'
+            'TOOLCHAIN_ENV="${ROOT}/tools/blood/toolchain.env"\n'
+            'BLOOD_VERSION="$(sed -n \'s/^BLOOD_VERSION=//p\' "${TOOLCHAIN_ENV}" | head -n 1)"\n',
+            encoding="utf-8",
+        )
+        module = write_file(
+            self.root,
+            "scripts/lib/dev-bootstrap.sh",
+            "#!/usr/bin/env bash\n"
+            f'PNPM_SHA256="{PNPM_SHA256}"\n'
+            'pnpm_tarball="${CACHE_HOST}/downloads/pnpm-${PNPM_VERSION}.tgz"\n',
+        )
+        result = run_cli("check", "--repo-root", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        module.write_text("#!/usr/bin/env bash\n# removed\n", encoding="utf-8")
+        self.assert_fails("scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256")
+        module.write_text(
+            "#!/usr/bin/env bash\n"
+            f'PNPM_SHA256="{PNPM_SHA256}"\n',
+            encoding="utf-8",
+        )
+        self.assert_fails("scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball")
+
+    def test_dev_script_lib_module_literal_tag_fails(self) -> None:
+        write_file(
+            self.root,
+            "scripts/lib/dev-runtime.sh",
+            "#!/usr/bin/env bash\n# zerodeck-blood-dev:0.0.25\n",
+        )
+        self.assert_fails("scripts/lib/dev-runtime.sh", "hardcoded")
+
+    def test_node_toolchain_invalid_or_missing_pnpm_pin_fails(self) -> None:
+        write_file(
+            self.root,
+            "tools/node-toolchain.env",
+            node_toolchain_text(pnpm_sha="not-a-digest"),
+        )
+        self.assert_fails("PNPM_SHA256", "64 hex")
+
+        write_file(
+            self.root,
+            "tools/node-toolchain.env",
+            "NODE_VERSION=26.15.1\n"
+            f"NODE_SHA256_AMD64={'d' * 64}\n"
+            f"NODE_SHA256_ARM64={'e' * 64}\n",
+        )
+        self.assert_fails("missing pin key PNPM_VERSION", "missing pin key PNPM_SHA256")
+
+    def test_node_toolchain_pnpm_version_drift_fails(self) -> None:
+        write_file(
+            self.root,
+            "tools/node-toolchain.env",
+            node_toolchain_text(pnpm_version="12.28.0"),
+        )
+        self.assert_fails(
+            "tools/node-toolchain.env PNPM_VERSION",
+            "does not match package.json pnpm@12.29.0",
+        )
+
+    def test_missing_node_toolchain_env_fails(self) -> None:
+        (self.root / "tools/node-toolchain.env").unlink()
+        self.assert_fails("missing pin file tools/node-toolchain.env")
+
+    def test_missing_pnpm_declarations_fail(self) -> None:
+        (self.root / "package.json").write_text('{"name": "zerodeck"}\n', encoding="utf-8")
+        self.assert_fails("package.json", "packageManager pnpm@")
 
     def test_invalid_pin_values_fail(self) -> None:
         write_file(self.root, "tools/blood/toolchain.env", pin_text(amd64="abc"))

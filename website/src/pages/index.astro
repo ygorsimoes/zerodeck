@@ -61,7 +61,7 @@ const features = [
   {
     title: 'Fast and small',
     description:
-      `Pre-Blood baseline (macOS arm64): 62 ms p95 startup and 9.4 MiB idle memory. The current Blood ${readBloodToolchain()} Linux x86_64 release binary is 2.9 MiB. The performance budgets document the scope, measurements and how to reproduce them.`,
+      `Pre-Blood baseline (macOS arm64): 62 ms p95 startup and 9.4 MiB idle memory. The current Blood ${readBloodToolchain()} Linux x86_64 release binary is 3.0 MiB. The performance budgets document the scope, measurements and how to reproduce them.`,
     href: performanceBudgets,
     linkLabel: 'Performance budgets',
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>`,
@@ -223,7 +223,7 @@ const steps = [
               >
                 <path d="m4 10.5 4 4 8-9"></path>
               </svg>
-              <span>Builds the daemon, CLI, controller and frontend with host Blood or the pinned Docker image.</span>
+              <span>Builds from source with a compiler toolchain or Docker; on stock SteamOS without either, use a prebuilt bundle (never disable <code>steamos-readonly</code>).</span>
             </li>
             <li class="flex gap-2.5">
               <svg
@@ -253,7 +253,7 @@ const steps = [
               >
                 <path d="m4 10.5 4 4 8-9"></path>
               </svg>
-              <span>Pre-alpha: the native QAM tab awaits physical verification; the overlay is the fallback.</span>
+              <span>Pre-alpha: HTTP/WS endpoints work without Steam, while the native QAM tab requires Steam CEF debugging and physical verification; the overlay is the fallback.</span>
             </li>
           </ul>
           <div class="mt-6 flex flex-wrap gap-x-5 gap-y-2 text-sm font-medium">
@@ -278,7 +278,7 @@ const steps = [
               href={DEV_SCRIPT_URL}
               class="font-mono text-xs text-fd-muted-foreground underline underline-offset-2 hover:text-fd-foreground"
             >
-              dev.sh
+              dev
             </a>
           </div>
           <div class="p-4 sm:p-5">

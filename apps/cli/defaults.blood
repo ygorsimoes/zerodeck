@@ -1,0 +1,161 @@
+/// Resolved user-space and managed default paths for the public `zerodeck` CLI.
+///
+/// Non-managed installs default to XDG user directories
+/// (`${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`, cache/state under their XDG bases);
+/// the root-owned `/home/.zerodeck` and `/home/deck/homebrew` paths remain the managed fallback.
+namespace zerodeck_cli
+
+/// Inputs used to resolve CLI defaults without touching the environment directly.
+@derive(Eq)
+pub struct DefaultsInput {
+    pub euid: u32,
+    pub home: str,
+    pub xdg_data_home: Option<str>,
+    pub xdg_cache_home: Option<str>,
+    pub xdg_state_home: Option<str>,
+    pub update_root: Option<str>,
+    pub controller: Option<str>,
+    pub unprivileged_path: Option<str>,
+    pub dev_home: Option<str>,
+    pub managed_root_exists: bool,
+}
+
+fn defaults_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn defaults_join(base: str, child: str) -> str {
+    if base.len == 0u64 {
+        return child.clone()
+    }
+    if base.byte(base.len - 1u64) == 47u8 {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+fn defaults_xdg_base(explicit: Option<str>, home: str, rel: str) -> str {
+    match defaults_nonempty(explicit) {
+        .Some(base) => base,
+        .None => if home.len > 0u64 {
+            defaults_join(home.clone(), rel)
+        } else {
+            ""
+        },
+    }
+}
+
+/// Resolves `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`.
+pub fn resolve_user_data_dir(input: DefaultsInput) -> str {
+    let base: str = defaults_xdg_base(
+        input.xdg_data_home.clone(),
+        input.home.clone(),
+        ".local/share".clone(),
+    )
+    if base.len == 0u64 {
+        return "/home/.zerodeck".clone()
+    }
+    defaults_join(base, "zerodeck".clone())
+}
+
+/// Resolves `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck`.
+pub fn resolve_user_cache_dir(input: DefaultsInput) -> str {
+    let base: str = defaults_xdg_base(
+        input.xdg_cache_home.clone(),
+        input.home.clone(),
+        ".cache".clone(),
+    )
+    if base.len == 0u64 {
+        return "/home/.cache/zerodeck".clone()
+    }
+    defaults_join(base, "zerodeck".clone())
+}
+
+/// Resolves `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck`.
+pub fn resolve_user_state_dir(input: DefaultsInput) -> str {
+    let base: str = defaults_xdg_base(
+        input.xdg_state_home.clone(),
+        input.home.clone(),
+        ".local/state".clone(),
+    )
+    if base.len == 0u64 {
+        return "/home/.local/state/zerodeck".clone()
+    }
+    defaults_join(base, "zerodeck".clone())
+}
+
+/// Resolves the update root, controller path and homebrew directory for the CLI.
+pub fn resolve_defaults(input: DefaultsInput) -> EnvDefaults {
+    let data_dir: str = resolve_user_data_dir(input.clone())
+    let is_managed: bool = input.managed_root_exists || input.euid == 0u32
+    let dev_home: Option<str> = defaults_nonempty(input.dev_home.clone())
+    let root: str = match defaults_nonempty(input.update_root.clone()) {
+        .Some(r) => r,
+        .None => match dev_home.clone() {
+            .Some(dev) => defaults_join(dev, "update-root".clone()),
+            .None => if is_managed {
+                DEFAULT_ROOT.clone()
+            } else {
+                data_dir.clone()
+            },
+        },
+    }
+    let controller: str = match defaults_nonempty(input.controller.clone()) {
+        .Some(c) => c,
+        .None => match dev_home.clone() {
+            .Some(dev) => defaults_join(defaults_join(dev, "bin".clone()), "zerodeckctl".clone()),
+            .None => defaults_join(defaults_join(root.clone(), "bin".clone()), "zerodeckctl".clone()),
+        },
+    }
+    let homebrew: str = match defaults_nonempty(input.unprivileged_path.clone()) {
+        .Some(p) => p,
+        .None => match dev_home {
+            .Some(dev) => dev,
+            .None => if is_managed {
+                DEFAULT_HOMEBREW.clone()
+            } else {
+                data_dir
+            },
+        },
+    }
+    EnvDefaults { root, controller, homebrew }
+}
+
+/// Reads process environment values, effective UID and the managed-root marker.
+pub fn load_env_defaults() -> EnvDefaults needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let euid: u32 = match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => 1000u32,
+    }
+    let managed_root_exists: bool = match (try std.sys.Fs.exists(DEFAULT_ROOT.clone())) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+    resolve_defaults(DefaultsInput {
+        euid,
+        home,
+        xdg_data_home: std.sys.Env.var("XDG_DATA_HOME"),
+        xdg_cache_home: std.sys.Env.var("XDG_CACHE_HOME"),
+        xdg_state_home: std.sys.Env.var("XDG_STATE_HOME"),
+        update_root: std.sys.Env.var("ZERODECK_UPDATE_ROOT"),
+        controller: std.sys.Env.var("ZERODECK_CONTROLLER"),
+        unprivileged_path: std.sys.Env.var("UNPRIVILEGED_PATH"),
+        dev_home: std.sys.Env.var("ZERODECK_DEV_HOME"),
+        managed_root_exists,
+    })
+}
+
+/// True when the resolved environment identifies a user-owned development home.
+pub fn is_dev_home_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ZERODECK_DEV_HOME") {
+        .Some(v) => v.len > 0u64,
+        .None => false,
+    }
+}

@@ -15,6 +15,7 @@ Package {
         Dep { name: "gateway_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "inventory", caps: [] }
+        Dep { name: "network_policy", caps: [] }
         Dep { name: "notify", caps: [], allow_ffi: true }
         Dep { name: "plugins", caps: [] }
         Dep { name: "processes", caps: [], allow_ffi: true }
@@ -22,6 +23,7 @@ Package {
         Dep { name: "steam", caps: [] }
         Dep { name: "steam_bundle", caps: [] }
         Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
+        Dep { name: "storage_pure", caps: [] }
         Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
         Dep { name: "ws_session", caps: [] }
     ]

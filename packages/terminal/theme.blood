@@ -27,6 +27,20 @@ pub struct Theme {
     pub colored: bool,
 }
 
+/// Explicit color policy shared by CLI and installer presentation.
+///
+/// `Auto` follows the terminal facts (stdout TTY, non-empty `NO_COLOR`, `TERM=dumb`, non-empty `CI`);
+/// `Always` forces color for explicit `--color`; `Never` disables it for `--no-color` or
+/// non-interactive output. `std.sys.ColorMode.is_enabled` in Blood 0.0.26 requires
+/// `{ std.sys.Env, std.sys.Stdio, std.os.Libc }` caps, so this pure package keeps its own policy
+/// and hosts pass the real environment/TTY facts; `packages/terminal` stays `caps: []`.
+@derive(Copy, Eq)
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
 /// Red channel of the ZeroDeck brand accent (true-color SGR).
 pub const BRAND_ACCENT_R: u8 = 255u8
 /// Green channel of the ZeroDeck brand accent (true-color SGR).
@@ -52,6 +66,203 @@ pub fn Theme.monochrome() -> Theme {
 /// Whether the theme emits RGB colors rather than monochrome attributes.
 pub fn Theme.is_colored(t: Theme) -> bool {
     t.colored
+}
+
+/// Resolves the shared color policy from `mode` and the host-supplied terminal facts.
+///
+/// `Auto` enables color only on a stdout TTY with `NO_COLOR` unset, `TERM` not `dumb` and `CI`
+/// unset; `Always` overrides the environment; `Never` always disables.
+pub fn ColorMode.enabled(
+    mode: ColorMode,
+    stdout_tty: bool,
+    no_color_env: bool,
+    term_dumb: bool,
+    ci_env: bool,
+) -> bool {
+    match mode {
+        .Never => false,
+        .Always => true,
+        .Auto => stdout_tty && !no_color_env && !term_dumb && !ci_env,
+    }
+}
+
+/// Builds a theme from the shared color policy and host-supplied terminal facts.
+pub fn Theme.from_policy(
+    mode: ColorMode,
+    stdout_tty: bool,
+    no_color_env: bool,
+    term_dumb: bool,
+    ci_env: bool,
+) -> Theme {
+    Theme.resolve(mode.enabled(stdout_tty, no_color_env, term_dumb, ci_env))
+}
+
+/// Wraps `text` in the theme's SGR prefix/suffix for `style`; monochrome themes return `text`
+/// unchanged so non-color output stays byte-for-byte plain with no ANSI escapes.
+pub fn Theme.paint(t: Theme, style: Style, text: str) -> str {
+    if !t.colored {
+        return text.clone()
+    }
+    let prefix = t.sgr(style)
+    if prefix.len == 0u64 {
+        return text.clone()
+    }
+    "${prefix}${text}${RESET}"
+}
+
+fn count_leading_spaces(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len && line.byte(n) == 32u8 {
+        n = n + 1u64
+    }
+    n
+}
+
+fn find_double_space(text: str) -> Option<u64> {
+    if text.len < 3u64 {
+        return .None
+    }
+    let limit = text.len - 1u64
+    let i = 0u64
+    while i < limit {
+        if text.byte(i) == 32u8 && text.byte(i + 1u64) == 32u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn style_help_line(t: Theme, line: str, first: bool) -> str {
+    if line.len == 0u64 {
+        return "".clone()
+    }
+    if first {
+        return t.paint(.Accent, line)
+    }
+    if line.starts_with("Usage:") {
+        let head = t.paint(.Info, "Usage:".clone())
+        return "${head}${line[6u64..line.len].clone()}"
+    }
+    let indent = count_leading_spaces(line.clone())
+    let trimmed = line[indent..line.len].clone()
+    if indent == 0u64 && trimmed.ends_with(":") {
+        return t.paint(.Info, trimmed)
+    }
+    if trimmed.starts_with("next:")
+        || trimmed.starts_with("fix:")
+        || trimmed.starts_with("hint:")
+        || trimmed.starts_with("tip:")
+    {
+        let label_len: u64 = if trimmed.starts_with("next:") || trimmed.starts_with("hint:") {
+            5u64
+        } else {
+            4u64
+        }
+        let label = trimmed[0u64..label_len].clone()
+        let rest = trimmed[label_len..trimmed.len].clone()
+        let leading = line[0u64..indent].clone()
+        return "${leading}${t.paint(.Accent, label)}${t.paint(.Info, rest)}"
+    }
+    if indent >= 2u64 && !trimmed.starts_with("(") {
+        match find_double_space(trimmed.clone()) {
+            .Some(pos) => {
+                if pos > 0u64 {
+                    let token = trimmed[0u64..pos].clone()
+                    let rest = trimmed[pos..trimmed.len].clone()
+                    let leading = line[0u64..indent].clone()
+                    return "${leading}${t.paint(.Accent, token)}${rest}"
+                }
+            }
+            .None => {
+                if indent == 2u64 {
+                    return t.paint(.Muted, line)
+                }
+            }
+        }
+    }
+    line.clone()
+}
+
+/// Styles conventional help text with semantic roles while preserving every visible byte.
+///
+/// Monochrome themes return `text` unchanged. Colored output highlights the title, usage and
+/// headings, command/option tokens, and `next:`/`fix:` hints; stripping SGR yields `text`.
+pub fn Theme.style_help(t: Theme, text: str) -> str {
+    if !t.colored {
+        return text.clone()
+    }
+    let parts = std.text.split(text, "\n")
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(style_help_line(t, parts[i].clone(), i == 0u64))
+        i = i + 1u64
+    }
+    out
+}
+
+fn is_hint_label(trimmed: str) -> bool {
+    trimmed.starts_with("next:")
+        || trimmed.starts_with("fix:")
+        || trimmed.starts_with("hint:")
+        || trimmed.starts_with("tip:")
+}
+
+fn style_error_line(t: Theme, line: str, first: bool) -> str {
+    if first && line.len > 0u64 {
+        return t.paint(.Danger, line)
+    }
+    let indent = count_leading_spaces(line.clone())
+    let trimmed = line[indent..line.len].clone()
+    if trimmed.len == 0u64 {
+        return "".clone()
+    }
+    if is_hint_label(trimmed) {
+        let label_len: u64 = if trimmed.starts_with("next:") || trimmed.starts_with("hint:") {
+            5u64
+        } else {
+            4u64
+        }
+        let label = trimmed[0u64..label_len].clone()
+        let rest = trimmed[label_len..trimmed.len].clone()
+        let leading = line[0u64..indent].clone()
+        return "${leading}${t.paint(.Accent, label)}${t.paint(.Info, rest)}"
+    }
+    if trimmed.starts_with("detail:") {
+        let label = trimmed[0u64..7u64].clone()
+        let rest = trimmed[7u64..trimmed.len].clone()
+        let leading = line[0u64..indent].clone()
+        return "${leading}${t.paint(.Muted, label)}${rest}"
+    }
+    if trimmed.starts_with("Run ") || trimmed.starts_with("Usage:") {
+        return t.paint(.Muted, line)
+    }
+    line.clone()
+}
+
+/// Styles a multi-line CLI error/hint message: first line red, hint labels accent, metadata muted.
+///
+/// Monochrome themes return `text` unchanged, preserving the plain contract (`[ok]`/`[warn]`/
+/// `[fail]`, `fix:` bullets, `next:` lines) with no ANSI escapes.
+pub fn Theme.style_error(t: Theme, text: str) -> str {
+    if !t.colored {
+        return text.clone()
+    }
+    let parts = std.text.split(text, "\n")
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(style_error_line(t, parts[i].clone(), i == 0u64))
+        i = i + 1u64
+    }
+    out
 }
 
 /// SGR prefix for `style`. Always ends with `\x1b[0m` reset when non-empty; `Normal` is empty.

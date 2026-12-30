@@ -13,7 +13,7 @@ test('landing page shows the build-from-main command, copy control and feature g
   await page.goto('/zerodeck/');
   const command = page.getByTestId('install-command');
   await expect(command).toContainText('git clone https://github.com/ygorsimoes/zerodeck.git');
-  await expect(command).toContainText('./scripts/dev.sh');
+  await expect(command).toContainText('./scripts/dev');
   await expect(page.locator('body')).toContainText(
     'No Blood-era ZeroDeck release has been published yet',
   );
@@ -182,7 +182,7 @@ test('download page shows the build-from-main command and pre-release notice', a
   await page.goto('/zerodeck/download/');
   const command = page.getByTestId('install-command');
   await expect(command).toContainText('git clone https://github.com/ygorsimoes/zerodeck.git');
-  await expect(command).toContainText('./scripts/dev.sh');
+  await expect(command).toContainText('./scripts/dev');
   await expect(page.locator('body')).toContainText(
     'No Blood-era ZeroDeck release has been published yet',
   );
@@ -254,7 +254,7 @@ test.describe('without JavaScript', () => {
     await expect(page.getByRole('heading', { level: 1 })).toContainText(
       'A stupidly fast plugin loader for Steam Deck.',
     );
-    await expect(page.getByTestId('install-command')).toContainText('./scripts/dev.sh');
+    await expect(page.getByTestId('install-command')).toContainText('./scripts/dev');
     await expect(page.locator('body')).toContainText('Select the command');
   });
 });

@@ -39,7 +39,7 @@ run_expect() {
 }
 
 help_out="$("${DEV}" --help)"
-[[ "${help_out}" == *"Global options"* && "${help_out}" == *"--native"* ]] || fail "--help is missing options reference"
+[[ "${help_out}" == *"Global options"* && "${help_out}" == *"--native"* && "${help_out}" == *"--no-color"* ]] || fail "--help is missing options reference"
 
 # Global flags are accepted before the subcommand.
 empty_home="${WORK}/empty-home"
@@ -67,6 +67,13 @@ run_expect 2 "-f/--follow is only valid for logs" "${DEV}" doctor -f
 run_expect 2 "--docker/--native is only valid for run, setup, check or doctor" "${DEV}" logs --native --home "${WORK}/logs-home"
 run_expect 2 "unknown subcommand: nope" "${DEV}" nope
 run_expect 2 "unexpected argument" "${DEV}" --native doctor extra
+run_expect 2 "the argument '--docker' cannot be used with '--native'" "${DEV}" --docker --native doctor
+run_expect 2 "the argument '--docker' cannot be used with '--native'" "${DEV}" doctor --native --docker
+
+# An empty HOME without the required XDG data directory fails early with an actionable error.
+run_expect 1 "HOME is unset and XDG_DATA_HOME is empty" \
+  env -u HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
+  "${DEV}" --home "${WORK}/empty-home-env" doctor
 
 # clean refuses unsafe dev-home paths before touching or deleting anything.
 unsafe_paths=("/" "/tmp" "/home" "/root" "${ROOT}" "$(dirname "${ROOT}")")

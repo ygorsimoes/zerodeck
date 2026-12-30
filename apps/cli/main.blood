@@ -15,23 +15,37 @@ fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-fn emit_outcome(outcome: ExecOutcome) needs { std.sys.Stdio, std.sys.Process } {
+fn emit_outcome(
+    outcome: ExecOutcome,
+    url_plain: bool,
+    theme: terminal.Theme,
+    width: u64,
+) needs { std.sys.Stdio, std.sys.Process } {
     if outcome.stdout.len > 0u64 {
+        let text: str = if url_plain {
+            url_output_themed(theme, outcome.stdout)
+        } else {
+            outcome.stdout
+        }
         try {
-            std.sys.Stdio.write_out(outcome.stdout)?
+            std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
         } catch {
             std.sys.IoError { .. } => {}
         }
     }
     if outcome.stderr.len > 0u64 {
         try {
-            std.sys.Stdio.write_err_bytes(outcome.stderr)?
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str(outcome.stderr).view_of())?
         } catch {
             std.sys.IoError { .. } => {}
         }
     }
     match outcome.error_message {
-        .Some(message) => std.sys.Stdio.eprintln("zerodeck: ${message}"),
+        .Some(message) => {
+            let plain = "zerodeck: ${message}"
+            let wrapped = wrap_output(plain, width)
+            std.sys.Stdio.eprintln(terminal.Theme.style_error(theme, wrapped))
+        }
         .None => {}
     }
     if outcome.exit_code != 0u8 {
@@ -39,13 +53,8 @@ fn emit_outcome(outcome: ExecOutcome) needs { std.sys.Stdio, std.sys.Process } {
     }
 }
 
-fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
-    let d = EnvDefaults.default()
-    EnvDefaults {
-        root: std.sys.Env.var("ZERODECK_UPDATE_ROOT").unwrap_or(d.root),
-        controller: std.sys.Env.var("ZERODECK_CONTROLLER").unwrap_or(d.controller),
-        homebrew: std.sys.Env.var("UNPRIVILEGED_PATH").unwrap_or(d.homebrew),
-    }
+fn read_env_defaults() -> EnvDefaults needs { std.sys.Env, std.sys.Fs } {
+    load_env_defaults()
 }
 
 /// Entry point for `zerodeck`: parses argv with environment-backed defaults, serves
@@ -55,22 +64,33 @@ fn read_env_defaults() -> EnvDefaults needs { std.sys.Env } {
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Tty } {
     let args = std.os.args()
     let env = read_env_defaults()
-    match parse_with_env(args.view_of(), env) {
+    match parse_with_env(args.view_of(), env.clone()) {
         .Ok(.Help { target, .. }) => {
-            write_stdout_line(help_text(target))
+            let theme = theme_from_args(args.view_of())
+            let plain = help_text_with_defaults(target, env)
+            let wrapped = wrap_output(plain, current_terminal_width())
+            write_stdout_line(terminal.Theme.style_help(theme, wrapped))
         }
         .Ok(.Version { .. }) => {
-            write_stdout_line(version_text(contracts.version.DECLARED_VERSION))
+            let theme = theme_from_args(args.view_of())
+            write_stdout_line(version_text_themed(theme, contracts.version.DECLARED_VERSION))
         }
         .Ok(cmd) => {
+            let flags_view = cmd.flags()
+            let url_plain = match cmd.clone() {
+                .Url { flags, .. } => !flags.json,
+                _ => false,
+            }
             let paths: TargetPaths = load_target_paths()
-            let env: TargetEnv = load_target_env(paths)
+            let target_env: TargetEnv = load_target_env(paths.clone())
+            let theme = theme_for_tty(flags_view, target_env.stdout_tty)
+            let width = terminal_width(target_env.stdout_tty)
             let outcome: ExecOutcome = match cmd {
                 .Dashboard { flags: flags_view } => {
                     let flags = flags_view.clone()
                     if flags.json {
-                        execute_command(.Status { flags }, paths, env)
-                    } else if !env.stdin_tty || !env.stdout_tty {
+                        execute_command(.Status { flags }, paths, target_env)
+                    } else if !target_env.stdin_tty || !target_env.stdout_tty {
                         ExecOutcome {
                             exit_code: 1u8,
                             stdout: "".clone(),
@@ -78,15 +98,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
                             error_message: .Some(NOT_A_TERMINAL_MESSAGE.clone()),
                         }
                     } else {
-                        run_dashboard_command(flags, env)
+                        run_dashboard_command(flags, target_env)
                     }
                 }
-                _ => execute_command(cmd, paths, env),
+                _ => execute_command(cmd, paths, target_env),
             }
-            emit_outcome(outcome)
+            emit_outcome(outcome, url_plain, theme, width)
         }
         .Err(err) => {
-            std.sys.Stdio.eprintln(usage_error(err))
+            let theme = theme_from_args(args.view_of())
+            let plain = usage_error(err.clone())
+            let wrapped = wrap_output(plain, current_terminal_width())
+            std.sys.Stdio.eprintln(terminal.Theme.style_error(theme, wrapped))
             std.sys.Process.exit(err.exit_code.code())
         }
     }

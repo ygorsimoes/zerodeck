@@ -3,19 +3,18 @@
 Symptom → cause → exact fix for common local-development, Steam Deck, Docker, Blood, and CLI issues.
 If you have not completed setup yet, start with the [Contributor quickstart](quickstart.md).
 
-## Port `1337` already in use
+## Port `1337` already in use (Decky Loader)
 
-- **Symptom:** `dev: error: port 1337 on 127.0.0.1 is already in use (Decky Loader or another
-  zerodeckd may be running)` or `zerodeckd port 127.0.0.1:1337 is already in use (stop Decky Loader or
-  another zerodeckd, or pass --port <N>)`.
-- **Cause:** Decky Loader or another `zerodeckd` process is bound to `127.0.0.1:1337`.
+- **Symptom:** `dev: error: port 1337 on 127.0.0.1 is already in use (Decky Loader or another zerodeckd may be running)` (from `./scripts/dev`) or `port 127.0.0.1:1337 is already in use (stop Decky Loader or another zerodeckd, or pass --port <N>)` (from `zerodeckd`).
+- **Cause:** Decky Loader or another `zerodeckd` process is bound to `127.0.0.1:1337`. ZeroDeck
+  never stops or modifies Decky Loader automatically.
 - **Fix:** stop Decky Loader / the stale `zerodeckd` process, or run on another port:
 
   ```bash
-  ./scripts/dev.sh --port 1338
+  ./scripts/dev --port 1338
   ```
 
-  `SERVER_PORT=1338` also sets the default port for `scripts/dev.sh` and `zerodeckd`.
+  `SERVER_PORT=1338` also sets the default port for `./scripts/dev` and `zerodeckd`.
 
 ## No panel or `/frontend/*.js` returns `404`
 
@@ -27,7 +26,7 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
   points to a missing directory. In `apps/daemon/config.blood`, setting `ZERODECK_FRONTEND_DIR` to
   an invalid path returns `None` instead of falling back to `frontend/dist`.
 - **Fix:**
-  - Run `./scripts/dev.sh` without `--no-frontend` (use `--force-rebuild` if `frontend/dist` is
+  - Run `./scripts/dev` without `--no-frontend` (use `--force-rebuild` if `frontend/dist` is
     stale or incomplete).
   - Or build manually with `pnpm --dir frontend build` (inside `just shell` or with host
     `pnpm@12.29.0`).
@@ -38,7 +37,7 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
 
 - **Symptom:** `GET /readyz` (with `X-Decky-Auth`) returns `"frontend_ready":false`.
 - **Cause:** `<frontend_dir>/index.js` was not found at startup (same check as above).
-- **Fix:** rebuild the frontend (`./scripts/dev.sh --force-rebuild` or `pnpm --dir frontend build`)
+- **Fix:** rebuild the frontend (`./scripts/dev --force-rebuild` or `pnpm --dir frontend build`)
   and restart `zerodeckd`.
 
 ## `/readyz` shows `python_host_ready: false`
@@ -48,7 +47,7 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
 - **Cause:** `python3` is missing or older than `3.10`, or `ZERODECK_PYTHON_HOST` / `PYTHONPATH`
   does not point to `hosts/python`.
 - **Fix:**
-  - Check `python3 --version` (must be `>= 3.10`) and run `./scripts/dev.sh doctor`.
+  - Check `python3 --version` (must be `>= 3.10`) and run `./scripts/dev doctor`.
   - When launching `zerodeckd` directly, source `./.dev-home/dev.env` first or pass
     `--python-host "$PWD/hosts/python"` and `--python-bin /usr/bin/python3`.
 
@@ -62,14 +61,86 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
   - Public `zerodeck` commands that read or mutate root-owned state (`qam`, `update`, `upgrade`,
     `switch`, `rollback`, `restore`, `uninstall`) invoke `sudo` when `euid != 0`.
   - `zerodeckctl`, `zerodeck-install`, `zerodeck-release`, and `zerodeck-signer` dynamically link
-    `libsodium.so.23` (whereas `zerodeckd`, `zerodeck`, and `zerodeck-recover` do not).
+    `libsodium.so.23` (the pinned Debian bookworm ABI target). `zerodeckd`, `zerodeck`, and
+    `zerodeck-recover` do not link `libsodium.so.23`.
 - **Fix:**
   - Always use the generated wrapper `./.dev-home/bin/zd <command>` (it sources `dev.env`), or run
     `source ./.dev-home/dev.env` in your shell first.
   - Against a user-owned dev `--root`, call `./.dev-home/bin/zerodeckctl --root ./.dev-home/update-root <command>`
     directly to avoid `sudo`.
-  - If `libsodium.so.23` is missing, run `./scripts/dev.sh doctor` to confirm and install the
-    distro `libsodium` runtime package (or run inside the Docker image).
+  - If `libsodium.so.23` is missing (exit `127`: `error while loading shared libraries:
+    libsodium.so.23: cannot open shared object file: No such file or directory`), run
+    `./scripts/dev doctor` to confirm. Provide `libsodium.so.23` (Debian bookworm ABI) via
+    `LD_LIBRARY_PATH` or a user-space copy, or run inside the container image / a Distrobox
+    (stock SteamOS may not ship it); do **not** disable `steamos-readonly` on SteamOS to install
+    system packages.
+
+## Missing `libsodium.so.23` (exit `127`)
+
+- **Symptom:** running `zerodeckctl`, `zerodeck-install`, `zerodeck-release`, or `zerodeck-signer`
+  fails with exit code `127`:
+  `error while loading shared libraries: libsodium.so.23: cannot open shared object file: No such file or directory`.
+- **Cause:** those binaries dynamically link Debian bookworm's `libsodium.so.23` ABI target
+  (`zerodeckd`, `zerodeck`, and `zerodeck-recover` do not link it). Stock SteamOS may not ship
+  `libsodium.so.23`.
+- **Fix:**
+  - Run `./scripts/dev doctor` to inspect loader path visibility.
+  - Provide `libsodium.so.23` (Debian bookworm ABI) via `LD_LIBRARY_PATH` or a user-space copy,
+    or run inside the container image / a Distrobox (for example `./scripts/dev --docker`) — do
+    **not** run `steamos-readonly disable` or `pacman -S` on SteamOS.
+
+## Frontend toolchain absent (`pnpm 12.29.0` / `Node >= 26`)
+
+- **Symptom:** `./scripts/dev doctor` reports
+  `[warn] host toolchain: node and pnpm not found (need Node >= 26 and pnpm 12.29.0)`, or in
+  `--native` mode `./scripts/dev` fails with one of:
+  - `dev: error: frontend build requires Node.js >= 26 and pnpm 12.29.0 on PATH; downloading the pinned toolchain needs --yes (native mode never invokes Docker)`
+  - `dev: error: frontend build requires Node.js >= 26 and pnpm 12.29.0; the pinned download was declined (native mode never invokes Docker)`
+  - `dev: error: frontend build requires Node.js >= 26 and pnpm 12.29.0; tools/node-toolchain.env is missing the Node pin (native mode never invokes Docker)`
+  - `dev: error: frontend build in Docker failed` (when Docker frontend build fails).
+- **Cause:** `frontend/dist` is gitignored and missing/stale, and host `pnpm@12.29.0` with
+  Node `>= 26` is not installed (and no user-space toolchain was installed yet).
+- **Fix:**
+  - In native mode, pass `--yes` with `bootstrap` (`./scripts/dev bootstrap --native --yes`) to
+    install the SHA-256-verified Node.js tarball from `tools/node-toolchain.env` (`26.15.1`) and
+    `pnpm@12.29.0` into `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`.
+  - Pass `--no-frontend` for a backend-only run (HTTP/WS endpoints work, `/frontend/*` returns
+    `404`).
+  - Pass `--docker` if Docker is available to build `frontend/dist` in the lightweight
+    `zerodeck-frontend-build:local` image (`~456 MB`).
+  - Or install Node `>= 26` and `pnpm@12.29.0` on `PATH` and rerun `./scripts/dev`.
+
+## Daemon not reachable
+
+- **Symptom:** `dev: error: docker CLI found but the daemon is not reachable (<detail>)`,
+  `failed to connect to the docker API at unix:///var/run/docker.sock; ... connect: no such file or directory`,
+  or `zerodeck` reports `daemon not reporting` / `connection refused` on `127.0.0.1:1337`.
+- **Cause:**
+  - For Docker mode: the Docker CLI is installed, but the Docker daemon service is stopped (or
+    `DOCKER_HOST` points to a dead socket).
+  - For ZeroDeck daemon (`zerodeckd`): `./scripts/dev` is not running, exited during startup, or
+    is listening on a different `--port`.
+- **Fix:**
+  - Docker daemon: start Docker Desktop or the Engine service (`systemctl --user start docker` for
+    rootless Docker, or `systemctl status docker` on standard Linux hosts), then verify
+    `docker info` succeeds.
+  - ZeroDeck daemon: check `./scripts/dev logs -f` (or `./.dev-home/logs/daemon.log`) and verify
+    the port matches `--port` / `SERVER_PORT` (`curl -fsS http://127.0.0.1:1337/healthz`).
+
+## Docker permission denied (`docker` group)
+
+- **Symptom:** `dev: error: docker socket permission denied for <user> (<detail>)` or
+  `docker info` fails with:
+  `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`.
+- **Cause:** your user lacks read/write access to `/var/run/docker.sock` (typically not a member of
+  the `docker` group or the group membership has not been activated in the current login session).
+- **Fix:**
+  - On standard Linux desktops where Docker Engine is installed: add your user to the `docker`
+    group (`sudo usermod -aG docker "$USER"`), then **log out and back in** (or run `newgrp docker`
+    for the current shell) and confirm `docker info` works without `sudo`.
+  - On SteamOS (where you should not mutate the immutable root): avoid system Docker and use a
+    rootless/Distrobox environment, native Blood, or a prebuilt runtime bundle from another Linux
+    `x86_64` host.
 
 ## Steam CEF and QAM states
 
@@ -90,22 +161,55 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## SteamOS immutable root or missing toolchain
 
-- **Symptom:** `dev: error: no Blood 0.0.25 on PATH and no reachable Docker daemon`.
-- **Cause:** stock SteamOS ships neither Blood `0.0.25` nor Docker, and its root filesystem is
+- **Symptom:** running `./scripts/dev` without Blood `0.0.26` or Docker exits `1` with:
+
+  ```text
+  dev: error: no Blood 0.0.26 on PATH; no Docker CLI on PATH
+    next: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.26 / Docker)
+    hint: run ./scripts/dev doctor for a full diagnostics report
+  ```
+
+  When running `./scripts/dev bootstrap` without host compilers (`Clang >= 16`, `lld`,
+  `libssl-dev`, `libsodium-dev`), it exits `1` with
+  `bootstrap: error: cannot bootstrap natively on this host: missing build prerequisites: ...` and
+  `next: in a Distrobox with the listed build tools, run ./scripts/dev bootstrap --native` /
+  `or start a working Docker daemon before ./scripts/dev bootstrap --docker`.
+  `./scripts/dev doctor` also ends with one concrete `Next step` (or states that Docker/Distrobox
+  is required when Docker is absent).
+- **Cause:** stock SteamOS ships neither Blood `0.0.26` nor Docker, and its root filesystem is
   read-only and reset across SteamOS updates.
 - **Fix:**
-  - Do **not** run `steamos-readonly disable` just to install packages with `pacman`.
-  - **Option A — native Blood `0.0.25` in user space:** download
-    `blood-0.0.25-linux-x86_64.tar.gz` (SHA-256
-    `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`) from the Blood `v0.0.25`
-    release, verify the digest with `sha256sum -c`, put `blood` on `PATH`, and export
-    `BLOOD_STD_STORE=<extracted>/std-store`. Native builds also need Clang >= 16, `lld`,
-    `libsodium-dev`, `libssl-dev`, and `git`. See [`tools/blood/Dockerfile`](../../tools/blood/Dockerfile)
-    for the exact install layout.
-  - **Option B — Docker on another machine (or user-space Docker):** build on a Linux x86_64 host
-    with Docker and copy the binaries (`zerodeckd`, `zerodeck`, `zerodeckctl`), `hosts/python`, and
-    `frontend/dist` to the Deck. Note `scripts/dev.sh` has no Podman fallback, and the Blood Docker
-    images are `linux/amd64` only.
+  - Do **not** run `steamos-readonly disable` or `pacman -S`.
+  - **Option A — user-space bootstrap or native Blood `0.0.26`:** when host Clang >= 16, `lld`,
+    `libssl-dev`, `libsodium-dev`, and `git` are present, run `./scripts/dev bootstrap` to verify
+    and install `blood-0.0.26-linux-x86_64.tar.gz` (SHA-256
+    `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`) under
+    `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`. See the copy-paste user-space recipe in
+    [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
+  - **Option B — Docker on another machine (prebuilt bundle path):** build on a Linux `x86_64`
+    host with Docker and copy the `~7.7 MB` payload (`zerodeckd`, `zerodeck`, `zerodeckctl`,
+    `hosts/python`, and `frontend/dist`) to `~/.local/share/zerodeck/` on the Deck. Note
+    `./scripts/dev` has no Podman fallback, and the Blood Docker images are `linux/amd64` only.
+
+## Dubious git ownership (`fatal: detected dubious ownership`)
+
+- **Symptom:** `git` fails with exit code `128`:
+  `fatal: detected dubious ownership in repository at '<path>'` (or `doctor` misreports a valid
+  checkout as not being a git repository).
+- **Cause:** the repository directory is owned by a different UID than the user running `git`
+  (common after cloning or copying files via `sudo` or a root container).
+- **Fix:** verify the repository is yours, then either fix ownership or mark it as a safe
+  directory:
+
+  ```bash
+  git config --global --add safe.directory "$(pwd)"
+  ```
+
+  Or, if the checkout should belong to your user:
+
+  ```bash
+  sudo chown -R "$(id -u):$(id -g)" "$(pwd)"
+  ```
 
 ## Blood cache errors (contention, ownership, placement)
 
@@ -114,14 +218,16 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 - **Cause:** two concurrent `blood` processes (for example, two terminals or sibling containers)
   shared the same `$HOME/.cache/blood`.
 - **Fix:**
-  - When using `./scripts/dev.sh`, ensure `flock` is installed (the script locks
+  - When using `./scripts/dev`, ensure `flock` is installed (the script locks
     `~/.cache/zerodeck-dev.lock` automatically).
   - For parallel `just` or `docker run` commands, wait for the other run to finish or assign a
     separate cache directory/volume with `ZERODECK_BLOOD_CACHE=/tmp/blood-cache-2`.
 
-### `cache path "/home/dev/.cache/blood" is not usable: owned by another user`
+### `cache path "/home/dev/.cache/blood" is not usable: owned by another user` (or `errno 13`)
 
-- **Cause:** Docker created a missing bind-mount directory as `root:root`, or the Blood image was
+- **Cause:** Docker created a missing bind-mount directory as `root:root`, a previous `sudo` run
+  left root-owned files in `$HOME/.cache/blood` (`pkg: cannot inspect ".../.cache/blood" (errno 13)`),
+  the lockfile parent is read-only (`zerodeck-dev.lock: Permission denied`), or the Blood image was
   built with a different UID/GID than the host user running `docker run`.
 - **Fix:**
   - Ensure the host cache directory exists and is owned by you:
@@ -135,14 +241,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
     ```bash
     docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-      -t zerodeck-blood-dev:0.0.25 -f tools/blood/Dockerfile tools/blood
+      -t zerodeck-blood-dev:0.0.26 -f tools/blood/Dockerfile tools/blood
     ```
 
   - Never share the dev cache with `--user 0:0` (`just test-privileged` uses its own named volume).
 
 ### Cache inside the checkout rejected
 
-- **Cause:** Blood `0.0.25` rejects a package cache located inside the repository checkout.
+- **Cause:** Blood `0.0.26` rejects a package cache located inside the repository checkout.
 - **Fix:** keep `BLOOD_CACHE_DIR` / `ZERODECK_BLOOD_CACHE` outside the checkout (default
   `$HOME/.cache/blood`).
 
@@ -158,11 +264,16 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 - **Cause:** `just check-runtime <tag>` verifies the running container's `/readyz` `build_id`
   against `ZERODECK_EXPECTED_BUILD_ID` and expects `zerodeck:runtime` to already be built with that
   matching `ZERODECK_BUILD_ID`.
-- **Fix:** build the runtime image with an explicit build id, then export the same value:
+- **Fix:** build the runtime image directly with `--build-arg ZERODECK_BUILD_ID` (because
+  `compose.yaml` does not forward `ZERODECK_BUILD_ID` through `just build`), then pass the same
+  value to `just check-runtime`:
 
   ```bash
-  ZERODECK_BUILD_ID=local-dev just build
-  ZERODECK_EXPECTED_BUILD_ID=local-dev just check-runtime v0.1.0
+  ZERODECK_BUILD_ID="local-$(git rev-parse --short HEAD)"
+  docker build --target runtime -t zerodeck:runtime \
+    --build-arg ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
+    --build-arg ZERODECK_REQUIRE_BUILD_ID=1 .
+  ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.0
   ```
 
 ## `qam-probe` fails with `unknown argument: --` or cannot reach Steam
@@ -185,13 +296,18 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## High disk or RAM usage
 
-- **Observed footprint:** `just setup` builds `zerodeck-dev:local` (~4.03 GB) and
-  `zerodeck-blood-dev:0.0.25` (~1.54 GB) — about **5.6 GB** combined before Docker build cache and
-  named volumes. `blood check` uses about **934 MiB RSS**.
+- **Observed footprint:** `./scripts/dev` frontend builds in Docker use the lightweight
+  `zerodeck-frontend-build:local` image (`~456 MB` displayed / `~115 MB` content) with a persistent
+  pnpm store (`~108 MB` after first build), not `zerodeck-dev:local`. `just setup` builds
+  `zerodeck-dev:local` (~4.03 GB) and `zerodeck-blood-dev:0.0.26` (~1.49 GB) — about **5.5 GB**
+  combined before Docker build cache and named volumes. Blood `0.0.26` `blood check` uses about
+  **1173 MiB (1.17 GiB) RSS**.
 - **Fix:**
-  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.25` or pass
-    `--no-frontend` to `./scripts/dev.sh` to avoid building `zerodeck-dev:local`.
-  - Clean local state and compose volumes with `just clean` or `./scripts/dev.sh clean --yes`.
+  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.26`, a prebuilt runtime
+    payload (`~7.7 MB`), or pass `--no-frontend` to `./scripts/dev` to skip building
+    `zerodeck-frontend-build:local`.
+  - Clean local state and compose volumes with `just clean` or `./scripts/dev clean --yes`.
+  - Remove bootstrapped user-space caches with `rm -rf ~/.local/share/zerodeck ~/.cache/zerodeck`.
   - Inspect Docker usage with `docker system df`.
 
 ## Untracked `.dev-home/` in `git status`
@@ -199,17 +315,17 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 - **Cause:** older branches did not list `.dev-home/` in `.gitignore`, or you passed a custom
   `--home` path inside the checkout.
 - **Fix:** rebase onto a branch whose `.gitignore` contains `.dev-home/`, or pass a directory
-  outside the repo such as `./scripts/dev.sh --home /tmp/zd-dev`.
+  outside the repo such as `./scripts/dev --home /tmp/zd-dev`.
 
 ## `logs` missing or shows the wrong process
 
 - **Symptom:** `dev: error: no dev daemon log at <home>/logs/daemon.log`, `just logs` shows nothing,
   or `zerodeck logs` reports `cannot run journalctl`.
 - **Fix:**
-  - For `./scripts/dev.sh`, run it at least once so `<home>/logs/daemon.log` exists, then run
-    `./scripts/dev.sh logs -f` (pass `--home DIR` if you used a custom dev home).
+  - For `./scripts/dev`, run it at least once so `<home>/logs/daemon.log` exists, then run
+    `./scripts/dev logs -f` (pass `--home DIR` if you used a custom dev home).
   - `just logs` follows the compose `zerodeckd` runtime container started by `just up`, **not**
-    `./scripts/dev.sh`.
+    `./scripts/dev`; use `./scripts/dev logs -f` for local dev logs.
   - `zerodeck logs` invokes `journalctl` for a managed systemd installation; for local dev runs,
     check `<home>/logs/daemon.log`.
 

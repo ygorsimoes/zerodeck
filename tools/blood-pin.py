@@ -28,6 +28,8 @@ PIN_REL = Path("tools/blood/toolchain.env")
 WORKSPACE_REL = Path("workspace.blood")
 PACKAGE_LOCK_REL = Path("package.lock")
 LICENSES_REL = Path("package-licenses.json")
+PACKAGE_JSON_REL = Path("package.json")
+NODE_TOOLCHAIN_REL = Path("tools/node-toolchain.env")
 BLOOD_REPO_NORMALIZED = "https://github.com/anomalyco/blood"
 BLOOD_RELEASES_URL = "https://github.com/anomalyco/blood/releases/download"
 BLOOD_API_COMMITS_URL = "https://api.github.com/repos/anomalyco/blood/commits"
@@ -37,6 +39,14 @@ PIN_KEYS = (
     "BLOOD_SHA256_AMD64",
     "BLOOD_SHA256_ARM64",
     "BLOOD_COMMIT",
+)
+
+NODE_PIN_KEYS = (
+    "NODE_VERSION",
+    "NODE_SHA256_AMD64",
+    "NODE_SHA256_ARM64",
+    "PNPM_VERSION",
+    "PNPM_SHA256",
 )
 
 SHOW_FIELDS = {
@@ -90,6 +100,9 @@ WEBSITE_SOURCE_SUFFIXES = (".astro", ".ts", ".tsx")
 GITHUB_SOURCE_SUFFIXES = (".yml", ".yaml", ".md")
 LITERAL_TAG_RE = re.compile(r"zerodeck-blood-dev:\d+\.\d+")
 PIN_SOURCE_RE = re.compile(r"(?<!\S)\.\s+(?:/tmp/blood-toolchain\.env|toolchain\.env)(?=\s|;|$)")
+PNPM_ARG_RE = re.compile(r"(?m)^\s*ARG\s+PNPM_VERSION=(\S+)\s*$")
+PNPM_SHA_ARG_RE = re.compile(r"(?m)^\s*ARG\s+PNPM_SHA256=(\S+)\s*$")
+PNPM_DEV_RE = re.compile(r'(?m)^\s*PNPM_VERSION="([^"]*)"\s*$')
 
 SKIP_DIRS = {
     ".git",
@@ -117,6 +130,18 @@ def resolve_repo_root(value: str | None) -> Path:
 
 def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def dev_shell_sources(repo_root: Path) -> list[Path]:
+    paths = [repo_root / "scripts/dev.sh"]
+    lib_dir = repo_root / "scripts" / "lib"
+    if lib_dir.is_dir():
+        paths.extend(sorted(path for path in lib_dir.glob("*.sh") if path.is_file()))
+    return paths
+
+
+def read_dev_shell(repo_root: Path) -> str:
+    return "\n".join(read_text(path) for path in dev_shell_sources(repo_root) if path.is_file())
 
 
 def parse_semver(value: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
@@ -168,6 +193,40 @@ def parse_pin_text(text: str) -> tuple[dict[str, str], list[str]]:
     for key in PIN_KEYS:
         if key not in values:
             errors.append(f"{PIN_REL}: missing pin key {key}")
+    return values, errors
+
+
+def parse_node_toolchain_text(text: str) -> tuple[dict[str, str], list[str]]:
+    values: dict[str, str] = {}
+    errors: list[str] = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            errors.append(f"{NODE_TOOLCHAIN_REL}:{lineno}: expected KEY=VALUE")
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key not in NODE_PIN_KEYS:
+            errors.append(f"{NODE_TOOLCHAIN_REL}:{lineno}: unknown pin key {key!r}")
+            continue
+        if key in values:
+            errors.append(f"{NODE_TOOLCHAIN_REL}:{lineno}: duplicate pin key {key}")
+            continue
+        values[key] = value
+    for key in NODE_PIN_KEYS:
+        if key not in values:
+            errors.append(f"{NODE_TOOLCHAIN_REL}: missing pin key {key}")
+    for key in ("NODE_SHA256_AMD64", "NODE_SHA256_ARM64", "PNPM_SHA256"):
+        value = values.get(key)
+        if value is not None and SHA256_RE.fullmatch(value) is None:
+            errors.append(f"pin {key} must be 64 hex characters: {value!r}")
+    for key in ("NODE_VERSION", "PNPM_VERSION"):
+        value = values.get(key)
+        if value is not None and parse_semver(value) is None:
+            errors.append(f"pin {key} is not valid SemVer: {value!r}")
     return values, errors
 
 
@@ -313,15 +372,123 @@ def run_check(repo_root: Path) -> int:
                 "derive it from tools/blood/toolchain.env"
             )
 
+    for path in dev_shell_sources(repo_root):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        tag_match = LITERAL_TAG_RE.search(read_text(path))
+        if tag_match is not None:
+            errors.append(
+                f"{rel} contains a hardcoded {tag_match.group(0)} image tag; "
+                "derive it from tools/blood/toolchain.env"
+            )
+
     dev_script = repo_root / "scripts/dev.sh"
     if dev_script.is_file():
-        text = read_text(dev_script)
+        text = read_dev_shell(repo_root)
         if "tools/blood/toolchain.env" not in text:
             errors.append("scripts/dev.sh must read BLOOD_VERSION from tools/blood/toolchain.env")
         if "BLOOD_VERSION" not in text:
             errors.append("scripts/dev.sh does not reference BLOOD_VERSION from the pin")
     else:
         errors.append("missing scripts/dev.sh")
+
+    # pnpm version single source of truth: package.json packageManager, mirrored by Dockerfile
+    # ARG PNPM_VERSION and scripts/dev.sh so neither can drift silently.
+    pnpm_version: str | None = None
+    package_json_path = repo_root / PACKAGE_JSON_REL
+    if not package_json_path.is_file():
+        errors.append(f"missing {PACKAGE_JSON_REL}")
+    else:
+        try:
+            package_json = json.loads(read_text(package_json_path))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{PACKAGE_JSON_REL} is not valid JSON: {exc}")
+        else:
+            package_manager = package_json.get("packageManager") if isinstance(package_json, dict) else None
+            match = re.fullmatch(r"pnpm@(.+)", package_manager) if isinstance(package_manager, str) else None
+            if match is None:
+                errors.append(f"{PACKAGE_JSON_REL} must declare packageManager pnpm@<version>")
+            else:
+                pnpm_version = match.group(1)
+    if pnpm_version is not None:
+        dockerfile_path = repo_root / "Dockerfile"
+        if dockerfile_path.is_file():
+            docker_pnpm = PNPM_ARG_RE.findall(read_text(dockerfile_path))
+            if not docker_pnpm:
+                errors.append("Dockerfile must declare ARG PNPM_VERSION=<version> matching package.json")
+            for value in docker_pnpm:
+                if value != pnpm_version:
+                    errors.append(
+                        f"Dockerfile PNPM_VERSION {value!r} does not match package.json pnpm@{pnpm_version}"
+                    )
+        if dev_script.is_file():
+            dev_text = read_dev_shell(repo_root)
+            dev_pnpm = [value for value in PNPM_DEV_RE.findall(dev_text) if value]
+            if dev_pnpm:
+                for value in dev_pnpm:
+                    if value != pnpm_version:
+                        errors.append(
+                            f"scripts/dev.sh PNPM_VERSION {value!r} does not match package.json pnpm@{pnpm_version}"
+                        )
+            elif not all(token in dev_text for token in ("package.json", "packageManager", "PNPM_VERSION=")):
+                errors.append(
+                    'scripts/dev.sh must declare PNPM_VERSION="<version>" or read packageManager '
+                    'pnpm@<version> from package.json'
+                )
+            if "PNPM_SHA256" not in dev_text:
+                errors.append(
+                    "scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256 from "
+                    "tools/node-toolchain.env"
+                )
+            if "pnpm-${PNPM_VERSION}.tgz" not in dev_text and "pnpm-${pnpm_version}.tgz" not in dev_text:
+                errors.append(
+                    "scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball"
+                )
+
+    # Node.js + pnpm tarball pin: tools/node-toolchain.env must carry every digest fail-closed
+    # and its pnpm version must match package.json.
+    node_pin: dict[str, str] = {}
+    node_env_path = repo_root / NODE_TOOLCHAIN_REL
+    if not node_env_path.is_file():
+        errors.append(f"missing pin file {NODE_TOOLCHAIN_REL}")
+    else:
+        node_pin, node_errors = parse_node_toolchain_text(read_text(node_env_path))
+        errors.extend(node_errors)
+        if pnpm_version is not None and node_pin.get("PNPM_VERSION") not in (None, pnpm_version):
+            errors.append(
+                f"{NODE_TOOLCHAIN_REL} PNPM_VERSION {node_pin['PNPM_VERSION']!r} does not match "
+                f"package.json pnpm@{pnpm_version}"
+            )
+
+    dockerfile_path = repo_root / "Dockerfile"
+    if dockerfile_path.is_file():
+        docker_text = read_text(dockerfile_path)
+        pnpm_shas = PNPM_SHA_ARG_RE.findall(docker_text)
+        if not pnpm_shas:
+            errors.append(
+                f"Dockerfile must declare ARG PNPM_SHA256=<digest> matching {NODE_TOOLCHAIN_REL}"
+            )
+        expected_pnpm_sha = node_pin.get("PNPM_SHA256")
+        if expected_pnpm_sha is not None:
+            for value in pnpm_shas:
+                if value != expected_pnpm_sha:
+                    errors.append(
+                        f"Dockerfile PNPM_SHA256 {value!r} does not match "
+                        f"{NODE_TOOLCHAIN_REL} {expected_pnpm_sha!r}"
+                    )
+        active = "\n".join(non_comment_lines(docker_text))
+        if "pnpm-${PNPM_VERSION}.tgz" not in active:
+            errors.append("Dockerfile must download the pinned pnpm-${PNPM_VERSION}.tgz tarball")
+        if "sha256sum -c" not in active or "${PNPM_SHA256}" not in active:
+            errors.append(
+                "Dockerfile must verify the pnpm tarball against PNPM_SHA256 from "
+                f"{NODE_TOOLCHAIN_REL}"
+            )
+        if "pnpm@" in active:
+            errors.append(
+                "Dockerfile must install pnpm from the verified tarball, not pnpm@<version>"
+            )
 
     action = repo_root / ".github/actions/blood-image/action.yml"
     if action.is_file():

@@ -14,12 +14,20 @@ pub fn usage_error(err: CliError) -> str {
     "zerodeck: ${err.message}"
 }
 
-fn root_options_block() -> str {
-    "      --json                     Print machine-readable JSON where supported (all controller commands except `repair`)\n      --quiet                    Suppress human-oriented status lines; JSON and machine-consumed streams are preserved\n      --no-color                 Disable color in delegated output\n      --check                    Verify only (`update`, `upgrade`, `repair`)\n      --yes                      Assume yes for confirmations (`repair`, `uninstall`)\n      --offline                  Stay offline (`update`, `status`, `doctor`, `logs`, `rollback`, `completions`, `switch back`)\n      --root <ROOT>              Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]\n  -h, --help                     Print help\n  -V, --version                  Print version"
+fn color_options_block() -> str {
+    "      --no-color                 Disable color output (also honors NO_COLOR)\n      --color                    Force color output even when stdout is not a TTY\n"
 }
 
-fn delegation_options() -> str {
-    "      --no-color                 Disable color in delegated output\n      --root <ROOT>              Update root [env: ZERODECK_UPDATE_ROOT=] [default: /home/.zerodeck]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: /home/.zerodeck/bin/zerodeckctl]\n  -h, --help                     Print help"
+fn next_steps_block() -> str {
+    "\nNext:\n  next: first time? run `zerodeck bootstrap` (or `./scripts/dev bootstrap`); check `zerodeck doctor`, inspect `zerodeck dashboard` or `zerodeck logs`.\n"
+}
+
+fn root_options_block(env: EnvDefaults) -> str {
+    "      --json                     Print machine-readable JSON where supported (see `<COMMAND> --help`)\n      --quiet                    Suppress human-oriented status lines; JSON and machine-consumed streams are preserved\n      --no-color                 Disable color output (also honors NO_COLOR)\n      --color                    Force color output even when stdout is not a TTY\n      --check                    Verify only (`update`, `upgrade`, `repair`)\n      --yes                      Assume yes for confirmations (`repair`, `uninstall`)\n      --offline                  Stay offline (`update`, `status`, `doctor`, `logs`, `rollback`, `completions`, `switch back`)\n      --no-sudo                  Never elevate via sudo (for a user-owned dev home)\n      --root <ROOT>              Update root [env: ZERODECK_UPDATE_ROOT=] [default: ${env.root}]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: ${env.controller}]\n  -h, --help                     Print help\n  -V, --version                  Print version"
+}
+
+fn delegation_options(env: EnvDefaults) -> str {
+    "      --no-color                 Disable color output (also honors NO_COLOR)\n      --color                    Force color output even when stdout is not a TTY\n      --root <ROOT>              Update root [env: ZERODECK_UPDATE_ROOT=] [default: ${env.root}]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: ${env.controller}]\n  -h, --help                     Print help"
 }
 
 fn opt_json_line() -> str {
@@ -50,33 +58,107 @@ fn opt_yes_line() -> str {
     "      --yes                      Assume yes for confirmations\n"
 }
 
-/// Renders help text for the root command or any subcommand.
-pub fn help_text(target: HelpTarget) -> str {
-    let common = delegation_options()
+fn dynamic_delegation_options(env: EnvDefaults) -> str {
+    "      --no-sudo                  Never elevate via sudo\n${delegation_options(env)}"
+}
+
+/// Renders help text with the resolved path defaults and the shipped defaults for other options.
+pub fn help_text_with_defaults(target: HelpTarget, env: EnvDefaults) -> str {
+    let common = delegation_options(env.clone())
+    let common_no_sudo = dynamic_delegation_options(env.clone())
     match target {
-        .Root => "ZeroDeck plugin loader\n\nUsage: zerodeck [OPTIONS] <COMMAND>\n\nCommands:\n  qam          Inspect or change the native QAM mode\n  status       Print the installed, staged and pending state\n  restart      Restart the installed daemon via systemd\n  reset-cef    Reset CEF safe mode using the local daemon\n  update       Check the signed catalog without staging an update (advisory/read-only)\n  upgrade      Activate the staged update\n  switch       Select stable, beta, back, an exact version or a preview\n  rollback     Restore the retained rollback generation\n  repair       Check the installation and report repair guidance\n  doctor       Print read-only diagnostics\n  dashboard    Open the interactive terminal dashboard [alias: tui]\n  logs         Show bounded service logs\n  backup       Export plugin settings and data to a new verified archive (mode 0600)\n  restore      Restore plugin settings and data\n  uninstall    Remove the managed installation and keep user data\n  completions  Print a shell completion script\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n${root_options_block()}\n\nExit codes:\n  0   Success\n  1   Operational failure\n  2   Usage error (invalid/unsupported flag, missing argument or confirmation)\n  75  Start required (staged candidate while the managed service is stopped)\n\nRun `zerodeck <COMMAND> --help` for command-specific options.\n",
-        .Qam => "Inspect or change the native QAM mode\n\nUsage: zerodeck qam [OPTIONS] <ACTION>\n\nArguments:\n  <ACTION>  `status`, `off`, `auto` or `on` [possible values: status, off, auto, on]\n\nOptions:\n${opt_json_line()}${opt_quiet_local_line()}${common}\n",
-        .Status => "Print the installed, staged and pending state\n\nUsage: zerodeck status [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_kept_line()}${opt_offline_line()}${common}\n",
-        .Restart => "Restart the installed daemon via systemd\n\nUsage: zerodeck restart [OPTIONS]\n\nOptions:\n  -h, --help                     Print help\n",
-        .ResetCef => "Reset CEF safe mode using the local daemon\n\nUsage: zerodeck reset-cef [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_forwarded_line()}${common}\n",
-        .Update => "Check the signed catalog without staging an update (advisory/read-only)\n\nUsage: zerodeck update [OPTIONS]\n\nOptions:\n      --channel <CHANNEL>        [possible values: stable, beta, testing]\n      --check-only               Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory\n${opt_json_line()}${opt_quiet_forwarded_line()}${opt_check_line()}${opt_offline_line()}${common}\n",
-        .Upgrade => "Activate the staged update\n\nUsage: zerodeck upgrade [OPTIONS]\n\nOptions:\n      --channel <CHANNEL>        [possible values: stable, beta, testing]\n      --json                     Print machine-readable JSON (requires --check)\n      --quiet                    Forwarded to controller with --check; suppresses stdout on apply\n${opt_check_line()}${common}\n",
-        .Switch => "Select stable, beta, back, an exact version or a preview\n\nUsage: zerodeck switch [OPTIONS] <TARGET>...\n\nArguments:\n  <TARGET>...\n\nOptions:\n      --full                     Require a PR preview to have full scope\n${opt_json_line()}${opt_quiet_local_line()}      --offline                  Stay offline (only supported with `switch back`)\n${common}\n",
-        .Rollback => "Restore the retained rollback generation\n\nUsage: zerodeck rollback [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_local_line()}${opt_offline_line()}${common}\n",
-        .Repair => "Check the installation and report repair guidance\n\nUsage: zerodeck repair [OPTIONS]\n\nOptions:\n${opt_quiet_local_line()}${opt_check_line()}${opt_yes_line()}${common}\n",
-        .Doctor => "Print read-only diagnostics\n\nUsage: zerodeck doctor [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_kept_line()}${opt_offline_line()}${common}\n",
-        .Dashboard => "Open the interactive terminal dashboard\n\nUsage: zerodeck dashboard [OPTIONS]\n\nOptions:\n      --json                     Alias for `zerodeck status --json` (accepted before or after `dashboard`)\n${common}\n",
-        .Logs => "Show bounded service logs\n\nUsage: zerodeck logs [OPTIONS]\n\nOptions:\n      --install                  Show the last desktop installation report\n      --follow\n      --lines <LINES>            Number of lines to show (1..=1000) [default: 100]\n${opt_json_line()}${opt_quiet_kept_line()}${opt_offline_line()}${common}\n",
-        .Backup => "Export plugin settings and data to a new verified archive (mode 0600)\n\nUsage: zerodeck backup [OPTIONS] --output <OUTPUT>\n\nOptions:\n      --output <OUTPUT>          Output archive path; must not already exist (existing files, symlinks and directories are refused)\n      --homebrew <HOMEBREW>      [env: UNPRIVILEGED_PATH=] [default: /home/deck/homebrew]\n${opt_json_line()}${opt_quiet_kept_line()}${common}\n",
-        .Restore => "Restore plugin settings and data\n\nUsage: zerodeck restore [OPTIONS] --archive <ARCHIVE> --sha256 <SHA256>\n\nOptions:\n      --archive <ARCHIVE>\n      --sha256 <SHA256>\n      --homebrew <HOMEBREW>      [env: UNPRIVILEGED_PATH=] [default: /home/deck/homebrew]\n${opt_json_line()}${opt_quiet_local_line()}${common}\n",
-        .Uninstall => "Remove the managed installation and keep user data\n\nUsage: zerodeck uninstall [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_local_line()}${opt_yes_line()}${common}\n",
-        .Completions => "Print a shell completion script\n\nUsage: zerodeck completions [OPTIONS] [SHELL]\n\nArguments:\n  [SHELL]  [default: bash] [possible values: bash, elvish, fish, powershell, zsh]\n\nOptions:\n      --offline                  Accepted (completions are generated offline)\n  -h, --help                     Print help\n",
+        .Root => "ZeroDeck plugin loader\n\nUsage: zerodeck [OPTIONS] <COMMAND>\n\nCommands:\n  bootstrap    Prepare a developer checkout (runs ./scripts/dev bootstrap)\n  qam          Inspect or change the native QAM mode\n  status       Print the installed, staged and pending state\n  restart      Restart the installed daemon via systemd\n  reset-cef    Reset CEF safe mode using the local daemon\n  update       Check the signed catalog without staging an update (advisory/read-only)\n  upgrade      Activate the staged update\n  switch       Select stable, beta, back, an exact version or a preview\n  rollback     Restore the retained rollback generation\n  repair       Check the installation and report repair guidance\n  doctor       Print read-only diagnostics\n  dashboard    Open the interactive terminal dashboard [alias: tui]\n  logs         Show bounded service logs (or the dev daemon log in a dev home)\n  backup       Export plugin settings and data to a new verified archive (mode 0600)\n  restore      Restore plugin settings and data\n  uninstall    Remove the managed installation and keep user data\n  url          Print the loopback daemon URL and health/ready/token endpoints\n  token        Fetch the live daemon's ephemeral X-Decky-Auth token\n  completions  Print a shell completion script\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n${root_options_block(env)}\n\nPrivileges:\n  update/upgrade/switch/rollback/restore/uninstall/qam changes and repair use sudo for a\n  root-owned /home/.zerodeck install; status/doctor/qam status/logs/backup/dashboard do not.\n  A dev home (ZERODECK_DEV_HOME or dev.env) and --no-sudo never elevate.\n\nAuth:\n  The daemon issues an ephemeral X-Decky-Auth token per process; run `zerodeck token` or\n  GET /auth/token from the endpoint reported by `zerodeck url`.\n\nExit codes:\n  0   Success\n  1   Operational failure\n  2   Usage error (invalid/unsupported flag, missing argument or confirmation)\n  75  Start required (staged candidate while the managed service is stopped)\n\nNext steps:\n  next: first time? run `zerodeck bootstrap` (or `./scripts/dev bootstrap`)\n  next: check `zerodeck doctor`, open `zerodeck dashboard`, or read `zerodeck logs`\n\nRun `zerodeck <COMMAND> --help` for command-specific options.\n",
+        .Bootstrap => "Prepare a developer checkout before the CLI binary is built\n\nUsage: zerodeck bootstrap [OPTIONS]\n\nOptions:\n      --docker                   Prefer the container toolchain\n      --native                   Require the host Blood toolchain\n      --port <PORT>              Loopback port for the dev daemon (1..=65535)\n${color_options_block()}  -h, --help                     Print help\n\nThe bootstrap work runs through the shell launcher: ./scripts/dev bootstrap\n(or ./scripts/dev). zerodeck bootstrap never claims success without running it.\n\nNext:\n  next: after the build, check `zerodeck doctor`, open `zerodeck dashboard`, or read `zerodeck logs`.\n",
+        .Qam => "Inspect or change the native QAM mode\n\nUsage: zerodeck qam [OPTIONS] <ACTION>\n\nArguments:\n  <ACTION>  `status`, `off`, `auto` or `on` [possible values: status, off, auto, on]\n\nOptions:\n${opt_json_line()}${opt_quiet_local_line()}${common_no_sudo}${next_steps_block()}",
+        .Status => "Print the installed, staged and pending state\n\nUsage: zerodeck status [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_kept_line()}${opt_offline_line()}${common_no_sudo}${next_steps_block()}",
+        .Restart => "Restart the installed daemon via systemd\n\nUsage: zerodeck restart [OPTIONS]\n\nOptions:\n      --no-sudo                  Never elevate via sudo\n${color_options_block()}      --root <ROOT>              Update root [env: ZERODECK_UPDATE_ROOT=] [default: ${env.root}]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: ${env.controller}]\n  -h, --help                     Print help${next_steps_block()}",
+        .ResetCef => "Reset CEF safe mode using the local daemon\n\nUsage: zerodeck reset-cef [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_forwarded_line()}${common_no_sudo}\n  The daemon endpoint comes from ZERODECK_READY_URL, then ZERODECK_DEV_PORT, then\n  http://127.0.0.1:1337; the ephemeral X-Decky-Auth token is fetched from /auth/token.${next_steps_block()}",
+        .Update => "Check the signed catalog without staging an update (advisory/read-only)\n\nUsage: zerodeck update [OPTIONS]\n\nOptions:\n      --channel <CHANNEL>        [possible values: stable, beta, testing]\n      --check-only               Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory\n${opt_json_line()}${opt_quiet_forwarded_line()}${opt_check_line()}${opt_offline_line()}${common_no_sudo}${next_steps_block()}",
+        .Upgrade => "Activate the staged update\n\nUsage: zerodeck upgrade [OPTIONS]\n\nOptions:\n      --channel <CHANNEL>        [possible values: stable, beta, testing]\n      --json                     Print machine-readable JSON (requires --check)\n      --quiet                    Forwarded to controller with --check; suppresses stdout on apply\n${opt_check_line()}${common_no_sudo}${next_steps_block()}",
+        .Switch => "Select stable, beta, back, an exact version or a preview\n\nUsage: zerodeck switch [OPTIONS] <TARGET>...\n\nArguments:\n  <TARGET>...\n\nOptions:\n      --full                     Require a PR preview to have full scope\n${opt_json_line()}${opt_quiet_local_line()}      --offline                  Stay offline (only supported with `switch back`)\n${common_no_sudo}${next_steps_block()}",
+        .Rollback => "Restore the retained rollback generation\n\nUsage: zerodeck rollback [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_local_line()}${opt_offline_line()}${common_no_sudo}${next_steps_block()}",
+        .Repair => "Check the installation and report repair guidance\n\nUsage: zerodeck repair [OPTIONS]\n\nOptions:\n${opt_quiet_local_line()}${opt_check_line()}${opt_yes_line()}${common_no_sudo}${next_steps_block()}",
+        .Doctor => "Print read-only diagnostics\n\nUsage: zerodeck doctor [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_kept_line()}${opt_offline_line()}${common_no_sudo}${next_steps_block()}",
+        .Dashboard => "Open the interactive terminal dashboard\n\nUsage: zerodeck dashboard [OPTIONS]\n\nOptions:\n      --json                     Alias for `zerodeck status --json` (accepted before or after `dashboard`)\n${common_no_sudo}${next_steps_block()}",
+        .Logs => "Show bounded service logs\n\nUsage: zerodeck logs [OPTIONS]\n\nOptions:\n      --install                  Show the last desktop installation report\n      --follow                   Stream new log entries (with --json, one {\"line\":...} object per line)\n      --lines <LINES>            Number of lines to show (1..=1000) [default: ${DEFAULT_LOG_LINES}]\n${opt_json_line()}${opt_quiet_kept_line()}${opt_offline_line()}${common_no_sudo}\n  In a dev home this reads the dev home's logs/daemon.log directly; --follow --json emits NDJSON.${next_steps_block()}",
+        .Backup => "Export plugin settings and data to a new verified archive (mode 0600)\n\nUsage: zerodeck backup [OPTIONS] --output <OUTPUT>\n\nOptions:\n      --output <OUTPUT>          Output archive path; must not already exist (existing files, symlinks and directories are refused)\n      --homebrew <HOMEBREW>      [env: UNPRIVILEGED_PATH=] [default: ${env.homebrew}]\n${opt_json_line()}${opt_quiet_kept_line()}${common_no_sudo}${next_steps_block()}",
+        .Restore => "Restore plugin settings and data\n\nUsage: zerodeck restore [OPTIONS] --archive <ARCHIVE> --sha256 <SHA256>\n\nOptions:\n      --archive <ARCHIVE>\n      --sha256 <SHA256>\n      --homebrew <HOMEBREW>      [env: UNPRIVILEGED_PATH=] [default: ${env.homebrew}]\n${opt_json_line()}${opt_quiet_local_line()}${common_no_sudo}${next_steps_block()}",
+        .Uninstall => "Remove the managed installation and keep user data\n\nUsage: zerodeck uninstall [OPTIONS]\n\nOptions:\n${opt_json_line()}${opt_quiet_local_line()}${opt_yes_line()}${common_no_sudo}${next_steps_block()}",
+        .Url => "Print the configured loopback daemon endpoint and helper URLs\n\nUsage: zerodeck url [OPTIONS]\n\nOptions:\n${opt_json_line()}${common_no_sudo}\n  Resolution order: ZERODECK_READY_URL, ZERODECK_DEV_PORT, http://127.0.0.1:1337.\n  Port 1337 is shared with Decky Loader; use --port 1338 in a dev launcher on conflict.${next_steps_block()}",
+        .Token => "Fetch the live daemon's ephemeral X-Decky-Auth token from /auth/token\n\nUsage: zerodeck token [OPTIONS]\n\nOptions:\n${opt_json_line()}${common_no_sudo}\n  The token is regenerated for every daemon process; this command never prints a stale\n  environment value. Send it as the X-Decky-Auth header.${next_steps_block()}",
+        .Completions => "Print a shell completion script\n\nUsage: zerodeck completions [OPTIONS] [SHELL]\n\nArguments:\n  [SHELL]  [default: bash] [possible values: bash, elvish, fish, powershell, zsh]\n\nOptions:\n      --offline                  Accepted (completions are generated offline)\n      --no-sudo                  Accepted; completions never elevate\n${color_options_block()}      --root <ROOT>              Update root [env: ZERODECK_UPDATE_ROOT=] [default: ${env.root}]\n      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=] [default: ${env.controller}]\n  -h, --help                     Print help${next_steps_block()}",
     }
+}
+
+/// Renders help text using the shipped managed defaults.
+pub fn help_text(target: HelpTarget) -> str {
+    help_text_with_defaults(target, EnvDefaults.default())
 }
 
 /// Convenience wrapper rendering help for a parsed `Command`.
 pub fn help_for(cmd: Command) -> str {
     help_text(cmd.help_target())
+}
+
+/// Renders help text styled through the shared terminal theme; monochrome output is plain.
+pub fn help_text_themed(theme: terminal.Theme, target: HelpTarget) -> str {
+    terminal.Theme.style_help(theme, help_text(target))
+}
+
+/// Renders help text with resolved defaults styled through the shared terminal theme.
+pub fn help_text_with_defaults_themed(
+    theme: terminal.Theme,
+    target: HelpTarget,
+    env: EnvDefaults,
+) -> str {
+    terminal.Theme.style_help(theme, help_text_with_defaults(target, env))
+}
+
+/// Renders the `--version` line with the brand accent when color is enabled.
+pub fn version_text_themed(theme: terminal.Theme, version: str) -> str {
+    if !theme.is_colored() {
+        return version_text(version.clone())
+    }
+    let name = terminal.Theme.paint(theme, .Accent, "zerodeck".clone())
+    let value = terminal.Theme.paint(theme, .Info, version.trim().clone())
+    "${name} ${value}"
+}
+
+/// Renders a usage error with the shared semantic roles; plain output is byte-identical.
+pub fn usage_error_themed(theme: terminal.Theme, err: CliError) -> str {
+    terminal.Theme.style_error(theme, usage_error(err))
+}
+
+/// Renders an execution error message prefixed with `zerodeck:` and styled when colored.
+pub fn error_message_themed(theme: terminal.Theme, message: str) -> str {
+    terminal.Theme.style_error(theme, "zerodeck: ${message}")
+}
+
+/// Styles `zerodeck url` human output labels and values; plain output is byte-identical.
+pub fn url_output_themed(theme: terminal.Theme, text: str) -> str {
+    if !theme.is_colored() {
+        return text.clone()
+    }
+    let parts = std.text.split(text, "\n")
+    let out: str = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        let line = parts[i].clone()
+        let colon = std.text.find_byte_in(line.clone(), 0u64, line.len, 58u8)
+        if colon > 0u64 && colon < line.len {
+            let label = line[0u64..colon + 1u64].clone()
+            let value = line[colon + 1u64..line.len].clone()
+            out.push(terminal.Theme.paint(theme, .Info, label))
+            out.push(terminal.Theme.paint(theme, .Muted, value))
+        } else {
+            out.push(line)
+        }
+        i = i + 1u64
+    }
+    out
 }
 
 // --- JSON contract emitters (RFC 8259 escaped) ---
@@ -99,6 +181,25 @@ fn bytes_to_json(b: std.bytes.Bytes) -> str {
     } catch {
         std.Malformed { .. } => "{}",
     }
+}
+
+/// Schema v1 JSON emitted by `zerodeck url --json`, with every field escaped through
+/// `std.json.Writer`.
+pub fn url_json(base: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema", 1u64)
+    w.field_str("url", base.clone())
+    w.field_str("health", "${base}/healthz")
+    w.field_str("ready", "${base}/readyz")
+    w.field_str("auth_token", "${base}/auth/token")
+    w.field_str("auth_header", "X-Decky-Auth".clone())
+    w.end_object()
+    let text = w.finish()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    bytes_to_json(out)
 }
 
 /// Schema v1 JSON emitted by `zerodeck status --json` when no readable public status snapshot

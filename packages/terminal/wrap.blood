@@ -1,0 +1,446 @@
+/// Display-width measurement and explanation wrapping for plain (non-dashboard) terminal output.
+///
+/// Pure (`caps: []`): callers decide whether stdout is a TTY and pass the width. Wide CJK/emoji
+/// scalars count as two cells, combining marks as zero; copyable command tokens (including
+/// backtick spans and long paths/URLs) are never split or truncated.
+namespace terminal
+
+/// Display cells occupied by one Unicode scalar (wide CJK/emoji = 2, combining/zero-width = 0).
+pub fn scalar_display_width(cp: u32) -> u64 {
+    if cp == 0u32 || cp < 32u32 || (cp >= 0x7Fu32 && cp < 0xA0u32) {
+        return 0u64
+    }
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0xFEFFu32
+    {
+        return 0u64
+    }
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE4Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFD)
+    {
+        return 2u64
+    }
+    1u64
+}
+
+/// Display width of `text` in cells, ignoring ANSI SGR escape sequences.
+pub fn display_width(text: str) -> u64 {
+    let width = 0u64
+    let i = 0u64
+    while i < text.len {
+        if text.byte(i) == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            i = i + 2u64
+            while i < text.len {
+                let c = text.byte(i)
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+            continue
+        }
+        let (cp, next) = utf8_next(text.clone(), i)
+        width = width + scalar_display_width(cp)
+        i = next
+    }
+    width
+}
+
+fn wrap_find_double_space(text: str) -> Option<u64> {
+    if text.len < 3u64 {
+        return .None
+    }
+    let limit = text.len - 1u64
+    let i = 0u64
+    while i < limit {
+        if text.byte(i) == 32u8 && text.byte(i + 1u64) == 32u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn token_core(tok: str) -> str {
+    let start = 0u64
+    while start < tok.len {
+        let b = tok.byte(start)
+        if b == 40u8 || b == 96u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    let end = tok.len
+    while end > start {
+        let b = tok.byte(end - 1u64)
+        if b == 44u8
+            || b == 46u8
+            || b == 59u8
+            || b == 58u8
+            || b == 41u8
+            || b == 93u8
+            || b == 34u8
+            || b == 39u8
+        {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    tok[start..end].clone()
+}
+
+fn ascii_lower(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn is_env_assignment(tok: str) -> bool {
+    if tok.len < 2u64 {
+        return false
+    }
+    let first = tok.byte(0u64)
+    let alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !alpha && first != 95u8 {
+        return false
+    }
+    let i = 1u64
+    while i < tok.len {
+        let b = tok.byte(i)
+        if b == 61u8 {
+            if i + 1u64 >= tok.len {
+                return false
+            }
+            let value = tok.byte(i + 1u64)
+            return value != 93u8 && value != 91u8
+        }
+        let word = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !word {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_prose_stop(tok: str) -> bool {
+    if tok.len > 0u64 && tok.byte(0u64) == 40u8 {
+        return true
+    }
+    let core = ascii_lower(token_core(tok.clone()).clone())
+    core == "and"
+        || core == "or"
+        || core == "to"
+        || core == "in"
+        || core == "for"
+        || core == "from"
+        || core == "with"
+        || core == "when"
+        || core == "then"
+        || core == "so"
+        || core == "before"
+        || core == "after"
+        || core == "while"
+        || core == "is"
+        || core == "are"
+        || core == "as"
+        || core == "but"
+        || core == "it"
+        || core == "that"
+        || core == "this"
+        || core == "will"
+        || core == "can"
+        || core == "needs"
+        || core == "the"
+        || core == "a"
+        || core == "an"
+        || core == "of"
+        || core == "if"
+        || core == "at"
+        || core == "by"
+        || core == "on"
+        || core == "into"
+        || core == "via"
+        || core == "not"
+        || core == "use"
+        || core == "using"
+}
+
+fn token_starts_command(tok: str, next_tok: str, has_next: bool) -> bool {
+    if tok.len > 0u64 && tok.byte(tok.len - 1u64) == 58u8 {
+        return false
+    }
+    if tok.starts_with("./") || tok.starts_with("../") {
+        return true
+    }
+    if is_env_assignment(tok.clone()) {
+        return true
+    }
+    let core = token_core(tok.clone()).clone()
+    if core == "zerodeck"
+        || core == "zerodeckctl"
+        || core == "zerodeckd"
+        || core == "zerodeck-policy"
+        || core == "zerodeck-release"
+        || core == "zerodeck-install"
+        || core == "zerodeck-recover"
+        || core == "zerodeck-signer"
+    {
+        return true
+    }
+    if core == "git" {
+        if !has_next {
+            return false
+        }
+        let n = token_core(next_tok.clone()).clone()
+        return n == "config"
+            || n == "status"
+            || n == "clone"
+            || n == "rev-parse"
+            || n == "log"
+            || n == "diff"
+            || n == "checkout"
+            || n == "switch"
+            || n == "commit"
+            || n == "init"
+            || n == "fetch"
+    }
+    let tool = core == "chown"
+        || core == "chmod"
+        || core == "source"
+        || core == "docker"
+        || core == "pnpm"
+        || core == "curl"
+        || core == "wget"
+        || core == "bash"
+        || core == "sh"
+        || core == "env"
+        || core == "python3"
+        || core == "make"
+        || core == "systemctl"
+        || core == "just"
+    if !tool || !has_next {
+        return false
+    }
+    if next_tok.starts_with("-")
+        || next_tok.starts_with("/")
+        || next_tok.starts_with("./")
+        || next_tok.starts_with("../")
+        || next_tok.starts_with("~/")
+        || next_tok.starts_with("$")
+        || next_tok.starts_with("\"")
+        || next_tok.starts_with("'")
+    {
+        return true
+    }
+    if core == "docker" {
+        return next_tok == "build" || next_tok == "run" || next_tok == "image" || next_tok == "compose" || next_tok == "info"
+    }
+    if core == "pnpm" {
+        return next_tok == "install" || next_tok == "build" || next_tok == "exec"
+    }
+    if core == "just" {
+        return next_tok == "check" || next_tok == "test" || next_tok == "dev" || next_tok == "fmt" || next_tok == "setup"
+    }
+    false
+}
+
+fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
+    let units = Vec.new<str>()
+    let i = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        let has_next = i + 1u64 < tokens.len()
+        let next_tok = if has_next { tokens[i + 1u64].clone() } else { "".clone() }
+        if token_starts_command(tok.clone(), next_tok.clone(), has_next) {
+            let unit = tok.clone()
+            i = i + 1u64
+            while i < tokens.len() {
+                let arg = tokens[i].clone()
+                if is_prose_stop(arg.clone()) {
+                    break
+                }
+                unit.push(" ")
+                unit.push(arg.clone())
+                i = i + 1u64
+            }
+            units.push(unit)
+        } else {
+            units.push(tok.clone())
+            i = i + 1u64
+        }
+    }
+    units
+}
+
+fn split_tokens(text: str) -> Vec<str> {
+    let tokens = Vec.new<str>()
+    let current = ""
+    let in_code = false
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 96u8 {
+            in_code = !in_code
+            current.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        if b == 32u8 && !in_code {
+            if current.len > 0u64 {
+                tokens.push(current.clone())
+                current.clear()
+            }
+            i = i + 1u64
+            continue
+        }
+        current.push_byte(b)
+        i = i + 1u64
+    }
+    if current.len > 0u64 {
+        tokens.push(current.clone())
+    }
+    merge_command_units(tokens)
+}
+
+fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str) -> str {
+    let out = ""
+    let line = first_prefix.clone()
+    let has_token = false
+    for token in tokens {
+        let token_width = display_width(token.clone())
+        if !has_token {
+            if display_width(line.clone()) + token_width <= width {
+                line.push(token.clone())
+            } else {
+                if display_width(line.clone()) > 0u64 {
+                    if out.len > 0u64 {
+                        out.push("\n")
+                    }
+                    out.push(line.trim_end().clone())
+                    line = ""
+                }
+                let indent_width = display_width(cont_indent.clone())
+                if indent_width + token_width > width && token_width <= width {
+                    line = token.clone()
+                } else {
+                    line = cont_indent.clone()
+                    line.push(token.clone())
+                }
+            }
+            has_token = true
+            continue
+        }
+        let candidate_width = display_width(line.clone()) + 1u64 + token_width
+        if candidate_width <= width {
+            line.push(" ")
+            line.push(token.clone())
+        } else {
+            if out.len > 0u64 {
+                out.push("\n")
+            }
+            out.push(line.clone())
+            let indent_width = display_width(cont_indent.clone())
+            if indent_width + token_width > width && token_width <= width {
+                line = token.clone()
+            } else {
+                line = cont_indent.clone()
+                line.push(token.clone())
+            }
+        }
+    }
+    if out.len > 0u64 {
+        out.push("\n")
+    }
+    out.push(line)
+    out
+}
+
+fn wrap_line(line: str, width: u64) -> str {
+    if display_width(line.clone()) <= width {
+        return line.clone()
+    }
+    let indent = 0u64
+    while indent < line.len && line.byte(indent) == 32u8 {
+        indent = indent + 1u64
+    }
+    let leading = line[0u64..indent].clone()
+    let content = line[indent..line.len].clone()
+    if content.len == 0u64 {
+        return line.clone()
+    }
+    let cont_indent = "${leading}  "
+    match wrap_find_double_space(content.clone()) {
+        .Some(pos) => {
+            if pos > 0u64 {
+                let token = content[0u64..pos].clone()
+                let rest_start = pos
+                while rest_start < content.len && content.byte(rest_start) == 32u8 {
+                    rest_start = rest_start + 1u64
+                }
+                if rest_start < content.len {
+                    let prefix = "${leading}${token}${content[pos..rest_start].clone()}"
+                    let rest = content[rest_start..content.len].clone()
+                    let tokens = split_tokens(rest)
+                    if tokens.len() > 0u64 {
+                        return wrap_tokens(tokens, width, prefix, cont_indent)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let tokens = split_tokens(content)
+    wrap_tokens(tokens, width, leading, cont_indent)
+}
+
+/// Wraps plain text to `width` display cells, preserving line structure and trailing newline.
+///
+/// Lines already fitting `width` are byte-identical. Explanations wrap at spaces while tokens
+/// inside backticks (or single unbreakable words longer than `width`) stay intact rather than
+/// being split or truncated. `width == 0` returns `text` unchanged (pipe/CI stable output).
+pub fn wrap_plain(text: str, width: u64) -> str {
+    if width == 0u64 || width < 4u64 {
+        return text.clone()
+    }
+    let parts = std.text.split(text, "\n")
+    let out = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(wrap_line(parts[i].clone(), width))
+        i = i + 1u64
+    }
+    out
+}

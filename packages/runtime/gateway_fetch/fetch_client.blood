@@ -217,8 +217,8 @@ pub fn format_header_lines(headers: Vec<network_policy.HeaderPair>) -> str {
             continue
         }
         if network_policy.is_hop_by_hop_header(h.name)
-            || gateway_http.eq_ascii_ci(h.name, "host")
-            || gateway_http.eq_ascii_ci(h.name, "content-length")
+            || http_policy.eq_ascii_ci(h.name, "host")
+            || http_policy.eq_ascii_ci(h.name, "content-length")
         {
             continue
         }

@@ -31,7 +31,7 @@ pub struct Theme {
 ///
 /// `Auto` follows the terminal facts (stdout TTY, non-empty `NO_COLOR`, `TERM=dumb`, non-empty `CI`);
 /// `Always` forces color for explicit `--color`; `Never` disables it for `--no-color` or
-/// non-interactive output. `std.sys.ColorMode.is_enabled` in Blood 0.0.26 requires
+/// non-interactive output. `std.sys.ColorMode.is_enabled` in Blood 0.0.28 requires
 /// `{ std.sys.Env, std.sys.Stdio, std.os.Libc }` caps, so this pure package keeps its own policy
 /// and hosts pass the real environment/TTY facts; `packages/terminal` stays `caps: []`.
 @derive(Copy, Eq)

@@ -103,7 +103,8 @@ fn lower_case_copy(raw: str) -> str {
     }
 }
 
-// `std.text.lower` does not exist in Blood 0.0.26; keep the helper above explicit.
+// Keep the ASCII-only helper above explicit: `std.text.lower` (available in Blood 0.0.28) applies
+// Unicode case mapping, which is unnecessary for digest and label comparisons here.
 fn reject_normalized(detail: str) -> MappedError {
     reject(detail)
 }

@@ -26,11 +26,6 @@ pub enum PathFault {
     PathTooLong,
 }
 
-@inline
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
 /// Maps a rejected name to a typed archive fault for callers/tests; the decision to reject it
 /// and the normalized output both come from `storage_pure.enclosed`.
 priv fn classify_rejected_name(name: str) -> PathFault {
@@ -47,7 +42,7 @@ priv fn classify_rejected_name(name: str) -> PathFault {
     if name.byte(0u64) == 47u8 {
         return .Absolute
     }
-    if n >= 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
+    if n >= 2u64 && std.text.is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
         return .DrivePrefix
     }
     for seg in std.text.split(name, "/") {

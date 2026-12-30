@@ -3,24 +3,6 @@ namespace cef_cdp
 
 // --- HTTP/1.1 header/body parsing helpers (loopback DevTools only) ---
 
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
-}
-
-priv fn eq_ascii_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len() {
-        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
-            return false
-        }
-        i = i + 1u64
-    }
-    true
-}
-
 priv fn trim_ows(s: str) -> str {
     let lo: u64 = 0u64
     let hi = s.len()
@@ -39,7 +21,7 @@ priv fn header_has_token(value: str, token: str) -> bool {
     let i: u64 = 0u64
     while i <= n {
         if i == n || value.byte(i) == 44u8 {
-            if eq_ascii_ci(trim_ows(value[start..i]), token) {
+            if std.text.eq_ignore_ascii_case(trim_ows(value[start..i]), token) {
                 return true
             }
             start = i + 1u64
@@ -152,20 +134,20 @@ priv fn parse_http_head(raw_head: [u8]) -> Result<HttpHead, steam.CefError> {
         }
         let name = trim_ows(line[0u64..colon])
         let val = trim_ows(line[(colon + 1u64)..line.len()])
-        if eq_ascii_ci(name, "content-length") {
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
             let .Some(cl) = parse_u64_dec(val) else {
                 return .Err(.CdpResponse { detail: "invalid Content-Length" })
             }
             content_length = .Some(cl)
-        } else if eq_ascii_ci(name, "transfer-encoding") {
+        } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
             if header_has_token(val, "chunked") {
                 chunked = true
             }
-        } else if eq_ascii_ci(name, "upgrade") {
+        } else if std.text.eq_ignore_ascii_case(name, "upgrade") {
             upgrade = .Some(val)
-        } else if eq_ascii_ci(name, "connection") {
+        } else if std.text.eq_ignore_ascii_case(name, "connection") {
             connection = .Some(val)
-        } else if eq_ascii_ci(name, "sec-websocket-accept") {
+        } else if std.text.eq_ignore_ascii_case(name, "sec-websocket-accept") {
             ws_accept = .Some(val)
         }
     }
@@ -194,18 +176,13 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
     let val: u64 = 0u64
     let i: u64 = 0u64
     while i < hex.len() {
-        let b = ascii_lower(hex.byte(i))
-        let d: u64 = if b >= 0x30u8 && b <= 0x39u8 {
-            (b - 0x30u8).to_u64()
-        } else if b >= 0x61u8 && b <= 0x66u8 {
-            (b - 0x61u8 + 10u8).to_u64()
-        } else {
+        let .Some(d) = std.enc.hex_nibble(hex.byte(i)) else {
             return .None
         }
         if val > (U64_MAX >> 4u64) {
             return .None
         }
-        val = (val << 4u64) | d
+        val = (val << 4u64) | d.to_u64()
         i = i + 1u64
     }
     .Some(val)

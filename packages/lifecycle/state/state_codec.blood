@@ -47,11 +47,11 @@ pub fn parse_document(bytes: [u8], current: Option<GenerationId>) -> Result<Upda
 
 // --- JSON serialization ---
 
-fn write_generation(mut w: std.json.Writer, value: GenerationId) {
+priv fn write_generation(mut w: std.json.Writer, value: GenerationId) {
     w.str(value.value.clone())
 }
 
-fn write_selection(mut w: std.json.Writer, selection: Selection) {
+priv fn write_selection(mut w: std.json.Writer, selection: Selection) {
     match selection.clone() {
         .Unknown => w.str("unknown"),
         .Follow { channel } => {
@@ -74,14 +74,14 @@ fn write_selection(mut w: std.json.Writer, selection: Selection) {
     }
 }
 
-fn write_opt_selection(mut w: std.json.Writer, value: Option<Selection>) {
+priv fn write_opt_selection(mut w: std.json.Writer, value: Option<Selection>) {
     match value.clone() {
         .Some(selection) => write_selection(mut w, selection),
         .None => w.null(),
     }
 }
 
-fn write_confirmed(mut w: std.json.Writer, value: ConfirmedGeneration) {
+priv fn write_confirmed(mut w: std.json.Writer, value: ConfirmedGeneration) {
     w.begin_object()
     w.key("generation")
     write_generation(mut w, value.generation.clone())
@@ -92,14 +92,14 @@ fn write_confirmed(mut w: std.json.Writer, value: ConfirmedGeneration) {
     w.end_object()
 }
 
-fn write_opt_confirmed(mut w: std.json.Writer, value: Option<ConfirmedGeneration>) {
+priv fn write_opt_confirmed(mut w: std.json.Writer, value: Option<ConfirmedGeneration>) {
     match value.clone() {
         .Some(confirmed) => write_confirmed(mut w, confirmed),
         .None => w.null(),
     }
 }
 
-fn write_host_identity(mut w: std.json.Writer, value: HostIdentity) {
+priv fn write_host_identity(mut w: std.json.Writer, value: HostIdentity) {
     w.begin_object()
     w.key("version")
     w.str(value.version.clone())
@@ -112,14 +112,14 @@ fn write_host_identity(mut w: std.json.Writer, value: HostIdentity) {
     w.end_object()
 }
 
-fn write_opt_host(mut w: std.json.Writer, value: Option<HostIdentity>) {
+priv fn write_opt_host(mut w: std.json.Writer, value: Option<HostIdentity>) {
     match value.clone() {
         .Some(host) => write_host_identity(mut w, host),
         .None => w.null(),
     }
 }
 
-fn write_preview_asset(mut w: std.json.Writer, value: PreviewAsset) {
+priv fn write_preview_asset(mut w: std.json.Writer, value: PreviewAsset) {
     w.begin_object()
     w.key("name")
     w.str(value.name.clone())
@@ -130,7 +130,7 @@ fn write_preview_asset(mut w: std.json.Writer, value: PreviewAsset) {
     w.end_object()
 }
 
-fn write_preview_assets(mut w: std.json.Writer, value: PreviewAssets) {
+priv fn write_preview_assets(mut w: std.json.Writer, value: PreviewAssets) {
     w.begin_object()
     w.key("managed")
     write_preview_asset(mut w, value.managed.clone())
@@ -145,21 +145,21 @@ fn write_preview_assets(mut w: std.json.Writer, value: PreviewAssets) {
     w.end_object()
 }
 
-fn write_opt_preview_assets(mut w: std.json.Writer, value: Option<PreviewAssets>) {
+priv fn write_opt_preview_assets(mut w: std.json.Writer, value: Option<PreviewAssets>) {
     match value.clone() {
         .Some(assets) => write_preview_assets(mut w, assets),
         .None => w.null(),
     }
 }
 
-fn write_preview_scope(mut w: std.json.Writer, scope: PreviewScope) {
+priv fn write_preview_scope(mut w: std.json.Writer, scope: PreviewScope) {
     match scope {
         .Managed => w.str("managed"),
         .Full => w.str("full"),
     }
 }
 
-fn write_preview_session(mut w: std.json.Writer, value: PreviewSession) {
+priv fn write_preview_session(mut w: std.json.Writer, value: PreviewSession) {
     w.begin_object()
     w.key("schema")
     w.u64(value.schema.to_u64())
@@ -198,14 +198,14 @@ fn write_preview_session(mut w: std.json.Writer, value: PreviewSession) {
     w.end_object()
 }
 
-fn write_opt_preview(mut w: std.json.Writer, value: Option<PreviewSession>) {
+priv fn write_opt_preview(mut w: std.json.Writer, value: Option<PreviewSession>) {
     match value.clone() {
         .Some(preview) => write_preview_session(mut w, preview),
         .None => w.null(),
     }
 }
 
-fn write_pending_operation(mut w: std.json.Writer, value: PendingOperation) {
+priv fn write_pending_operation(mut w: std.json.Writer, value: PendingOperation) {
     w.begin_object()
     match value.clone() {
         .Runtime { previous, candidate } => {
@@ -254,7 +254,7 @@ fn write_pending_operation(mut w: std.json.Writer, value: PendingOperation) {
     w.end_object()
 }
 
-fn write_pending(mut w: std.json.Writer, value: PendingTransaction) {
+priv fn write_pending(mut w: std.json.Writer, value: PendingTransaction) {
     w.begin_object()
     w.key("id")
     w.str(value.id.text())
@@ -282,14 +282,14 @@ fn write_pending(mut w: std.json.Writer, value: PendingTransaction) {
     w.end_object()
 }
 
-fn write_opt_pending(mut w: std.json.Writer, value: Option<PendingTransaction>) {
+priv fn write_opt_pending(mut w: std.json.Writer, value: Option<PendingTransaction>) {
     match value.clone() {
         .Some(pending) => write_pending(mut w, pending),
         .None => w.null(),
     }
 }
 
-fn pretty_with_newline(compact: str) -> Vec<u8> {
+priv fn pretty_with_newline(compact: str) -> Vec<u8> {
     let formatted: Result<str, std.json.Bad> = try {
         .Ok(std.json.format_pretty(compact)?)
     } catch {
@@ -335,7 +335,7 @@ pub fn to_bytes(state: UpdateState) -> Vec<u8> {
     w.key("preview")
     write_opt_preview(mut w, state.preview.clone())
     w.key("last_committed_transaction")
-    match state.last_committed_transaction.clone() {
+    match state.last_committed_transaction {
         .Some(id) => w.str(id.text()),
         .None => w.null(),
     }

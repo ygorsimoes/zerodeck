@@ -306,7 +306,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
         if !absolute_normalized(target_path) {
             return .Err(.InvalidPath { path: target_path })
         }
-        if trust_target_in_root(target_path, canonical_root.clone()) {
+        if trust_target_in_root(target_path, canonical_root) {
             return .Err(.ForbiddenPath { path: target_path })
         }
         if unique_paths.contains_str(target_path) {
@@ -463,7 +463,7 @@ priv fn backup_targets_in_root(j: Journal, canonical_root: Option<str>) -> Vec<s
     let paths = Vec.with_capacity<str>(j.backups.len())
     for entry in j.backups {
         // Defense in depth: never restore monotonic trust state.
-        if !trust_target_in_root(entry.path, canonical_root.clone()) {
+        if !trust_target_in_root(entry.path, canonical_root) {
             paths.push(entry.path.clone())
         }
     }

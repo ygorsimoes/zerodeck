@@ -76,6 +76,232 @@ fn wrap_find_double_space(text: str) -> Option<u64> {
     .None
 }
 
+fn token_core(tok: str) -> str {
+    let start = 0u64
+    while start < tok.len {
+        let b = tok.byte(start)
+        if b == 40u8 || b == 96u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    let end = tok.len
+    while end > start {
+        let b = tok.byte(end - 1u64)
+        if b == 44u8
+            || b == 46u8
+            || b == 59u8
+            || b == 58u8
+            || b == 41u8
+            || b == 93u8
+            || b == 34u8
+            || b == 39u8
+        {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    tok[start..end].clone()
+}
+
+fn ascii_lower(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn is_env_assignment(tok: str) -> bool {
+    if tok.len < 2u64 {
+        return false
+    }
+    let first = tok.byte(0u64)
+    let alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !alpha && first != 95u8 {
+        return false
+    }
+    let i = 1u64
+    while i < tok.len {
+        let b = tok.byte(i)
+        if b == 61u8 {
+            if i + 1u64 >= tok.len {
+                return false
+            }
+            let value = tok.byte(i + 1u64)
+            return value != 93u8 && value != 91u8
+        }
+        let word = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !word {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_prose_stop(tok: str) -> bool {
+    if tok.len > 0u64 && tok.byte(0u64) == 40u8 {
+        return true
+    }
+    let core = ascii_lower(token_core(tok.clone()).clone())
+    core == "and"
+        || core == "or"
+        || core == "to"
+        || core == "in"
+        || core == "for"
+        || core == "from"
+        || core == "with"
+        || core == "when"
+        || core == "then"
+        || core == "so"
+        || core == "before"
+        || core == "after"
+        || core == "while"
+        || core == "is"
+        || core == "are"
+        || core == "as"
+        || core == "but"
+        || core == "it"
+        || core == "that"
+        || core == "this"
+        || core == "will"
+        || core == "can"
+        || core == "needs"
+        || core == "the"
+        || core == "a"
+        || core == "an"
+        || core == "of"
+        || core == "if"
+        || core == "at"
+        || core == "by"
+        || core == "on"
+        || core == "into"
+        || core == "via"
+        || core == "not"
+        || core == "use"
+        || core == "using"
+}
+
+fn token_starts_command(tok: str, next_tok: str, has_next: bool) -> bool {
+    if tok.len > 0u64 && tok.byte(tok.len - 1u64) == 58u8 {
+        return false
+    }
+    if tok.starts_with("./") || tok.starts_with("../") {
+        return true
+    }
+    if is_env_assignment(tok.clone()) {
+        return true
+    }
+    let core = token_core(tok.clone()).clone()
+    if core == "zerodeck"
+        || core == "zerodeckctl"
+        || core == "zerodeckd"
+        || core == "zerodeck-policy"
+        || core == "zerodeck-release"
+        || core == "zerodeck-install"
+        || core == "zerodeck-recover"
+        || core == "zerodeck-signer"
+    {
+        return true
+    }
+    if core == "git" {
+        if !has_next {
+            return false
+        }
+        let n = token_core(next_tok.clone()).clone()
+        return n == "config"
+            || n == "status"
+            || n == "clone"
+            || n == "rev-parse"
+            || n == "log"
+            || n == "diff"
+            || n == "checkout"
+            || n == "switch"
+            || n == "commit"
+            || n == "init"
+            || n == "fetch"
+    }
+    let tool = core == "chown"
+        || core == "chmod"
+        || core == "source"
+        || core == "docker"
+        || core == "pnpm"
+        || core == "curl"
+        || core == "wget"
+        || core == "bash"
+        || core == "sh"
+        || core == "env"
+        || core == "python3"
+        || core == "make"
+        || core == "systemctl"
+        || core == "just"
+    if !tool || !has_next {
+        return false
+    }
+    if next_tok.starts_with("-")
+        || next_tok.starts_with("/")
+        || next_tok.starts_with("./")
+        || next_tok.starts_with("../")
+        || next_tok.starts_with("~/")
+        || next_tok.starts_with("$")
+        || next_tok.starts_with("\"")
+        || next_tok.starts_with("'")
+    {
+        return true
+    }
+    if core == "docker" {
+        return next_tok == "build" || next_tok == "run" || next_tok == "image" || next_tok == "compose" || next_tok == "info"
+    }
+    if core == "pnpm" {
+        return next_tok == "install" || next_tok == "build" || next_tok == "exec"
+    }
+    if core == "just" {
+        return next_tok == "check" || next_tok == "test" || next_tok == "dev" || next_tok == "fmt" || next_tok == "setup"
+    }
+    false
+}
+
+fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
+    let units = Vec.new<str>()
+    let i = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        let has_next = i + 1u64 < tokens.len()
+        let next_tok = if has_next { tokens[i + 1u64].clone() } else { "".clone() }
+        if token_starts_command(tok.clone(), next_tok.clone(), has_next) {
+            let unit = tok.clone()
+            i = i + 1u64
+            while i < tokens.len() {
+                let arg = tokens[i].clone()
+                if is_prose_stop(arg.clone()) {
+                    break
+                }
+                unit.push(" ")
+                unit.push(arg.clone())
+                i = i + 1u64
+            }
+            units.push(unit)
+        } else {
+            units.push(tok.clone())
+            i = i + 1u64
+        }
+    }
+    units
+}
+
 fn split_tokens(text: str) -> Vec<str> {
     let tokens = Vec.new<str>()
     let current = ""
@@ -103,7 +329,7 @@ fn split_tokens(text: str) -> Vec<str> {
     if current.len > 0u64 {
         tokens.push(current.clone())
     }
-    tokens
+    merge_command_units(tokens)
 }
 
 fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str) -> str {
@@ -111,12 +337,30 @@ fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str
     let line = first_prefix.clone()
     let has_token = false
     for token in tokens {
+        let token_width = display_width(token.clone())
         if !has_token {
-            line.push(token.clone())
+            if display_width(line.clone()) + token_width <= width {
+                line.push(token.clone())
+            } else {
+                if display_width(line.clone()) > 0u64 {
+                    if out.len > 0u64 {
+                        out.push("\n")
+                    }
+                    out.push(line.trim_end().clone())
+                    line = ""
+                }
+                let indent_width = display_width(cont_indent.clone())
+                if indent_width + token_width > width && token_width <= width {
+                    line = token.clone()
+                } else {
+                    line = cont_indent.clone()
+                    line.push(token.clone())
+                }
+            }
             has_token = true
             continue
         }
-        let candidate_width = display_width(line.clone()) + 1u64 + display_width(token.clone())
+        let candidate_width = display_width(line.clone()) + 1u64 + token_width
         if candidate_width <= width {
             line.push(" ")
             line.push(token.clone())
@@ -125,8 +369,13 @@ fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str
                 out.push("\n")
             }
             out.push(line.clone())
-            line = cont_indent.clone()
-            line.push(token.clone())
+            let indent_width = display_width(cont_indent.clone())
+            if indent_width + token_width > width && token_width <= width {
+                line = token.clone()
+            } else {
+                line = cont_indent.clone()
+                line.push(token.clone())
+            }
         }
     }
     if out.len > 0u64 {

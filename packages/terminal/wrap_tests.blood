@@ -47,3 +47,25 @@ test "wrap_plain wraps long help-style table explanations" {
     assert wrapped.contains("\n")
     assert display_width("      --output <OUTPUT>".clone()) <= 60u64
 }
+
+test "wrap_plain keeps unbackticked command phrases intact" {
+    let text = "run ./scripts/dev bootstrap --native --yes to install, then ./scripts/dev doctor".clone()
+    let wrapped = wrap_plain(text, 28u64)
+    assert wrapped.contains("./scripts/dev bootstrap --native --yes")
+    assert wrapped.contains("./scripts/dev doctor")
+
+    let env_text = "fix: run git config --global --add safe.directory /workspace or ZERODECK_BLOOD_CACHE=\"/tmp/cache\" ./scripts/dev doctor".clone()
+    let wrapped_env = wrap_plain(env_text, 32u64)
+    assert wrapped_env.contains("git config --global --add safe.directory /workspace")
+    assert wrapped_env.contains("ZERODECK_BLOOD_CACHE=\"/tmp/cache\" ./scripts/dev doctor")
+}
+
+test "wrap_plain breaks an overflowing help prefix before its explanation" {
+    let help = "      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=]".clone()
+    let wrapped = wrap_plain(help, 40u64)
+    assert wrapped.starts_with("      --controller <CONTROLLER>\n")
+    assert wrapped.contains("ZERODECK_CONTROLLER=]")
+    for line in std.text.lines(wrapped.clone()) {
+        assert display_width(line.clone()) <= 40u64
+    }
+}

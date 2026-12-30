@@ -2,6 +2,21 @@
 # Preflight checks, build plan, binaries, frontend staging and dev-home generation.
 set -euo pipefail
 
+# Standalone callers (tests) source this module without dev-terminal.sh; keep progress hooks inert.
+if ! declare -F dev_now_ms >/dev/null 2>&1; then
+  dev_now_ms() { printf '0'; }
+fi
+if ! declare -F dev_record_image_time >/dev/null 2>&1; then
+  dev_record_image_time() { :; }
+fi
+if ! declare -F dev_stage_finish >/dev/null 2>&1; then
+  dev_stage_finish() {
+    local out_var="$3"
+    printf -v "${out_var}_MS" '%s' "0"
+    printf -v "${out_var}_TEXT" '%s' ""
+  }
+fi
+
 free_kb_for_path() {
   local path="$1" existing="$1" parent kb
   while [[ ! -e "${existing}" ]]; do
@@ -284,9 +299,13 @@ ensure_blood_image() {
   if ! docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
     printf 'dev: building pinned Blood image %s from tools/blood/Dockerfile (about 1.5 GB)...\n' "${BLOOD_IMAGE}" >&2
     ensure_free_space "${ROOT}" 2097152 "Docker image ${BLOOD_IMAGE}"
-    docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-      -t "${BLOOD_IMAGE}" -f "${ROOT}/tools/blood/Dockerfile" "${ROOT}/tools/blood" \
-      || die "failed to build Blood image ${BLOOD_IMAGE}" "check network access and tools/blood/Dockerfile, or install Blood ${BLOOD_VERSION} on PATH"
+    local build_start
+    build_start="$(dev_now_ms)"
+    if ! docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
+      -t "${BLOOD_IMAGE}" -f "${ROOT}/tools/blood/Dockerfile" "${ROOT}/tools/blood"; then
+      die "failed to build Blood image ${BLOOD_IMAGE}" "check network access and tools/blood/Dockerfile, or install Blood ${BLOOD_VERSION} on PATH"
+    fi
+    dev_record_image_time "${build_start}" "Blood image build"
   fi
 }
 
@@ -307,9 +326,13 @@ ensure_frontend_image() {
     --build-arg "NODE_SHA256_AMD64=${NODE_SHA256_AMD64}"
     --build-arg "NODE_SHA256_ARM64=${NODE_SHA256_ARM64}"
   )
-  docker build "${build_args[@]}" --target frontend-build \
-    -t "${FRONTEND_IMAGE}" -f "${ROOT}/Dockerfile" "${ROOT}" \
-    || die "failed to build frontend image ${FRONTEND_IMAGE}: check that the Docker daemon is reachable and inspect the build output above" "install Node.js >= 26 and pnpm@${PNPM_VERSION} on the host, use --native, or build ${FRONTEND_IMAGE} manually"
+  local build_start
+  build_start="$(dev_now_ms)"
+  if ! docker build "${build_args[@]}" --target frontend-build \
+    -t "${FRONTEND_IMAGE}" -f "${ROOT}/Dockerfile" "${ROOT}"; then
+    die "failed to build frontend image ${FRONTEND_IMAGE}: check that the Docker daemon is reachable and inspect the build output above" "install Node.js >= 26 and pnpm@${PNPM_VERSION} on the host, use --native, or build ${FRONTEND_IMAGE} manually"
+  fi
+  dev_record_image_time "${build_start}" "Frontend image build"
 }
 
 run_blood() {
@@ -424,12 +447,34 @@ prepare_home() {
     || die "cannot create dev home ${HOME_DIR}" "pass --home DIR pointing to a writable directory"
 }
 
+# Print per-component reuse markers on TTY and record counts for the final summary.
+print_blood_build_markers() {
+  local entry target state word
+  BUILD_CACHED_COUNT=0
+  BUILD_BUILT_COUNT=0
+  for entry in "${BLOOD_BUILD_PLAN[@]}"; do
+    target="${entry%%=*}"
+    state="${entry#*=}"
+    if [[ "${state}" == "cached" ]]; then
+      word="cached"
+      BUILD_CACHED_COUNT=$(( BUILD_CACHED_COUNT + 1 ))
+    else
+      word="built"
+      BUILD_BUILT_COUNT=$(( BUILD_BUILT_COUNT + 1 ))
+    fi
+    if [[ "${TERM_TTY:-0}" -eq 1 ]]; then
+      printf '  %s %s\n' "${target}" "${word}"
+    fi
+  done
+}
+
 prepare_binaries() {
   local target main target_prefix plan_line target_list="" i
   compute_blood_build_plan
   plan_line="${BLOOD_BUILD_PLAN[*]}"
   printf 'dev: build plan: %s\n' "${plan_line}"
   if [[ ${#BLOOD_BUILD_NEEDED[@]} -eq 0 ]]; then
+    print_blood_build_markers
     printf 'dev: binaries up to date in %s/bin\n' "${HOME_DIR}"
     return 0
   fi
@@ -456,6 +501,7 @@ prepare_binaries() {
   done
   write_blood_build_manifest \
     || die "cannot write the Blood build input manifest at ${BLOOD_BUILD_MANIFEST}" "check write permissions on ${HOME_DIR}/bin"
+  print_blood_build_markers
   printf 'dev: built binaries in %s/bin\n' "${HOME_DIR}"
 }
 
@@ -612,6 +658,7 @@ prepare_frontend() {
   if [[ "${BUILD_FRONTEND}" -eq 0 ]]; then
     FRONTEND_DIR=""
     FRONTEND_EXPECTED=0
+    FRONTEND_STATE="skipped"
     printf 'dev: frontend build skipped (--no-frontend)\n'
     return 0
   fi
@@ -625,6 +672,10 @@ prepare_frontend() {
   if ! frontend_stale "${out_dir}"; then
     FRONTEND_DIR="${out_dir}"
     FRONTEND_EXPECTED=1
+    FRONTEND_STATE="cached"
+    if [[ "${TERM_TTY:-0}" -eq 1 ]]; then
+      printf '  frontend cached\n'
+    fi
     printf 'dev: frontend up to date at %s\n' "${FRONTEND_DIR}"
     return 0
   fi
@@ -661,6 +712,10 @@ prepare_frontend() {
   manifest="$(frontend_manifest_path "${out_dir}")"
   write_frontend_manifest "${out_dir}" \
     || die "cannot write the frontend cache manifest at ${manifest}" "check write permissions on $(dirname "${manifest}")"
+  FRONTEND_STATE="built"
+  if [[ "${TERM_TTY:-0}" -eq 1 ]]; then
+    printf '  frontend built\n'
+  fi
   printf 'dev: built frontend at %s\n' "${FRONTEND_DIR}"
 }
 
@@ -718,14 +773,24 @@ EOF
 }
 
 prepare_after_preflight() {
+  local stage_start
   step "Dev home"
   printf 'dev: dev home: %s\n' "$(dim "${HOME_DIR}")"
   prepare_home
   init_cache
+  stage_start="$(dev_now_ms)"
   step "Build"
   prepare_binaries
+  dev_stage_finish "Build" "${stage_start}" "BUILD_TIME"
+  stage_start="$(dev_now_ms)"
   step "Frontend"
   prepare_frontend
+  if [[ "${FRONTEND_STATE}" != "skipped" ]]; then
+    dev_stage_finish "Frontend" "${stage_start}" "FRONTEND_TIME"
+  else
+    FRONTEND_TIME_MS=0
+    FRONTEND_TIME_TEXT=""
+  fi
   step "Environment"
   prepare_demo_plugin
   write_dev_env

@@ -2,6 +2,21 @@
 # Cache, downloads, checksum verification and user-space toolchain bootstrap.
 set -euo pipefail
 
+# Standalone callers (tests) source this module without dev-terminal.sh; keep progress hooks inert.
+if ! declare -F dev_now_ms >/dev/null 2>&1; then
+  dev_now_ms() { printf '0'; }
+fi
+if ! declare -F run_with_spinner >/dev/null 2>&1; then
+  run_with_spinner() {
+    local _label="$1"
+    shift
+    "$@"
+  }
+fi
+if ! declare -F dev_record_download_time >/dev/null 2>&1; then
+  dev_record_download_time() { :; }
+fi
+
 logical_cache_root() {
   if [[ -n "${ZERODECK_BLOOD_CACHE:-}" ]]; then
     printf '%s' "${ZERODECK_BLOOD_CACHE}"
@@ -180,9 +195,12 @@ install_user_frontend_toolchain() {
       printf 'dev: downloading pinned Node.js %s tarball (~30 MB archive, ~180 MB extracted)\n' "${NODE_VERSION}"
       printf '  url: %s\n  sha256: %s\n' "${url}" "${sha}"
       ensure_free_space "${CACHE_HOST}" 327680 "pinned Node.js ${NODE_VERSION} download and extraction"
-      if ! download_file "${url}" "${tarball}"; then
+      local dl_start
+      dl_start="$(dev_now_ms)"
+      if ! run_with_spinner "downloading Node.js ${NODE_VERSION}" download_file "${url}" "${tarball}"; then
         die "failed to download pinned Node.js ${NODE_VERSION} from ${url}" "check network access, pass --no-frontend, install Node.js >= 26 and pnpm@${PNPM_VERSION}, or use --docker / Distrobox"
       fi
+      dev_record_download_time "${dl_start}" "Download Node.js ${NODE_VERSION}"
     else
       printf 'dev: using cached Node.js tarball %s\n' "${tarball}"
     fi
@@ -267,9 +285,12 @@ install_user_frontend_toolchain() {
       printf 'dev: downloading pinned pnpm %s tarball\n' "${PNPM_VERSION}"
       printf '  url: %s\n  sha256: %s\n' "${pnpm_url}" "${PNPM_SHA256}"
       ensure_free_space "${CACHE_HOST}" 16384 "pinned pnpm ${PNPM_VERSION} download"
-      if ! download_file "${pnpm_url}" "${pnpm_tarball}"; then
+      local dl_start
+      dl_start="$(dev_now_ms)"
+      if ! run_with_spinner "downloading pnpm ${PNPM_VERSION}" download_file "${pnpm_url}" "${pnpm_tarball}"; then
         die "failed to download pinned pnpm ${PNPM_VERSION} from ${pnpm_url}" "check network access, pass --no-frontend, install pnpm@${PNPM_VERSION} on PATH, or use --docker / Distrobox"
       fi
+      dev_record_download_time "${dl_start}" "Download pnpm ${PNPM_VERSION}"
     else
       printf 'dev: using cached pnpm tarball %s\n' "${pnpm_tarball}"
     fi
@@ -452,9 +473,12 @@ bootstrap_install_user_blood() {
       printf 'bootstrap: downloading Blood %s tarball (~137.5 MiB archive, ~253.4 MiB extracted)\n' "${BLOOD_VERSION}"
       printf '  url: %s\n  sha256: %s\n' "${url}" "${sha}"
       ensure_free_space "${CACHE_HOST}" 614400 "pinned Blood ${BLOOD_VERSION} download and extraction"
-      if ! download_file "${url}" "${tarball}"; then
+      local dl_start
+      dl_start="$(dev_now_ms)"
+      if ! run_with_spinner "downloading Blood ${BLOOD_VERSION}" download_file "${url}" "${tarball}"; then
         bootstrap_die "failed to download ${url}" "check network access (or set ZERODECK_BLOOD_TARBALL to a local archive)"
       fi
+      dev_record_download_time "${dl_start}" "Download Blood ${BLOOD_VERSION}"
     else
       printf 'bootstrap: using cached Blood tarball %s\n' "${tarball}"
     fi

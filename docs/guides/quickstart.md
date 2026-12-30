@@ -124,6 +124,26 @@ No root privileges are needed.
 8. Launches `zerodeckd` on `127.0.0.1:<port>`, writes logs to `<home>/logs/daemon.log`, and waits
    for `/healthz`, `/readyz` (`python_host_ready` and `frontend_ready`), and `/frontend/index.js`.
 
+On an interactive terminal, `./scripts/dev` also reports long stage timings, whether each binary
+and the frontend were reused from cache or rebuilt, and a compact summary before
+`ZeroDeck is ready`. These extra progress lines are TTY-only (off for pipes, CI, `NO_COLOR`,
+`TERM=dumb`, and `--no-color`), so script and CI output keeps the plain byte-stable format:
+
+```text
+  zerodeckd cached
+  zerodeck built
+  zerodeckctl cached
+==> Build: 12.4s
+  frontend cached
+==> Frontend: 0.0s
+summary: 2 cached, 1 built · build 12.4s · frontend cached
+dev: ZeroDeck is ready.
+```
+
+Bootstrap downloads and Docker image builds are timed too (`==> Download Blood 0.0.26: 4.2s`,
+`==> Blood image build: 48.1s`), and silent downloads show a minimal spinner only when stdout is a
+color-capable interactive TTY (disabled for non-TTY, CI, `NO_COLOR`, and `TERM=dumb`).
+
 ## Check your environment with `./scripts/dev doctor`
 
 `./scripts/dev doctor` prints a grouped diagnostics report covering Runtime, Build tools, Runtime

@@ -66,10 +66,10 @@ helpers live in `scripts/lib/`:
 
 | Module | Responsibility |
 |---|---|
-| `scripts/lib/dev-terminal.sh` | Color policy, `ui_heading`/`ui_stage`/`ui_row` formatting, `NO_COLOR`/`CI`/`TERM=dumb`/TTY handling, and summary/fix helpers |
+| `scripts/lib/dev-terminal.sh` | Color policy, `NO_COLOR`/`CI`/`TERM=dumb`/TTY handling, terminal width detection (`COLUMNS`/`stty`/`tput`), token-safe wrapping, `ui_heading`/`ui_stage`/`ui_row` formatting, stage timing, reuse summary, and the minimal download spinner |
 | `scripts/lib/dev-runtime.sh` | Blood/Docker detection, `choose_runtime`, library/header probes, and frontend toolchain checks |
-| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution |
-| `scripts/lib/dev-build.sh` | Preflight checks, build plan, binary builds, frontend staging/build, dev home and `dev.env` generation |
+| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads with TTY timing/spinner, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution |
+| `scripts/lib/dev-build.sh` | Preflight checks, build plan, binary builds with reuse markers/timing, frontend staging/build with state tracking, dev home and `dev.env` generation |
 | `scripts/lib/dev-doctor.sh` | Grouped `doctor` report, `fix:` lines, `Next step` guidance, color-TTY `Start here` on failing runs (plain/pipe output keeps the summary only), and exit status |
 
 Both `scripts/dev.sh` and `scripts/lib/*.sh` keep `set -euo pipefail`; module paths are resolved

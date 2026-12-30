@@ -46,6 +46,86 @@ fn assert_flag_accepted(args: [str], flag: str) needs { std.test.Asserts } {
     }
 }
 
+fn compact_ws(text: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < text.len {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn find_needle(text: str, needle: str) -> Option<u64> {
+    if needle.len == 0u64 || text.len < needle.len {
+        return .None
+    }
+    let limit = text.len - needle.len
+    let i = 0u64
+    while i <= limit {
+        let j = 0u64
+        let matched = true
+        while j < needle.len && matched {
+            if text.byte(i + j) != needle.byte(j) {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn line_has_long_command(line: str, width: u64) -> bool {
+    let needles: [str] = ["zerodeck ".clone(), "./scripts/dev ".clone()]
+    let i = 0u64
+    while i < needles.len() {
+        match find_needle(line.clone(), needles[i].clone()) {
+            .Some(idx) => {
+                if terminal.display_width(line[idx..line.len].trim().clone()) >= width {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn assert_wrapped_contract(
+    plain: str,
+    width: u64,
+    anchors: [str],
+) needs { std.test.Asserts } {
+    let wrapped = wrap_output(plain.clone(), width)
+    assert compact_ws(wrapped.clone()) == compact_ws(plain.clone())
+    let i = 0u64
+    while i < anchors.len() {
+        assert wrapped.contains(anchors[i].clone())
+        i = i + 1u64
+    }
+    for line in std.text.lines(wrapped.clone()) {
+        if terminal.display_width(line.clone()) <= width {
+            continue
+        }
+        let tokens = std.text.split(line.clone(), " ")
+        let has_long_token = false
+        for token in tokens {
+            if terminal.display_width(token.clone()) >= width {
+                has_long_token = true
+            }
+        }
+        assert has_long_token || line.contains("`") || line_has_long_command(line.clone(), width)
+    }
+}
+
 test "color policy matrix honors flags NO_COLOR CI non-TTY and TERM=dumb" {
     let plain = color_flags()
     let auto_tty = theme_for_facts(plain.clone(), true, false, false, false)
@@ -243,5 +323,45 @@ test "process theme honors --color even with NO_COLOR and non-TTY stdout" {
         forced.color = true
         assert theme_from_flags(forced).is_colored()
         assert !theme_from_args(["--no-color".clone(), "status".clone()]).is_colored()
+    }
+}
+
+test "real help and error output wraps at 40 80 and 120 columns without losing text" {
+    let targets: [HelpTarget] = [
+        .Root, .Qam, .Status, .Restart, .ResetCef, .Update, .Upgrade, .Switch,
+        .Rollback, .Repair, .Doctor, .Dashboard, .Logs, .Backup, .Restore,
+        .Uninstall, .Completions, .Bootstrap, .Url, .Token,
+    ]
+    let widths: [u64] = [40u64, 80u64, 120u64]
+    let anchors: [str] = ["./scripts/dev bootstrap", "zerodeck doctor"]
+    let t = 0u64
+    while t < targets.len() {
+        let plain = help_text(targets[t])
+        let w = 0u64
+        while w < widths.len() {
+            assert_wrapped_contract(plain.clone(), widths[w], anchors.clone())
+            w = w + 1u64
+        }
+        t = t + 1u64
+    }
+
+    let parse_err = match parse(["frobnicate".clone()]) {
+        .Err(err) => err,
+        .Ok(_) => CliError.new(.UnknownCommand, "unexpected ok", .Usage),
+    }
+    let parse_plain = usage_error(parse_err)
+    let w2 = 0u64
+    while w2 < widths.len() {
+        assert_wrapped_contract(parse_plain.clone(), widths[w2], [])
+        w2 = w2 + 1u64
+    }
+
+    let exec_message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)".clone()
+    let exec_plain = "zerodeck: ${exec_message}"
+    let exec_anchors: [str] = ["./scripts/dev bootstrap", "./scripts/dev)", "`--controller <PATH>`"]
+    let w3 = 0u64
+    while w3 < widths.len() {
+        assert_wrapped_contract(exec_plain.clone(), widths[w3], exec_anchors.clone())
+        w3 = w3 + 1u64
     }
 }

@@ -9,6 +9,9 @@ set -euo pipefail
 TEMP_DIRS=()
 cleanup_temp_dirs() {
   local dir
+  if declare -F spinner_stop >/dev/null 2>&1; then
+    spinner_stop
+  fi
   if [[ ${#TEMP_DIRS[@]} -gt 0 ]]; then
     for dir in "${TEMP_DIRS[@]}"; do
       if [[ -n "${dir}" && -d "${dir}" ]]; then
@@ -183,20 +186,37 @@ EOF
 }
 
 die() {
-  printf 'dev: error: %s\n' "$1" >&2
-  if [[ $# -ge 2 && -n "$2" ]]; then
-    printf '  next: %s\n' "$2" >&2
-  fi
-  if [[ "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" ]]; then
-    printf '  hint: run ./scripts/dev doctor for a full diagnostics report\n' >&2
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    dev_print_wrapped "dev: error: $1" "" "  " "${TERM_WIDTH}" >&2
+    if [[ $# -ge 2 && -n "$2" ]]; then
+      dev_print_wrapped "  next: $2" "  " "  " "${TERM_WIDTH}" >&2
+    fi
+    if [[ "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" ]]; then
+      dev_print_wrapped "  hint: run ./scripts/dev doctor for a full diagnostics report" "  " "  " "${TERM_WIDTH}" >&2
+    fi
+  else
+    printf 'dev: error: %s\n' "$1" >&2
+    if [[ $# -ge 2 && -n "$2" ]]; then
+      printf '  next: %s\n' "$2" >&2
+    fi
+    if [[ "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" ]]; then
+      printf '  hint: run ./scripts/dev doctor for a full diagnostics report\n' >&2
+    fi
   fi
   exit 1
 }
 
 bootstrap_die() {
-  printf 'bootstrap: error: %s\n' "$1" >&2
-  if [[ $# -ge 2 && -n "$2" ]]; then
-    printf '  next: %s\n' "$2" >&2
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    dev_print_wrapped "bootstrap: error: $1" "" "  " "${TERM_WIDTH}" >&2
+    if [[ $# -ge 2 && -n "$2" ]]; then
+      dev_print_wrapped "  next: $2" "  " "  " "${TERM_WIDTH}" >&2
+    fi
+  else
+    printf 'bootstrap: error: %s\n' "$1" >&2
+    if [[ $# -ge 2 && -n "$2" ]]; then
+      printf '  next: %s\n' "$2" >&2
+    fi
   fi
   exit 1
 }
@@ -390,10 +410,17 @@ bootstrap() {
   username="$(id -un)"
   resolve_cache_paths || true
   heading "ZeroDeck bootstrap ${version} - ${os}/${arch} - user ${username} (uid $(id -u))"
-  printf 'Workspace: %s\n' "$(dim "${ROOT}")"
-  printf 'Data:      %s\n' "$(dim "${DATA_ROOT}")"
-  printf 'Cache:     %s\n' "$(dim "${CACHE_HOST:-unknown}")"
-  printf 'Logs:      %s/logs\n' "$(dim "${HOME_DIR}")"
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    dev_print_wrapped "$(dim "${ROOT}")" "Workspace: " "           " "${TERM_WIDTH}"
+    dev_print_wrapped "$(dim "${DATA_ROOT}")" "Data:      " "           " "${TERM_WIDTH}"
+    dev_print_wrapped "$(dim "${CACHE_HOST:-unknown}")" "Cache:     " "           " "${TERM_WIDTH}"
+    dev_print_wrapped "$(dim "${HOME_DIR}")/logs" "Logs:      " "           " "${TERM_WIDTH}"
+  else
+    printf 'Workspace: %s\n' "$(dim "${ROOT}")"
+    printf 'Data:      %s\n' "$(dim "${DATA_ROOT}")"
+    printf 'Cache:     %s\n' "$(dim "${CACHE_HOST:-unknown}")"
+    printf 'Logs:      %s/logs\n' "$(dim "${HOME_DIR}")"
+  fi
   step "Runtime"
   bootstrap_resolve_runtime
   step "Preflight"
@@ -484,17 +511,27 @@ PY
 }
 
 cef_preflight() {
-  local controller="${HOME_DIR}/bin/zerodeckctl" msg=""
+  local controller="${HOME_DIR}/bin/zerodeckctl" msg="" line=""
   if [[ -x "${controller}" ]]; then
     msg="$("${controller}" steam-preflight 2>&1 || true)"
     msg="${msg//$'\r'/}"
     msg="${msg//$'\n'/ }"
-    printf 'dev: CEF/Steam preflight: %s\n' "${msg:-unavailable}"
+    line="dev: CEF/Steam preflight: ${msg:-unavailable}"
   else
-    printf 'dev: CEF/Steam preflight: skipped (zerodeckctl not built)\n'
+    line="dev: CEF/Steam preflight: skipped (zerodeckctl not built)"
+  fi
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    dev_print_wrapped "${line}" "" "  " "${TERM_WIDTH}"
+  else
+    printf '%s\n' "${line}"
   fi
   if ! tcp_open 127.0.0.1 8080; then
-    printf 'dev: note: Steam remote debugging is not reachable on 127.0.0.1:8080; enable ~/.steam/steam/.cef-enable-remote-debugging (or run zerodeckctl steam-preflight --enable-marker) and restart Steam for QAM.\n'
+    line="dev: note: Steam remote debugging is not reachable on 127.0.0.1:8080; enable ~/.steam/steam/.cef-enable-remote-debugging (or run zerodeckctl steam-preflight --enable-marker) and restart Steam for QAM."
+    if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+      dev_print_wrapped "${line}" "" "  " "${TERM_WIDTH}"
+    else
+      printf '%s\n' "${line}"
+    fi
   fi
 }
 
@@ -545,6 +582,16 @@ daemon_health_ok() {
     fi
   fi
   [[ "$(http_status "http://127.0.0.1:${PORT}/healthz")" == "200" ]]
+}
+
+print_ready_line() {
+  local label="$1" value="$2" prefix
+  prefix="$(printf '  %-13s' "${label}:")"
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    dev_print_wrapped "${value}" "${prefix}" "               " "${TERM_WIDTH}"
+  else
+    printf '%s%s\n' "${prefix}" "${value}"
+  fi
 }
 
 launch_daemon() {
@@ -612,19 +659,22 @@ launch_daemon() {
   fi
   local frontend_status="skipped (--no-frontend)"
   if [[ -n "${FRONTEND_DIR}" ]]; then frontend_status="${FRONTEND_DIR}"; fi
+  printf '\n'
+  dev_print_summary
   if [[ -n "${worker_failures}" ]]; then
-    printf '\ndev: ZeroDeck is reachable, but plugin workers failed (see %s).\n' "${LOG_FILE}"
+    printf 'dev: ZeroDeck is reachable, but plugin workers failed (see %s).\n' "${LOG_FILE}"
   else
-    printf '\ndev: ZeroDeck is ready.\n'
+    printf 'dev: ZeroDeck is ready.\n'
   fi
-  printf '  URL:         http://127.0.0.1:%s (health: /healthz, ready: /readyz with X-Decky-Auth)\n' "${PORT}"
-  printf '  Dev home:    %s\n' "${HOME_DIR}"
-  printf '  Log:         %s\n' "${LOG_FILE}"
-  printf '  Frontend:    %s\n' "${frontend_status}"
-  printf '  Demo plugin: %s\n' "${demo_status}"
-  printf '  CLI:         %s/bin/zd status | doctor | logs | qam status | dashboard\n' "${HOME_DIR}"
-  printf '  Environment: source %s/dev.env\n' "${HOME_DIR}"
-  printf '  Stop:        Ctrl-C\n\n'
+  print_ready_line "URL" "http://127.0.0.1:${PORT} (health: /healthz, ready: /readyz with X-Decky-Auth)"
+  print_ready_line "Dev home" "${HOME_DIR}"
+  print_ready_line "Log" "${LOG_FILE}"
+  print_ready_line "Frontend" "${frontend_status}"
+  print_ready_line "Demo plugin" "${demo_status}"
+  print_ready_line "CLI" "${HOME_DIR}/bin/zd status | doctor | logs | qam status | dashboard"
+  print_ready_line "Environment" "source ${HOME_DIR}/dev.env"
+  print_ready_line "Stop" "Ctrl-C"
+  printf '\n'
 
   local status=0
   wait "${DAEMON_PID}" || status=$?

@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[2]
 DEV = ROOT / "scripts" / "dev"
 INSTALL_TEMPLATE = ROOT / "deploy" / "update" / "install.sh"
 SUMMARY_RE = re.compile(r"^doctor: \d+ ok .* \d+ warn .* \d+ fail\r?$", re.MULTILINE)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+COMMAND_RE = re.compile(
+    r"(?:\./scripts/dev(?:\s+\S+)*|zerodeck(?:\s+\S+)*|git config(?:\s+\S+)*|chown(?:\s+\S+)*)"
+)
 
 
 def run_pty(cmd, env, cwd):
@@ -151,6 +155,52 @@ class DevTerminalTest(unittest.TestCase):
                 self.assertEqual("\x1b[" in output, colored)
                 self.assertEqual("Start here" in output, colored and rc == 1)
                 self.assertIn("Next step", output)
+
+    def test_doctor_wraps_narrow_terminals_and_keeps_commands_intact(self):
+        stub_bin = Path(tempfile.mkdtemp(prefix="zd-doctor-stub.", dir=self.tmp))
+        write_exec(stub_bin / "node", "#!/bin/sh\necho v20.0.0\n")
+        write_exec(stub_bin / "pnpm", "#!/bin/sh\necho 1.0.0\n")
+        commands = [
+            "./scripts/dev bootstrap --native",
+            "./scripts/dev bootstrap --home",
+            "./scripts/dev setup",
+        ]
+        for width in (40, 80, 120):
+            with self.subTest(width=width):
+                rc, output = self.run_doctor(
+                    [],
+                    {"COLUMNS": str(width), "PATH": f"{stub_bin}:{self.bin}"},
+                    True,
+                )
+                self.assertEqual(rc, 1, f"expected failing doctor exit: {output[-500:]}")
+                self.assertIn("doctor: ", output)
+                self.assertRegex(output, SUMMARY_RE)
+                plain = ANSI_RE.sub("", output.replace("\r\n", "\n").replace("\r", "\n"))
+                for line in plain.split("\n"):
+                    if len(line) <= width:
+                        continue
+                    tokens = line.split()
+                    long_token = any(len(token) >= width for token in tokens)
+                    long_command = any(
+                        len(match.group(0)) >= width for match in COMMAND_RE.finditer(line)
+                    )
+                    self.assertTrue(
+                        long_token or long_command,
+                        f"width {width}: wrapped line exceeds {width} cells: {line!r}",
+                    )
+                for command in commands:
+                    self.assertIn(command, plain, f"width {width}: command changed: {command}")
+                self.assertIn("Next step", plain)
+                self.assertIn("Start here", plain)
+
+    def test_doctor_pipe_output_is_byte_identical_regardless_of_columns(self):
+        rc40, out40 = self.run_doctor([], {"COLUMNS": "40"}, False)
+        rc120, out120 = self.run_doctor([], {"COLUMNS": "120"}, False)
+        self.assertEqual(rc40, 1)
+        self.assertEqual(rc120, 1)
+        normalize = lambda text: re.sub(r"zd-doctor-case\.[A-Za-z0-9_]+", "zd-doctor-case.<case>", text)
+        self.assertEqual(normalize(out40), normalize(out120))
+        self.assertNotIn("\x1b[", out40)
 
     def test_development_doc_clarifies_color_tty_start_here(self):
         doc = (ROOT / "docs" / "guides" / "development.md").read_text(encoding="utf-8")

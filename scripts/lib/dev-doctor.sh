@@ -59,8 +59,13 @@ doctor() {
   local workspace_bad=0
 
   heading "ZeroDeck developer diagnostics"
-  printf 'Repository: %s\n' "$(dim "${ROOT}")"
-  printf 'Dev home:   %s\n' "$(dim "${HOME_DIR}")"
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    dev_print_wrapped "$(dim "${ROOT}")" "Repository: " "            " "${TERM_WIDTH}"
+    dev_print_wrapped "$(dim "${HOME_DIR}")" "Dev home:   " "            " "${TERM_WIDTH}"
+  else
+    printf 'Repository: %s\n' "$(dim "${ROOT}")"
+    printf 'Dev home:   %s\n' "$(dim "${HOME_DIR}")"
+  fi
   printf '\n'
 
   heading "Runtime"
@@ -513,18 +518,36 @@ doctor() {
 
   printf '\n'
   heading "Next step"
-  if [[ -n "${next_cmd}" ]]; then
-    printf '  %s\n' "${next_reason}"
-    printf '  Run: %s\n' "${next_cmd}"
+  if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+    if [[ -n "${next_cmd}" ]]; then
+      dev_print_wrapped "${next_reason}" "  " "  " "${TERM_WIDTH}"
+      dev_print_wrapped "Run: ${next_cmd}" "  " "  " "${TERM_WIDTH}"
+    else
+      dev_print_wrapped "${next_text}" "  " "  " "${TERM_WIDTH}"
+    fi
+    if [[ -n "${next_note}" ]]; then
+      dev_print_wrapped "${next_note}" "  " "  " "${TERM_WIDTH}"
+    fi
   else
-    printf '  %s\n' "${next_text}"
-  fi
-  if [[ -n "${next_note}" ]]; then
-    printf '  %s\n' "${next_note}"
+    if [[ -n "${next_cmd}" ]]; then
+      printf '  %s\n' "${next_reason}"
+      printf '  Run: %s\n' "${next_cmd}"
+    else
+      printf '  %s\n' "${next_text}"
+    fi
+    if [[ -n "${next_note}" ]]; then
+      printf '  %s\n' "${next_note}"
+    fi
   fi
 
   if [[ "${COLOR_ENABLED}" -eq 1 && "${DOCTOR_FAIL}" -gt 0 && -n "${FIRST_BLOCKER}" ]]; then
-    printf '\n%sStart here%s  %s\n  %s\n' "${C_BRAND:-}" "${C_RESET:-}" "${FIRST_BLOCKER}" "${FIRST_FIX}"
+    if [[ "${TERM_WIDTH:-0}" -gt 0 ]]; then
+      printf '\n'
+      dev_print_wrapped "${FIRST_BLOCKER}" "${C_BRAND:-}Start here${C_RESET:-}  " "  " "${TERM_WIDTH}"
+      dev_print_wrapped "${FIRST_FIX}" "  " "  " "${TERM_WIDTH}"
+    else
+      printf '\n%sStart here%s  %s\n  %s\n' "${C_BRAND:-}" "${C_RESET:-}" "${FIRST_BLOCKER}" "${FIRST_FIX}"
+    fi
   fi
 
   if [[ "${DOCTOR_FAIL}" -gt 0 ]]; then

@@ -361,7 +361,8 @@ fn elevation_failure(cli: InstallCli, operation: str, detail: str) -> Failed {
 }
 
 fn elevate_install(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process
+    std.sys.Fs,
+    std.sys.Process
 } {
     let helper_digest = match self_executable_digest() {
         .Ok(d) => d,
@@ -783,7 +784,7 @@ fn json_host_outcome(outcome: HostOutcome) -> str {
     w.finish().clone()
 }
 
-fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) -> Result<Done, Failed> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+fn run_offline_unsupported(subcommand: str, json: bool, report_to_stderr: bool) -> Result<Done, Failed> {
     let mapped = MappedError {
         stage: "plan".clone(),
         code: "PLAN_REJECTED".clone(),
@@ -854,7 +855,7 @@ fn ops_pretty_json(compact: str) -> str {
     "${text}\n"
 }
 
-fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, trust_crypto.SodiumHost } {
+fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost } {
     let now = host_fs.now_secs()
     match verify_manifest_files(
         cli.manifest.clone(),
@@ -892,7 +893,7 @@ fn run_verify_compat(cli: VerifyCli) -> Result<Done, Failed> needs { std.sys.Clo
     }
 }
 
-fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, trust_crypto.SodiumHost } {
+fn run_plan_compat(cli: PlanCli) -> Result<Done, Failed> needs { std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost } {
     let now = host_fs.now_secs()
     match verify_manifest_files(
         cli.manifest.clone(),

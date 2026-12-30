@@ -103,7 +103,9 @@ pub fn op_restore(
     systemctl: str,
     json: bool,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random
 } {
     let result: Result<str, OpError> = {
         let hb = match ops_resolve_path(homebrew.clone()) {

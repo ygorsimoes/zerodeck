@@ -458,7 +458,7 @@ fn net_preview_env(name: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
-fn net_preview_keys_path() -> str needs { std.sys.Env, std.sys.Fs } {
+fn net_preview_keys_path() -> str needs { std.sys.Env } {
     match ops_env_nonempty("ZERODECK_PREVIEW_ROOT".clone()) {
         .Some(v) => v,
         .None => {

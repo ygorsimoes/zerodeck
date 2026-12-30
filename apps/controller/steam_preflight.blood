@@ -81,7 +81,7 @@ fn sp_steam_running(home: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn sp_probe_debugger() -> bool needs { std.sys.Net, std.sys.Clock } {
+fn sp_probe_debugger() -> bool needs { std.sys.Net } {
     let addr = std.sys.SocketAddr.localhost(8080u16)
     let res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }))?)
@@ -286,7 +286,10 @@ fn sp_disable_marker(home: str) -> Result<(str, str), OpError> needs { std.sys.F
 /// enabling fails when no Steam root is unambiguous, while inspection reports ambiguity without
 /// mutating. Emits the observed/action result as JSON or text.
 pub fn op_steam_preflight(cli: Cli) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock
 } {
     let result: Result<str, OpError> = {
         match std.os.current_euid() {

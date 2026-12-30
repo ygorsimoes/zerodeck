@@ -53,7 +53,9 @@ pub fn op_repair(
     systemctl: str,
     ready_url: Option<str>,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env
 } {
     let result: Result<str, OpError> = {
         let installer = ops_installer_path(root.clone(), controller_path.clone())

@@ -234,13 +234,9 @@ pub fn dispatch_route(
     now_ns: u64,
 ) -> Result<str, (str, str)> needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
     std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if route == "utilities/filepicker" {

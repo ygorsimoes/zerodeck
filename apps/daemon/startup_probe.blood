@@ -103,7 +103,7 @@ pub fn start_python_host_probe(
     drop_gid: Option<u32>,
     drop_groups: Vec<u32>,
     now_ns: u64,
-) -> PythonProbeStart needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonProbeStart needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net } {
     if !((try std.sys.Fs.exists(python_bin)) is .Ok(true)) {
         return .Done {
             outcome: PythonProbeOutcome {
@@ -220,7 +220,7 @@ pub fn start_python_host_probe(
 }
 
 /// Polls an in-flight Python-host probe once without blocking the reactor thread.
-pub fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> PythonProbeStep needs { processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+pub fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> PythonProbeStep needs { processes.SpawnHost, std.sys.Net } {
     drain_probe_stderr(mut probe)
     let wait_res = try processes.wait_try(probe.pid)
     match move wait_res {
@@ -245,7 +245,7 @@ pub fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> Py
 }
 
 /// Terminates and reaps an in-flight Python-host probe when the daemon exits early.
-pub fn abort_python_host_probe(move probe: PendingPythonProbe) needs { processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+pub fn abort_python_host_probe(move probe: PendingPythonProbe) needs { processes.SpawnHost, std.sys.Net } {
     let PendingPythonProbe {
         pid,
         out_fd,

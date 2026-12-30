@@ -67,7 +67,9 @@ fn entry_remove_file_if_exists(path: str) -> Result<(), OpError> needs { std.sys
 /// and daemon binary, sanitizes `PYTHONPATH`/`ZERODECK_FRONTEND_DIR`, and `exec`s the daemon
 /// binary in place; refuses to continue unless every check passes.
 pub fn op_exec_current(root: str) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, processes.SpawnHost
+    std.sys.Fs,
+    std.sys.Env,
+    processes.SpawnHost
 } {
     let result: Result<str, OpError> = {
         match boot_fs.verify(root.clone()) {
@@ -203,8 +205,14 @@ fn entry_recover_result(
     discard_request: bool,
     boot_mode: bool,
 ) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient
 } {
     if !doc_dir_exists(root.clone()) {
         return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>"))

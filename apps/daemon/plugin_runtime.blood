@@ -2730,8 +2730,6 @@ priv fn put_job_upstream_open(mut job: PluginInstallJob, move v: gateway_fetch.U
     gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
     std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
 } {
     let old = std.mem.replace<Option<gateway_fetch.UpstreamOpen>>(mut job.upstream_open, .Some(move v))
     match old {
@@ -2817,12 +2815,8 @@ priv fn put_job_candidate_worker(mut job: PluginInstallJob, move w: PluginWorker
 priv fn close_install_job_resources(move job: PluginInstallJob) -> str needs {
     std.sys.Fs,
     std.sys.Net,
-    std.sys.Clock,
     std.sys.Poll,
-    std.sys.Unix,
-    std.sys.Process,
     processes.SpawnHost,
-    storage.SafeFs,
     gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
@@ -3085,12 +3079,10 @@ priv fn rollback_install_job_pending(
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
-    std.sys.Poll,
     std.sys.Unix,
     std.sys.Process,
     processes.SpawnHost,
     storage.SafeFs,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     let cand = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .None)
@@ -3152,13 +3144,7 @@ priv fn finalize_install_job_success(
 ) -> Result<str, (str, str)> needs {
     std.sys.Fs,
     std.sys.Net,
-    std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Unix,
-    std.sys.Process,
     processes.SpawnHost,
-    storage.SafeFs,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     // Durable confirmation is on disk: cleanup is best-effort and never turns a committed

@@ -651,8 +651,15 @@ fn adm_execute_plan(root: str, plan: admin.Plan) -> OpOutcome needs {
 }
 
 fn adm_apply_plan_result(root: str, plan_raw: str, json: bool, require_auth: bool) -> Result<str, OpError> needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
     trust_crypto.SodiumHost
 } {
     let plan = adm_load_plan_by_id(root.clone(), plan_raw)?
@@ -960,8 +967,10 @@ pub fn op_admin(cli: Cli) -> OpOutcome needs {
 }
 
 fn adm_admin_result(cli: Cli) -> Result<str, OpError> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random
 } {
     let action = cli.positionals[0u64].clone()
     if action == "capabilities" {

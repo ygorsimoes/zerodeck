@@ -433,7 +433,10 @@ fn ops_follow_stream(
 }
 
 fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio
 } {
     let path: str = std.path.join_in(.Posix, dev_home, "logs/daemon.log")
     let exists: bool = match (try std.sys.Fs.exists(path.clone())) {

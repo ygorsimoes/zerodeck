@@ -79,7 +79,7 @@ priv fn bootstrap_opt_gen_id(raw: Option<str>) -> Option<state.GenerationId> {
     }
 }
 
-priv fn bootstrap_journal_committed(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn bootstrap_journal_committed(root: str) -> bool needs { std.sys.Fs } {
     match host_fs.read_journal(root.clone()) {
         .Ok(.Some(j)) => match host_fs.read_marker(root.clone()) {
             .Ok(marker) => match journal.decide(journal.State { journal: j, marker }) {
@@ -172,7 +172,8 @@ priv fn bootstrap_confirm_applied(
 }
 
 priv fn bootstrap_confirm_from_pending(root: str) -> Result<host.BootstrapOutcome, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env
+    std.sys.Fs,
+    std.sys.Clock
 } {
     let st = match read_state_or_empty(root.clone()) {
         .Ok(v) => v,
@@ -795,7 +796,7 @@ priv fn adopt_extract_and_publish(
     archive_temp: str,
     decision: host.AdoptionDecision,
     replaced: bool,
-) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Result<(), OpError> needs { std.sys.Fs, std.sys.Random } {
     let plugins_dir = host.path_join(plugin_root.clone(), "plugins".clone())
     match host_fs.create_dir_mode(plugins_dir.clone(), 0o755u32) {
         .Ok(()) => {}
@@ -897,7 +898,10 @@ priv fn adopt_inner(
     expected_opt: Option<str>,
     systemctl: str,
 ) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process
 } {
     let .Some(plugin_root_raw) = plugin_root_opt else {
         return .Err(main_usage("the following required arguments were not provided: --plugin-root <PLUGIN_ROOT>"))

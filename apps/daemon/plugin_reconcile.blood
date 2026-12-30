@@ -385,10 +385,7 @@ pub fn advance_starting_workers(
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
-    std.sys.Clock,
     std.sys.Fs,
-    std.sys.Process,
-    storage.SafeFs,
 } {
     let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
     for w in move old {

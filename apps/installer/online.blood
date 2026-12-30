@@ -537,7 +537,7 @@ fn online_commit_trust(
     root: str,
     candidate: trust.TrustCandidate,
     now_ns: u64,
-) -> Result<(), MappedError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<(), MappedError> needs { std.sys.Fs } {
     let current = online_read_trust(root.clone())?
     let next: trust.TrustState = match trust.accept(current, candidate, now_ns) {
         .Accept(next) => next,
@@ -1788,9 +1788,11 @@ fn run_preview_switch(
     operation: str,
     preview: OnlinePreviewPlan,
 ) -> Result<Done, Failed> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
-    tls_native.TlsClient, storage.SafeFs, trust_crypto.SodiumHost
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    gateway_fetch.FetchTls,
+    trust_crypto.SodiumHost
 } {
     let .Some(pr) = cli.pr else {
         return .Ok(online_done(

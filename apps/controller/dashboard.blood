@@ -91,7 +91,7 @@ fn dash_theme(cli: Cli) -> terminal.Theme needs { std.sys.Env } {
     }
 }
 
-fn dash_load_status(cli: Cli) -> terminal.Load<terminal.StatusView> needs { std.sys.Fs, std.sys.Clock } {
+fn dash_load_status(cli: Cli) -> terminal.Load<terminal.StatusView> needs { std.sys.Fs } {
     let text = match read_state(cli.root.clone()) {
         .Ok(.Some(state)) => {
             let status = build_controller_status(cli.root.clone(), state)
@@ -150,7 +150,9 @@ fn dash_load_logs(cli: Cli) -> terminal.Load<str> needs {
 }
 
 fn dash_load_qam(cli: Cli) -> terminal.Load<terminal.QamView> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock
 } {
     let out = op_qam(cli.root.clone(), "status".clone(), true)
     if out.exit_code != 0u8 {

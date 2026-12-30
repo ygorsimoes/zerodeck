@@ -1514,7 +1514,7 @@ priv fn cleanup_native_child(
     move err_fd: std.os.Fd,
     pid: i32,
     socket_path: str,
-) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Process } {
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
     std.sys.Net.close_quiet(move out_fd)
     std.sys.Net.close_quiet(move err_fd)
     if pid > 0i32 {
@@ -1556,7 +1556,6 @@ priv fn start_native_worker(
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
-    std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
     storage.SafeFs,
@@ -1857,7 +1856,7 @@ pub fn start_plugin_worker(
 }
 
 /// Advances one starting worker's readiness probe without ever sleeping or blocking the reactor.
-pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix } {
     if w.state == "running" {
         return .Ready
     }
@@ -2136,7 +2135,7 @@ priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
     w.tx_off = 0u64
 }
 
-priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Net, std.sys.Process } {
+priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Process } {
     let max_bytes = contracts.limits.WORKER_MAX_IPC_LINE_BYTES
     loop {
         let view = w.rx_buf.view_of()

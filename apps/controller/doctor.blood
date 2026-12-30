@@ -1008,7 +1008,7 @@ fn doc_check_service(systemctl: str) -> Check needs { std.sys.Process } {
 }
 
 /// Runs every read-only check and returns the report.
-pub fn run_doctor(options: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run_doctor(options: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
     let checks = Vec.new<Check>()
     checks.push(doc_check_update_root(options.root.clone()))
     checks.push(doc_check_environment(options.steam_home.clone()))

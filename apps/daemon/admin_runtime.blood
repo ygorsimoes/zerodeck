@@ -989,7 +989,7 @@ priv fn admin_start_check_job(
     mut coord: CallCoordinator,
     ipc_id: str,
     now_ns: u64,
-) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process } {
     if !coord.admin_available {
         return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
     }
@@ -1017,7 +1017,7 @@ priv fn admin_start_check_stage2(
     coord: CallCoordinator,
     ipc_id: str,
     now_ns: u64,
-) -> Result<AdminJob, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<AdminJob, (str, str)> needs { std.sys.Fs, std.sys.Process } {
     let check_args = Vec.new<str>()
     check_args.push("admin".clone())
     check_args.push("check".clone())
@@ -1042,7 +1042,7 @@ priv fn admin_start_plan_job(
     action: admin.Action,
     ipc_id: str,
     now_ns: u64,
-) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process } {
     let args = admin_action_cli_args(action)?
     let auth = if coord.admin_available { coord.admin_authorization.clone() } else { "unavailable".clone() }
     args.push("--authorization".clone())
@@ -1069,7 +1069,7 @@ priv fn admin_start_cancel_job(
     plan_id: str,
     ipc_id: str,
     now_ns: u64,
-) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process } {
     if !coord.admin_available {
         return .Err(("AdminUnavailableError", "QAM administration is unavailable".clone()))
     }
@@ -1212,7 +1212,6 @@ pub fn start_admin_route(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
-    std.sys.Env,
 } {
     if route == "zerodeck/system/check" {
         match admin_start_check_job(mut coord, ipc_id, now_ns) {
@@ -1311,7 +1310,6 @@ pub fn step_admin_jobs(mut coord: CallCoordinator, now_ns: u64) -> Vec<OutboundW
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
-    std.sys.Env,
 } {
     let out = Vec.new<OutboundWs>()
     if coord.admin_jobs.len() == 0u64 {
@@ -1797,7 +1795,9 @@ pub fn admin_plan_json(
     action_value: std.json.Value,
     now_ns: u64,
 ) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
 } {
     let action = match admin_parse_action_value(action_value) {
         .Ok(a) => a,
@@ -1822,7 +1822,9 @@ pub fn admin_plan_json(
 
 /// Legacy direct entry point: starts an asynchronous apply and returns immediately.
 pub fn admin_apply_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
 } {
     let local = coord.clone()
     let ipc_id = admin_direct_ipc_id(local.clone())
@@ -1837,7 +1839,9 @@ pub fn admin_apply_json(coord: CallCoordinator, plan_id: str) -> Result<str, (st
 
 /// Legacy direct entry point: starts an asynchronous cancel and returns immediately.
 pub fn admin_cancel_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
 } {
     let local = coord.clone()
     let ipc_id = admin_direct_ipc_id(local.clone())

@@ -164,8 +164,16 @@ fn host_commit_trust_idempotent(root: str, update: HostTrustUpdate) -> Result<()
 }
 
 fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>) -> Result<HostOutcome, MappedError> needs {
-    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, storage.SafeFs
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    storage.SafeFs
 } {
     // Privilege fails closed before any filesystem mutation.
     let privileged = host_fs.require_root(true)

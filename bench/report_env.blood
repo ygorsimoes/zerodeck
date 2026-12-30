@@ -1,0 +1,269 @@
+/// Host, toolchain, and cgroup environment capture helpers for benchmark metadata.
+namespace bench
+
+priv fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn run_capture_first_line(program: str, arg: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    std.sys.arg(mut cmd, arg.clone())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(out) => {
+            let ok_code: bool = match out.status {
+                .Code { code } => code.to_i32() == 0i32,
+                _ => false,
+            }
+            if !ok_code {
+                return .None
+            }
+            for raw in std.text.lines(out.stdout.clone()) {
+                let line: str = std.text.trim(raw)
+                if line.len > 0u64 {
+                    return .Some(line.clone())
+                }
+            }
+            .None
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_os_release_pretty_name(text: str) -> Option<str> {
+    for raw in std.text.lines(text) {
+        let line: str = std.text.trim(raw)
+        if !line.starts_with("PRETTY_NAME=") {
+            continue
+        }
+        let value: str = std.text.trim(line[12u64..line.len].clone())
+        if value.len >= 2u64 && value.starts_with("\"") && value.ends_with("\"") {
+            return .Some(value[1u64..(value.len - 1u64)].clone())
+        }
+        if value.len >= 2u64 && value.starts_with("'") && value.ends_with("'") {
+            return .Some(value[1u64..(value.len - 1u64)].clone())
+        }
+        if value.len > 0u64 {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_os_release_name(text: str) -> Option<str> {
+    for raw in std.text.lines(text) {
+        let line: str = std.text.trim(raw)
+        if !line.starts_with("NAME=") {
+            continue
+        }
+        let value: str = std.text.trim(line[5u64..line.len].clone())
+        if value.len >= 2u64 && value.starts_with("\"") && value.ends_with("\"") {
+            return .Some(value[1u64..(value.len - 1u64)].clone())
+        }
+        if value.len >= 2u64 && value.starts_with("'") && value.ends_with("'") {
+            return .Some(value[1u64..(value.len - 1u64)].clone())
+        }
+        if value.len > 0u64 {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn count_cpuinfo() -> Option<u64> needs { std.sys.Fs } {
+    let .Some(text) = read_text_optional("/proc/cpuinfo".clone()) else {
+        return .None
+    }
+    let count: u64 = 0u64
+    for raw in std.text.lines(text) {
+        let line: str = std.text.trim(raw)
+        if line.starts_with("processor") {
+            count = count + 1u64
+        }
+    }
+    if count > 0u64 {
+        .Some(count)
+    } else {
+        .None
+    }
+}
+
+priv fn count_proc_stat_cpus() -> Option<u64> needs { std.sys.Fs } {
+    let .Some(text) = read_text_optional("/proc/stat".clone()) else {
+        return .None
+    }
+    let count: u64 = 0u64
+    for raw in std.text.lines(text) {
+        let line: str = std.text.trim(raw)
+        if line.len > 3u64 && line.starts_with("cpu") {
+            let b: u8 = line.byte(3u64)
+            if b >= 48u8 && b <= 57u8 {
+                count = count + 1u64
+            }
+        }
+    }
+    if count > 0u64 {
+        .Some(count)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_mem_total_kib(text: str) -> Option<u64> {
+    for raw in std.text.lines(text) {
+        let line: str = std.text.trim(raw)
+        if !line.starts_with("MemTotal:") {
+            continue
+        }
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2u64 {
+            return .None
+        }
+        let parsed: Option<u64> = try {
+            .Some(std.text.parse_u64(parts[1u64].clone())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(value) = parsed else {
+            return .None
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+/// Collects host kernel, OS, arch, CPU count and memory from procfs/uname on a best-effort basis;
+/// missing fields stay `None` with names and reasons recorded.
+pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process } {
+    let missing: Vec<str> = []
+    let reasons: Vec<str> = []
+
+    let hostname: Option<str> = match read_text_optional("/proc/sys/kernel/hostname".clone()) {
+        .Some(text) => {
+            let trimmed: str = std.text.trim(text)
+            if trimmed.len > 0u64 { .Some(trimmed.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+    if hostname is .None {
+        missing.push("hostname".clone())
+        reasons.push("hostname: /proc/sys/kernel/hostname unreadable".clone())
+    }
+
+    let kernel: Option<str> = match read_text_optional("/proc/sys/kernel/osrelease".clone()) {
+        .Some(text) => {
+            let trimmed: str = std.text.trim(text)
+            if trimmed.len > 0u64 { .Some(trimmed.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+    if kernel is .None {
+        missing.push("kernel".clone())
+        reasons.push("kernel: /proc/sys/kernel/osrelease unreadable".clone())
+    }
+
+    let os: Option<str> = match read_text_optional("/etc/os-release".clone()) {
+        .Some(text) => match parse_os_release_pretty_name(text.clone()) {
+            .Some(name) => .Some(name),
+            .None => parse_os_release_name(text),
+        },
+        .None => match read_text_optional("/usr/lib/os-release".clone()) {
+            .Some(text) => match parse_os_release_pretty_name(text.clone()) {
+                .Some(name) => .Some(name),
+                .None => parse_os_release_name(text),
+            },
+            .None => .None,
+        },
+    }
+    if os is .None {
+        missing.push("os".clone())
+        reasons.push("os: /etc/os-release unreadable".clone())
+    }
+
+    let arch: Option<str> = run_capture_first_line("uname".clone(), "-m".clone())
+    if arch is .None {
+        missing.push("arch".clone())
+        reasons.push("arch: uname -m failed".clone())
+    }
+
+    let cpus: Option<u64> = match count_cpuinfo() {
+        .Some(n) => .Some(n),
+        .None => count_proc_stat_cpus(),
+    }
+    if cpus is .None {
+        missing.push("cpus".clone())
+        reasons.push("cpus: /proc/cpuinfo and /proc/stat unreadable".clone())
+    }
+
+    let mem_total_kib: Option<u64> = match read_text_optional("/proc/meminfo".clone()) {
+        .Some(text) => parse_mem_total_kib(text),
+        .None => .None,
+    }
+    if mem_total_kib is .None {
+        missing.push("mem_total_kib".clone())
+        reasons.push("mem_total_kib: /proc/meminfo unreadable".clone())
+    }
+
+    let reason: Option<str> = if reasons.len() == 0u64 {
+        .None
+    } else {
+        .Some(std.text.join(reasons, "; "))
+    }
+    HostInfo { hostname, kernel, os, arch, cpus, mem_total_kib, missing, reason }
+}
+
+/// Collects ZeroDeck version from the repo-root `VERSION` file and `blood --version`, falling back
+/// to `None` plus a reason; the bench version always comes from contracts.
+pub fn collect_toolchain_info() -> ToolchainInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reasons: Vec<str> = []
+    // F7: VERSION is resolved from the deterministic repo root, never the caller's cwd.
+    let version_path: str = match resolve_bench_root() {
+        .Ok(root) => "${root}/VERSION",
+        .Err(_) => "VERSION".clone(),
+    }
+    let zerodeck_version: Option<str> = match read_text_optional(version_path) {
+        .Some(text) => {
+            let trimmed: str = std.text.trim(text)
+            if trimmed.len > 0u64 { .Some(trimmed.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+    if zerodeck_version is .None {
+        reasons.push("zerodeck_version: VERSION unreadable".clone())
+    }
+    let blood_version: Option<str> = run_capture_first_line("blood".clone(), "--version".clone())
+    if blood_version is .None {
+        reasons.push("blood_version: `blood --version` unavailable".clone())
+    }
+    let reason: Option<str> = if reasons.len() == 0u64 {
+        .None
+    } else {
+        .Some(std.text.join(reasons, "; "))
+    }
+    ToolchainInfo {
+        zerodeck_version,
+        zerodeck_bench_version: contracts.version.DECLARED_VERSION.clone(),
+        blood_version,
+        reason,
+    }
+}
+
+/// Describes `ZERODECK_BENCH_CGROUP` availability by validating it against the harness PID; never
+/// fails, recording the path and refusal/invalid reason instead.
+pub fn collect_cgroup_info() -> CgroupEnvInfo needs { std.sys.Env, std.sys.Fs } {
+    let path: Option<str> = std.sys.Env.var_non_empty("ZERODECK_BENCH_CGROUP")
+    let pid: u64 = std.os.current_pid().to_u64()
+    let (info, reason) = resolve_bench_cgroup(pid)
+    let available: bool = info is .Some(_)
+    CgroupEnvInfo { available, path, reason }
+}

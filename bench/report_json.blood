@@ -1,0 +1,216 @@
+/// Shared JSON writer helpers and `environment.json` serialization for benchmark reports.
+namespace bench
+
+priv fn write_opt_str(mut w: std.json.Writer, value: Option<str>) {
+    match value {
+        .Some(v) => w.str(sanitize_sensitive_text(v)),
+        .None => w.null(),
+    }
+}
+
+priv fn write_opt_u64(mut w: std.json.Writer, value: Option<u64>) {
+    match value {
+        .Some(v) => w.u64(v),
+        .None => w.null(),
+    }
+}
+
+priv fn write_opt_f64(mut w: std.json.Writer, value: Option<f64>) {
+    match value {
+        .Some(v) => w.f64(v),
+        .None => w.null(),
+    }
+}
+
+priv fn write_opt_bool(mut w: std.json.Writer, value: Option<bool>) {
+    match value {
+        .Some(v) => w.bool(v),
+        .None => w.null(),
+    }
+}
+
+priv fn write_context_json(mut w: std.json.Writer, ctx: ContextKey) {
+    w.begin_object()
+    w.key("profile")
+    w.str(ctx.profile)
+    w.key("transport_backend")
+    w.str(ctx.transport_backend)
+    w.key("fixture_name")
+    w.str(ctx.fixture_name)
+    w.key("fixture_version")
+    w.str(ctx.fixture_version)
+    w.key("fixture_fingerprint")
+    w.str(ctx.fixture_fingerprint)
+    w.key("mode")
+    w.str(ctx.mode)
+    w.key("scope")
+    w.str(ctx.scope)
+    w.key("host_kernel")
+    write_opt_str(mut w, ctx.host_kernel)
+    w.key("host_os")
+    write_opt_str(mut w, ctx.host_os)
+    w.key("host_arch")
+    write_opt_str(mut w, ctx.host_arch)
+    w.key("host_cpus")
+    write_opt_u64(mut w, ctx.host_cpus)
+    w.key("host_mem_total_kib")
+    write_opt_u64(mut w, ctx.host_mem_total_kib)
+    w.end_object()
+}
+
+priv fn pretty_finish(move w: std.json.Writer) -> str {
+    let compact: str = w.finish()
+    let pretty: str = try {
+        std.json.format_pretty(compact.clone())?
+    } catch {
+        _ => compact.clone(),
+    }
+    "${pretty}\n"
+}
+
+/// Renders `EnvironmentInfo` as pretty JSON with `schema_version: 1`, sanitizing optional text
+/// fields and containing no auth tokens or secrets.
+pub fn render_environment_json(env: EnvironmentInfo) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema_version")
+    w.u64(REPORT_SCHEMA_VERSION)
+    w.key("run_id")
+    w.str(env.run_id)
+    w.key("created_at")
+    w.str(env.created_at)
+    w.key("profile")
+    w.str(Profile.as_str(env.profile))
+    w.key("scenarios")
+    w.begin_array()
+    let si: u64 = 0u64
+    while si < env.scenarios.len() {
+        w.str(Scenario.as_str(env.scenarios[si]))
+        si = si + 1u64
+    }
+    w.end_array()
+    w.key("targets")
+    w.begin_array()
+    let ti: u64 = 0u64
+    while ti < env.targets.len() {
+        w.str(TargetId.as_str(env.targets[ti]))
+        ti = ti + 1u64
+    }
+    w.end_array()
+    w.key("mode")
+    w.str(env.mode)
+    w.key("scope")
+    w.str(env.scope)
+
+    w.key("toolchain")
+    w.begin_object()
+    w.key("zerodeck_version")
+    write_opt_str(mut w, env.toolchain.zerodeck_version)
+    w.key("zerodeck_bench_version")
+    w.str(env.toolchain.zerodeck_bench_version)
+    w.key("blood_version")
+    write_opt_str(mut w, env.toolchain.blood_version)
+    w.key("reason")
+    write_opt_str(mut w, env.toolchain.reason)
+    w.end_object()
+
+    w.key("host")
+    w.begin_object()
+    w.key("hostname")
+    write_opt_str(mut w, env.host.hostname)
+    w.key("kernel")
+    write_opt_str(mut w, env.host.kernel)
+    w.key("os")
+    write_opt_str(mut w, env.host.os)
+    w.key("arch")
+    write_opt_str(mut w, env.host.arch)
+    w.key("cpus")
+    write_opt_u64(mut w, env.host.cpus)
+    w.key("mem_total_kib")
+    write_opt_u64(mut w, env.host.mem_total_kib)
+    w.key("missing")
+    w.begin_array()
+    let mi: u64 = 0u64
+    while mi < env.host.missing.len() {
+        w.str(env.host.missing[mi])
+        mi = mi + 1u64
+    }
+    w.end_array()
+    w.key("reason")
+    write_opt_str(mut w, env.host.reason)
+    w.end_object()
+
+    w.key("build")
+    w.begin_object()
+    w.key("commit")
+    write_opt_str(mut w, env.build.commit)
+    w.key("binary_path")
+    write_opt_str(mut w, env.build.binary_path)
+    w.key("binary_digest")
+    write_opt_str(mut w, env.build.binary_digest)
+    w.key("binary_size_bytes")
+    write_opt_u64(mut w, env.build.binary_size_bytes)
+    w.key("reason")
+    write_opt_str(mut w, env.build.reason)
+    w.end_object()
+
+    w.key("uid")
+    w.u64(env.uid)
+    w.key("transport_backend")
+    w.str(env.transport_backend)
+    w.key("transport")
+    w.begin_object()
+    w.key("backend")
+    w.str(env.transport.backend)
+    w.key("file")
+    w.str(env.transport.file)
+    w.key("description")
+    w.str(env.transport.description)
+    w.end_object()
+
+    w.key("cgroup")
+    w.begin_object()
+    w.key("available")
+    w.bool(env.cgroup.available)
+    w.key("path")
+    write_opt_str(mut w, env.cgroup.path)
+    w.key("reason")
+    write_opt_str(mut w, env.cgroup.reason)
+    w.end_object()
+
+    w.key("fixture")
+    w.begin_object()
+    w.key("name")
+    w.str(env.fixture.name)
+    w.key("template_version")
+    w.str(env.fixture.template_version)
+    w.key("count")
+    w.u64(env.fixture.count)
+    w.key("files")
+    w.begin_array()
+    let fi: u64 = 0u64
+    while fi < env.fixture.files.len() {
+        w.begin_object()
+        w.key("name")
+        w.str(env.fixture.files[fi].name)
+        w.key("bytes")
+        w.u64(env.fixture.files[fi].bytes)
+        w.end_object()
+        fi = fi + 1u64
+    }
+    w.end_array()
+    w.key("fingerprint")
+    write_opt_str(mut w, env.fixture.fingerprint)
+    w.key("fingerprint_algorithm")
+    w.str(env.fixture.fingerprint_algorithm)
+    w.key("reason")
+    write_opt_str(mut w, env.fixture.reason)
+    w.end_object()
+
+    w.key("order")
+    w.str(env.order)
+    w.key("notes")
+    w.str(env.notes)
+    w.end_object()
+    pretty_finish(move w)
+}

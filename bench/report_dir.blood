@@ -1,0 +1,285 @@
+/// Run-directory allocation, atomic report writing, failure-log retention, and run summary formatting.
+namespace bench
+
+priv fn report_error(message: str) -> BenchError {
+    BenchError.new(.Lifecycle, message)
+}
+
+/// Joins `base` and `child` with a single `/`; an empty `base` returns `child` unchanged.
+pub fn path_join(base: str, child: str) -> str {
+    if base.len == 0u64 {
+        return child.clone()
+    }
+    if std.text.ends_with(base.clone(), "/") {
+        "${base}${child}"
+    } else {
+        "${base}/${child}"
+    }
+}
+
+priv fn chmod_file(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let opened_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path.clone(), .Read)?)
+    } catch {
+        err => .Err(err),
+    }
+    let fd: std.os.Fd = match opened_res {
+        .Ok(opened) => opened,
+        .Err(err) => return .Err(report_error("cannot open ${path} for chmod: ${err.kind}")),
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, mode)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(report_error("cannot chmod ${path}: ${err.kind}")),
+    }
+}
+
+/// Atomically replaces `path` (durable sibling temp + rename via `write_durable`) and applies
+/// an exact local-results mode (`0o644` for reports, `0o755` for directories).
+pub fn write_report_file(path: str, text: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        err => return .Err(report_error("cannot write ${path}: ${err.kind}")),
+    }
+    chmod_file(path, mode)
+}
+
+/// Creates the unique run directory `<output>/<base-run-id>[-N]/{logs,scratch}` and returns all
+/// artifact paths. The output root is created/resolved first so a failed creation is reported
+/// before any scenario runs.
+pub fn create_run_dir(output: str, base_run_id: str) -> Result<RunPaths, BenchError> needs { std.sys.Fs } {
+    if output.len == 0u64 || std.text.trim(output.clone()).len == 0u64 {
+        return .Err(report_error("output directory must be non-empty"))
+    }
+    let output_exists_res: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(output.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let output_exists: bool = match output_exists_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(report_error("cannot inspect output directory ${output}: ${err.kind}")),
+    }
+    if output_exists {
+        let st: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(output.clone())?)
+        } catch {
+            err => .Err(err),
+        }
+        match st {
+            .Ok(meta) => {
+                if !(meta.kind is .Dir) {
+                    return .Err(report_error("output path exists and is not a directory: ${output}"))
+                }
+            }
+            .Err(err) => return .Err(report_error("cannot stat output directory ${output}: ${err.kind}")),
+        }
+    } else {
+        try {
+            std.sys.Fs.make_dir_all(output.clone())?
+        } catch {
+            err => return .Err(report_error("cannot create output directory ${output}: ${err.kind}")),
+        }
+    }
+    let abs_output_res: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.resolve(output.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let abs_output: str = match abs_output_res {
+        .Ok(path) => path,
+        .Err(err) => return .Err(report_error("cannot resolve output directory ${output}: ${err.kind}")),
+    }
+
+    let attempt: u64 = 1u64
+    let run_id_final: Option<str> = .None
+    let run_dir_final: Option<str> = .None
+    while attempt <= 10_000u64 && run_id_final is .None {
+        let maybe_id: str = if attempt == 1u64 {
+            base_run_id.clone()
+        } else {
+            "${base_run_id}-${attempt}"
+        }
+        let candidate_dir: str = path_join(abs_output, maybe_id.clone())
+        let created: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.create_dir_mode(candidate_dir.clone(), WRITE_MODE_DIR)?)
+        } catch {
+            err => .Err(err),
+        }
+        match created {
+            .Ok(()) => {
+                run_id_final = .Some(maybe_id)
+                run_dir_final = .Some(candidate_dir)
+            }
+            .Err(err) => {
+                if err.kind is .Exists {
+                    attempt = attempt + 1u64
+                } else {
+                    return .Err(report_error("cannot create run directory ${candidate_dir}: ${err.kind}"))
+                }
+            }
+        }
+    }
+    let .Some(run_id) = run_id_final else {
+        return .Err(report_error("cannot allocate a unique run directory under ${abs_output}"))
+    }
+    let .Some(run_dir) = run_dir_final else {
+        return .Err(report_error("cannot allocate a unique run directory under ${abs_output}"))
+    }
+    let logs_dir: str = path_join(run_dir.clone(), "logs".clone())
+    let scratch_dir: str = path_join(run_dir.clone(), "scratch".clone())
+    let logs_res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.create_dir_mode(logs_dir.clone(), WRITE_MODE_DIR)?)
+    } catch {
+        err => .Err(err),
+    }
+    match logs_res {
+        .Ok(()) => {}
+        .Err(err) => {
+            let _ = try {
+                std.sys.Fs.remove_tree(run_dir.clone())?
+                0u64
+            } catch {
+                _ => 0u64,
+            }
+            return .Err(report_error("cannot create logs directory ${logs_dir}: ${err.kind}"))
+        }
+    }
+    .Ok(RunPaths {
+        run_id,
+        run_dir: run_dir.clone(),
+        environment_path: path_join(run_dir.clone(), "environment.json"),
+        results_path: path_join(run_dir.clone(), "results.json"),
+        report_path: path_join(run_dir.clone(), "report.md"),
+        logs_dir,
+        scratch_dir,
+    })
+}
+
+/// Copies retained failure logs from `<scratch>/failure-logs` into `<run>/logs` after sanitizing
+/// credential-shaped text. Returns the number of copied files; an absent directory copies none.
+pub fn retain_failure_logs(scratch_root: str, logs_dir: str) -> Result<u64, BenchError> needs { std.sys.Fs } {
+    let logs_exists_res: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(logs_dir.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let logs_exists: bool = match logs_exists_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(report_error("cannot inspect logs directory ${logs_dir}: ${err.kind}")),
+    }
+    if !logs_exists {
+        try {
+            std.sys.Fs.make_dir_all(logs_dir.clone())?
+        } catch {
+            err => return .Err(report_error("cannot create logs directory ${logs_dir}: ${err.kind}")),
+        }
+    }
+    let failure_dir: str = path_join(scratch_root.clone(), "failure-logs".clone())
+    let failure_exists_res: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(failure_dir.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let failure_exists: bool = match failure_exists_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(report_error("cannot inspect failure logs directory ${failure_dir}: ${err.kind}")),
+    }
+    if !failure_exists {
+        return .Ok(0u64)
+    }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(failure_dir.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let entries = match entries_res {
+        .Ok(list) => list,
+        .Err(err) => return .Err(report_error("cannot list failure logs directory ${failure_dir}: ${err.kind}")),
+    }
+    let copied: u64 = 0u64
+    for entry in entries {
+        if !(entry.kind is .File) {
+            continue
+        }
+        let name: str = entry.name.clone()
+        if name.len == 0u64 || name.contains("/") || name == "." || name == ".." {
+            continue
+        }
+        let src: str = path_join(failure_dir, name.clone())
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(src.clone())?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(text) = text_opt else {
+            continue
+        }
+        let clean: str = sanitize_sensitive_text(text)
+        let dest: str = path_join(logs_dir, name)
+        write_report_file(dest, clean, WRITE_MODE_RESULT)?
+        copied = copied + 1u64
+    }
+    .Ok(copied)
+}
+
+/// Atomically writes `environment.json`, `results.json` and `report.md` into `paths` with
+/// `WRITE_MODE_RESULT`; returns a `Lifecycle` `BenchError` on any write failure.
+pub fn write_reports(
+    paths: RunPaths,
+    env: EnvironmentInfo,
+    results: Vec<ScenarioResult>,
+) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let env_json: str = render_environment_json(env.clone())
+    write_report_file(paths.environment_path.clone(), env_json, WRITE_MODE_RESULT)?
+    let results_json: str = render_results_json(env.clone(), results.clone())
+    write_report_file(paths.results_path.clone(), results_json, WRITE_MODE_RESULT)?
+    let markdown: str = render_markdown(env, results)
+    write_report_file(paths.report_path.clone(), markdown, WRITE_MODE_RESULT)?
+    .Ok(())
+}
+
+/// Short human-readable summary printed to stdout after artifacts are written.
+pub fn format_run_summary(outcome: RunOutcome) -> str {
+    let lines: Vec<str> = []
+    lines.push("run: ${outcome.paths.run_id}")
+    lines.push("output: ${outcome.paths.run_dir}")
+    let failed: bool = has_scenario_errors(outcome.results.clone())
+    let state: str = if failed {
+        "error (scenario errors; partial results written)".clone()
+    } else {
+        "ok".clone()
+    }
+    lines.push("status: ${state}")
+    lines.push("artifacts: environment.json results.json report.md logs/")
+    lines.push("commit: ${opt_text(outcome.environment.build.commit)}")
+    lines.push("binary: ${opt_text(outcome.environment.build.binary_path)} digest=${opt_text(outcome.environment.build.binary_digest)} bytes=${opt_u64_text(outcome.environment.build.binary_size_bytes)}")
+    lines.push("results:")
+    let i: u64 = 0u64
+    while i < outcome.results.len() {
+        let r: ScenarioResult = outcome.results[i].clone()
+        let head: str = "[${TargetId.as_str(r.target)}/${Scenario.as_str(r.scenario)}/${Profile.as_str(r.profile)}] status=${ResultStatus.as_str(r.status)}"
+        let err_part: str = match r.error_class {
+            .Some(cls) => " error_class=${cls}",
+            .None => "",
+        }
+        let metric_parts: Vec<str> = []
+        let j: u64 = 0u64
+        while j < r.metrics.len() {
+            let m: MetricResult = r.metrics[j].clone()
+            let val: str = format_metric_value(m.value)
+            metric_parts.push("${m.name}=${val} ${m.unit}")
+            j = j + 1u64
+        }
+        lines.push("  ${head}${err_part} ${std.text.join(metric_parts, " ")}")
+        i = i + 1u64
+    }
+    std.text.join(lines, "\n")
+}

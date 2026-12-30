@@ -1,0 +1,169 @@
+/// Credential-redaction helpers for benchmark reports, JSON fields, and retained failure logs.
+namespace bench
+
+priv fn starts_at(text: str, at: u64, marker: str) -> bool {
+    if at + marker.len > text.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < marker.len {
+        if text.byte(at + i) != marker.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sanitize_stop(byte: u8) -> bool {
+    byte == 32u8
+        || byte == 9u8
+        || byte == 10u8
+        || byte == 13u8
+        || byte == 34u8
+        || byte == 39u8
+        || byte == 38u8
+        || byte == 44u8
+        || byte == 59u8
+        || byte == 41u8
+        || byte == 93u8
+        || byte == 125u8
+}
+
+priv fn ascii_lower(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+}
+
+priv fn starts_at_ci(text: str, at: u64, marker: str) -> bool {
+    if at + marker.len > text.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < marker.len {
+        if ascii_lower(text.byte(at + i)) != ascii_lower(marker.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn skip_spaces(text: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 9u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn json_secret_key_at(text: str, at: u64) -> Option<str> {
+    let keys: [str; 5] = [
+        "\"token\"".clone(),
+        "\"auth\"".clone(),
+        "\"api_key\"".clone(),
+        "\"secret\"".clone(),
+        "\"authorization\"".clone(),
+    ]
+    for key in keys {
+        if starts_at_ci(text, at, key) {
+            return .Some(key.clone())
+        }
+    }
+    .None
+}
+
+/// Replaces common credential shapes (`auth=`, `token=`, `"token": "..."`, `"auth": ...`,
+/// `X-Decky-Auth:`, `api_key=`, `secret=`, `Authorization:`), case-insensitively,
+/// with `[REDACTED]`.
+pub fn sanitize_sensitive_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < text.len {
+        // Case-insensitive header: X-Decky-Auth:
+        if starts_at_ci(text, i, "x-decky-auth:") {
+            out.push_str("X-Decky-Auth: [REDACTED]")
+            i = i + "x-decky-auth:".len
+            i = skip_spaces(text, i)
+            while i < text.len && text.byte(i) != 10u8 && text.byte(i) != 13u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        // JSON secret fields such as "token" / "auth" with optional spaces around the colon.
+        let json_key_opt: Option<str> = json_secret_key_at(text, i)
+        match json_key_opt {
+            .Some(jkey) => {
+                let j: u64 = skip_spaces(text, i + jkey.len)
+                if j < text.len && text.byte(j) == 58u8 {
+                    let k: u64 = skip_spaces(text, j + 1u64)
+                    out.push_str(jkey.clone())
+                    out.push_str(":\"[REDACTED]\"")
+                    if k < text.len && text.byte(k) == 34u8 {
+                        i = k + 1u64
+                        while i < text.len && text.byte(i) != 34u8 {
+                            i = i + 1u64
+                        }
+                        if i < text.len {
+                            i = i + 1u64
+                        }
+                    } else {
+                        i = k
+                        while i < text.len
+                            && !sanitize_stop(text.byte(i))
+                            && text.byte(i) != 44u8
+                            && text.byte(i) != 125u8
+                        {
+                            i = i + 1u64
+                        }
+                    }
+                    continue
+                }
+            }
+            .None => {}
+        }
+        let marker: Option<str> = if starts_at_ci(text, i, "authorization:") {
+            .Some("Authorization:")
+        } else if starts_at_ci(text, i, "api_key=") {
+            .Some("api_key=")
+        } else if starts_at_ci(text, i, "secret=") {
+            .Some("secret=")
+        } else if starts_at_ci(text, i, "token=") {
+            .Some("token=")
+        } else if starts_at_ci(text, i, "auth=") {
+            .Some("auth=")
+        } else {
+            .None
+        }
+        match marker {
+            .Some(m) => {
+                out.push_str(m)
+                out.push_str("[REDACTED]")
+                i = i + m.len
+                if std.text.ends_with(m, ":") {
+                    i = skip_spaces(text, i)
+                    while i < text.len && text.byte(i) != 10u8 && text.byte(i) != 13u8 {
+                        i = i + 1u64
+                    }
+                } else {
+                    while i < text.len && !sanitize_stop(text.byte(i)) {
+                        i = i + 1u64
+                    }
+                }
+                continue
+            }
+            .None => {}
+        }
+        out.push_byte(text.byte(i))
+        i = i + 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "".clone(),
+    }
+}

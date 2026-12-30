@@ -108,9 +108,10 @@ No root privileges are needed.
 
 1. Detects host Blood `0.0.26` or a reachable Docker daemon (and surfaces distinct diagnostics for
    missing CLI, stopped daemon, or socket permission denied).
-2. Creates `./.dev-home/` (gitignored, or `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home`
-   when the checkout is read-only) with `bin/`, `plugins/`, `data/`, `settings/`, `logs/`, and
-   `update-root/`.
+2. Creates `./.dev-home/` (gitignored, or
+   `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/workspaces/<id>/dev-home` when the checkout is
+   read-only, where `<id>` is a short stable hash of the canonical checkout path) with `bin/`,
+   `plugins/`, `data/`, `settings/`, `logs/`, and `update-root/`.
 3. Builds `zerodeckd`, `zerodeck`, and `zerodeckctl` into `<home>/bin/`.
 4. Builds `frontend/dist` (or `<home>/frontend-dist` when `--home` is set or the checkout is
    read-only) via host `pnpm@12.29.0`, user-space Node/pnpm (`--native`), or
@@ -144,7 +145,7 @@ Docker on `PATH`), with colors off:
 ```text
 ZeroDeck developer diagnostics
 Repository: /workspace
-Dev home:   /tmp/zd-home/.local/state/zerodeck/dev-home
+Dev home:   /tmp/zd-home/.local/state/zerodeck/workspaces/9f2c1a7b4e60/dev-home
 
 Runtime
 [warn] blood: Blood 0.0.26 not found on PATH
@@ -183,7 +184,7 @@ Dev home
        fix: use a checkout owned by your user or pass --home DIR (frontend/dist is built under the dev home when --home is set)
 ...
 [ok]   blood cache: /tmp/zd-home/.cache/blood writable (lock /tmp/zd-home/.cache/zerodeck-dev.lock)
-[ok]   disk space: 15.9 GiB free at /tmp/zd-home/.local/state/zerodeck/dev-home
+[ok]   disk space: 15.9 GiB free at /tmp/zd-home/.local/state/zerodeck/workspaces/9f2c1a7b4e60/dev-home
 
 Network
 [fail] http client: curl, wget and python3 fallback unavailable

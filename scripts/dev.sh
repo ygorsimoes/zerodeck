@@ -137,7 +137,7 @@ Entry point:
 Global options (accepted before or after the subcommand, by every subcommand):
   --root DIR          Repository root containing workspace.blood (default: script parent)
   --home DIR          Dev home directory (default: <repo>/.dev-home when writable,
-                      otherwise ${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home)
+                      otherwise ${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/workspaces/<id>/dev-home)
   --no-color          Disable developer terminal styling (also: NO_COLOR=1)
   --color             Force developer terminal styling even when stdout is not a terminal
   -h, --help          Show this help
@@ -221,6 +221,21 @@ canonical_path() {
   fi
 }
 
+workspace_state_id() {
+  local path="$1" id=""
+  if command -v python3 >/dev/null 2>&1; then
+    id="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "${path}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${id}" ]] && command -v cksum >/dev/null 2>&1; then
+    id="$(printf '%s' "${path}" | cksum 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [[ -z "${id}" ]]; then
+    id="$(printf '%s' "${path}" | sed 's/[^A-Za-z0-9]/_/g' || true)"
+    id="${id:0:16}"
+  fi
+  printf '%s' "${id:-unknown}"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     run|setup|bootstrap|doctor|logs|clean|check)
@@ -300,6 +315,7 @@ fi
 
 REPO_WRITABLE=0
 if [[ -w "${ROOT}" ]]; then REPO_WRITABLE=1; fi
+ROOT_CANONICAL="$(canonical_path "${ROOT}")"
 if [[ "${HOME_SET}" -eq 0 ]]; then
   if [[ "${REPO_WRITABLE}" -eq 1 ]]; then
     HOME_DIR="${ROOT}/.dev-home"
@@ -307,7 +323,8 @@ if [[ "${HOME_SET}" -eq 0 ]]; then
     if [[ -z "${XDG_STATE_HOME:-}" && -z "${HOME:-}" ]]; then
       die "cannot resolve the default dev home: HOME is unset and XDG_STATE_HOME is empty" "set HOME or XDG_STATE_HOME, or pass --home DIR"
     fi
-    HOME_DIR="${XDG_STATE_HOME:-${HOME:-}/.local/state}/zerodeck/dev-home"
+    WORKSPACE_ID="$(workspace_state_id "${ROOT_CANONICAL}")"
+    HOME_DIR="${XDG_STATE_HOME:-${HOME:-}/.local/state}/zerodeck/workspaces/${WORKSPACE_ID}/dev-home"
   fi
 fi
 case "${HOME_DIR}" in

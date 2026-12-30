@@ -93,7 +93,7 @@ from `BASH_SOURCE` so `./scripts/dev` works from any working directory.
 | Flag | Applies to | Effect |
 |---|---|---|
 | `--port N` | `run`, `setup`, `bootstrap`, `doctor` | Loopback port for `zerodeckd` (`1`–`65535`, default `1337` or `$SERVER_PORT`) |
-| `--home DIR` | all | Dev home directory (default: `<repo>/.dev-home` when writable, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/dev-home`) |
+| `--home DIR` | all | Dev home directory (default: `<repo>/.dev-home` when writable, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/zerodeck/workspaces/<id>/dev-home`, where `<id>` hashes the canonical checkout path) |
 | `--root DIR` | all | Repository root containing `workspace.blood` (default: script parent) |
 | `--no-frontend` | `run`, `setup`, `bootstrap` | Skip building `frontend/dist` |
 | `--no-demo-plugin` | `run`, `setup`, `bootstrap` | Do not install `ci-echo` into `<home>/plugins` |

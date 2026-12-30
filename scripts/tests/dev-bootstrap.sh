@@ -642,6 +642,9 @@ run_capture "${out_file}" env \
 assert_mentions "[warn] disk space data:" "0.0 GiB free at ${disk_data_root}"
 
 # --- Default dev home falls back to XDG state when the checkout is not writable --------------
+workspace_state_id_for() {
+  python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode("utf-8")).hexdigest()[:12])' "$1"
+}
 if [[ "$(id -u)" -ne 0 ]]; then
   ro_root="${WORK}/readonly-root"
   mkdir -p "${ro_root}/tools/blood"
@@ -655,9 +658,25 @@ if [[ "$(id -u)" -ne 0 ]]; then
     "${DEV}" --native --root "${ro_root}" --port "${ro_port}" --no-frontend --no-demo-plugin setup
   chmod 0755 "${ro_root}"
   [[ "${RC}" -eq 0 ]] || fail "read-only checkout setup expected exit 0, got ${RC}"
-  expected_home="${ro_home}/.local/state/zerodeck/dev-home"
+  ro_id="$(workspace_state_id_for "${ro_root}")"
+  expected_home="${ro_home}/.local/state/zerodeck/workspaces/${ro_id}/dev-home"
   [[ -f "${expected_home}/dev.env" ]] || fail "XDG state dev home was not created at ${expected_home}"
   [[ ! -e "${ro_root}/.dev-home" ]] || fail "setup wrote a dev home into the read-only checkout"
+
+  # A different checkout gets its own per-workspace XDG dev home under the same XDG_STATE_HOME.
+  ro_root_b="${WORK}/readonly-root-b"
+  mkdir -p "${ro_root_b}/tools/blood"
+  cp "${ROOT}/workspace.blood" "${ROOT}/package.json" "${ro_root_b}/"
+  cp "${ROOT}/tools/blood/toolchain.env" "${ro_root_b}/tools/blood/"
+  chmod 0555 "${ro_root_b}"
+  ro_id_b="$(workspace_state_id_for "${ro_root_b}")"
+  expected_home_b="${ro_home}/.local/state/zerodeck/workspaces/${ro_id_b}/dev-home"
+  [[ "${expected_home_b}" != "${expected_home}" ]] \
+    || fail "per-workspace XDG dev homes collided for two checkout roots"
+  run_capture "${out_file}" base_env "${ro_home}" "${fake_blood_dir}:${BASE_PATH}" \
+    "${DEV}" --native --root "${ro_root_b}" --port "$(find_free_port)" doctor
+  chmod 0755 "${ro_root_b}"
+  assert_mentions "Dev home:   ${expected_home_b}"
 
   # Empty HOME plus empty XDG_STATE_HOME on a read-only checkout fails before resolving /.local.
   ro_state_root="${WORK}/readonly-root-state"
@@ -749,9 +768,18 @@ frontend_manifest_paths="$(
 )"
 [[ "${frontend_manifest_paths}" == "/a/b/frontend-dist.inputs|/a/b/frontend-dist.inputs" ]] \
   || fail "frontend_manifest_path did not strip a trailing slash: ${frontend_manifest_paths}"
+frontend_stale_check_for() {
+  local root="$1" out="$2" path="${3:-${PATH}}"
+  env PATH="${path}" bash -c 'set -euo pipefail; ROOT="$1"; FORCE_REBUILD=0; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; frontend_stale "$3"' \
+    _ "${root}" "${ROOT}" "${out}"
+}
 frontend_stale_check() {
-  bash -c 'set -euo pipefail; ROOT="$1"; FORCE_REBUILD=0; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; frontend_stale "$3"' \
-    _ "${cache_root}" "${ROOT}" "${cache_out}"
+  frontend_stale_check_for "${cache_root}" "${cache_out}"
+}
+frontend_write_manifest_for() {
+  local root="$1" out="$2"
+  bash -c 'set -euo pipefail; ROOT="$1"; die() { exit 1; }; . "$2/scripts/lib/dev-build.sh"; write_frontend_manifest "$3"' \
+    _ "${root}" "${ROOT}" "${out}"
 }
 if frontend_stale_check; then fail "unchanged frontend inputs were reported stale"; fi
 tracked_inputs=(
@@ -773,6 +801,47 @@ printf 'export const y = 2;\n' > "${cache_root}/frontend/src/added.ts"
 touch -d '2020-01-01 00:00:00' "${cache_root}/frontend/src/added.ts"
 if ! frontend_stale_check; then fail "added frontend input did not invalidate cache"; fi
 rm -f "${cache_root}/frontend/src/added.ts"
+
+# A shared frontend output/manifest must not be reused by another checkout even when the other
+# checkout's files are older than the built bundle.
+cache_root_b="${WORK}/frontend-cache-root-b"
+cp -a "${cache_root}" "${cache_root_b}"
+find "${cache_root_b}" -exec touch -d '2019-01-01 00:00:00' {} +
+if ! frontend_stale_check_for "${cache_root_b}" "${cache_out}"; then
+  fail "frontend cache reused checkout A bundle for checkout B from a shared output dir"
+fi
+frontend_write_manifest_for "${cache_root_b}" "${cache_out}"
+if frontend_stale_check_for "${cache_root_b}" "${cache_out}"; then
+  fail "unchanged checkout B frontend inputs were reported stale"
+fi
+if ! frontend_stale_check; then
+  fail "frontend cache reused checkout B bundle for checkout A from a shared output dir"
+fi
+frontend_write_manifest_for "${cache_root}" "${cache_out}"
+if frontend_stale_check; then fail "restored checkout A frontend inputs were reported stale"; fi
+
+# Blood pin content and platform changes invalidate the frontend cache even when older than output.
+printf 'BLOOD_VERSION=0.0.27\n' > "${cache_root}/tools/blood/toolchain.env"
+touch -d '2019-01-01 00:00:00' "${cache_root}/tools/blood/toolchain.env"
+if ! frontend_stale_check; then fail "frontend Blood version identity mismatch did not invalidate cache"; fi
+printf 'BLOOD_VERSION=0.0.26\n' > "${cache_root}/tools/blood/toolchain.env"
+touch -d '2020-01-01 00:00:00' "${cache_root}/tools/blood/toolchain.env"
+if frontend_stale_check; then fail "restored frontend Blood pin was reported stale"; fi
+fe_alt_bin="${WORK}/fe-alt-bin"
+mkdir -p "${fe_alt_bin}"
+cat > "${fe_alt_bin}/uname" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  -s) echo Darwin ;;
+  -m) echo arm64 ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "${fe_alt_bin}/uname"
+if ! frontend_stale_check_for "${cache_root}" "${cache_out}" "${fe_alt_bin}:${PATH}"; then
+  fail "frontend platform identity mismatch did not invalidate cache"
+fi
+if frontend_stale_check; then fail "frontend with original platform was reported stale"; fi
 
 # --- Frontend manifest stays out of git status in a writable checkout ---------------------------
 git_root="${WORK}/frontend-git-root"
@@ -958,10 +1027,12 @@ run_docker_frontend_case present 1
 plan_root="${WORK}/plan-root"
 plan_home="${WORK}/plan-home"
 plan_bin="${WORK}/plan-bin"
-mkdir -p "${plan_root}/apps/daemon" "${plan_root}/packages/runtime" \
+mkdir -p "${plan_root}/apps/daemon" "${plan_root}/packages/runtime" "${plan_root}/tools/blood" \
   "${plan_home}/bin" "${plan_bin}"
 printf 'toolchain: "0.0.26"\n' > "${plan_root}/workspace.blood"
 printf 'lock\n' > "${plan_root}/package.lock"
+printf '{"packageManager":"pnpm@12.29.0"}\n' > "${plan_root}/package.json"
+cp "${ROOT}/tools/blood/toolchain.env" "${plan_root}/tools/blood/toolchain.env"
 printf 'fn main() {}\n' > "${plan_root}/apps/daemon/main.blood"
 printf 'fn lib() {}\n' > "${plan_root}/packages/runtime/lib.blood"
 find "${plan_root}" -exec touch -d '2020-01-01 00:00:00' {} +
@@ -970,8 +1041,6 @@ for b in zerodeckd zerodeck zerodeckctl; do
   chmod +x "${plan_home}/bin/${b}"
 done
 touch -d '2021-01-01 00:00:00' "${plan_home}/bin/"*
-printf 'apps/daemon/main.blood\npackage.lock\npackages/runtime/lib.blood\nworkspace.blood\n' \
-  > "${plan_home}/bin/blood-build.inputs"
 real_find="$(command -v find)"
 cat > "${plan_bin}/find" <<EOF
 #!/bin/sh
@@ -999,16 +1068,25 @@ EOF
 chmod +x "${plan_bin}/find" "${plan_bin}/blood"
 run_build_plan() {
   local find_log="$1" blood_log="$2" out_file="$3"
+  local root="${4:-${plan_root}}" path="${5:-${plan_bin}:${BASE_PATH}}"
   : > "${find_log}"
   : > "${blood_log}"
-  env ROOT="${plan_root}" HOME_DIR="${plan_home}" FORCE_REBUILD=0 RUNTIME=native \
-    PATH="${plan_bin}:${BASE_PATH}" PLAN_FIND_LOG="${find_log}" PLAN_BLOOD_LOG="${blood_log}" \
+  env -u BLOOD_VERSION -u BLOOD_IMAGE ROOT="${root}" HOME_DIR="${plan_home}" FORCE_REBUILD=0 RUNTIME=native \
+    PATH="${path}" PLAN_FIND_LOG="${find_log}" PLAN_BLOOD_LOG="${blood_log}" \
     bash -c 'set -euo pipefail; die() { printf "die: %s\n" "$1" >&2; exit 1; }; require_cache_writable() { :; }; . "$1/scripts/lib/dev-build.sh"; prepare_binaries' \
     _ "${ROOT}" >"${out_file}" 2>&1
+}
+write_plan_manifest() {
+  local root="$1" path="${2:-${plan_bin}:${BASE_PATH}}"
+  env -u BLOOD_VERSION -u BLOOD_IMAGE ROOT="${root}" HOME_DIR="${plan_home}" RUNTIME=native \
+    PATH="${path}" \
+    bash -c 'set -euo pipefail; die() { printf "die: %s\n" "$1" >&2; exit 1; }; . "$1/scripts/lib/dev-build.sh"; BLOOD_BUILD_INPUTS="$(blood_input_files)"; write_blood_build_manifest' \
+    _ "${ROOT}"
 }
 plan_find_log="${WORK}/plan-find.log"
 plan_blood_log="${WORK}/plan-blood.log"
 plan_out="${WORK}/plan-out"
+write_plan_manifest "${plan_root}"
 run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}"
 OUT="$(cat "${plan_out}")"
 [[ "$(wc -l < "${plan_find_log}" | tr -d ' ')" -eq 1 ]] \
@@ -1046,6 +1124,95 @@ run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}"
 [[ ! -s "${plan_blood_log}" ]] || fail "warm plan after rebuild still invoked blood: $(cat "${plan_blood_log}")"
 grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
   || fail "warm plan after rebuild did not report all targets cached"
+
+# --- Cache identity: shared dev home cannot reuse another checkout's binaries ----------------
+plan_root_b="${WORK}/plan-root-b"
+cp -a "${plan_root}" "${plan_root_b}"
+printf 'fn main_b() {}\n' > "${plan_root_b}/apps/daemon/main.blood"
+find "${plan_root_b}" -exec touch -d '2019-01-01 00:00:00' {} +
+touch -d '2022-01-01 00:00:00' "${plan_home}/bin/"*
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root_b}"
+[[ "$(wc -l < "${plan_find_log}" | tr -d ' ')" -eq 1 ]] \
+  || fail "cross-checkout build plan ran dependency discovery more than once"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "checkout B reused checkout A binaries from a shared dev home: $(cat "${plan_out}")"
+grep -q "workspace=$(realpath -m "${plan_root_b}")" "${plan_home}/bin/blood-build.inputs" \
+  || fail "Blood manifest did not record checkout B workspace identity"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root_b}"
+[[ ! -s "${plan_blood_log}" ]] || fail "unchanged checkout B was not cached: $(cat "${plan_blood_log}")"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
+  || fail "unchanged checkout B did not report all targets cached"
+
+# Switching the shared dev home back to checkout A must rebuild as well.
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "shared dev home reused checkout B binaries for checkout A: $(cat "${plan_out}")"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+[[ ! -s "${plan_blood_log}" ]] || fail "unchanged checkout A was not cached: $(cat "${plan_blood_log}")"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
+  || fail "unchanged checkout A did not report all targets cached"
+
+# A changed Blood pin invalidates even when the pin file is older than the built outputs.
+plan_pin="${plan_root}/tools/blood/toolchain.env"
+cp "${plan_pin}" "${WORK}/plan-toolchain.env.bak"
+sed -i 's/^BLOOD_VERSION=.*/BLOOD_VERSION=0.0.27/' "${plan_pin}"
+touch -d '2019-01-01 00:00:00' "${plan_pin}"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "Blood version identity mismatch did not invalidate the cache: $(cat "${plan_out}")"
+cp "${WORK}/plan-toolchain.env.bak" "${plan_pin}"
+touch -d '2019-01-01 00:00:00' "${plan_pin}"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "restored Blood pin did not invalidate the cache: $(cat "${plan_out}")"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
+  || fail "restored checkout A did not report all targets cached"
+
+# A platform change invalidates the cache even with identical inputs and timestamps.
+plan_alt_bin="${WORK}/plan-alt-bin"
+mkdir -p "${plan_alt_bin}"
+cat > "${plan_alt_bin}/uname" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  -s) echo Darwin ;;
+  -m) echo arm64 ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "${plan_alt_bin}/uname"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}" \
+  "${plan_alt_bin}:${plan_bin}:${BASE_PATH}"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "platform identity mismatch did not invalidate the cache: $(cat "${plan_out}")"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+grep -q 'dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild' "${plan_out}" \
+  || fail "returning to the original platform did not invalidate the cache: $(cat "${plan_out}")"
+run_build_plan "${plan_find_log}" "${plan_blood_log}" "${plan_out}" "${plan_root}"
+grep -q 'dev: build plan: zerodeckd=cached zerodeck=cached zerodeckctl=cached' "${plan_out}" \
+  || fail "checkout A on the original platform did not report all targets cached"
+
+# --- An explicit shared --home across two checkouts must still rebuild ------------------------
+shared_root_a="${WORK}/shared-root-a"
+shared_root_b="${WORK}/shared-root-b"
+cp -a "${plan_root}" "${shared_root_a}"
+cp -a "${plan_root}" "${shared_root_b}"
+printf 'fn main_b() {}\n' > "${shared_root_b}/apps/daemon/main.blood"
+find "${shared_root_b}" -exec touch -d '2019-01-01 00:00:00' {} +
+shared_home="${WORK}/shared-explicit-home"
+shared_scratch="${WORK}/home-shared-explicit"
+make_home "${shared_scratch}"
+run_capture "${out_file}" base_env "${shared_scratch}" "${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --root "${shared_root_a}" --home "${shared_home}" \
+  --port "$(find_free_port)" --no-frontend --no-demo-plugin setup
+[[ "${RC}" -eq 0 ]] || fail "explicit shared --home setup for checkout A exited ${RC}: ${OUT}"
+run_capture "${out_file}" base_env "${shared_scratch}" "${fake_blood_dir}:${BASE_PATH}" \
+  "${DEV}" --native --root "${shared_root_b}" --home "${shared_home}" \
+  --port "$(find_free_port)" --no-frontend --no-demo-plugin setup
+[[ "${RC}" -eq 0 ]] || fail "explicit shared --home setup for checkout B exited ${RC}: ${OUT}"
+assert_mentions "dev: build plan: zerodeckd=rebuild zerodeck=rebuild zerodeckctl=rebuild"
+grep -q "workspace=$(realpath -m "${shared_root_b}")" "${shared_home}/bin/blood-build.inputs" \
+  || fail "explicit shared --home manifest did not switch to checkout B identity"
 
 # --- Bootstrap: honest missing-compiler failure, checksum fail-closed, user-space install -----
 restricted_bin="${WORK}/restricted-bin"
@@ -1634,8 +1801,9 @@ for b in zerodeck zerodeckctl; do
 done
 chmod +x "${run_home}/devhome/bin/zerodeckd" "${run_home}/devhome/bin/zerodeck" "${run_home}/devhome/bin/zerodeckctl"
 touch -d "+1 hour" "${run_home}/devhome/bin/zerodeckd" "${run_home}/devhome/bin/zerodeck" "${run_home}/devhome/bin/zerodeckctl"
-bash -c 'set -euo pipefail; ROOT="$1"; HOME_DIR="$2"; die() { exit 1; }; . "$3/scripts/lib/dev-build.sh"; BLOOD_BUILD_INPUTS="$(blood_input_files)"; write_blood_build_manifest' \
-  _ "${ROOT}" "${run_home}/devhome" "${ROOT}"
+env -u BLOOD_VERSION -u BLOOD_IMAGE ROOT="${ROOT}" HOME_DIR="${run_home}/devhome" RUNTIME=native \
+  bash -c 'set -euo pipefail; die() { exit 1; }; . "$1/scripts/lib/dev-build.sh"; BLOOD_BUILD_INPUTS="$(blood_input_files)"; write_blood_build_manifest' \
+  _ "${ROOT}"
 run_port="$(find_free_port)"
 run_out="${WORK}/run-out.log"
 env \

@@ -207,6 +207,71 @@ preflight_all() {
 }
 
 # ---------------------------------------------------------------------------
+# Cache identity
+# ---------------------------------------------------------------------------
+
+workspace_canonical_root() {
+  if declare -F canonical_path >/dev/null 2>&1; then
+    canonical_path "${ROOT}"
+  elif command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "${ROOT}"
+  elif command -v readlink >/dev/null 2>&1; then
+    readlink -f -- "${ROOT}" 2>/dev/null || readlink -m -- "${ROOT}"
+  else
+    (cd "${ROOT}" && pwd -P)
+  fi
+}
+
+file_fingerprint() {
+  local file="$1" out=""
+  if [[ ! -f "${file}" ]]; then
+    printf 'missing'
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum "${file}" 2>/dev/null | awk '{print $1}' || true)"
+  elif command -v cksum >/dev/null 2>&1; then
+    out="$(cksum "${file}" 2>/dev/null | awk '{print $1 "-" $2}' || true)"
+  else
+    out="$(wc -c < "${file}" 2>/dev/null | tr -d ' ' || true)"
+  fi
+  printf '%s' "${out:-missing}"
+}
+
+workspace_blood_version() {
+  if [[ -n "${BLOOD_VERSION:-}" ]]; then
+    printf '%s' "${BLOOD_VERSION}"
+    return 0
+  fi
+  local pin="${ROOT}/tools/blood/toolchain.env"
+  if [[ -f "${pin}" ]]; then
+    sed -n 's/^BLOOD_VERSION=//p' "${pin}" | head -n 1 || true
+  fi
+}
+
+workspace_toolchain_identity() {
+  local mode="${RUNTIME:-unknown}" image="-"
+  if [[ "${mode}" == "docker" ]]; then
+    image="${BLOOD_IMAGE:-unknown}"
+  fi
+  printf 'mode=%s;image=%s;blood_pin=%s;node_pin=%s' \
+    "${mode}" "${image}" \
+    "$(file_fingerprint "${ROOT}/tools/blood/toolchain.env")" \
+    "$(file_fingerprint "${ROOT}/tools/node-toolchain.env")"
+}
+
+cache_identity_block() {
+  local platform
+  platform="$(uname -s 2>/dev/null || printf unknown)/$(uname -m 2>/dev/null || printf unknown)"
+  printf '# zerodeck-cache-identity v1\n'
+  printf 'workspace=%s\n' "$(workspace_canonical_root)"
+  printf 'blood_version=%s\n' "$(workspace_blood_version)"
+  printf 'platform=%s\n' "${platform}"
+  printf 'toolchain=%s\n' "$(workspace_toolchain_identity)"
+  printf '# inputs\n'
+}
+
+# ---------------------------------------------------------------------------
 # Build and dev-home preparation
 # ---------------------------------------------------------------------------
 
@@ -294,8 +359,15 @@ blood_build_manifest_path() {
   printf '%s/blood-build.inputs' "${HOME_DIR}/bin"
 }
 
+blood_build_manifest_content() {
+  cache_identity_block
+  if [[ -n "${BLOOD_BUILD_INPUTS}" ]]; then
+    printf '%s\n' "${BLOOD_BUILD_INPUTS}"
+  fi
+}
+
 compute_blood_build_plan() {
-  local latest="" target out state i rel path manifest stored="" manifest_changed=0
+  local latest="" target out state i rel path manifest stored="" current="" manifest_changed=0
   manifest="$(blood_build_manifest_path)"
   BLOOD_BUILD_MANIFEST="${manifest}"
   BLOOD_BUILD_INPUTS="$(blood_input_files)"
@@ -304,7 +376,8 @@ compute_blood_build_plan() {
       manifest_changed=1
     else
       stored="$(< "${manifest}")"
-      if [[ "${BLOOD_BUILD_INPUTS}" != "${stored}" ]]; then
+      current="$(blood_build_manifest_content)"
+      if [[ "${current}" != "${stored}" ]]; then
         manifest_changed=1
       fi
     fi
@@ -338,10 +411,9 @@ write_blood_build_manifest() {
   fi
   mkdir -p "${HOME_DIR}/bin" || return 1
   tmp="${manifest}.tmp.$$"
-  if [[ -n "${BLOOD_BUILD_INPUTS}" ]]; then
-    printf '%s\n' "${BLOOD_BUILD_INPUTS}" > "${tmp}" || { rm -f "${tmp}"; return 1; }
-  else
-    : > "${tmp}" || return 1
+  if ! blood_build_manifest_content > "${tmp}"; then
+    rm -f "${tmp}"
+    return 1
   fi
   mv -f "${tmp}" "${manifest}"
 }
@@ -449,13 +521,25 @@ frontend_manifest_path() {
   printf '%s.inputs' "${1%/}"
 }
 
+frontend_manifest_content() {
+  local inputs="$1"
+  cache_identity_block
+  if [[ -n "${inputs}" ]]; then
+    printf '%s\n' "${inputs}"
+  fi
+}
+
 write_frontend_manifest() {
-  local out="$1" manifest tmp
+  local out="$1" manifest tmp inputs=""
   manifest="$(frontend_manifest_path "${out}")"
   mkdir -p "${out}" || return 1
   rm -f "${out}/.zerodeck-frontend-inputs"
   tmp="${manifest}.tmp.$$"
-  if ! frontend_input_files > "${tmp}"; then
+  if ! inputs="$(frontend_input_files)"; then
+    rm -f "${tmp}"
+    return 1
+  fi
+  if ! frontend_manifest_content "${inputs}" > "${tmp}"; then
     rm -f "${tmp}"
     return 1
   fi
@@ -463,12 +547,13 @@ write_frontend_manifest() {
 }
 
 frontend_stale() {
-  local out="$1" manifest current rel
+  local out="$1" manifest inputs current rel
   manifest="$(frontend_manifest_path "${out}")"
   if [[ ! -f "${out}/index.js" ]]; then return 0; fi
   if [[ "${FORCE_REBUILD}" -eq 1 ]]; then return 0; fi
   if [[ ! -f "${manifest}" ]]; then return 0; fi
-  current="$(frontend_input_files)" || return 0
+  inputs="$(frontend_input_files)" || return 0
+  current="$(frontend_manifest_content "${inputs}")"
   if [[ "${current}" != "$(< "${manifest}")" ]]; then
     return 0
   fi
@@ -477,7 +562,7 @@ frontend_stale() {
     if [[ "${ROOT}/${rel}" -nt "${out}/index.js" ]]; then
       return 0
     fi
-  done <<< "${current}"
+  done <<< "${inputs}"
   return 1
 }
 

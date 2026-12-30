@@ -328,7 +328,7 @@ priv fn poll_workers(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, tls.Tls } {
     let n = workers.len_linear()
     for i in 0u64..n {
-        if workers.items[i].state == "starting" {
+        if workers.items[i].state == plugins.PluginState.Starting {
             continue
         }
         let was_dead = workers.items[i].dead
@@ -833,9 +833,9 @@ priv fn count_worker_states(workers: Vec<PluginWorker>) -> (u64, u64) {
         if workers.items[i].dead {
             continue
         }
-        if workers.items[i].state == "starting" {
+        if workers.items[i].state == plugins.PluginState.Starting {
             starting = starting + 1u64
-        } else if workers.items[i].state == "running" {
+        } else if workers.items[i].state == plugins.PluginState.Running {
             ready = ready + 1u64
         }
     }
@@ -1385,8 +1385,11 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                         notified_ready = true
                         phases.workers_ready_ms = elapsed_ms_since(boot_start_ns, now_ns)
                         for i in 0u64..rt_state.workers.len_linear() {
-                            if rt_state.workers.items[i].state == "running" {
-                                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${rt_state.workers.items[i].info.name} pid=${rt_state.workers.items[i].pid}")
+                            match rt_state.workers.items[i].state {
+                                plugins.PluginState.Running => {
+                                    std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${rt_state.workers.items[i].info.name} pid=${rt_state.workers.items[i].pid}")
+                                }
+                                _ => {}
                             }
                         }
                         std.sys.Stdio.eprintln(startup_log_line(

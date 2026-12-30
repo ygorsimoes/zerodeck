@@ -11,6 +11,7 @@ priv const STARTUP_PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const IPC_READ_CHUNK: u64 = 65536u64
 /// Maximum bytes read from one worker IPC socket per poll turn (keeps the reactor responsive).
 priv const IPC_READ_BUDGET_PER_POLL: u64 = 262_144u64
+
 /// Maximum logical plugin log line length (matches Rust `MAX_LOG_LINE_BYTES`).
 priv const MAX_LOG_LINE_BYTES: u64 = 16_384u64
 priv const LOG_DRAIN_CHUNK: u64 = 4096u64
@@ -104,7 +105,7 @@ pub linear struct PluginWorker {
     pub info: DiscoveredPlugin,
     pub pid: i32,
     pub generation: str,
-    pub state: str,
+    pub state: plugins.PluginState,
     pub sock: std.os.Fd,
     pub out_fd: std.os.Fd,
     pub err_fd: std.os.Fd,
@@ -1690,7 +1691,7 @@ priv fn start_native_worker(
         info: plugin.clone(),
         pid,
         generation: generation.clone(),
-        state: "starting",
+        state: plugins.PluginState.Starting,
         sock: listener,
         out_fd,
         err_fd,
@@ -1841,7 +1842,7 @@ pub fn start_plugin_worker(
         info: plugin.clone(),
         pid: spawned.pid,
         generation,
-        state: "starting",
+        state: plugins.PluginState.Starting,
         sock: parent_fd,
         out_fd,
         err_fd,
@@ -1857,7 +1858,7 @@ pub fn start_plugin_worker(
 
 /// Advances one starting worker's readiness probe without ever sleeping or blocking the reactor.
 pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix } {
-    if w.state == "running" {
+    if w.state == plugins.PluginState.Running {
         return .Ready
     }
     if w.dead {
@@ -1884,7 +1885,7 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
                                 }
                                 match is_startup_ready(line, w.generation.clone()) {
                                     .Ok(true) => {
-                                        w.state = "running".clone()
+                                        w.state = plugins.PluginState.Running
                                         w.startup_phase = 0u8
                                         return .Ready
                                     }
@@ -1954,7 +1955,7 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
             }
         }
         if now_ns >= w.startup_observe_deadline_ns {
-            w.state = "running".clone()
+            w.state = plugins.PluginState.Running
             w.startup_phase = 0u8
             return .Ready
         }
@@ -2129,7 +2130,7 @@ priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
         let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { _ => false }
     }
     w.dead = true
-    w.state = "stopped"
+    w.state = plugins.PluginState.Stopped
     w.rx_buf.clear()
     w.tx_buf.clear()
     w.tx_off = 0u64
@@ -2200,7 +2201,7 @@ pub fn update_worker_degradation(
     coord.last_reactor_now_ns = now_ns
     let n = workers.len_linear()
     for i in 0u64..n {
-        if workers.items[i].state != "starting" {
+        if workers.items[i].state != plugins.PluginState.Starting {
             workers.items[i].refresh_io_readiness()
         }
     }
@@ -2297,7 +2298,7 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
             match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
                 .Ok(0u64) => {
                     w.dead = true
-                    w.state = "stopped"
+                    w.state = plugins.PluginState.Stopped
                     w.rx_buf.clear()
                     break
                 }
@@ -2310,7 +2311,7 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
                 .Err(err) => {
                     if !(err.kind is .WouldBlock) {
                         w.dead = true
-                        w.state = "stopped"
+                        w.state = plugins.PluginState.Stopped
                         w.rx_buf.clear()
                     }
                     break
@@ -2418,7 +2419,7 @@ pub fn PluginWorker.summary(w: PluginWorker) -> PluginSummaryDto {
         disabled: false,
         loadable: true,
         passive: w.info.passive,
-        state: w.state.clone(),
+        state: plugins.PluginState.as_str(w.state).clone(),
         failure_reason: .None,
         revision: .None,
     }
@@ -2432,18 +2433,13 @@ pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.F
         .None
     }
     let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
-    let state = if w.state == "running" {
-        "Running".clone()
-    } else if w.state == "starting" {
-        "Starting".clone()
-    } else if w.state == "backing_off" {
-        "BackingOff".clone()
-    } else if w.state == "failed" {
-        "Failed".clone()
-    } else if w.state == "stopping" {
-        "Stopping".clone()
-    } else {
-        "Stopped".clone()
+    let state = match w.state {
+        plugins.PluginState.Running => "Running".clone(),
+        plugins.PluginState.Starting => "Starting".clone(),
+        plugins.PluginState.BackingOff => "BackingOff".clone(),
+        plugins.PluginState.Failed => "Failed".clone(),
+        plugins.PluginState.Stopping => "Stopping".clone(),
+        plugins.PluginState.Stopped => "Stopped".clone(),
     }
     PluginHealthDto {
         name: w.info.name.clone(),

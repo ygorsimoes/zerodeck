@@ -318,7 +318,7 @@ test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)"
                 },
                 pid: spawned.pid,
                 generation: "gen-stubborn-${i}",
-                state: "running",
+                state: plugins.PluginState.Running,
                 sock: sock_a,
                 out_fd,
                 err_fd,

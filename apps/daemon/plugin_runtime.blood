@@ -2066,19 +2066,14 @@ pub fn plugin_failure_reason(coord: CallCoordinator, name: str) -> Option<str> {
     .None
 }
 
-priv fn wire_plugin_state_label(raw: str) -> str {
-    if raw == "starting" || raw == "Starting" {
-        "Starting"
-    } else if raw == "running" || raw == "Running" {
-        "Running"
-    } else if raw == "backing_off" || raw == "BackingOff" {
-        "BackingOff"
-    } else if raw == "failed" || raw == "Failed" {
-        "Failed"
-    } else if raw == "stopping" || raw == "Stopping" {
-        "Stopping"
-    } else {
-        "Stopped"
+priv fn worker_wire_label(state: plugins.PluginState) -> str {
+    match state {
+        plugins.PluginState.Running => "Running",
+        plugins.PluginState.Starting => "Starting",
+        plugins.PluginState.BackingOff => "BackingOff",
+        plugins.PluginState.Failed => "Failed",
+        plugins.PluginState.Stopping => "Stopping",
+        plugins.PluginState.Stopped => "Stopped",
     }
 }
 
@@ -2196,7 +2191,7 @@ pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker
                 if workers.items[wi].dead {
                     "Stopped"
                 } else {
-                    wire_plugin_state_label(workers.items[wi].state)
+                    worker_wire_label(workers.items[wi].state)
                 }
             }
             .None => "Stopped",
@@ -2545,7 +2540,7 @@ pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>
         }
         if has_live_worker {
             let wk_pid = workers.items[mut_i].pid
-            let wk_state = wire_plugin_state_label(workers.items[mut_i].state)
+            let wk_state = worker_wire_label(workers.items[mut_i].state)
             w.begin_object()
             w.field_str("name", pname)
             w.field_str("state", wk_state)

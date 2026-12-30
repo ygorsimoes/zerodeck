@@ -327,7 +327,7 @@ pub fn reconcile_next_deadline_ns(
         if workers.items[i].dead {
             return .Some(now_ns)
         }
-        if workers.items[i].state == "starting" {
+        if workers.items[i].state == plugins.PluginState.Starting {
             let probe_due = sat_add_ns(now_ns, 2_000_000u64)
             earliest = match earliest {
                 .None => .Some(probe_due),
@@ -389,7 +389,7 @@ pub fn advance_starting_workers(
 } {
     let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
     for w in move old {
-        if w.state == "starting" {
+        if w.state == plugins.PluginState.Starting {
             let name = w.info.name.clone()
             let dead_before = w.dead
             match poll_worker_startup(mut w, now_ns) {
@@ -414,7 +414,7 @@ pub fn advance_starting_workers(
 /// True when any live worker is still in the asynchronous `starting` phase.
 pub fn has_starting_workers(workers: Vec<PluginWorker>) -> bool {
     for i in 0u64..workers.len_linear() {
-        if workers.items[i].state == "starting" && !workers.items[i].dead {
+        if workers.items[i].state == plugins.PluginState.Starting && !workers.items[i].dead {
             return true
         }
     }

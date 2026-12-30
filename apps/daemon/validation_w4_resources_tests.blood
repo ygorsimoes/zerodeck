@@ -166,7 +166,7 @@ test "W4-PERF-8 blocking HTTP plugin RPC must not accumulate pending_events with
             info: plugin.clone(),
             pid: 0i32,
             generation: "gen-1",
-            state: "running",
+            state: plugins.PluginState.Running,
             sock: parent_fd,
             out_fd: sink_out_r,
             err_fd: sink_err_r,

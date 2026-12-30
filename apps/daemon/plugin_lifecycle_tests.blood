@@ -158,7 +158,7 @@ priv fn vl_fake_worker(
         },
         pid: 0i32,
         generation: "gen-${name}-fake",
-        state: if dead { "stopped" } else { "running" },
+        state: if dead { plugins.PluginState.Stopped } else { plugins.PluginState.Running },
         sock: move sock,
         out_fd: move out_fd,
         err_fd: move err_fd,

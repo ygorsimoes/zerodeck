@@ -333,42 +333,23 @@ fn admin_parse_plan(raw: str) -> Result<admin.Plan, str> {
 }
 
 fn admin_parse_phase_wire(raw: str) -> Option<admin.Phase> {
-    if raw == "idle" {
-        .Some(.Idle)
-    } else if raw == "checking" {
-        .Some(.Checking)
-    } else if raw == "downloading" {
-        .Some(.Downloading)
-    } else if raw == "verifying" {
-        .Some(.Verifying)
-    } else if raw == "applying" {
-        .Some(.Applying)
-    } else if raw == "reconnecting" {
-        .Some(.Reconnecting)
-    } else if raw == "succeeded" {
-        .Some(.Succeeded)
-    } else if raw == "failed" {
-        .Some(.Failed)
-    } else if raw == "rolled_back" {
-        .Some(.RolledBack)
-    } else {
-        .None
+    match raw {
+        "idle" => .Some(.Idle),
+        "checking" => .Some(.Checking),
+        "downloading" => .Some(.Downloading),
+        "verifying" => .Some(.Verifying),
+        "applying" => .Some(.Applying),
+        "reconnecting" => .Some(.Reconnecting),
+        "succeeded" => .Some(.Succeeded),
+        "failed" => .Some(.Failed),
+        "rolled_back" => .Some(.RolledBack),
+        _ => .None,
     }
 }
 
 /// Maps a pure `admin.Phase` to its frozen lowercase wire spelling.
 pub fn admin_phase_wire(phase: admin.Phase) -> str {
-    match phase {
-        .Idle => "idle".clone(),
-        .Checking => "checking".clone(),
-        .Downloading => "downloading".clone(),
-        .Verifying => "verifying".clone(),
-        .Applying => "applying".clone(),
-        .Reconnecting => "reconnecting".clone(),
-        .Succeeded => "succeeded".clone(),
-        .Failed => "failed".clone(),
-        .RolledBack => "rolled_back".clone(),
-    }
+    admin.Phase.as_str(phase).clone()
 }
 
 struct StoredOperation {
@@ -485,6 +466,45 @@ fn admin_parse_public(raw: str) -> Option<std.json.Value> {
     .Some(parsed)
 }
 
+/// Wire phases projected by `state/update.json` for a pending host transaction.
+@derive(Copy, Eq)
+priv enum PublicPendingPhase {
+    Prepared,
+    Journaled,
+    Committing,
+    Stopped,
+    Switched,
+    Reverting,
+    Verifying,
+    Confirmed,
+    Failed,
+}
+
+priv fn admin_parse_public_pending_phase(raw: str) -> Option<PublicPendingPhase> {
+    match raw {
+        "prepared" => .Some(.Prepared),
+        "journaled" => .Some(.Journaled),
+        "committing" => .Some(.Committing),
+        "stopped" => .Some(.Stopped),
+        "switched" => .Some(.Switched),
+        "reverting" => .Some(.Reverting),
+        "verifying" => .Some(.Verifying),
+        "confirmed" => .Some(.Confirmed),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+priv fn admin_pending_phase_to_admin(phase: PublicPendingPhase) -> admin.Phase {
+    match phase {
+        .Prepared => .Downloading,
+        .Journaled | .Committing | .Stopped | .Switched | .Reverting => .Applying,
+        .Verifying => .Reconnecting,
+        .Confirmed => .Succeeded,
+        .Failed => .Failed,
+    }
+}
+
 fn admin_pending_phase_from_public(public: std.json.Value) -> Option<admin.Phase> {
     let .Some(pending) = public.get_view("pending") else { return .None }
     if pending.is_null() {
@@ -492,19 +512,8 @@ fn admin_pending_phase_from_public(public: std.json.Value) -> Option<admin.Phase
     }
     let .Some(phase_v) = pending.get_view("phase") else { return .None }
     let .Some(raw) = phase_v.as_str() else { return .None }
-    if raw == "prepared" {
-        .Some(.Downloading)
-    } else if raw == "journaled" || raw == "committing" || raw == "stopped" || raw == "switched" || raw == "reverting" {
-        .Some(.Applying)
-    } else if raw == "verifying" {
-        .Some(.Reconnecting)
-    } else if raw == "confirmed" {
-        .Some(.Succeeded)
-    } else if raw == "failed" {
-        .Some(.Failed)
-    } else {
-        .None
-    }
+    let .Some(phase) = admin_parse_public_pending_phase(raw) else { return .None }
+    .Some(admin_pending_phase_to_admin(phase))
 }
 
 

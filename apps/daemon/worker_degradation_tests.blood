@@ -48,7 +48,7 @@ priv fn wd_fake_worker(name: str, move sock: std.os.Fd) -> PluginWorker needs { 
         },
         pid: 0i32,
         generation: "gen-${name}-fake",
-        state: "running".clone(),
+        state: plugins.PluginState.Running,
         sock: move sock,
         out_fd: move out_fd,
         err_fd: move err_fd,

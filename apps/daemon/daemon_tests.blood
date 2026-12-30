@@ -312,7 +312,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
             },
             pid: spawned.pid,
             generation: "gen-stubborn-1",
-            state: "running",
+            state: plugins.PluginState.Running,
             sock: sock_a,
             out_fd,
             err_fd,
@@ -649,7 +649,7 @@ test "PluginDirCache resolves by manifest name without rescanning on repeated lo
     }
 }
 
-priv fn serializer_test_worker(name: str, state: str, pid: i32, dead: bool) -> PluginWorker {
+priv fn serializer_test_worker(name: str, state: plugins.PluginState, pid: i32, dead: bool) -> PluginWorker {
     PluginWorker {
         info: DiscoveredPlugin {
             name: name.clone(),
@@ -664,7 +664,7 @@ priv fn serializer_test_worker(name: str, state: str, pid: i32, dead: bool) -> P
         },
         pid,
         generation: "gen-${name}",
-        state: state.clone(),
+        state,
         sock: std.os.from_raw(-1i32),
         out_fd: std.os.from_raw(-1i32),
         err_fd: std.os.from_raw(-1i32),
@@ -746,10 +746,10 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
     provide { storage.SafeFsHost, std.sys.Host } {
         let coord = CallCoordinator.new()
         coord.plugin_manager_ready = true
-        let plugins = Vec.with_capacity<DiscoveredPlugin>(20u64)
+        let catalog = Vec.with_capacity<DiscoveredPlugin>(20u64)
         for i in 0u64..20u64 {
             let directory = if i < 10u64 { "dir-0${i}" } else { "dir-${i}" }
-            plugins.push(DiscoveredPlugin {
+            catalog.push(DiscoveredPlugin {
                 name: "Plug${i}",
                 dir: "/var/tmp/${directory}",
                 entrypoint: "/var/tmp/${directory}/main.py",
@@ -762,7 +762,7 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
                 revision: if i % 5u64 == 0u64 { .Some("r${i}") } else { .None },
             })
         }
-        coord.plugins = move plugins
+        coord.plugins = move catalog
         coord.disabled_plugins.push("Plug1".clone())
         coord.disabled_plugins.push("Plug3".clone())
         coord.plugin_order.push("Plug19".clone())
@@ -787,9 +787,9 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
             last_spawned_at_ns: 0u64,
         })
         let workers = Vec.new_linear<PluginWorker>()
-        workers.push_linear(serializer_test_worker("Plug2".clone(), "running".clone(), 0i32, false))
-        workers.push_linear(serializer_test_worker("Plug4".clone(), "running".clone(), 0i32, true))
-        workers.push_linear(serializer_test_worker("Plug6".clone(), "starting".clone(), 0i32, false))
+        workers.push_linear(serializer_test_worker("Plug2".clone(), plugins.PluginState.Running, 0i32, false))
+        workers.push_linear(serializer_test_worker("Plug4".clone(), plugins.PluginState.Running, 0i32, true))
+        workers.push_linear(serializer_test_worker("Plug6".clone(), plugins.PluginState.Starting, 0i32, false))
 
         let order = Vec.with_capacity<u64>(20u64)
         order.push(19u64)
@@ -878,7 +878,7 @@ test "health RSS cache reuses a sample within TTL and refreshes after it" {
         })
         let workers = Vec.new_linear<PluginWorker>()
         let pid = std.os.current_pid().to_i32()
-        workers.push_linear(serializer_test_worker("Live".clone(), "running".clone(), pid, false))
+        workers.push_linear(serializer_test_worker("Live".clone(), plugins.PluginState.Running, pid, false))
         let first = build_live_health_json(coord.clone(), workers)
         assert first.contains("\"rss_bytes\":")
         assert workers.items[0u64].rss_sample_pid.get() == pid.to_i64()

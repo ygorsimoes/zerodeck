@@ -140,10 +140,6 @@ fn style_help_line(t: Theme, line: str, first: bool) -> str {
     if first {
         return t.paint(.Accent, line)
     }
-    if line.starts_with("ZeroDeck") {
-        let head = t.paint(.Accent, "ZeroDeck".clone())
-        return "${head}${line[8u64..line.len].clone()}"
-    }
     if line.starts_with("Usage:") {
         let head = t.paint(.Info, "Usage:".clone())
         return "${head}${line[6u64..line.len].clone()}"

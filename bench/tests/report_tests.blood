@@ -399,6 +399,22 @@ test "results JSON carries schema v1 raw data, exact metrics and N/A never seria
 
     let startup_raw: RawData = empty_raw_data()
     startup_raw.startup_ns = [10_000_000u64, 30_000_000u64]
+    startup_raw.startup_phases = [StartupPhasesRaw {
+        healthz_ns: 2_000_000u64,
+        auth_ns: 1_000_000u64,
+        readyz_ns: 4_000_000u64,
+        ws_open_ns: 2_000_000u64,
+        ping_ns: 500_000u64,
+        plugins_ns: 300_000u64,
+        echo_ns: 0u64,
+        daemon_preflight_ms: 1u64,
+        daemon_discovery_ms: 2u64,
+        daemon_listener_ms: 3u64,
+        daemon_python_probe_ms: 4u64,
+        daemon_workers_spawn_ms: 5u64,
+        daemon_workers_ready_ms: 6u64,
+        daemon_python_probe_done: true,
+    }]
     startup_raw.ready_version = .Some("0.1.7".clone())
     startup_raw.ready_build_id = .Some("build-test".clone())
     startup_raw.error_counts = add_error_count([], "timeout")
@@ -414,6 +430,7 @@ test "results JSON carries schema v1 raw data, exact metrics and N/A never seria
         missing_pids: [],
     }]
     idle_raw.fd_counts = [12u64]
+    idle_raw.idle_plugin_count = 1u64
     let idle_metrics = build_idle_metrics(
         idle_raw.pss_samples.clone(),
         .None,
@@ -421,6 +438,7 @@ test "results JSON carries schema v1 raw data, exact metrics and N/A never seria
         .Some(NO_CGROUP_REASON.clone()),
         3000u64,
         idle_raw.fd_counts.clone(),
+        1u64,
     )
     let idle_result = rt_result(.Zerodeck, .Idle, .Smoke, .Ok, idle_metrics, idle_raw)
 
@@ -467,6 +485,17 @@ test "results JSON carries schema v1 raw data, exact metrics and N/A never seria
     }
     let r0_raw = rt_field(r0.clone(), "raw")
     assert rt_field(r0_raw.clone(), "startup_ns").len() == 2u64
+    let phases_raw = rt_field(r0_raw.clone(), "startup_phases")
+    assert phases_raw.len() == 1u64
+    let .Some(phase0_view) = phases_raw.at_view(0u64) else {
+        assert false
+        return
+    }
+    let phase0: std.json.Value = phase0_view.to_owned()
+    assert rt_u64(phase0.clone(), "healthz_ns") == 2_000_000u64
+    assert rt_u64(phase0.clone(), "daemon_python_probe_ms") == 4u64
+    assert rt_bool(phase0, "daemon_python_probe_done")
+    assert rt_u64(r0_raw.clone(), "idle_plugin_count") == 0u64
     assert rt_str(r0_raw.clone(), "ready_version") == "0.1.7"
     assert rt_str(r0_raw.clone(), "ready_build_id") == "build-test"
     assert rt_field(r0_raw.clone(), "error_counts").len() == 1u64
@@ -485,7 +514,16 @@ test "results JSON carries schema v1 raw data, exact metrics and N/A never seria
     assert rt_field(cpu.clone(), "value") is .Null
     assert rt_str(cpu.clone(), "status") == "unsupported"
     assert rt_str(cpu, "reason").contains("cgroup")
+    let .Some(idle_plugins_metric) = rt_find_metric_json(r1_metrics.clone(), "idle_plugin_count") else {
+        assert false
+        return
+    }
+    match rt_field(idle_plugins_metric, "value").as_f64() {
+        .Some(v) => assert v == 1.0,
+        .None => assert false,
+    }
     let raw1 = rt_field(r1, "raw")
+    assert rt_u64(raw1.clone(), "idle_plugin_count") == 1u64
     assert rt_field(raw1.clone(), "pss_samples").len() == 1u64
     assert rt_field(raw1, "cpu_windows").len() == 0u64
 
@@ -618,6 +656,7 @@ test "N/A metrics appear as N/A with reason and never as zero in results or repo
         .Some(NO_CGROUP_REASON.clone()),
         0u64,
         [],
+        0u64,
     )
     let result: ScenarioResult = rt_result(.Zerodeck, .Idle, .Smoke, .Error, metrics, raw)
     let results_text: str = render_results_json(env.clone(), [result.clone()])

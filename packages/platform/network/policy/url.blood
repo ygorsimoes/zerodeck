@@ -50,7 +50,7 @@ pub fn parse_url(raw: str) -> Result<Url, PolicyError> {
         // Detect schemes like `file:///etc/passwd` or `javascript:...` explicitly.
         if find_opt(no_frag, ":") is .Some(colon) {
             if colon > 0u64 {
-                let candidate = ascii_lower_str(no_frag[0u64..colon].clone())
+                let candidate = std.text.ascii_lower_str(no_frag[0u64..colon].clone())
                 let is_scheme = (candidate.byte(0u64) >= 97u8 && candidate.byte(0u64) <= 122u8)
                 for i in 1u64..candidate.len() {
                     let b = candidate.byte(i)
@@ -70,7 +70,7 @@ pub fn parse_url(raw: str) -> Result<Url, PolicyError> {
     if scheme_sep == 0u64 {
         return .Err(.InvalidUrl { detail: "empty scheme" })
     }
-    let scheme_raw = ascii_lower_str(no_frag[0u64..scheme_sep].clone())
+    let scheme_raw = std.text.ascii_lower_str(no_frag[0u64..scheme_sep].clone())
     let scheme: Scheme = match scheme_raw {
         "http" => .Http,
         "https" => .Https,
@@ -300,7 +300,7 @@ pub fn resolve_redirect_url(current: Url, location: str) -> Result<Url, PolicyEr
         let first_slash = find_opt(no_frag, "/") ?? no_frag.len()
         let first_q = find_opt(no_frag, "?") ?? no_frag.len()
         if colon > 0u64 && colon < first_slash && colon < first_q {
-            let candidate = ascii_lower_str(no_frag[0u64..colon].clone())
+            let candidate = std.text.ascii_lower_str(no_frag[0u64..colon].clone())
             return .Err(.DisallowedScheme { scheme: candidate })
         }
     }

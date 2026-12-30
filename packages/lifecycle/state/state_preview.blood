@@ -34,7 +34,7 @@ priv fn valid_commit_sha(value: str) -> bool {
         return false
     }
     for i in 0u64..40u64 {
-        if !is_lower_hex_byte(value.byte(i)) {
+        if !std.enc.is_lower_hex_byte(value.byte(i)) {
             return false
         }
     }

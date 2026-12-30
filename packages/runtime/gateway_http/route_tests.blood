@@ -102,6 +102,24 @@ fn route_test_static_asset(root: StaticRoot, rel_path: str) -> Option<AssetBody>
     })
 }
 
+fn route_test_plugin_fetch(name: str, scope: PluginScope, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+    let meta = route_test_plugin_metadata(name, scope, rel_path)?
+    if asset_not_modified(cond, meta) {
+        return .Some(.NotModified { metadata: meta })
+    }
+    let body = route_test_plugin_asset(name, scope, rel_path)?
+    .Some(.Body { body })
+}
+
+fn route_test_static_fetch(root: StaticRoot, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+    let meta = route_test_static_metadata(root, rel_path)?
+    if asset_not_modified(cond, meta) {
+        return .Some(.NotModified { metadata: meta })
+    }
+    let body = route_test_static_asset(root, rel_path)?
+    .Some(.Body { body })
+}
+
 layer TestRouteAssets: PluginAssetLoader {
     fn metadata(name: str, rel_path: str) -> Option<AssetMetadata> {
         route_test_plugin_metadata(name, .Relative, rel_path)
@@ -125,6 +143,18 @@ layer TestRouteAssets: PluginAssetLoader {
 
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
         route_test_plugin_asset(name, scope, rel_path)
+    }
+
+    fn fetch(name: str, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+        route_test_plugin_fetch(name, .Relative, rel_path, cond)
+    }
+
+    fn fetch_static(root: StaticRoot, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+        route_test_static_fetch(root, rel_path, cond)
+    }
+
+    fn fetch_plugin_scope(name: str, scope: PluginScope, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+        route_test_plugin_fetch(name, scope, rel_path, cond)
     }
 
     fn plugin_names() -> Vec<str> {
@@ -207,6 +237,36 @@ layer CountingBodyRouteAssets(counter: RouteAssetLoadCount): PluginAssetLoader {
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody> {
         counter.bump()
         route_test_plugin_asset(name, scope, rel_path)
+    }
+
+    fn fetch(name: str, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+        let meta = route_test_plugin_metadata(name, .Relative, rel_path)?
+        if asset_not_modified(cond, meta) {
+            return .Some(.NotModified { metadata: meta })
+        }
+        counter.bump()
+        let body = route_test_plugin_asset(name, .Relative, rel_path)?
+        .Some(.Body { body })
+    }
+
+    fn fetch_static(root: StaticRoot, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+        let meta = route_test_static_metadata(root, rel_path)?
+        if asset_not_modified(cond, meta) {
+            return .Some(.NotModified { metadata: meta })
+        }
+        counter.bump()
+        let body = route_test_static_asset(root, rel_path)?
+        .Some(.Body { body })
+    }
+
+    fn fetch_plugin_scope(name: str, scope: PluginScope, rel_path: str, cond: AssetCondition) -> Option<AssetFetch> {
+        let meta = route_test_plugin_metadata(name, scope, rel_path)?
+        if asset_not_modified(cond, meta) {
+            return .Some(.NotModified { metadata: meta })
+        }
+        counter.bump()
+        let body = route_test_plugin_asset(name, scope, rel_path)?
+        .Some(.Body { body })
     }
 
     fn plugin_names() -> Vec<str> {

@@ -8,69 +8,61 @@ namespace daemon
 priv const MAX_ASSET_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 priv const MAX_MANIFEST_BYTES: u64 = 64u64 * 1024u64
 
-priv fn eq_ci(a: str, b: str) -> bool {
-    gateway_http.eq_ascii_ci(a, b)
-}
-
-priv fn has_suffix_ci(s: str, suffix: str) -> bool {
-    if s.len() < suffix.len() {
-        return false
+priv fn path_extension(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let last_dot: Option<u64> = .None
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 {
+            last_slash = .Some(i)
+            last_dot = .None
+        } else if b == 46u8 {
+            last_dot = .Some(i)
+        }
     }
-    eq_ci(s[(s.len() - suffix.len())..s.len()], suffix)
+    match last_dot {
+        .Some(dot) => {
+            match last_slash {
+                .Some(slash) => if dot > slash { return path[dot..path.len()].clone() } else { return "" },
+                .None => path[dot..path.len()].clone(),
+            }
+        }
+        .None => "",
+    }
 }
 
-/// Infers the response MIME type from the file extension (case-insensitive), defaulting to
+/// Infers the response MIME type from the lowercase file extension, defaulting to
 /// `application/octet-stream`.
 pub fn content_type_for_path(path: str) -> str {
-    if has_suffix_ci(path, ".js") || has_suffix_ci(path, ".mjs") {
-        "text/javascript; charset=utf-8"
-    } else if has_suffix_ci(path, ".css") {
-        "text/css; charset=utf-8"
-    } else if has_suffix_ci(path, ".json") || has_suffix_ci(path, ".map") {
-        "application/json"
-    } else if has_suffix_ci(path, ".html") || has_suffix_ci(path, ".htm") {
-        "text/html; charset=utf-8"
-    } else if has_suffix_ci(path, ".svg") {
-        "image/svg+xml"
-    } else if has_suffix_ci(path, ".png") {
-        "image/png"
-    } else if has_suffix_ci(path, ".jpg") || has_suffix_ci(path, ".jpeg") {
-        "image/jpeg"
-    } else if has_suffix_ci(path, ".webp") {
-        "image/webp"
-    } else if has_suffix_ci(path, ".woff2") {
-        "font/woff2"
-    } else if has_suffix_ci(path, ".wasm") {
-        "application/wasm"
-    } else if has_suffix_ci(path, ".gif") {
-        "image/gif"
-    } else if has_suffix_ci(path, ".ico") {
-        "image/x-icon"
-    } else if has_suffix_ci(path, ".avif") {
-        "image/avif"
-    } else if has_suffix_ci(path, ".ttf") {
-        "font/ttf"
-    } else if has_suffix_ci(path, ".otf") {
-        "font/otf"
-    } else if has_suffix_ci(path, ".woff") {
-        "font/woff"
-    } else if has_suffix_ci(path, ".txt")
-        || has_suffix_ci(path, ".md")
-        || has_suffix_ci(path, ".py")
-    {
-        "text/plain; charset=utf-8"
-    } else if has_suffix_ci(path, ".mp3") {
-        "audio/mpeg"
-    } else if has_suffix_ci(path, ".ogg") {
-        "audio/ogg"
-    } else if has_suffix_ci(path, ".wav") {
-        "audio/wav"
-    } else if has_suffix_ci(path, ".mp4") {
-        "video/mp4"
-    } else if has_suffix_ci(path, ".webm") {
-        "video/webm"
-    } else {
-        "application/octet-stream"
+    let ext = path_extension(path)
+    if ext.len() == 0u64 {
+        return "application/octet-stream"
+    }
+    let lower = std.text.ascii_lower_str(ext)
+    match lower {
+        ".js" | ".mjs" => "text/javascript; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".json" | ".map" => "application/json",
+        ".html" | ".htm" => "text/html; charset=utf-8",
+        ".svg" => "image/svg+xml",
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".woff2" => "font/woff2",
+        ".wasm" => "application/wasm",
+        ".gif" => "image/gif",
+        ".ico" => "image/x-icon",
+        ".avif" => "image/avif",
+        ".ttf" => "font/ttf",
+        ".otf" => "font/otf",
+        ".woff" => "font/woff",
+        ".txt" | ".md" | ".py" => "text/plain; charset=utf-8",
+        ".mp3" => "audio/mpeg",
+        ".ogg" => "audio/ogg",
+        ".wav" => "audio/wav",
+        ".mp4" => "video/mp4",
+        ".webm" => "video/webm",
+        _ => "application/octet-stream",
     }
 }
 
@@ -146,6 +138,260 @@ priv fn load_jailed_metadata(root: str, rel_path: str) -> Option<gateway_http.As
     }
     opened.close()
     metadata
+}
+
+priv fn open_jailed_in_jail(jail: storage.SafePath, clean_rel: str) -> Option<storage.OpenedPath> needs { std.sys.Fs, storage.SafeFs } {
+    match jail.open(clean_rel.clone()) {
+        .Ok(o) => .Some(o),
+        .Err(_) => .None,
+    }
+}
+
+priv fn fetch_jailed_uncached(root: str, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if root.len() == 0u64 || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    let jail = match storage.SafePath.new(root) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    let .Some(opened) = open_jailed_in_jail(jail, clean_rel.clone()) else {
+        return .None
+    }
+    finish_asset_fetch(move opened, clean_rel, cond)
+}
+
+priv fn fetch_jailed_cached(
+    cache: PluginDirCache,
+    root: str,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if root.len() == 0u64 || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    let .Some(jail) = cache.cached_jail(root) else {
+        return .None
+    }
+    let .Some(opened) = open_jailed_in_jail(jail, clean_rel.clone()) else {
+        return .None
+    }
+    finish_asset_fetch(move opened, clean_rel, cond)
+}
+
+priv fn finish_asset_fetch(
+    move opened: storage.OpenedPath,
+    clean_rel: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs } {
+    if opened.stat.len > MAX_ASSET_BYTES {
+        opened.close()
+        return .None
+    }
+    let metadata = gateway_http.AssetMetadata {
+        content_type: content_type_for_path(clean_rel),
+        size: opened.stat.len,
+        modified_ns: .Some(opened.stat.modified.ns),
+    }
+    if gateway_http.asset_not_modified(cond, metadata) {
+        opened.close()
+        return .Some(.NotModified { metadata })
+    }
+    let modified_ns = metadata.modified_ns
+    let data = match opened.read_all(MAX_ASSET_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            opened.close()
+            return .None
+        }
+    }
+    opened.close()
+    .Some(.Body {
+        body: gateway_http.AssetBody {
+            content_type: metadata.content_type,
+            body: move data,
+            modified_ns,
+        },
+    })
+}
+
+priv fn fetch_static_file_uncached(
+    frontend_dir: Option<str>,
+    root: gateway_http.StaticRoot,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(base) = frontend_dir else {
+        return .None
+    }
+    if base.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    match root {
+        .Frontend => fetch_jailed_uncached(base, clean_rel, cond),
+        .Static => fetch_jailed_uncached(base, "static/${clean_rel}", cond),
+        .Locales => fetch_jailed_uncached(base, "locales/${clean_rel}", cond),
+    }
+}
+
+priv fn fetch_static_file_cached(
+    cache: PluginDirCache,
+    frontend_dir: Option<str>,
+    root: gateway_http.StaticRoot,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    let .Some(base) = frontend_dir else {
+        return .None
+    }
+    if base.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    match root {
+        .Frontend => fetch_jailed_cached(cache, base, clean_rel, cond),
+        .Static => fetch_jailed_cached(cache, base, "static/${clean_rel}", cond),
+        .Locales => fetch_jailed_cached(cache, base, "locales/${clean_rel}", cond),
+    }
+}
+
+priv fn fetch_plugin_scope_with_dir_uncached(
+    plugins_dir: str,
+    data_dir: str,
+    dir_name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(dir_name) {
+        return .None
+    }
+    match scope {
+        .FrontendBundle => fetch_jailed_uncached(plugins_dir, "${dir_name}/dist/index.js", cond),
+        .Dist => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            fetch_jailed_uncached(plugins_dir, "${dir_name}/dist/${clean_rel}", cond)
+        }
+        .Assets => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            fetch_jailed_uncached(plugins_dir, "${dir_name}/assets/${clean_rel}", cond)
+        }
+        .Data => {
+            if data_dir.len() == 0u64 {
+                return .None
+            }
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            fetch_jailed_uncached(data_dir, "${dir_name}/${clean_rel}", cond)
+        }
+        .Relative => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            let dist_opt = fetch_jailed_uncached(plugins_dir, "${dir_name}/dist/${clean_rel}", cond)
+            match dist_opt {
+                .Some(asset) => .Some(asset),
+                .None => fetch_jailed_uncached(plugins_dir, "${dir_name}/assets/${clean_rel}", cond),
+            }
+        }
+    }
+}
+
+priv fn fetch_plugin_scope_with_dir_cached(
+    cache: PluginDirCache,
+    plugins_dir: str,
+    data_dir: str,
+    dir_name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(dir_name) {
+        return .None
+    }
+    match scope {
+        .FrontendBundle => fetch_jailed_cached(cache, plugins_dir, "${dir_name}/dist/index.js", cond),
+        .Dist => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            fetch_jailed_cached(cache, plugins_dir, "${dir_name}/dist/${clean_rel}", cond)
+        }
+        .Assets => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            fetch_jailed_cached(cache, plugins_dir, "${dir_name}/assets/${clean_rel}", cond)
+        }
+        .Data => {
+            if data_dir.len() == 0u64 {
+                return .None
+            }
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            fetch_jailed_cached(cache, data_dir, "${dir_name}/${clean_rel}", cond)
+        }
+        .Relative => {
+            let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+            let dist_opt = fetch_jailed_cached(cache, plugins_dir, "${dir_name}/dist/${clean_rel}", cond)
+            match dist_opt {
+                .Some(asset) => .Some(asset),
+                .None => fetch_jailed_cached(cache, plugins_dir, "${dir_name}/assets/${clean_rel}", cond),
+            }
+        }
+    }
+}
+
+priv fn fetch_plugin_asset_uncached(
+    plugins_dir: str,
+    name: str,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(clean_rel) = storage.enclosed(rel_path) else {
+        return .None
+    }
+    fetch_jailed_uncached(plugins_dir, "${name}/${clean_rel}", cond)
+}
+
+priv fn fetch_plugin_scope_file_uncached(
+    plugins_dir: str,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some((dir_name, _plugin_path)) = find_plugin_dir(plugins_dir, name) else {
+        return .None
+    }
+    fetch_plugin_scope_with_dir_uncached(plugins_dir, data_dir, dir_name, scope, rel_path, cond)
+}
+
+priv fn fetch_plugin_scope_file_cached(
+    cache: PluginDirCache,
+    data_dir: str,
+    name: str,
+    scope: gateway_http.PluginScope,
+    rel_path: str,
+    cond: gateway_http.AssetCondition,
+) -> Option<gateway_http.AssetFetch> needs { std.sys.Fs, storage.SafeFs } {
+    if !is_safe_plugin_name(name) {
+        return .None
+    }
+    let .Some(dir_name) = cache.resolve_dir(name) else {
+        return .None
+    }
+    fetch_plugin_scope_with_dir_cached(cache, cache.plugins_dir.clone(), data_dir, dir_name, scope, rel_path, cond)
 }
 
 /// Metadata-only view of `plugins_dir/<name>/<rel_path>` for conditional GET validation.
@@ -235,6 +481,7 @@ priv struct PluginDirCacheState {
     priv by_dir: std.Map<str, str>,
     priv names: Vec<str>,
     priv rebuild_count: u64,
+    priv jails: Vec<(str, storage.SafePath)>,
 }
 
 /// Shareable in-memory plugin manifest index keyed by manifest `name` and directory name.
@@ -258,6 +505,7 @@ pub fn PluginDirCache.new(plugins_dir: str) -> PluginDirCache {
                 by_dir: std.Map.new<str, str>(),
                 names: Vec.new<str>(),
                 rebuild_count: 0u64,
+                jails: Vec.new<(str, storage.SafePath)>(),
             }),
         ),
     }
@@ -284,6 +532,7 @@ pub fn PluginDirCache.invalidate(cache: PluginDirCache) {
         |m: std.sync.Mutex<PluginDirCacheState>| {
             std.sync.Mutex.with<PluginDirCacheState, ()>(m, |mut st: PluginDirCacheState| {
                 st.valid = false
+                st.jails = Vec.new<(str, storage.SafePath)>()
             })
         },
     )
@@ -399,6 +648,7 @@ priv fn PluginDirCache.refresh_if_needed(cache: PluginDirCache) needs { std.sys.
                     st.by_dir = std.Map.new<str, str>()
                     st.names = Vec.new<str>()
                     st.valid = false
+                    st.jails = Vec.new<(str, storage.SafePath)>()
                 })
             },
         )
@@ -420,6 +670,46 @@ priv fn PluginDirCache.refresh_if_needed(cache: PluginDirCache) needs { std.sys.
             cache_store_index(m, next_by_name, next_by_dir, next_names, mtime)
         },
     )
+}
+
+priv fn PluginDirCache.cached_jail(cache: PluginDirCache, root: str) -> Option<storage.SafePath> needs { std.sys.Fs } {
+    let existing: Option<storage.SafePath> = std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, Option<storage.SafePath>>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| -> Option<storage.SafePath> {
+            std.sync.Mutex.with<PluginDirCacheState, Option<storage.SafePath>>(m, |mut st: PluginDirCacheState| -> Option<storage.SafePath> {
+                for i in 0u64..st.jails.len() {
+                    if st.jails[i].0 == root {
+                        return .Some(st.jails[i].1.clone())
+                    }
+                }
+                .None
+            })
+        },
+    )
+    if existing is .Some(_) {
+        return existing
+    }
+    let built = match storage.SafePath.new(root) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, ()>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| {
+            std.sync.Mutex.with<PluginDirCacheState, ()>(m, |mut st: PluginDirCacheState| {
+                for i in 0u64..st.jails.len() {
+                    if st.jails[i].0 == root {
+                        return
+                    }
+                }
+                if st.jails.len() >= 16u64 {
+                    st.jails.clear()
+                }
+                st.jails.push((root.clone(), built.clone()))
+            })
+        },
+    )
+    .Some(built)
 }
 
 /// Resolves a manifest `name` or directory name to its directory under `plugins_dir`, refreshing
@@ -751,6 +1041,18 @@ pub layer FsGatewayAssetsCached(
         load_plugin_scope_file_cached(cache, data_dir, name, scope, rel_path)
     }
 
+    fn fetch(name: str, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_plugin_scope_file_cached(cache, data_dir, name, .Relative, rel_path, cond)
+    }
+
+    fn fetch_static(root: gateway_http.StaticRoot, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_static_file_cached(cache, frontend_dir, root, rel_path, cond)
+    }
+
+    fn fetch_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_plugin_scope_file_cached(cache, data_dir, name, scope, rel_path, cond)
+    }
+
     fn plugin_names() -> Vec<str> {
         cache.plugin_names()
     }
@@ -784,6 +1086,18 @@ pub layer FsGatewayAssets(
 
     fn load_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str) -> Option<gateway_http.AssetBody> {
         load_plugin_scope_file(plugins_dir, data_dir, name, scope, rel_path)
+    }
+
+    fn fetch(name: str, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_plugin_scope_file_uncached(plugins_dir, data_dir, name, .Relative, rel_path, cond)
+    }
+
+    fn fetch_static(root: gateway_http.StaticRoot, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_static_file_uncached(frontend_dir, root, rel_path, cond)
+    }
+
+    fn fetch_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_plugin_scope_file_uncached(plugins_dir, data_dir, name, scope, rel_path, cond)
     }
 
     fn plugin_names() -> Vec<str> {
@@ -837,6 +1151,30 @@ pub layer FsPluginAssetLoader(plugins_dir: str): gateway_http.PluginAssetLoader 
             }
             .FrontendBundle => load_plugin_asset(plugins_dir, name, "dist/index.js"),
             .Relative => load_plugin_asset(plugins_dir, name, rel_path),
+            .Data => .None,
+        }
+    }
+
+    fn fetch(name: str, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        fetch_plugin_asset_uncached(plugins_dir, name, rel_path, cond)
+    }
+
+    fn fetch_static(_root: gateway_http.StaticRoot, _rel_path: str, _cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        .None
+    }
+
+    fn fetch_plugin_scope(name: str, scope: gateway_http.PluginScope, rel_path: str, cond: gateway_http.AssetCondition) -> Option<gateway_http.AssetFetch> {
+        match scope {
+            .Dist => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                fetch_plugin_asset_uncached(plugins_dir, name, "dist/${clean_rel}", cond)
+            }
+            .Assets => {
+                let .Some(clean_rel) = storage.enclosed(rel_path) else { return .None }
+                fetch_plugin_asset_uncached(plugins_dir, name, "assets/${clean_rel}", cond)
+            }
+            .FrontendBundle => fetch_plugin_asset_uncached(plugins_dir, name, "dist/index.js", cond),
+            .Relative => fetch_plugin_asset_uncached(plugins_dir, name, rel_path, cond),
             .Data => .None,
         }
     }

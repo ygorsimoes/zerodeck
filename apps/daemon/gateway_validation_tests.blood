@@ -415,6 +415,18 @@ priv fn gv_json_u64(value: std.json.Value, key: str) -> u64 {
     }
 }
 
+priv fn gv_reply_result_version(reply_text: str) -> u64 {
+    let parsed = gv_json_parse(reply_text)
+    let result = match parsed.get_view("result") {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    match result.get_view("version") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
 priv fn gv_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std.test.Asserts } {
     let fatal = gv_json_str(parsed.clone(), "fatal")
     if fatal.len() > 0u64 {
@@ -516,7 +528,7 @@ test "debug plugin hot reload is watched and emits reload events" {
         let before = gv_json_str(parsed.clone(), "before")
         let event = gv_json_str(parsed.clone(), "event")
         let after = gv_json_str(parsed.clone(), "after")
-        if !before.contains("\"version\":1") || event.len() == 0u64 || !event.contains("HotReload") || !after.contains("\"version\":2") {
+        if gv_reply_result_version(before.clone()) != 1u64 || event.len() == 0u64 || !event.contains("HotReload") || gv_reply_result_version(after.clone()) != 2u64 {
             std.test.fail_msg("debug hot reload missing: before=${before} event=${event} after=${after}")
         }
     }

@@ -109,6 +109,20 @@ pub struct AssetBody {
     pub modified_ns: Option<i64> = Option<i64>.None,
 }
 
+/// Pre-parsed conditional-GET state attached to one asset lookup.
+pub struct AssetCondition {
+    pub no_store: bool,
+    pub if_none_match: Option<str>,
+    pub if_modified_since_ns: Option<i64>,
+    pub now_secs: u64,
+}
+
+/// Single-open asset lookup outcome: metadata-only for a conditional `304`, or the full payload.
+pub enum AssetFetch {
+    NotModified { metadata: AssetMetadata },
+    Body { body: AssetBody },
+}
+
 /// Port implemented by the daemon (using `storage.SafePath`) to serve static and plugin files
 /// without granting `Fs` authority inside `gateway_http`.
 ///
@@ -122,6 +136,11 @@ pub service PluginAssetLoader {
     fn load(name: str, rel_path: str) -> Option<AssetBody>;
     fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody>;
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody>;
+    /// Opens an asset once, evaluates the conditional-GET state and reads payload bytes only for
+    /// a non-304 response.
+    fn fetch(name: str, rel_path: str, cond: AssetCondition) -> Option<AssetFetch>;
+    fn fetch_static(root: StaticRoot, rel_path: str, cond: AssetCondition) -> Option<AssetFetch>;
+    fn fetch_plugin_scope(name: str, scope: PluginScope, rel_path: str, cond: AssetCondition) -> Option<AssetFetch>;
     fn plugin_names() -> Vec<str>;
 }
 
@@ -133,6 +152,9 @@ pub layer NoPluginAssets: PluginAssetLoader {
     fn load(_name: str, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_static(_root: StaticRoot, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetBody> { .None }
+    fn fetch(_name: str, _rel_path: str, _cond: AssetCondition) -> Option<AssetFetch> { .None }
+    fn fetch_static(_root: StaticRoot, _rel_path: str, _cond: AssetCondition) -> Option<AssetFetch> { .None }
+    fn fetch_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str, _cond: AssetCondition) -> Option<AssetFetch> { .None }
     fn plugin_names() -> Vec<str> { Vec.new<str>() }
 }
 
@@ -435,30 +457,55 @@ priv fn live_wall_secs() -> u64 needs { std.sys.Clock } {
     if wall_ns > 0i64 { (wall_ns / 1_000_000_000i64).to_u64() } else { 0u64 }
 }
 
-priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: Option<i64>, body_len: u64, no_store: bool, live_wall_secs: u64) -> bool {
-    if no_store {
+/// Builds the conditional-GET state for one asset request before the asset is opened.
+pub fn asset_condition_for_request(
+    cfg: GatewayConfig,
+    mut req: http.Request,
+    no_store: bool,
+    live_wall_secs: u64,
+) -> AssetCondition {
+    let if_none_match = req.header("If-None-Match")
+    let if_modified_since_ns: Option<i64> = if if_none_match is .None {
+        match req.header("If-Modified-Since") {
+            .Some(ims) => match http.parse_date(ims) {
+                .Some(since) => .Some(since.ns),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    AssetCondition {
+        no_store,
+        if_none_match,
+        if_modified_since_ns,
+        now_secs: conditional_now_secs(cfg, live_wall_secs),
+    }
+}
+
+/// Evaluates whether opened asset metadata satisfies the request's conditional GET headers.
+pub fn asset_not_modified(cond: AssetCondition, meta: AssetMetadata) -> bool {
+    if cond.no_store {
         return false
     }
-    let .Some(modified_ns) = modified_ns else {
+    let .Some(modified_ns) = meta.modified_ns else {
         return false
     }
     let ts = std.time.Timestamp { ns: modified_ns }
-    let etag = http.file_etag(body_len, ts)
-    if req.header("If-None-Match") is .Some(inm) {
+    let etag = http.file_etag(meta.size, ts)
+    if cond.if_none_match is .Some(inm) {
         return etag_matches(inm, etag)
     }
-    if req.header("If-Modified-Since") is .Some(ims) {
-        if http.parse_date(ims) is .Some(since) {
-            let now_s = conditional_now_secs(cfg, live_wall_secs)
-            if since.ns > now_s.to_i64() * 1_000_000_000i64 {
-                return false
-            }
-            let mtime_s = modified_ns / 1_000_000_000i64
-            let since_s = since.ns / 1_000_000_000i64
-            return mtime_s <= since_s
-        }
+    let .Some(since_ns) = cond.if_modified_since_ns else {
+        return false
     }
-    false
+    if since_ns > cond.now_secs.to_i64() * 1_000_000_000i64 {
+        return false
+    }
+    let mtime_s = modified_ns / 1_000_000_000i64
+    let since_s = since_ns / 1_000_000_000i64
+    mtime_s <= since_s
 }
 
 @derive(Eq)
@@ -561,25 +608,15 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         }
         .Scoped { name, scope, rel }
     }
-    let meta_opt: Option<AssetMetadata> = match target.clone() {
-        .Static { root, rel } => PluginAssetLoader.metadata_static(root, rel),
-        .Bundle { name } => PluginAssetLoader.metadata_plugin_scope(name, .FrontendBundle, "index.js"),
-        .Scoped { name, scope, rel } => PluginAssetLoader.metadata_plugin_scope(name, scope, rel),
+    let condition = asset_condition_for_request(cfg, mut req, no_store, live_wall_secs)
+    let fetched: Option<AssetFetch> = match target {
+        .Static { root, rel } => PluginAssetLoader.fetch_static(root, rel, condition),
+        .Bundle { name } => PluginAssetLoader.fetch_plugin_scope(name, .FrontendBundle, "index.js", condition),
+        .Scoped { name, scope, rel } => PluginAssetLoader.fetch_plugin_scope(name, scope, rel, condition),
     }
-    let meta = match meta_opt {
-        .Some(m) => m,
-        .None => return err_response(404u16, "Not Found"),
-    }
-    if is_not_modified(cfg, mut req, meta.modified_ns, meta.size, no_store, live_wall_secs) {
-        return not_modified_response(meta)
-    }
-    let asset_opt: Option<AssetBody> = match target {
-        .Static { root, rel } => PluginAssetLoader.load_static(root, rel),
-        .Bundle { name } => PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js"),
-        .Scoped { name, scope, rel } => PluginAssetLoader.load_plugin_scope(name, scope, rel),
-    }
-    match asset_opt {
-        .Some(asset) => serve_asset_body(move asset, no_store),
+    match fetched {
+        .Some(.NotModified { metadata }) => not_modified_response(metadata),
+        .Some(.Body { body }) => serve_asset_body(move body, no_store),
         .None => err_response(404u16, "Not Found"),
     }
 }
@@ -627,7 +664,8 @@ pub fn is_legacy_call_method_route(req: http.Request) -> bool {
 }
 
 /// Validates and parses a legacy `POST /methods/call_plugin_method` request against the loaded
-/// plugin inventory.
+/// plugin inventory. Uses a single-pass `Pull` parser and forwards raw `args` JSON without
+/// re-encoding.
 pub fn parse_legacy_call_request(
     req: http.Request,
 ) -> Result<(str, str, Option<str>, Option<bool>), http.Response> needs { PluginAssetLoader } {
@@ -640,12 +678,24 @@ pub fn parse_legacy_call_request(
     let .Some(body_text) = text_opt else {
         return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
-    let parsed = match (try std.json.Value.parse(body_text)) {
-        .Ok(v) => v,
+    let p = std.json.Pull.new(body_text)
+    let root_kind = match (try p.peek_kind()) {
+        .Ok(k) => k,
         .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
     }
-    if !(parsed is .Object { .. }) {
+    if !(root_kind is .Object) {
+        match (try p.skip_value()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+        }
+        if !p.at_end() {
+            return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+        }
         return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+    }
+    match (try p.enter_object()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
     }
     let plugin_name = ""
     let method_name = ""
@@ -654,40 +704,102 @@ pub fn parse_legacy_call_request(
     let got_plugin = false
     let got_method = false
     let bad_types = false
-    if parsed is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let k = keys[i]
-            let v = values[i]
-            if k == "plugin_name" {
-                if v is .Str(s) {
-                    plugin_name = s.clone()
-                    got_plugin = true
-                } else {
-                    bad_types = true
-                }
-            } else if k == "method_name" {
-                if v is .Str(s) {
-                    method_name = s.clone()
-                    got_method = true
-                } else {
-                    bad_types = true
-                }
-            } else if k == "args" {
-                if v is .Null {
-                    args_json = .None
-                } else {
-                    args_json = .Some(std.json.encode(v))
-                }
-            } else if k == "legacy" {
-                if v is .Null {
-                    legacy = .None
-                } else if v is .Bool(b) {
-                    legacy = .Some(b)
-                } else {
-                    bad_types = true
-                }
+    loop {
+        let key_opt = match (try p.next_field_key()) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+        }
+        let .Some(key_raw) = key_opt else {
+            break
+        }
+        let is_plugin = std.json.key_eq(key_raw, "plugin_name")
+        let is_method = std.json.key_eq(key_raw, "method_name")
+        let is_args = std.json.key_eq(key_raw, "args")
+        let is_legacy = std.json.key_eq(key_raw, "legacy")
+        if !is_plugin && !is_method && !is_args && !is_legacy {
+            match (try std.json.key_str(key_raw)) {
+                .Ok(_) => {}
+                .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
             }
         }
+        let kind = match (try p.peek_kind()) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+        }
+        if is_plugin {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        plugin_name = s
+                        got_plugin = true
+                    }
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                bad_types = true
+            }
+        } else if is_method {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        method_name = s
+                        got_method = true
+                    }
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                bad_types = true
+            }
+        } else if is_args {
+            if kind is .Null {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                args_json = .None
+            } else {
+                let raw = match (try p.read_raw()) {
+                    .Ok(r) => r,
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                args_json = .Some(std.text.from_utf8_lossy(raw))
+            }
+        } else if is_legacy {
+            if kind is .Null {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                legacy = .None
+            } else if kind is .Bool {
+                match (try p.read_bool()) {
+                    .Ok(b) => legacy = .Some(b),
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                bad_types = true
+            }
+        } else {
+            match (try p.skip_value()) {
+                .Ok(()) => {}
+                .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+            }
+        }
+    }
+    if !p.at_end() {
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
     if bad_types || !got_plugin || !got_method {
         return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))

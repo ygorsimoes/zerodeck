@@ -134,6 +134,18 @@ pub linear struct PluginWorker {
     pub startup_deadline_ns: u64 = 0u64,
     pub startup_observe_deadline_ns: u64 = 0u64,
     pub startup_expected_uid: u32 = 0u32,
+    /// Monotonic timestamp of the cached `/proc/<pid>/statm` RSS sample.
+    pub rss_sample_ns: std.cell.Cell<u64> = std.cell.Cell.new(0u64),
+    /// Last sampled RSS bytes (`-1` when `/proc` could not be read).
+    pub rss_sample_bytes: std.cell.Cell<i64> = std.cell.Cell.new(-1i64),
+    /// PID that produced the cached RSS sample.
+    pub rss_sample_pid: std.cell.Cell<i64> = std.cell.Cell.new(0i64),
+    /// Per-worker readiness poller for the IPC socket and stdout/stderr log descriptors.
+    pub io_poller: Option<std.sys.Poller> = Option<std.sys.Poller>.None,
+    /// Reused scratch event buffer for `io_poller` waits.
+    pub io_events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>(),
+    /// Readiness bitmask from the last poller wait: 1 socket, 2 stdout, 4 stderr.
+    pub io_ready: u8 = 0xFFu8,
 }
 
 /// Maximum size of a plugin `plugin.json` or `package.json` manifest read (64 KiB).
@@ -865,64 +877,155 @@ priv fn pop_line_bounded(mut rx_buf: std.bytes.Bytes, max_bytes: u64) -> LinePee
     }
 }
 
-priv fn parse_ipc_message(plugin_name: str, line: str) -> Option<IpcInbound> {
-    let parsed = match (try std.json.Value.parse(line)) {
-        .Ok(v) => v,
+priv fn parse_ipc_error_name(raw: [u8]) -> Option<str> {
+    let p = std.json.Pull.new(raw)
+    match (try p.peek_kind()) {
+        .Ok(kind) => {
+            if !(kind is .Object) {
+                return .None
+            }
+        }
         .Err(_) => return .None,
     }
-    let msg_type: i64 = -999i64
-    if parsed is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            if keys[i] == "type" {
-                if values[i].as_i64() is .Some(t) {
-                    msg_type = t
+    match (try p.enter_object()) {
+        .Ok(()) => {}
+        .Err(_) => return .None,
+    }
+    let name: Option<str> = .None
+    loop {
+        let key_opt = match (try p.next_field_key()) {
+            .Ok(k) => k,
+            .Err(_) => return name,
+        }
+        let .Some(key_raw) = key_opt else {
+            break
+        }
+        match (try p.peek_kind()) {
+            .Ok(kind) => {
+                if std.json.key_eq(key_raw, "name") && kind is .Str {
+                    match (try p.read_str()) {
+                        .Ok(s) => name = .Some(s),
+                        .Err(_) => return name,
+                    }
+                } else {
+                    match (try p.skip_value()) {
+                        .Ok(()) => {}
+                        .Err(_) => return name,
+                    }
                 }
             }
+            .Err(_) => return name,
+        }
+    }
+    name
+}
+
+priv fn parse_ipc_message_core(plugin_name: str, line: [u8]) -> Option<IpcInbound> fails { std.json.Bad } {
+    let p = std.json.Pull.new(line)
+    let root_kind = p.peek_kind()?
+    if !(root_kind is .Object) {
+        p.skip_value()?
+        if !p.at_end() {
+            fail std.json.Bad {
+                at: p.offset()
+                field: .None
+                expected: "end of JSON document"
+                found: .Other
+            }
+        }
+        return .None
+    }
+    p.enter_object()?
+    let msg_type = -999i64
+    let ipc_id = ""
+    let id_bad = false
+    let success = false
+    let have_success = false
+    let success_bad = false
+    let res_json = "null"
+    let error_name = "PluginFailedError"
+    let error_message = ""
+    let event: Option<str> = .None
+    let event_bad = false
+    let args_json = "[]"
+    let args_bad = false
+    loop {
+        let .Some(key_raw) = p.next_field_key()? else {
+            break
+        }
+        let kind = p.peek_kind()?
+        if std.json.key_eq(key_raw, "type") {
+            if kind is .Number {
+                let raw = p.read_raw()?
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_i64()) {
+                    .Ok(v) => msg_type = v,
+                    .Err(_) => {}
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "id") {
+            if kind is .Str {
+                ipc_id = p.read_str()?
+            } else {
+                id_bad = true
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "success") {
+            if kind is .Bool {
+                success = p.read_bool()?
+                have_success = true
+            } else {
+                success_bad = true
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "res") {
+            let raw = p.read_raw()?
+            res_json = std.text.from_utf8_lossy(raw)
+            if kind is .Str {
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_str()) {
+                    .Ok(s) => error_message = s,
+                    .Err(_) => {}
+                }
+            }
+        } else if std.json.key_eq(key_raw, "error") {
+            let raw = p.read_raw()?
+            if kind is .Object {
+                match parse_ipc_error_name(raw) {
+                    .Some(name) => error_name = name,
+                    .None => {}
+                }
+            }
+        } else if std.json.key_eq(key_raw, "event") {
+            if kind is .Str {
+                event = .Some(p.read_str()?)
+            } else {
+                event_bad = true
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "args") {
+            let raw = p.read_raw()?
+            if kind is .Array {
+                args_json = std.text.from_utf8_lossy(raw)
+            } else {
+                args_bad = true
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() {
+        fail std.json.Bad {
+            at: p.offset()
+            field: .None
+            expected: "end of JSON document"
+            found: .Other
         }
     }
     if msg_type == 1i64 {
-        let ipc_id = ""
-        let success = false
-        let have_success = false
-        let res_json = "null"
-        let error_name = "PluginFailedError"
-        let error_message = ""
-        if parsed is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                let k = keys[i]
-                let v = values[i]
-                if k == "id" {
-                    if v is .Str(s) {
-                        ipc_id = s.clone()
-                    } else {
-                        return .None
-                    }
-                } else if k == "success" {
-                    if v is .Bool(b) {
-                        success = b
-                        have_success = true
-                    } else {
-                        return .None
-                    }
-                } else if k == "res" {
-                    res_json = std.json.encode(v)
-                    if v is .Str(s) {
-                        error_message = s.clone()
-                    }
-                } else if k == "error" {
-                    if v is .Object { keys, values } {
-                        for j in 0u64..keys.len() {
-                            if keys[j] == "name" {
-                                if values[j] is .Str(en) {
-                                    error_name = en.clone()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if ipc_id.len() == 0u64 || !have_success {
+        if id_bad || ipc_id.len() == 0u64 || success_bad || !have_success {
             return .None
         }
         return .Some(.Reply(IpcReply {
@@ -934,24 +1037,8 @@ priv fn parse_ipc_message(plugin_name: str, line: str) -> Option<IpcInbound> {
         }))
     }
     if msg_type == 2i64 {
-        let event: Option<str> = .None
-        let args_json = "[]"
-        if parsed is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                let k = keys[i]
-                let v = values[i]
-                if k == "event" {
-                    match v.as_str() {
-                        .Some(s) => event = .Some(s.clone()),
-                        .None => return .None,
-                    }
-                } else if k == "args" {
-                    if !(v is .List(_)) {
-                        return .None
-                    }
-                    args_json = std.json.encode(v)
-                }
-            }
+        if event_bad || args_bad {
+            return .None
         }
         let .Some(event_name) = event else {
             return .None
@@ -963,6 +1050,19 @@ priv fn parse_ipc_message(plugin_name: str, line: str) -> Option<IpcInbound> {
         }))
     }
     .None
+}
+
+priv fn parse_ipc_message_bytes(plugin_name: str, line: [u8]) -> Option<IpcInbound> {
+    let parsed: Option<IpcInbound> = try {
+        parse_ipc_message_core(plugin_name, line)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    parsed
+}
+
+priv fn parse_ipc_message(plugin_name: str, line: str) -> Option<IpcInbound> {
+    parse_ipc_message_bytes(plugin_name, line)
 }
 
 priv fn is_startup_ready(line: str, generation: str) -> Result<bool, str> {
@@ -1895,7 +1995,7 @@ pub fn spawn_plugin_worker(
 priv const IPC_QUERY_STARTUP_BUDGET: u64 = 65_536u64
 
 priv fn emit_log_line(plugin: str, stream: str, bytes: [u8], truncated: bool) needs { std.sys.Stdio } {
-    let text = std.text.from_utf8_lossy(bytes).trim().clone()
+    let text = std.text.from_utf8_lossy(bytes).trim()
     if text.len() == 0u64 && !truncated {
         return
     }
@@ -1910,13 +2010,13 @@ priv fn flush_log_buffer(plugin: str, stream: str, mut buf: std.bytes.Bytes) nee
             .Some(nl) => {
                 let truncated = nl > MAX_LOG_LINE_BYTES
                 let take = if truncated { MAX_LOG_LINE_BYTES } else { nl }
-                emit_log_line(plugin.clone(), stream.clone(), view[0u64..take], truncated)
+                emit_log_line(plugin, stream, view[0u64..take], truncated)
                 buf.consume(nl + 1u64)
             }
             .None => {
                 if buf.len() > MAX_LOG_LINE_BYTES {
                     let view2 = buf.view_of()
-                    emit_log_line(plugin.clone(), stream.clone(), view2[0u64..MAX_LOG_LINE_BYTES], true)
+                    emit_log_line(plugin, stream, view2[0u64..MAX_LOG_LINE_BYTES], true)
                     buf.consume(MAX_LOG_LINE_BYTES)
                 }
                 break
@@ -1926,7 +2026,6 @@ priv fn flush_log_buffer(plugin: str, stream: str, mut buf: std.bytes.Bytes) nee
 }
 
 priv fn drain_log_fd(mut w: PluginWorker, is_err: bool) needs { std.sys.Net, std.sys.Stdio } {
-    let plugin = w.info.name.clone()
     let stream = if is_err { "stderr" } else { "stdout" }
     let chunks = 0u64
     while chunks < LOG_DRAIN_MAX_CHUNKS {
@@ -1949,11 +2048,81 @@ priv fn drain_log_fd(mut w: PluginWorker, is_err: bool) needs { std.sys.Net, std
             .Err(_) => break,
         }
     }
+    let plugin = w.info.name
     if is_err {
         flush_log_buffer(plugin, stream, mut w.err_log_buf)
     } else {
         flush_log_buffer(plugin, stream, mut w.out_log_buf)
     }
+}
+
+priv fn PluginWorker.ensure_io_poller(mut w: PluginWorker) -> bool needs { std.sys.Poll } {
+    if w.io_poller is .Some(_) {
+        return true
+    }
+    let p = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    match (try std.sys.Poll.register(mut p, w.sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, interest)) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut p)
+            return false
+        }
+    }
+    match (try std.sys.Poll.register(mut p, w.out_fd.borrow().raw_fd(), std.sys.Token { raw: 2u64 }, interest)) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut p)
+            return false
+        }
+    }
+    match (try std.sys.Poll.register(mut p, w.err_fd.borrow().raw_fd(), std.sys.Token { raw: 3u64 }, interest)) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut p)
+            return false
+        }
+    }
+    w.io_poller = .Some(move p)
+    true
+}
+
+/// Refreshes the per-worker readiness mask with one zero-timeout poller wait. Idle workers then
+/// perform zero `recv` syscalls in `PluginWorker.poll` until a descriptor becomes readable.
+priv fn PluginWorker.refresh_io_readiness(mut w: PluginWorker) needs { std.sys.Poll } {
+    if !w.ensure_io_poller() {
+        w.io_ready = 0xFFu8
+        return
+    }
+    let p_opt = std.mem.replace<Option<std.sys.Poller>>(mut w.io_poller, .None)
+    let .Some(p) = p_opt else {
+        w.io_ready = 0xFFu8
+        return
+    }
+    w.io_events.clear()
+    match (try std.sys.Poll.wait(mut p, mut w.io_events, .Some(0u64))) {
+        .Ok(_) => {
+            let mask = 0u8
+            for i in 0u64..w.io_events.len() {
+                let raw = w.io_events[i].token.raw
+                if raw == 1u64 {
+                    mask = mask | 1u8
+                } else if raw == 2u64 {
+                    mask = mask | 2u8
+                } else if raw == 3u64 {
+                    mask = mask | 4u8
+                }
+            }
+            w.io_ready = mask
+        }
+        .Err(_) => {
+            w.io_ready = 0xFFu8
+        }
+    }
+    w.io_poller = .Some(move p)
 }
 
 priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
@@ -1968,34 +2137,38 @@ priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
 }
 
 priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Net, std.sys.Process } {
+    let max_bytes = contracts.limits.WORKER_MAX_IPC_LINE_BYTES
     loop {
-        match pop_line_bounded(mut w.rx_buf, contracts.limits.WORKER_MAX_IPC_LINE_BYTES) {
-            .Line(line) => {
-                if line.len() > 0u64 {
-                    match parse_ipc_message(w.info.name.clone(), line) {
-                        .Some(msg) => match msg {
-                            .Reply(rep) => {
-                                if w.in_flight_calls > 0u64 {
-                                    w.in_flight_calls = w.in_flight_calls - 1u64
-                                }
-                                replies.push(rep)
-                            }
-                            .Event(ev) => w.pending_events.push(ev),
-                        },
-                        .None => {}
+        let view = w.rx_buf.view_of()
+        match find_newline(view) {
+            .Some(nl) => {
+                if nl > max_bytes {
+                    kill_bounded_worker(mut w)
+                    return false
+                }
+                let parsed: Option<IpcInbound> = if nl == 0u64 {
+                    .None
+                } else {
+                    parse_ipc_message_bytes(w.info.name, view[0u64..nl])
+                }
+                w.rx_buf.consume(nl + 1u64)
+                match parsed {
+                    .Some(.Reply(rep)) => {
+                        if w.in_flight_calls > 0u64 {
+                            w.in_flight_calls = w.in_flight_calls - 1u64
+                        }
+                        replies.push(rep)
                     }
+                    .Some(.Event(ev)) => w.pending_events.push(ev),
+                    .None => {}
                 }
             }
-            .NeedMore => {
-                if w.rx_buf.len() > contracts.limits.WORKER_MAX_IPC_LINE_BYTES {
+            .None => {
+                if w.rx_buf.len() > max_bytes {
                     kill_bounded_worker(mut w)
                     return false
                 }
                 return true
-            }
-            .TooLarge => {
-                kill_bounded_worker(mut w)
-                return false
             }
         }
     }
@@ -2024,8 +2197,14 @@ pub fn update_worker_degradation(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     now_ns: u64,
-) needs { std.sys.Stdio } {
+) needs { std.sys.Poll, std.sys.Stdio } {
+    coord.last_reactor_now_ns = now_ns
     let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].state != "starting" {
+            workers.items[i].refresh_io_readiness()
+        }
+    }
     for i in 0u64..n {
         let name = workers.items[i].info.name.clone()
         let wire = workers.items[i].physical_outstanding_calls()
@@ -2094,8 +2273,12 @@ pub fn PluginWorker.take_events(mut w: PluginWorker) -> Vec<PluginEvent> {
 /// lines with the 4 MiB IPC line cap and per-turn read budget.
 pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.Net, std.sys.Stdio, std.sys.Process } {
     let replies = Vec.new<IpcReply>()
-    drain_log_fd(mut w, false)
-    drain_log_fd(mut w, true)
+    if w.io_ready & 2u8 != 0u8 {
+        drain_log_fd(mut w, false)
+    }
+    if w.io_ready & 4u8 != 0u8 {
+        drain_log_fd(mut w, true)
+    }
     if w.dead {
         return replies
     }
@@ -2108,29 +2291,31 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
         }
     }
     let read_total = 0u64
-    while read_total < IPC_READ_BUDGET_PER_POLL && !w.dead {
-        let remaining = IPC_READ_BUDGET_PER_POLL - read_total
-        let want = if remaining < IPC_READ_CHUNK { remaining } else { IPC_READ_CHUNK }
-        match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
-            .Ok(0u64) => {
-                w.dead = true
-                w.state = "stopped"
-                w.rx_buf.clear()
-                break
-            }
-            .Ok(n) => {
-                read_total = read_total + n
-                if !process_buffered_lines(mut w, mut replies) {
-                    break
-                }
-            }
-            .Err(err) => {
-                if !(err.kind is .WouldBlock) {
+    if w.io_ready & 1u8 != 0u8 {
+        while read_total < IPC_READ_BUDGET_PER_POLL && !w.dead {
+            let remaining = IPC_READ_BUDGET_PER_POLL - read_total
+            let want = if remaining < IPC_READ_CHUNK { remaining } else { IPC_READ_CHUNK }
+            match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
+                .Ok(0u64) => {
                     w.dead = true
                     w.state = "stopped"
                     w.rx_buf.clear()
+                    break
                 }
-                break
+                .Ok(n) => {
+                    read_total = read_total + n
+                    if !process_buffered_lines(mut w, mut replies) {
+                        break
+                    }
+                }
+                .Err(err) => {
+                    if !(err.kind is .WouldBlock) {
+                        w.dead = true
+                        w.state = "stopped"
+                        w.rx_buf.clear()
+                    }
+                    break
+                }
             }
         }
     }

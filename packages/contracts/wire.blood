@@ -295,6 +295,383 @@ priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
     false
 }
 
+/// One decoded client `CALL` (or `FULL_SYNC` entry) with its raw forwarded JSON `args` slice.
+pub struct RawWsCall {
+    pub id: u64,
+    pub route: str,
+    pub args_json: str,
+}
+
+/// Client-to-daemon `/ws` frame with raw forwarded `args` instead of a DOM tree.
+pub enum RawWsMessage {
+    Call { id: u64, route: str, args_json: str },
+    ReceivedResponse { id: u64 },
+    FullSync { calls: Vec<RawWsCall> },
+}
+
+priv fn raw_json_text(raw: [u8]) -> str {
+    std.text.from_utf8_lossy(raw)
+}
+
+priv struct RawWsScan {
+    duplicate_key: bool,
+    has_type: bool,
+    type_ok: bool,
+    type_code: i64,
+    id_present: bool,
+    id_ok: bool,
+    id: u64,
+    route_present: bool,
+    route_ok: bool,
+    route: str,
+    args_present: bool,
+    args_ok: bool,
+    args_json: str,
+    messages_present: bool,
+    messages_ok: bool,
+    messages_json: str,
+}
+
+priv fn scan_client_message_object(text: str) -> Option<RawWsScan> fails { std.json.Bad } {
+    let p = std.json.Pull.new(text)
+    let root_kind = p.peek_kind()?
+    if !(root_kind is .Object) {
+        p.skip_value()?
+        if !p.at_end() {
+            fail std.json.Bad {
+                at: p.offset()
+                field: .None
+                expected: "end of JSON document"
+                found: .Other
+            }
+        }
+        return .None
+    }
+    p.enter_object()?
+    let seen = std.Set.new<str>()
+    let scan = RawWsScan {
+        duplicate_key: false,
+        has_type: false,
+        type_ok: false,
+        type_code: 0i64,
+        id_present: false,
+        id_ok: false,
+        id: 0u64,
+        route_present: false,
+        route_ok: false,
+        route: "",
+        args_present: false,
+        args_ok: false,
+        args_json: "",
+        messages_present: false,
+        messages_ok: false,
+        messages_json: "",
+    }
+    loop {
+        let .Some(key_raw) = p.next_field_key()? else {
+            break
+        }
+        let key = std.json.key_str(key_raw)?
+        if seen.contains_str(key) {
+            scan.duplicate_key = true
+        } else {
+            let _ = seen.insert(key)
+        }
+        let kind = p.peek_kind()?
+        if std.json.key_eq(key_raw, "type") {
+            scan.has_type = true
+            if kind is .Number {
+                let raw = p.read_raw()?
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_i64()) {
+                    .Ok(code) => {
+                        scan.type_ok = true
+                        scan.type_code = code
+                    }
+                    .Err(_) => {}
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "id") {
+            scan.id_present = true
+            if kind is .Number {
+                let raw = p.read_raw()?
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_u64()) {
+                    .Ok(id) => {
+                        scan.id_ok = true
+                        scan.id = id
+                    }
+                    .Err(_) => {}
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "route") {
+            scan.route_present = true
+            if kind is .Str {
+                scan.route = p.read_str()?
+                scan.route_ok = true
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "args") {
+            scan.args_present = true
+            let raw = p.read_raw()?
+            if kind is .Array {
+                scan.args_ok = true
+                scan.args_json = raw_json_text(raw)
+            }
+        } else if std.json.key_eq(key_raw, "messages") {
+            scan.messages_present = true
+            let raw = p.read_raw()?
+            if kind is .Array {
+                scan.messages_ok = true
+                scan.messages_json = raw_json_text(raw)
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() {
+        fail std.json.Bad {
+            at: p.offset()
+            field: .None
+            expected: "end of JSON document"
+            found: .Other
+        }
+    }
+    .Some(scan)
+}
+
+priv fn read_raw_call_payload(mut p: std.json.Pull) -> Result<RawWsCall, contracts.error.ProtocolError> {
+    let kind = match (try p.peek_kind()) {
+        .Ok(k) => k,
+        .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+    }
+    if !(kind is .Object) {
+        match (try p.skip_value()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+        }
+        return .Err(.InvalidJson("call payload must be a JSON object"))
+    }
+    match (try p.enter_object()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+    }
+    let seen = std.Set.new<str>()
+    let duplicate_key = false
+    let id_present = false
+    let id_ok = false
+    let id = 0u64
+    let route_present = false
+    let route_ok = false
+    let route = ""
+    let args_present = false
+    let args_ok = false
+    let args_json = ""
+    loop {
+        let key_opt = match (try p.next_field_key()) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+        }
+        let .Some(key_raw) = key_opt else {
+            break
+        }
+        let key = match (try std.json.key_str(key_raw)) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+        }
+        if seen.contains_str(key) {
+            duplicate_key = true
+        } else {
+            let _ = seen.insert(key)
+        }
+        let fk = match (try p.peek_kind()) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+        }
+        if std.json.key_eq(key_raw, "id") {
+            id_present = true
+            if fk is .Number {
+                let raw = match (try p.read_raw()) {
+                    .Ok(r) => r,
+                    .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+                }
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_u64()) {
+                    .Ok(v) => {
+                        id_ok = true
+                        id = v
+                    }
+                    .Err(_) => {}
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+                }
+            }
+        } else if std.json.key_eq(key_raw, "route") {
+            route_present = true
+            if fk is .Str {
+                match (try p.read_str()) {
+                    .Ok(v) => {
+                        route = v
+                        route_ok = true
+                    }
+                    .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+                }
+            }
+        } else if std.json.key_eq(key_raw, "args") {
+            args_present = true
+            let raw = match (try p.read_raw()) {
+                .Ok(r) => r,
+                .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+            }
+            if fk is .Array {
+                args_ok = true
+                args_json = raw_json_text(raw)
+            }
+        } else {
+            match (try p.skip_value()) {
+                .Ok(()) => {}
+                .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+            }
+        }
+    }
+    if duplicate_key {
+        return .Err(.InvalidJson("duplicate field in call payload"))
+    }
+    if !id_present {
+        return .Err(.InvalidJson("call payload missing id"))
+    }
+    if !id_ok {
+        return .Err(.InvalidJson("call id must be an unsigned integer"))
+    }
+    if !route_present {
+        return .Err(.InvalidJson("call payload missing route"))
+    }
+    if !route_ok {
+        return .Err(.InvalidJson("call route must be a string"))
+    }
+    if args_present && !args_ok {
+        return .Err(.InvalidJson("field `args` must be an array"))
+    }
+    let forwarded_args = if args_present { args_json } else { "[]" }
+    .Ok(RawWsCall { id, route, args_json: forwarded_args })
+}
+
+priv fn parse_full_sync_calls(raw: str) -> Result<Vec<RawWsCall>, contracts.error.ProtocolError> {
+    let p = std.json.Pull.new(raw)
+    let kind = match (try p.peek_kind()) {
+        .Ok(k) => k,
+        .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+    }
+    if !(kind is .Array) {
+        return .Err(.InvalidJson("messages must be an array"))
+    }
+    match (try p.enter_array()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+    }
+    let calls = Vec.new<RawWsCall>()
+    loop {
+        let next = match (try p.next_elem_kind()) {
+            .Ok(n) => n,
+            .Err(_) => return .Err(.InvalidJson("malformed JSON")),
+        }
+        let .Some(_) = next else {
+            break
+        }
+        match read_raw_call_payload(mut p) {
+            .Ok(call) => calls.push(call),
+            .Err(err) => return .Err(err),
+        }
+    }
+    if !p.at_end() {
+        return .Err(.InvalidJson("malformed JSON"))
+    }
+    .Ok(calls)
+}
+
+/// Single-pass client-to-daemon `/ws` parser that forwards raw JSON `args` slices without
+/// re-encoding. Error classification and messages match [`parse_client_message`] exactly.
+pub fn parse_client_message_raw(text: str) -> Result<RawWsMessage, contracts.error.ProtocolError> {
+    let scan_opt: Option<RawWsScan> = try {
+        scan_client_message_object(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidJson("malformed JSON")),
+    }
+    let .Some(scan) = scan_opt else {
+        return .Err(.MissingMessageType)
+    }
+    if scan.duplicate_key {
+        return .Err(.InvalidJson("duplicate field in message object"))
+    }
+    if !scan.has_type || !scan.type_ok {
+        return .Err(.MissingMessageType)
+    }
+    let code = scan.type_code
+    if code < WS_CODE_ERROR.to_i64() || code > WS_CODE_EVENT.to_i64() {
+        return .Err(.UnknownMessageType(code))
+    }
+    if code == WS_CODE_ERROR.to_i64()
+        || code == WS_CODE_REPLY.to_i64()
+        || code == WS_CODE_DISCARD.to_i64()
+        || code == WS_CODE_EVENT.to_i64()
+    {
+        return .Err(.UnexpectedMessageDirection(code))
+    }
+    if code == WS_CODE_RECEIVED_RESPONSE.to_i64() {
+        if !scan.id_present || !scan.id_ok {
+            return .Err(.MissingField("id"))
+        }
+        return .Ok(.ReceivedResponse { id: scan.id })
+    }
+    if code == WS_CODE_CALL.to_i64() {
+        if !scan.id_present {
+            return .Err(.InvalidJson("call payload missing id"))
+        }
+        if !scan.id_ok {
+            return .Err(.InvalidJson("call id must be an unsigned integer"))
+        }
+        if !scan.route_present {
+            return .Err(.InvalidJson("call payload missing route"))
+        }
+        if !scan.route_ok {
+            return .Err(.InvalidJson("call route must be a string"))
+        }
+        if scan.args_present && !scan.args_ok {
+            return .Err(.InvalidJson("field `args` must be an array"))
+        }
+        let args_json = if scan.args_present { scan.args_json } else { "[]" }
+        return .Ok(.Call { id: scan.id, route: scan.route, args_json })
+    }
+    if !scan.messages_present {
+        return .Err(.MissingField("messages"))
+    }
+    if !scan.messages_ok {
+        return .Err(.InvalidJson("messages must be an array"))
+    }
+    let calls = parse_full_sync_calls(scan.messages_json)?
+    .Ok(.FullSync { calls })
+}
+
+priv fn decode_forwarded_args(args_json: str) -> Result<Vec<std.json.Value>, contracts.error.ProtocolError> {
+    match (try std.json.decode<Vec<std.json.Value>>(args_json)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err(.InvalidJson("malformed JSON")),
+    }
+}
+
 /// Client-to-daemon `/ws` frame parser with `ProtocolError` classification.
 ///
 /// - Raw JSON syntax/UTF-8/type errors -> `.InvalidJson(str)`.
@@ -307,53 +684,22 @@ priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
 ///   `.InvalidJson("messages must be an array")`.
 /// - `Call`/`FullSync` payload decoding failures -> `.InvalidJson(detail)`.
 pub fn parse_client_message(text: str) -> Result<WsMessage, contracts.error.ProtocolError> {
-    let value = try {
-        std.json.Value.parse(text)?
-    } catch {
-        std.json.Bad { .. } => return .Err(.InvalidJson("malformed JSON"))
-    }
-    if has_duplicate_object_key(value) {
-        return .Err(.InvalidJson("duplicate field in message object"))
-    }
-    let code: i64 = match value.get_view("type") {
-        .Some(tv) => match tv.as_i64() {
-            .Some(code) => code,
-            .None => return .Err(.MissingMessageType),
-        },
-        .None => return .Err(.MissingMessageType),
-    }
-    if code < WS_CODE_ERROR.to_i64() || code > WS_CODE_EVENT.to_i64() {
-        return .Err(.UnknownMessageType(code))
-    }
-    if code == WS_CODE_ERROR.to_i64()
-        || code == WS_CODE_REPLY.to_i64()
-        || code == WS_CODE_DISCARD.to_i64()
-        || code == WS_CODE_EVENT.to_i64()
-    {
-        return .Err(.UnexpectedMessageDirection(code))
-    }
-    if code == WS_CODE_CALL.to_i64() {
-        let payload = parse_call_payload_value(value)?
-        return .Ok(.Call { id: payload.id, route: payload.route, args: payload.args })
-    }
-    if code == WS_CODE_RECEIVED_RESPONSE.to_i64() {
-        let id: u64 = match value.get_view("id") {
-            .Some(iv) => match iv.as_u64() {
-                .Some(n) => n,
-                .None => return .Err(.MissingField("id")),
-            },
-            .None => return .Err(.MissingField("id")),
+    let raw = parse_client_message_raw(text)?
+    match raw {
+        .Call { id, route, args_json } => {
+            let args = decode_forwarded_args(args_json)?
+            .Ok(.Call { id, route, args })
         }
-        return .Ok(.ReceivedResponse { id })
+        .ReceivedResponse { id } => .Ok(.ReceivedResponse { id }),
+        .FullSync { calls } => {
+            let messages = Vec.with_capacity<WsCallPayload>(calls.len())
+            for item in move calls {
+                let args = decode_forwarded_args(item.args_json)?
+                messages.push(WsCallPayload { id: item.id, route: item.route, args })
+            }
+            .Ok(.FullSync { messages })
+        }
     }
-    let .Some(messages_value) = value.get_view("messages") else {
-        return .Err(.MissingField("messages"))
-    }
-    if !messages_value.is_array() {
-        return .Err(.InvalidJson("messages must be an array"))
-    }
-    let messages = parse_call_payload_list(messages_value)?
-    .Ok(.FullSync { messages })
 }
 
 /// Parses all-direction `WsMessage` frames with `ProtocolError` classification. Required fields

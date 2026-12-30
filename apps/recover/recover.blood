@@ -790,7 +790,7 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
 
     // Validate every backup and target path before mutating any file.
     for entry in journal.backups {
-        if is_trust_target(entry.path, root.clone()) {
+        if is_trust_target(entry.path, root) {
             return .Err(.ForbiddenTrustTarget { path: entry.path.clone() })
         }
         if !normalized_abs(entry.path) {

@@ -1,7 +1,7 @@
 /// `zerodeck-recover` entry point (also supports `recover-boot` subcommand).
 namespace recover
 
-fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")

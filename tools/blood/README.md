@@ -82,7 +82,7 @@ selects the bookworm sysroot through `BLOOD_CC=/opt/glibc-sysroot/bin/clang` and
 
 ```sh
 docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-  -t "zerodeck-blood-dev:$(python3 tools/blood-pin.py show version)" \
+  -t "zerodeck-blood-dev:$(just blood-pin version)" \
   -f tools/blood/Dockerfile tools/blood
 ```
 
@@ -94,7 +94,7 @@ CI jobs that call `gh attestation verify` (release pipeline, qualification, chan
 the `release` stage:
 
 ```sh
-docker build --target release -t "zerodeck-blood-dev:$(python3 tools/blood-pin.py show version)" \
+docker build --target release -t "zerodeck-blood-dev:$(just blood-pin version)" \
   -f tools/blood/Dockerfile tools/blood
 ```
 
@@ -198,9 +198,10 @@ The package graph, license/source and version policy now live in Blood tools:
 - `zerodeck-release versions check` (`apps/release`) checks the declared version markers;
   `just sync-release-locks` runs `zerodeck-release versions sync` after a manual `VERSION` change.
 - `python3 tools/test-check-symbol-floor.py` runs the ELF symbol-floor fixtures.
-- `python3 tools/blood-pin.py check` verifies every Blood toolchain pin consumer matches
-  `tools/blood/toolchain.env`; `python3 tools/test-blood-pin.py` unit-tests the pin tool (both run
-  through `just lint-infra` / `just _toolchain-sync` and `just _tools-tests`).
+- `zerodeck-release pin check` verifies every Blood toolchain pin consumer matches
+  `tools/blood/toolchain.env`; its unit tests live in `apps/release` and run with
+  `blood test --engine native apps/release` (`just check-blood`). `just blood-pin-check` runs the
+  check locally and `just lint-infra` includes it.
 
 Run them through `just check-policy` (also included in `just check` and `just check-blood`, with
 the required `blood` CI job running `just check-blood`). The tools build to `.blood/bin/zerodeck-policy`
@@ -245,22 +246,21 @@ Empirical Blood `0.0.28` behavior observed in this repository:
 
 `toolchain.env` is the single source of truth for the pinned Blood compiler.
 Every consumer (`tools/blood/Dockerfile`, `Dockerfile` `blood` stage, `justfile`, `scripts/dev.sh`,
-`.github/actions/blood-image`, `tools/blood-pin.py`) reads it; `workspace.blood` must keep
+`.github/actions/blood-image`, `zerodeck-release pin`) reads it; `workspace.blood` must keep
 `toolchain: "<BLOOD_VERSION>"` in sync and `just lint-infra` verifies every consumer with
-`python3 tools/blood-pin.py check`.
+`just blood-pin-check` (`zerodeck-release pin check`).
 
 Bump the pin with the tested upgrade tool instead of editing copied literals by hand:
 
 ```bash
 just blood-pin                    # show version, digests, commit and image tag
 just blood-upgrade 0.0.28         # rewrite pin, workspace.blood and the prose allowlist
-just blood-upgrade 0.0.28 --dry-run  # extra args are forwarded to tools/blood-pin.py
-# offline: python3 tools/blood-pin.py upgrade 0.0.28 --sums-file SHA256SUMS.txt
+just blood-upgrade 0.0.28 --dry-run  # extra args are forwarded to `zerodeck-release pin upgrade`
+# offline: just release pin upgrade 0.0.28 --sums-file SHA256SUMS.txt
 just blood-pin-check              # verify consumers (also runs in `just lint-infra`)
-python3 tools/test-blood-pin.py   # pin tool unit tests
 ```
 
-`tools/blood-pin.py upgrade <version>`:
+`zerodeck-release pin upgrade <version>`:
 
 - validates the new version is strict SemVer greater than the current pin;
 - resolves both tarball digests from the release `SHA256SUMS.txt` (or `--sums-file PATH` offline;
@@ -294,7 +294,7 @@ After the upgrade, follow the printed next steps in this verified order:
    `blood check` errors instead of applying every note site.
 5. Review every changed `package.lock` entry, then mirror the commit and hashes into
    `package-licenses.json` with
-   `python3 tools/blood-pin.py sync-licenses --force-hashes` (without `--force-hashes` the tool
+   `just release pin sync-licenses --force-hashes` (without `--force-hashes` the tool
    fails closed on each changed `blake3:` hash). Inspect the updated `license_source` sentence too.
 6. Apply release-mandated capability and policy changes. For 0.0.27+ `http.Duplex`/`StreamApp`
    callers such as `gateway_http`, the `tls.Tls` capability is now explicit:
@@ -305,7 +305,7 @@ After the upgrade, follow the printed next steps in this verified order:
    banned. The policy parser also validates `Grant.source` and `Dep.source` against the 0.0.27+
    grammar (`.Blood`, `.Git { url, path? }`, and `.Path { path }` for workspace-relative deps).
 7. Re-run the gates: `just check-blood`, `just check-policy` (including the workspace-grant
-   allowlist), and `just lint-infra` (which includes `tools/blood-pin.py check`); run
+   allowlist), and `just lint-infra` (which includes `just blood-pin-check`); run
    `just docs-links` if docs changed, and re-measure `ldd` plus the `GLIBC_`/`OPENSSL_` symbol floor
    and any versioned size/timing numbers in docs. Re-run DTO parity if package APIs changed
    (currently 43 DTO files plus `index.ts`, 44 generated TS files).

@@ -274,12 +274,12 @@ and `just lint-infra` fails closed on drift. Bump it with the tested tool:
 ```bash
 just blood-pin                    # show the pinned version, digests, commit and image tag
 just blood-upgrade 0.0.28         # rewrite the pin, workspace.blood and the prose allowlist
-# offline: python3 tools/blood-pin.py upgrade 0.0.28 --sums-file SHA256SUMS.txt
+# offline: just release pin upgrade 0.0.28 --sums-file SHA256SUMS.txt
 ```
 
 Then follow the printed next steps: rebuild both images (`just setup` or the two `docker build`
 commands), run `blood pkg update` in the new image, run
-`python3 tools/blood-pin.py sync-licenses`, run `just check-blood`, `just check-policy` and
+`just release pin sync-licenses --force-hashes`, run `just check-blood`, `just check-policy` and
 `just lint-infra`, and regenerate the badge (`node website/scripts/generate-badge.mjs`). See
 [`tools/blood/README.md`](tools/blood/README.md#re-pinning-the-toolchain) for what the tool rewrites,
 skips and reports as leftovers.

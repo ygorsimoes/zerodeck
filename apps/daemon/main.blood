@@ -810,6 +810,7 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     std.sys.Random,
     std.sys.Signals,
     std.sys.Unix,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
@@ -820,9 +821,108 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     run_daemon_with_ready(cfg, -1i32)
 }
 
+priv fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / 1_000_000u64 }
+}
+
+priv fn count_worker_states(workers: Vec<PluginWorker>) -> (u64, u64) {
+    let starting: u64 = 0u64
+    let ready: u64 = 0u64
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].dead {
+            continue
+        }
+        if workers.items[i].state == "starting" {
+            starting = starting + 1u64
+        } else if workers.items[i].state == "running" {
+            ready = ready + 1u64
+        }
+    }
+    (starting, ready)
+}
+
+priv fn build_live_readiness(
+    coord: CallCoordinator,
+    workers: Vec<PluginWorker>,
+    frontend_ready: bool,
+    phases: gateway_http.StartupPhases,
+) -> gateway_http.LiveReadiness {
+    let (starting, ready) = count_worker_states(workers)
+    let failed = coord.plugin_failures.len()
+    let next_phases = phases.clone()
+    next_phases.workers_starting = starting
+    next_phases.workers_ready = ready
+    next_phases.workers_failed = failed
+    gateway_http.LiveReadiness {
+        python_host_ready: coord.python_host_ready,
+        frontend_ready,
+        safe_mode: coord.safe_mode,
+        plugins_ready: ready,
+        plugins_starting: starting,
+        plugins_failed: failed,
+        startup_phases: next_phases,
+    }
+}
+
+priv fn spawn_initial_workers(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    eff_cfg: DaemonConfig,
+    now_ns: u64,
+    only_native: bool,
+) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    storage.SafeFs,
+} {
+    if eff_cfg.safe_mode {
+        return
+    }
+    let gen_seq = if coord.plugin_generation == 0u64 { 1u64 } else { coord.plugin_generation }
+    for idx in 0u64..coord.plugins.len() {
+        let p = coord.plugins[idx].clone()
+        if only_native && !p.has_native_backend {
+            continue
+        }
+        if !only_native && p.has_native_backend {
+            continue
+        }
+        let pname = p.name.clone()
+        let disabled = false
+        for i in 0u64..coord.disabled_plugins.len() {
+            if coord.disabled_plugins[i] == pname {
+                disabled = true
+            }
+        }
+        if p.passive || disabled {
+            continue
+        }
+        if !coord.python_host_ready && !p.has_native_backend {
+            continue
+        }
+        match start_plugin_worker(eff_cfg, p, gen_seq, now_ns) {
+            .Ok(w) => {
+                workers.push_linear(move w)
+            }
+            .Err(err) => {
+                record_plugin_crash(mut coord, pname.clone(), err.clone(), now_ns, true)
+                std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
+            }
+        }
+        gen_seq = gen_seq + 1u64
+    }
+    coord.plugin_generation = gen_seq
+}
+
 /// Runs the daemon and, when `ready_raw` is open, writes `READY\n` to it and closes it right after
-/// `sd_notify("READY=1")`. Tests pass one end of an inherited socketpair so the helper sends
-/// SIGTERM only after the signal watcher and listener are live, instead of racing a startup sleep.
+/// `sd_notify("READY=1")`. The HTTP listener opens before the Python-host probe and plugin worker
+/// probes settle so `/healthz` responds early while `/readyz` reports live probe/worker readiness.
 priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs {
     std.sys.Stdio,
     std.sys.Env,
@@ -834,6 +934,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     std.sys.Random,
     std.sys.Signals,
     std.sys.Unix,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
@@ -847,6 +948,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
         }
     }
+    let boot_start_ns = std.sys.Clock.now()
+    let phases = gateway_http.StartupPhases.new()
     if !cfg.check_config {
         match preflight_bind(cfg.host.clone(), cfg.port) {
             .Ok(()) => {}
@@ -856,6 +959,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             }
         }
     }
+    phases.preflight_ms = elapsed_ms_since(boot_start_ns, std.sys.Clock.now())
+
     let probe_uid: Option<u32> = .None
     let probe_gid: Option<u32> = .None
     let probe_groups: Vec<u32> = Vec.new<u32>()
@@ -897,31 +1002,54 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
             .Unsafe { .. } => {}
         }
     }
-    let python_probe = probe_python_host_detail_for_user(
-        cfg.python_bin.clone(),
-        cfg.python_host_dir.clone(),
-        probe_uid,
-        probe_gid,
-        probe_groups,
-    )
-    let python_host_ready = python_probe.is_ready()
-    if !python_host_ready {
-        std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${python_probe.describe()}")
-        if cfg.check_config {
+
+    if cfg.check_config {
+        let python_probe = probe_python_host_detail_for_user(
+            cfg.python_bin.clone(),
+            cfg.python_host_dir.clone(),
+            probe_uid,
+            probe_gid,
+            probe_groups,
+        )
+        let python_host_ready = python_probe.is_ready()
+        if !python_host_ready {
+            std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${python_probe.describe()}")
             std.sys.Stdio.eprintln("check-config failed: python host unusable at ${cfg.python_host_dir}: ${python_probe.describe()}")
             std.sys.Stdio.eprintln("  next: set ZERODECK_PYTHON_HOST to <checkout>/hosts/python (or pass --python-host <DIR>), and verify python3 >= 3.10 with --python-bin <PATH> or PATH")
             return 1i32
         }
+        let discovered = discover_plugins(cfg.plugins_dir.clone())
+        let frontend_dir_label = match cfg.frontend_dir.clone() {
+            .Some(d) => d,
+            .None => "none".clone(),
+        }
+        let frontend_ready = match cfg.frontend_dir.clone() {
+            .Some(dir) => (try std.sys.Fs.exists("${dir}/index.js")) is .Ok(true),
+            .None => false,
+        }
+        if cfg.frontend_dir is .None {
+            std.sys.Stdio.eprintln("zerodeckd warning: no frontend directory configured (set ZERODECK_FRONTEND_DIR or build frontend/dist); /frontend/* will return 404")
+        } else if !frontend_ready {
+            std.sys.Stdio.eprintln("zerodeckd warning: frontend directory ${frontend_dir_label} has no index.js; /frontend/* will return 404")
+        }
+        std.sys.Stdio.eprintln(startup_log_line(
+            cfg.version.clone(),
+            cfg.plugins_dir.clone(),
+            discovered.len(),
+            python_host_ready,
+            cfg.frontend_dir.clone(),
+            frontend_ready,
+            cfg.python_host_dir.clone(),
+            cfg.update_root.clone(),
+        ))
+        return 0i32
     }
-    let discovered = if cfg.check_config {
-        discover_plugins(cfg.plugins_dir.clone())
-    } else {
-        match reconcile_plugin_installations(cfg.plugins_dir.clone()) {
-            .Ok(()) => discover_plugins(cfg.plugins_dir.clone()),
-            .Err(err) => {
-                std.sys.Stdio.eprintln("zerodeckd plugin installation reconciliation failed: ${err}")
-                return 1i32
-            }
+
+    let discovered = match reconcile_plugin_installations(cfg.plugins_dir.clone()) {
+        .Ok(()) => discover_plugins(cfg.plugins_dir.clone()),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("zerodeckd plugin installation reconciliation failed: ${err}")
+            return 1i32
         }
     }
     let frontend_dir_label = match cfg.frontend_dir.clone() {
@@ -937,20 +1065,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     } else if !frontend_ready {
         std.sys.Stdio.eprintln("zerodeckd warning: frontend directory ${frontend_dir_label} has no index.js; /frontend/* will return 404")
     }
-    std.sys.Stdio.eprintln(startup_log_line(
-        cfg.version.clone(),
-        cfg.plugins_dir.clone(),
-        discovered.len(),
-        python_host_ready,
-        cfg.frontend_dir.clone(),
-        frontend_ready,
-        cfg.python_host_dir.clone(),
-        cfg.update_root.clone(),
-    ))
-
-    if cfg.check_config {
-        return 0i32
-    }
+    phases.discovery_ms = elapsed_ms_since(boot_start_ns, std.sys.Clock.now())
 
     let auth_token = match (try generate_auth_token()) {
         .Ok(tok) => tok,
@@ -964,7 +1079,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.version = cfg.version.clone()
     coord.build_id = cfg.build_id.clone()
     coord.safe_mode = cfg.safe_mode
-    coord.python_host_ready = python_host_ready
+    // Updated truthfully once the background Python-host probe completes.
+    coord.python_host_ready = false
     coord.invocation_id = cfg.invocation_id.clone()
     coord.settings_json = load_settings_json(cfg.settings_dir.clone())
     init_update_status(mut coord, cfg.update_status_path.clone(), std.sys.Clock.now())
@@ -1016,51 +1132,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     coord.host_gid = eff_cfg.host_gid
     coord.host_groups = eff_cfg.host_groups.clone()
     coord.host_identity_resolved = true
-    if !eff_cfg.safe_mode {
-        let boot_now = std.sys.Clock.now()
-        let gen_seq: u64 = 1u64
-        for idx in 0u64..coord.plugins.len() {
-            let p = coord.plugins[idx].clone()
-            let pname = p.name.clone()
-            let disabled = false
-            for d in coord.disabled_plugins.clone() {
-                if d == pname {
-                    disabled = true
-                }
-            }
-            if p.passive || disabled {
-                continue
-            }
-            if !python_host_ready && !p.has_native_backend {
-                continue
-            }
-            match start_plugin_worker(eff_cfg.clone(), p, gen_seq, boot_now) {
-                .Ok(w) => {
-                    workers.push_linear(move w)
-                }
-                .Err(err) => {
-                    record_plugin_crash(mut coord, pname.clone(), err.clone(), boot_now, true)
-                    std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
-                }
-            }
-            gen_seq = gen_seq + 1u64
-        }
-        coord.plugin_generation = gen_seq
-        // Start all workers before READY in parallel state-machine steps; no sequential wait and
-        // no reactor loop exists yet, so only the slowest probe bounds boot.
-        let boot_deadline = if boot_now > u64.MAX - 12_000_000_000u64 { u64.MAX } else { boot_now + 12_000_000_000u64 }
-        while has_starting_workers(workers) && std.sys.Clock.now() < boot_deadline {
-            advance_starting_workers(mut coord, mut workers, std.sys.Clock.now())
-            if has_starting_workers(workers) {
-                std.sys.Clock.sleep(std.time.millis(2i64))
-            }
-        }
-        for i in 0u64..workers.len_linear() {
-            if workers.items[i].state == "running" {
-                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${workers.items[i].info.name} pid=${workers.items[i].pid}")
-            }
-        }
-    }
+    let discovered_count = discovered.len()
 
     let runtime = DaemonRuntime.new(move coord, move workers)
     let queue = gateway_http.WsDetachQueue.new()
@@ -1079,7 +1151,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     let gw_cfg = gateway_http.GatewayConfig {
         version: cfg.version.clone(),
         build_id: cfg.build_id.clone(),
-        python_host_ready,
+        python_host_ready: false,
         frontend_ready,
         safe_mode: cfg.safe_mode,
         invocation_id: cfg.invocation_id.clone(),
@@ -1091,7 +1163,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         port: cfg.port,
         max_conns: 256u64,
         drain_ms: SHUTDOWN_BUDGET_MS,
-        tick_ms: 5u64,
+        tick_ms: REACTOR_FALLBACK_TICK_MS,
     }
 
     let plugin_cache = PluginDirCache.new(cfg.plugins_dir.clone())
@@ -1131,128 +1203,312 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         return 1i32
     }
     init_cef(mut rt_state.coord, cfg.clone(), bound_port)
+    phases.listener_ms = elapsed_ms_since(boot_start_ns, std.sys.Clock.now())
     std.sys.Stdio.eprintln("zerodeckd listening on http://${cfg.host}:${bound_port}")
-    let _ = notify.ready()
-    if ready_raw >= 0i32 {
-        let fd = std.os.from_raw(ready_raw)
-        ready_raw = -1i32
-        let ready_msg: [u8] = "READY\n"
-        let _ = try {
-            std.sys.Fs.write_all(fd, ready_msg)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        std.sys.Net.close_quiet(move fd)
-    }
 
+    // Start native-backend workers right away; Python-host workers spawn as soon as the
+    // background import probe settles. `/healthz` is already open while both run.
+    let boot_now = std.sys.Clock.now()
+    if !eff_cfg.safe_mode {
+        spawn_initial_workers(mut rt_state.coord, mut rt_state.workers, eff_cfg, boot_now, true)
+    }
+    let last_readiness = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+    server.update_readiness(last_readiness.clone())
+
+    let notified_ready = false
     let notified_stopping = false
     let ws_closing = false
     let shutdown_deadline_ns: u64 = 0u64
+    let python_probe_done = false
+    let python_host_ready = false
+    let boot_deadline: u64 = 0u64
     runtime.put_pair(rt_state, move plugin_jobs)
+
+    let sw_cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+    let sw_cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(sw_cmd_ch)
+    let sw_res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+    let sw_res_sink = std.sync.Channel.sink<SettingsWriteResult>(sw_res_ch)
+    let async_settings = AsyncSettingsState.new()
+
+    // Start the isolated Python-host import probe non-blockingly right after listener open so
+    // `/healthz` responds immediately while the child imports `zerodeck_py_host`.
+    let pending_probe = Vec.new_linear<PendingPythonProbe>()
+    let initial_probe_outcome: Option<PythonProbeOutcome> = .None
+    match start_python_host_probe(
+        cfg.python_bin.clone(),
+        cfg.python_host_dir.clone(),
+        PYTHON_PROBE_TIMEOUT_MS,
+        probe_uid,
+        probe_gid,
+        probe_groups,
+        std.sys.Clock.now(),
+    ) {
+        .Pending { probe } => pending_probe.push_linear(move probe),
+        .Done { outcome } => initial_probe_outcome = .Some(outcome),
+    }
 
     let exit_reason = ExitReason.Requested
     provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
-        let settings_persist_retry = SettingsPersistRetry.new()
-        loop {
-            let keep_http = match (try server.step()) {
-                .Ok(k) => k,
-                .Err(err) => {
-                    exit_reason = .HttpReactorFatal { detail: storage.io_error_detail(err) }
+        scope {
+            let sw_task = fork {
+                run_settings_writer_loop(sw_cmd_ch, sw_res_sink)
+            }
+
+            let next_http_wait_ms: u64 = if initial_probe_outcome is .Some(_) { 0u64 } else { 2u64 }
+            let next_ws_wait_ns: u64 = 0u64
+            loop {
+                let keep_http = match (try server.step_with_cap(next_http_wait_ms)) {
+                    .Ok(k) => k,
+                    .Err(err) => {
+                        exit_reason = .HttpReactorFatal { detail: storage.io_error_detail(err) }
+                        break
+                    }
+                }
+                let (taken_state, plugin_jobs) = runtime.take_pair()
+                let .Some(rt_state) = taken_state else {
+                    dispose_plugin_install_jobs(move plugin_jobs)
                     break
                 }
-            }
-            let (taken_state, plugin_jobs) = runtime.take_pair()
-            let .Some(rt_state) = taken_state else {
-                dispose_plugin_install_jobs(move plugin_jobs)
-                break
-            }
-            let now_ns = std.sys.Clock.now()
-            step_cef(mut rt_state.coord, now_ns)
+                let now_ns = std.sys.Clock.now()
 
-            if server.is_draining() && !notified_stopping {
-                notified_stopping = true
-                rt_state.coord.shutting_down = true
-                let budget_ns: u64 = SHUTDOWN_BUDGET_MS * 1_000_000u64
-                shutdown_deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
-                let _ = try notify.notify("STOPPING=1")
-                std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
-            }
-
-            // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
-            // global retained-byte budget across active sessions and queued detached buffers).
-            let retained_ws_bytes = ws_loop.total_retained_bytes() + queue.queued_bytes()
-            if retained_ws_bytes < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
-                let _ = queue.drain_into(mut ws_loop, now_ns)
-            }
-
-            // Drive WebSocket I/O (short wait so worker replies and HTTP stay responsive).
-            let ws_wait_ns: Option<u64> = if ws_loop.active_count() > 0u64 || rt_state.coord.pending.len() > 0u64 {
-                .Some(1_000_000u64)
-            } else {
-                .Some(0u64)
-            }
-            match (try ws_loop.step_at(now_ns, ws_wait_ns)) {
-                .Ok(report) => {
-                    for closed in report.closed {
-                        rt_state.coord.on_disconnect(closed.token.raw)
+                // Poll the non-blocking Python-host import probe without blocking the loop.
+                if !python_probe_done {
+                    let settled_outcome: Option<PythonProbeOutcome> = match std.mem.replace<Option<PythonProbeOutcome>>(mut initial_probe_outcome, .None) {
+                        .Some(o) => .Some(o),
+                        .None => {
+                            let taken_probe = std.mem.replace<Vec<PendingPythonProbe>>(
+                                mut pending_probe,
+                                Vec.new_linear<PendingPythonProbe>(),
+                            )
+                            let found: Option<PythonProbeOutcome> = .None
+                            for p in move taken_probe {
+                                match poll_python_host_probe(move p, now_ns) {
+                                    .Pending { probe } => pending_probe.push_linear(move probe),
+                                    .Done { outcome } => found = .Some(outcome),
+                                }
+                            }
+                            found
+                        }
                     }
-                    for ev in report.events {
-                        if ev.event is .Message { text } {
-                            process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+                    if settled_outcome is .Some(outcome) {
+                        python_probe_done = true
+                        python_host_ready = outcome.ready
+                        rt_state.coord.python_host_ready = python_host_ready
+                        phases.python_probe_done = true
+                        phases.python_probe_ms = outcome.elapsed_ms
+                        if !python_host_ready {
+                            std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${outcome.description}")
+                        }
+                        if !eff_cfg.safe_mode {
+                            let spawn_start = std.sys.Clock.now()
+                            spawn_initial_workers(mut rt_state.coord, mut rt_state.workers, eff_cfg, spawn_start, false)
+                            phases.workers_spawn_ms = elapsed_ms_since(boot_start_ns, std.sys.Clock.now())
+                            boot_deadline = if spawn_start > u64.MAX - 12_000_000_000u64 {
+                                u64.MAX
+                            } else {
+                                spawn_start + 12_000_000_000u64
+                            }
+                        } else {
+                            boot_deadline = now_ns
+                        }
+                        let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+                        if cur != last_readiness {
+                            last_readiness = cur
+                            server.update_readiness(last_readiness.clone())
                         }
                     }
                 }
-                .Err(err) => {
-                    runtime.put_pair(rt_state, move plugin_jobs)
-                    exit_reason = .WsLoopFatal { detail: storage.io_error_detail(err) }
-                    break
+
+                step_cef(mut rt_state.coord, now_ns)
+
+                if server.is_draining() && !notified_stopping {
+                    notified_stopping = true
+                    rt_state.coord.shutting_down = true
+                    let budget_ns: u64 = SHUTDOWN_BUDGET_MS * 1_000_000u64
+                    shutdown_deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
+                    let _ = try notify.notify("STOPPING=1")
+                    std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
                 }
-            }
 
-            // Poll Python workers, reconcile plugins, persist settings, refresh update status and
-            // advance the debug hot-reload watcher.
-            poll_workers_with_jobs(mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, mut ws_loop, now_ns)
-            reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg.clone(), now_ns)
-            flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
-            dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
-            persist_settings_if_dirty(mut rt_state.coord, cfg.settings_dir, mut settings_persist_retry, now_ns)
-            refresh_update_status_at(mut rt_state.coord, now_ns, false)
-            let watch_events = watch_tick_locked(mut rt_state, eff_cfg.clone(), now_ns)
-            flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
-            dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
-            for wev in watch_events {
-                let args_json = "[{\"plugin\":${std.json.encode(wev.plugin)},\"directory\":${std.json.encode(wev.directory)}}]"
-                let event_text = encode_ws_event(wev.event, args_json)
-                let _ = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
-            }
+                // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
+                // global retained-byte budget across active sessions and queued detached buffers).
+                let retained_ws_bytes = ws_loop.total_retained_bytes() + queue.queued_bytes()
+                if retained_ws_bytes < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
+                    let _ = queue.drain_into(mut ws_loop, now_ns)
+                }
 
-            // Drain until HTTP is done, no WS/IPC replies remain pending, and Close frames
-            // have flushed; the 12 s budget bounds the whole shutdown.
-            let stop_loop = if notified_stopping {
-                if now_ns >= shutdown_deadline_ns {
-                    true
+                // Drive WebSocket I/O using the deadline-driven wait cap.
+                match (try ws_loop.step_at(now_ns, .Some(next_ws_wait_ns))) {
+                    .Ok(report) => {
+                        for closed in report.closed {
+                            rt_state.coord.on_disconnect(closed.token.raw)
+                        }
+                        for ev in report.events {
+                            if ev.event is .Message { text } {
+                                if async_settings.in_flight && ws_message_may_mutate_settings_tx(text) {
+                                    wait_settings_in_flight(mut rt_state.coord, mut async_settings, sw_res_ch, now_ns)
+                                }
+                                process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        runtime.put_pair(rt_state, move plugin_jobs)
+                        exit_reason = .WsLoopFatal { detail: storage.io_error_detail(err) }
+                        break
+                    }
+                }
+
+                // Poll Python workers, reconcile plugins, flush async settings, refresh update
+                // status (TTL-gated) and advance the debug hot-reload watcher.
+                poll_workers_with_jobs(mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, mut ws_loop, now_ns)
+                reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg, now_ns)
+                flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+                dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+                step_async_settings_persist(mut rt_state.coord, cfg.settings_dir, mut async_settings, sw_cmd_sink, sw_res_ch, now_ns)
+                refresh_update_status_at(mut rt_state.coord, now_ns, false)
+                let watch_events = watch_tick_locked(mut rt_state, eff_cfg, now_ns)
+                if watch_events.len() > 0u64 {
+                    flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+                    dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+                    for wev in watch_events {
+                        let args_json = "[{\"plugin\":${std.json.encode(wev.plugin)},\"directory\":${std.json.encode(wev.directory)}}]"
+                        let event_text = encode_ws_event(wev.event, args_json)
+                        let _ = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
+                    }
+                }
+
+                // Emit READY once the Python probe and initial worker startup probes have settled.
+                if !notified_ready && python_probe_done {
+                    let settled = eff_cfg.safe_mode || !has_starting_workers(rt_state.workers) || now_ns >= boot_deadline
+                    if settled {
+                        notified_ready = true
+                        phases.workers_ready_ms = elapsed_ms_since(boot_start_ns, now_ns)
+                        for i in 0u64..rt_state.workers.len_linear() {
+                            if rt_state.workers.items[i].state == "running" {
+                                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${rt_state.workers.items[i].info.name} pid=${rt_state.workers.items[i].pid}")
+                            }
+                        }
+                        std.sys.Stdio.eprintln(startup_log_line(
+                            cfg.version.clone(),
+                            cfg.plugins_dir.clone(),
+                            discovered_count,
+                            python_host_ready,
+                            cfg.frontend_dir.clone(),
+                            frontend_ready,
+                            cfg.python_host_dir.clone(),
+                            cfg.update_root.clone(),
+                        ))
+                        let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+                        last_readiness = cur
+                        server.update_readiness(last_readiness.clone())
+                        let _ = notify.ready()
+                        if ready_raw >= 0i32 {
+                            let fd = std.os.from_raw(ready_raw)
+                            ready_raw = -1i32
+                            let ready_msg: [u8] = "READY\n"
+                            let _ = try {
+                                std.sys.Fs.write_all(fd, ready_msg)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            std.sys.Net.close_quiet(move fd)
+                        }
+                    }
                 } else {
-                    let done_now = server.is_drained() && rt_state.coord.pending.len() == 0u64
-                    if done_now {
-                        if !ws_closing {
-                            let _ = ws_loop.begin_shutdown(now_ns, 1001u16, "server shutting down")
-                            ws_closing = true
-                        }
-                        ws_loop.active_count() == 0u64
-                    } else {
-                        false
+                    let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+                    if cur != last_readiness {
+                        last_readiness = cur
+                        server.update_readiness(last_readiness.clone())
                     }
                 }
+
+                // Compute exact deadline-driven waits for the next turn.
+                let has_active_cef_io = rt_state.coord.cef_pending_discover is .Some(_)
+                    || rt_state.coord.cef_pending_inject is .Some(_)
+                let wait_inputs = ReactorWaitInputs {
+                    now_ns,
+                    ws_active_count: ws_loop.active_count(),
+                    ws_deadline_ns: ws_loop.next_deadline_ns(),
+                    pending_count: rt_state.coord.pending.len(),
+                    pending_deadline_ns: pending_calls_next_deadline_ns(rt_state.coord.pending),
+                    settings_deadline_ns: settings_retry_next_deadline_ns(
+                        rt_state.coord.settings_dirty,
+                        async_settings.retry,
+                        async_settings.in_flight,
+                        now_ns,
+                    ),
+                    watch_deadline_ns: watch_next_deadline_ns(rt_state.watch, rt_state.coord, eff_cfg.safe_mode, now_ns),
+                    update_status_deadline_ns: update_status_next_deadline_ns(rt_state.coord),
+                    reconcile_deadline_ns: reconcile_next_deadline_ns(rt_state.coord, rt_state.workers, now_ns),
+                    has_in_flight_worker_calls: has_in_flight_worker_calls(rt_state.workers),
+                    has_active_install_jobs: plugin_jobs.len_linear() > 0u64,
+                    has_active_admin_jobs: rt_state.coord.admin_jobs.len() > 0u64,
+                    startup_probe_pending: !python_probe_done,
+                    cef_enabled: rt_state.coord.cef_available && rt_state.coord.cef_machine is .Some(_),
+                    has_active_cef_io,
+                    has_active_fetch: server.has_active_fetch(),
+                    has_pending_http_rpcs: server.has_pending_rpcs(),
+                    draining: notified_stopping,
+                }
+                let plan = compute_reactor_wait_plan(wait_inputs)
+                next_http_wait_ms = plan.http_wait_ms
+                next_ws_wait_ns = plan.ws_wait_ns
+
+                // Drain until HTTP is done, no WS/IPC replies remain pending, and Close frames
+                // have flushed; the 12 s budget bounds the whole shutdown.
+                let stop_loop = if notified_stopping {
+                    if now_ns >= shutdown_deadline_ns {
+                        true
+                    } else {
+                        let done_now = server.is_drained() && rt_state.coord.pending.len() == 0u64
+                        if done_now {
+                            if !ws_closing {
+                                let _ = ws_loop.begin_shutdown(now_ns, 1001u16, "server shutting down")
+                                ws_closing = true
+                            }
+                            ws_loop.active_count() == 0u64
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    !keep_http
+                }
+                runtime.put_pair(rt_state, move plugin_jobs)
+                if stop_loop {
+                    break
+                }
+            }
+
+            // Flush any pending settings snapshot durably before the writer exits.
+            let (flush_state, flush_jobs) = runtime.take_pair()
+            if move flush_state is .Some(st) {
+                flush_and_stop_settings_writer(
+                    mut st.coord,
+                    cfg.settings_dir,
+                    mut async_settings,
+                    sw_cmd_sink,
+                    sw_res_ch,
+                    std.sys.Clock.now(),
+                )
+                runtime.put_pair(move st, move flush_jobs)
             } else {
-                !keep_http
+                dispose_plugin_install_jobs(move flush_jobs)
+                let _ = std.sync.Sink.send<SettingsWriteCmd>(sw_cmd_sink, SettingsWriteCmd.Shutdown)
+                std.sync.Sink.close<SettingsWriteCmd>(sw_cmd_sink)
             }
-            runtime.put_pair(rt_state, move plugin_jobs)
-            if stop_loop {
-                break
-            }
+            std.tasks.Task.join_ok<()>(move sw_task)
         }
     }
+    for p in move pending_probe {
+        abort_python_host_probe(move p)
+    }
+    std.sync.Sink.release<SettingsWriteCmd>(move sw_cmd_sink)
+    std.sync.Sink.release<SettingsWriteResult>(move sw_res_sink)
+    std.sync.Channel.release<SettingsWriteResult>(move sw_res_ch)
+    std.sync.Channel.release<SettingsWriteCmd>(move sw_cmd_ch)
 
     let ws_connection_rejected = queue.rejected_connections()
     let ws_detach_item_rejected = queue.rejected_detach_items()
@@ -1357,7 +1613,7 @@ pub fn main() needs {
         std.sys.Process.exit(code.to_u8())
         return
     }
-    let exit_code = provide { processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    let exit_code = provide { std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         run_daemon(cfg)
     }
     if exit_code != 0i32 {

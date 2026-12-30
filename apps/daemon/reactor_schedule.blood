@@ -1,0 +1,190 @@
+/// Pure deadline-driven reactor scheduling helpers for `zerodeckd`.
+///
+/// Computes the earliest upcoming monotonic deadline across WS sessions, pending plugin calls,
+/// settings retry backoff, debug hot-reload watch sweeps/debounces, update-status TTL, worker
+/// reconciliation/backoff, async startup/install/admin jobs, CEF transport and `/fetch` activity,
+/// falling back to a coarse tick (`REACTOR_FALLBACK_TICK_NS` = 1 s) when completely idle.
+namespace daemon
+
+/// Coarse fallback tick interval when no deadline is armed (1000 ms).
+pub const REACTOR_FALLBACK_TICK_NS: u64 = 1_000_000_000u64
+/// Coarse fallback tick interval in milliseconds.
+pub const REACTOR_FALLBACK_TICK_MS: u64 = 1_000u64
+/// Short wait cap while a WebSocket connection is open and idle (keeps HTTP + WS responsive
+/// across the two separate pollers without spinning at 1 kHz).
+pub const REACTOR_ACTIVE_WS_CAP_NS: u64 = 5_000_000u64
+/// Short wait cap while un-polled IPC/async I/O is actively in flight (1 ms).
+pub const REACTOR_ACTIVE_IO_CAP_NS: u64 = 1_000_000u64
+/// Poll interval while an asynchronous startup probe or starting worker settles (2 ms).
+pub const REACTOR_STARTUP_PROBE_POLL_NS: u64 = 2_000_000u64
+/// Poll interval while an asynchronous admin subprocess job is active (5 ms).
+pub const REACTOR_ADMIN_JOB_POLL_NS: u64 = 5_000_000u64
+/// Poll interval for an idle CEF supervisor machine (250 ms).
+pub const REACTOR_CEF_IDLE_POLL_NS: u64 = 250_000_000u64
+/// Poll interval while HTTP/WS graceful shutdown drain is active (5 ms).
+pub const REACTOR_DRAIN_POLL_NS: u64 = 5_000_000u64
+
+priv fn sched_sat_add(a: u64, b: u64) -> u64 {
+    if b > u64.MAX - a { u64.MAX } else { a + b }
+}
+
+/// Returns the earlier of two optional monotonic nanosecond deadlines.
+pub fn min_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.None, .None) => .None,
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+    }
+}
+
+/// Returns the earliest non-zero `deadline_ns` across all pending plugin calls.
+pub fn pending_calls_next_deadline_ns(pending: Vec<PendingCall>) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for i in 0u64..pending.len() {
+        let dl = pending[i].deadline_ns
+        if dl > 0u64 {
+            earliest = min_deadline(earliest, .Some(dl))
+        }
+    }
+    earliest
+}
+
+/// Returns the next retry deadline for dirty loader settings persistence, or `None` when clean
+/// or after the attempt budget is exhausted.
+pub fn settings_retry_next_deadline_ns(
+    settings_dirty: bool,
+    retry: SettingsPersistRetry,
+    settings_in_flight: bool,
+    now_ns: u64,
+) -> Option<u64> {
+    if settings_in_flight {
+        return .Some(sched_sat_add(now_ns, REACTOR_ACTIVE_IO_CAP_NS))
+    }
+    if !settings_dirty {
+        return .None
+    }
+    if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+        return .None
+    }
+    if retry.next_attempt_at_ns == 0u64 {
+        return .Some(now_ns)
+    }
+    .Some(retry.next_attempt_at_ns)
+}
+
+/// Inputs describing every timer and activity source owned by the daemon reactor.
+pub struct ReactorWaitInputs {
+    pub now_ns: u64,
+    pub ws_active_count: u64,
+    pub ws_deadline_ns: Option<u64>,
+    pub pending_count: u64,
+    pub pending_deadline_ns: Option<u64>,
+    pub settings_deadline_ns: Option<u64>,
+    pub watch_deadline_ns: Option<u64>,
+    pub update_status_deadline_ns: Option<u64>,
+    pub reconcile_deadline_ns: Option<u64>,
+    pub has_in_flight_worker_calls: bool,
+    pub has_active_install_jobs: bool,
+    pub has_active_admin_jobs: bool,
+    pub startup_probe_pending: bool,
+    pub cef_enabled: bool,
+    pub has_active_cef_io: bool,
+    pub has_active_fetch: bool,
+    pub has_pending_http_rpcs: bool,
+    pub draining: bool,
+}
+
+/// Computed wait decision for one turn of the HTTP and WebSocket pollers.
+@derive(Eq)
+pub struct ReactorWaitPlan {
+    pub next_deadline_ns: Option<u64>,
+    pub http_wait_ms: u64,
+    pub ws_wait_ns: u64,
+    pub idle: bool,
+}
+
+/// Computes the exact timeout split between `GatewayServer.step_with_cap` and `WsLoop.step_at`.
+///
+/// - When no WebSocket client is connected (`ws_active_count == 0`), `http_wait_ms` blocks for the
+///   full time until the earliest deadline (up to `REACTOR_FALLBACK_TICK_MS` = 1000 ms) while
+///   `ws_wait_ns` is `0`.
+/// - When at least one WebSocket client is connected, `http_wait_ms` is `0` and `ws_wait_ns`
+///   blocks in the WS poller (capped at `REACTOR_ACTIVE_WS_CAP_NS` when idle or
+///   `REACTOR_ACTIVE_IO_CAP_NS` when un-polled I/O is in flight), so incoming WS frames wake
+///   immediately while HTTP remains bounded.
+pub fn compute_reactor_wait_plan(inputs: ReactorWaitInputs) -> ReactorWaitPlan {
+    let now_ns = inputs.now_ns
+    let earliest: Option<u64> = .None
+    earliest = min_deadline(earliest, inputs.ws_deadline_ns)
+    earliest = min_deadline(earliest, inputs.pending_deadline_ns)
+    earliest = min_deadline(earliest, inputs.settings_deadline_ns)
+    earliest = min_deadline(earliest, inputs.watch_deadline_ns)
+    earliest = min_deadline(earliest, inputs.update_status_deadline_ns)
+    earliest = min_deadline(earliest, inputs.reconcile_deadline_ns)
+    if inputs.has_in_flight_worker_calls {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_ACTIVE_IO_CAP_NS)))
+    }
+    if inputs.has_active_install_jobs {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_ACTIVE_IO_CAP_NS)))
+    }
+    if inputs.has_active_admin_jobs {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_ADMIN_JOB_POLL_NS)))
+    }
+    if inputs.startup_probe_pending {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_STARTUP_PROBE_POLL_NS)))
+    }
+    if inputs.has_active_cef_io {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_STARTUP_PROBE_POLL_NS)))
+    } else if inputs.cef_enabled {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_CEF_IDLE_POLL_NS)))
+    }
+    if inputs.has_active_fetch || inputs.has_pending_http_rpcs {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_ACTIVE_IO_CAP_NS)))
+    }
+    if inputs.draining {
+        earliest = min_deadline(earliest, .Some(sched_sat_add(now_ns, REACTOR_DRAIN_POLL_NS)))
+    }
+
+    let delta_ns: u64 = match earliest {
+        .Some(dl) => {
+            let d = if dl <= now_ns { 0u64 } else { dl - now_ns }
+            if d > REACTOR_FALLBACK_TICK_NS { REACTOR_FALLBACK_TICK_NS } else { d }
+        }
+        .None => REACTOR_FALLBACK_TICK_NS,
+    }
+    let idle = earliest is .None && inputs.ws_active_count == 0u64
+    if inputs.ws_active_count > 0u64 {
+        let urgent = inputs.has_in_flight_worker_calls
+            || inputs.pending_count > 0u64
+            || inputs.has_active_fetch
+            || inputs.has_pending_http_rpcs
+            || inputs.has_active_install_jobs
+            || inputs.has_active_cef_io
+            || inputs.startup_probe_pending
+            || inputs.draining
+        let cap_ns = if urgent { REACTOR_ACTIVE_IO_CAP_NS } else { REACTOR_ACTIVE_WS_CAP_NS }
+        let ws_wait_ns = if delta_ns < cap_ns { delta_ns } else { cap_ns }
+        ReactorWaitPlan {
+            next_deadline_ns: earliest,
+            http_wait_ms: 0u64,
+            ws_wait_ns,
+            idle: false,
+        }
+    } else {
+        let http_wait_ms: u64 = if delta_ns == 0u64 {
+            0u64
+        } else if delta_ns < 1_000_000u64 {
+            1u64
+        } else {
+            let ms = delta_ns / 1_000_000u64
+            if ms > REACTOR_FALLBACK_TICK_MS { REACTOR_FALLBACK_TICK_MS } else { ms }
+        }
+        ReactorWaitPlan {
+            next_deadline_ns: earliest,
+            http_wait_ms,
+            ws_wait_ns: 0u64,
+            idle,
+        }
+    }
+}

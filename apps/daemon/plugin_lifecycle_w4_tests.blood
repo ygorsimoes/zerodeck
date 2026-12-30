@@ -806,6 +806,7 @@ priv fn w4_run_p104_daemon(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
@@ -849,6 +850,7 @@ test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket
     provide {
         storage.SafeFsHost,
         std.sys.Host,
+        std.tasks.PoolTasks,
         processes.SpawnHost,
         notify.NotifyHost,
         gateway_fetch.LiteralResolver,
@@ -1039,6 +1041,7 @@ priv fn w4_run_p105_daemon(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
@@ -1080,6 +1083,7 @@ test "P1-05 slow worker startup blocks reconciliation of healthy worker and /hea
     provide {
         storage.SafeFsHost,
         std.sys.Host,
+        std.tasks.PoolTasks,
         processes.SpawnHost,
         notify.NotifyHost,
         gateway_fetch.LiteralResolver,

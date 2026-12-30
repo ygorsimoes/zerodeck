@@ -82,6 +82,7 @@ test "check-config failure prints a next line and no startup summary" {
         std.sys.Random.Live,
         std.sys.Signals.Live,
         std.sys.Unix.Live,
+        std.tasks.PoolTasks,
         processes.SpawnHost,
         notify.NotifyHost,
         gateway_fetch.LiteralResolver,

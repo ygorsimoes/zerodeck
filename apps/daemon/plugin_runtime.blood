@@ -179,6 +179,7 @@ pub fn write_loader_settings_json(
 }
 
 /// Persists `coord.settings_json` atomically to `<settings_dir>/loader.json`.
+/// Live `loader/set_setting` requests coalesce onto the background writer (`settings_writer.blood`).
 pub fn persist_loader_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
     match write_loader_settings_json(coord.settings_dir.clone(), coord.settings_json.clone()) {
         .Ok(()) => {

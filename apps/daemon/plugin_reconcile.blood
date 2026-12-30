@@ -214,22 +214,35 @@ priv fn coord_plugin_by_name(coord: CallCoordinator, name: str) -> Option<Discov
     .None
 }
 
-priv fn coord_plugin_disabled(coord: CallCoordinator, name: str) -> bool {
-    for i in 0u64..coord.disabled_plugins.len() {
-        if coord.disabled_plugins[i] == name {
+priv fn disabled_list_contains(disabled_plugins: Vec<str>, name: str) -> bool {
+    for i in 0u64..disabled_plugins.len() {
+        if disabled_plugins[i] == name {
             return true
         }
     }
     false
 }
 
-priv fn coord_reload_wanted(coord: CallCoordinator, name: str) -> bool {
-    for i in 0u64..coord.plugin_reload_pending.len() {
-        if coord.plugin_reload_pending[i] == name {
+priv fn coord_plugin_disabled(coord: CallCoordinator, name: str) -> bool {
+    disabled_list_contains(coord.disabled_plugins, name)
+}
+
+priv fn coord_reload_wanted(reload_pending: Vec<str>, name: str) -> bool {
+    for i in 0u64..reload_pending.len() {
+        if reload_pending[i] == name {
             return true
         }
     }
     false
+}
+
+priv fn restart_state_idx(restarts: Vec<PluginRestartState>, name: str) -> Option<u64> {
+    for i in 0u64..restarts.len() {
+        if restarts[i].plugin_name == name {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 priv fn worker_present(workers: Vec<PluginWorker>, name: str) -> bool {
@@ -244,28 +257,28 @@ priv fn worker_present(workers: Vec<PluginWorker>, name: str) -> bool {
 priv fn worker_matches_catalog(workers: Vec<PluginWorker>, p: DiscoveredPlugin) -> bool {
     for i in 0u64..workers.len_linear() {
         if !workers.items[i].dead && workers.items[i].info.name == p.name {
-            return !plugin_descriptor_changed(workers.items[i].info.clone(), p)
+            return !plugin_descriptor_changed(workers.items[i].info, p)
         }
     }
     false
 }
 
 priv fn plugin_should_run(coord: CallCoordinator, p: DiscoveredPlugin) -> bool {
-    if coord.safe_mode || p.passive || coord_plugin_disabled(coord.clone(), p.name.clone()) {
+    if coord.safe_mode || p.passive || disabled_list_contains(coord.disabled_plugins, p.name) {
         return false
     }
     // Python-host workers need a ready host; native backends bypass this check.
     coord.python_host_ready || p.has_native_backend
 }
 
-priv fn plugin_retry_allowed(coord: CallCoordinator, name: str, now_ns: u64) -> bool {
-    match plugin_restart_state(coord, name) {
+priv fn plugin_retry_allowed(restarts: Vec<PluginRestartState>, name: str, now_ns: u64) -> bool {
+    match restart_state_idx(restarts, name) {
         .None => true,
-        .Some(st) => {
-            if st.tripped {
+        .Some(idx) => {
+            if restarts[idx].tripped {
                 return false
             }
-            st.next_retry_at_ns == 0u64 || now_ns >= st.next_retry_at_ns
+            restarts[idx].next_retry_at_ns == 0u64 || now_ns >= restarts[idx].next_retry_at_ns
         }
     }
 }
@@ -284,16 +297,78 @@ priv fn reconcile_needed(
         }
     }
     for i in 0u64..coord.plugins.len() {
-        let p = coord.plugins[i].clone()
-        if !plugin_should_run(coord.clone(), p.clone()) {
+        if !plugin_should_run(coord, coord.plugins[i]) {
             continue
         }
-        if !worker_matches_catalog(workers, p.clone()) {
-            if plugin_retry_allowed(coord.clone(), p.name.clone(), now_ns)
-                || worker_present(workers, p.name.clone())
+        if !worker_matches_catalog(workers, coord.plugins[i]) {
+            if plugin_retry_allowed(coord.plugin_restarts, coord.plugins[i].name, now_ns)
+                || worker_present(workers, coord.plugins[i].name)
             {
                 return true
             }
+        }
+    }
+    false
+}
+
+/// Returns the next monotonic deadline at which reconciliation must run (immediate for dirty
+/// catalog/reload/dead worker, short poll for `starting` workers, or earliest backoff retry
+/// deadline), or `None` when the live worker table matches the catalog.
+pub fn reconcile_next_deadline_ns(
+    coord: CallCoordinator,
+    workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> Option<u64> {
+    if coord.plugin_mutation_dirty || coord.plugin_reload_pending.len() > 0u64 {
+        return .Some(now_ns)
+    }
+    let earliest: Option<u64> = .None
+    for i in 0u64..workers.len_linear() {
+        if workers.items[i].dead {
+            return .Some(now_ns)
+        }
+        if workers.items[i].state == "starting" {
+            let probe_due = sat_add_ns(now_ns, 2_000_000u64)
+            earliest = match earliest {
+                .None => .Some(probe_due),
+                .Some(cur) => .Some(if probe_due < cur { probe_due } else { cur }),
+            }
+        }
+    }
+    for i in 0u64..coord.plugins.len() {
+        if !plugin_should_run(coord, coord.plugins[i]) {
+            continue
+        }
+        if !worker_matches_catalog(workers, coord.plugins[i]) {
+            if worker_present(workers, coord.plugins[i].name) {
+                return .Some(now_ns)
+            }
+            match restart_state_idx(coord.plugin_restarts, coord.plugins[i].name) {
+                .None => return .Some(now_ns),
+                .Some(idx) => {
+                    if coord.plugin_restarts[idx].tripped {
+                        continue
+                    }
+                    let retry_at = coord.plugin_restarts[idx].next_retry_at_ns
+                    if retry_at == 0u64 || now_ns >= retry_at {
+                        return .Some(now_ns)
+                    }
+                    earliest = match earliest {
+                        .None => .Some(retry_at),
+                        .Some(cur) => .Some(if retry_at < cur { retry_at } else { cur }),
+                    }
+                }
+            }
+        }
+    }
+    earliest
+}
+
+/// True when any live worker currently has an unanswered IPC call on the wire.
+pub fn has_in_flight_worker_calls(workers: Vec<PluginWorker>) -> bool {
+    for i in 0u64..workers.len_linear() {
+        if !workers.items[i].dead && workers.items[i].in_flight_calls > 0u64 {
+            return true
         }
     }
     false
@@ -367,7 +442,7 @@ pub fn reconcile_plugin_workers_at(
     storage.SafeFs,
 } {
     advance_starting_workers(mut coord, mut workers, now_ns)
-    if !reconcile_needed(coord.clone(), workers, now_ns) {
+    if !reconcile_needed(coord, workers, now_ns) {
         return
     }
     let reloaded_list = coord.plugin_reload_pending.clone()
@@ -382,11 +457,11 @@ pub fn reconcile_plugin_workers_at(
         let name = w.info.name.clone()
         let dead = w.dead
         let crash_recorded = w.crash_recorded
-        let reloaded = coord_reload_wanted(coord.clone(), name.clone())
-        let catalog_opt = coord_plugin_by_name(coord.clone(), name.clone())
+        let reloaded = coord_reload_wanted(coord.plugin_reload_pending, name)
+        let catalog_opt = coord_plugin_by_name(coord, name)
         let desc_changed = match catalog_opt.clone() {
             .None => false,
-            .Some(p) => plugin_descriptor_changed(w.info.clone(), p),
+            .Some(p) => plugin_descriptor_changed(w.info, p),
         }
         if desc_changed {
             clear_plugin_restart(mut coord, name.clone())
@@ -396,12 +471,12 @@ pub fn reconcile_plugin_workers_at(
             || reloaded
             || match catalog_opt.clone() {
                 .None => true,
-                .Some(p) => desc_changed || !plugin_should_run(coord.clone(), p),
+                .Some(p) => desc_changed || !plugin_should_run(coord, p),
             }
         if stop {
             if dead && !crash_recorded && !reloaded && !desc_changed {
                 if catalog_opt is .Some(p) {
-                    if plugin_should_run(coord.clone(), p) {
+                    if plugin_should_run(coord, p) {
                         record_plugin_crash(
                             mut coord,
                             name.clone(),
@@ -425,21 +500,21 @@ pub fn reconcile_plugin_workers_at(
     coord.plugin_reload_pending = Vec.new<str>()
     for i in 0u64..coord.plugins.len() {
         let p = coord.plugins[i].clone()
-        if !plugin_should_run(coord.clone(), p.clone()) {
+        if !plugin_should_run(coord, p) {
             plugin_failure_clear(mut coord, p.name.clone())
             clear_plugin_restart(mut coord, p.name.clone())
             continue
         }
-        if worker_present(workers, p.name.clone()) {
+        if worker_present(workers, p.name) {
             continue
         }
-        if !plugin_retry_allowed(coord.clone(), p.name.clone(), now_ns) {
+        if !plugin_retry_allowed(coord.plugin_restarts, p.name, now_ns) {
             // The first unexpected exit gets one immediate recovery attempt when there has been
             // no startup failure and no crash-loop trip yet; later crashes honour full backoff.
-            let first_exit = match plugin_restart_state(coord.clone(), p.name.clone()) {
-                .Some(st) => !st.tripped
-                    && st.startup_failures == 0u64
-                    && st.recent_crashes_ns.len() <= 1u64,
+            let first_exit = match restart_state_idx(coord.plugin_restarts, p.name) {
+                .Some(idx) => !coord.plugin_restarts[idx].tripped
+                    && coord.plugin_restarts[idx].startup_failures == 0u64
+                    && coord.plugin_restarts[idx].recent_crashes_ns.len() <= 1u64,
                 .None => false,
             }
             if !first_exit {
@@ -447,7 +522,7 @@ pub fn reconcile_plugin_workers_at(
             }
         }
         coord.plugin_generation = coord.plugin_generation + 1u64
-        match start_plugin_worker(cfg.clone(), p.clone(), coord.plugin_generation, now_ns) {
+        match start_plugin_worker(cfg, p, coord.plugin_generation, now_ns) {
             .Ok(w) => {
                 workers.push_linear(move w)
             }
@@ -546,5 +621,5 @@ test "W3-2.9 crash backoff escalates, resets after stability window, and trips b
     }
     assert plugin_is_tripped(coord.clone(), "Flaky")
     assert !plugin_is_backing_off(coord.clone(), "Flaky")
-    assert !plugin_retry_allowed(coord, "Flaky", t0 + 1_000_000_000_000u64)
+    assert !plugin_retry_allowed(coord.plugin_restarts, "Flaky", t0 + 1_000_000_000_000u64)
 }

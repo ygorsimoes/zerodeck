@@ -69,12 +69,20 @@ priv fn rt_env(run_id: str) -> EnvironmentInfo {
             reason: .None,
         },
         host: HostInfo {
+            hostname: .Some("test-host".clone()),
             kernel: .Some("6.1.0-test".clone()),
             os: .Some("Test OS".clone()),
             arch: .Some("x86_64".clone()),
             cpus: .Some(8u64),
             mem_total_kib: .Some(16384u64),
             missing: [],
+            reason: .None,
+        },
+        build: BuildInfo {
+            commit: .Some("0123456789abcdef0123456789abcdef01234567".clone()),
+            binary_path: .Some("/tmp/zerodeckd".clone()),
+            binary_digest: .Some("blake3:deadbeef".clone()),
+            binary_size_bytes: .Some(1024u64),
             reason: .None,
         },
         uid: 1000u64,
@@ -328,6 +336,7 @@ test "environment JSON carries schema_version 1 fields and null plus reason for 
     assert rt_str(toolchain, "blood_version") == "blood 0.0.24"
 
     let host = rt_field(doc.clone(), "host")
+    assert rt_str(host.clone(), "hostname") == "test-host"
     assert rt_field(host.clone(), "kernel") is .Null
     assert rt_str(host.clone(), "os") == "Test OS"
     assert rt_str(host.clone(), "arch") == "x86_64"
@@ -352,6 +361,12 @@ test "environment JSON carries schema_version 1 fields and null plus reason for 
     let transport = rt_field(doc, "transport")
     assert rt_str(transport.clone(), "backend") == "native-pkg-http"
     assert rt_str(transport, "description").len() > 0u64
+
+    let build = rt_field(doc, "build")
+    assert rt_str(build.clone(), "commit") == "0123456789abcdef0123456789abcdef01234567"
+    assert rt_str(build.clone(), "binary_path") == "/tmp/zerodeckd"
+    assert rt_str(build.clone(), "binary_digest") == "blake3:deadbeef"
+    assert rt_u64(build, "binary_size_bytes") == 1024u64
 }
 
 

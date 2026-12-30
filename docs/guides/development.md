@@ -213,7 +213,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just test-qualification` | Packaged archive qualification (requires root + archive env vars; `linux/x86_64`) |
 | `just fuzz [target] [sec]` | Run a Blood VM `--fuzz` campaign on one target (default `packages/runtime/ws_session` `60`) via `tools/fuzz-check.py` (fails on `executed=0`, `failed>0`, or `refused>0`) |
 | `just fuzz-all [sec]` | Independently run `packages/platform/archives` (`--seeds 1:8` and `--fuzz <sec>s`) and `packages/runtime/ws_session` (`--fuzz <sec>s`), failing if any lane executes 0 tests, refuses, or fails |
-| `just perf` / `perf-workload` | Build `--release` daemon and run `deploy/perf/measure.sh` / `workload.py` |
+| `just perf` / `perf-workload` | Compatibility aliases that run the native `zerodeck-bench` smoke profile (`all` / `rpc`); `just bench-baseline` captures commit, binary digest and host metadata under `bench/results/` |
 | `just docs-links` | Check Markdown relative links, local fragments, and required pages |
 | `just clean` | Stop dev daemon, remove `.dev-home/`, compose services/volumes, `.blood/`, and `.dev-homebrew/` |
 

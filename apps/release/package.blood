@@ -21,6 +21,7 @@ Package {
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
         Dep { name: "network_policy", caps: [] }
         Dep { name: "semver", source: .Blood, caps: [] }
         Dep { name: "tar", source: .Blood, caps: [] }

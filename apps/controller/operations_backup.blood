@@ -57,17 +57,7 @@ pub fn ops_tar_set_checksum(mut hb: [u8]) {
     hb[155u64] = 32u8
 }
 
-priv fn ops_tar_header(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -> Result<Vec<u8>, OpError> {
-    if name.len() == 0u64 || name.len() > 100u64 {
-        return .Err(op_fail("archive entry name is too long: ${name}"))
-    }
-    for i in 0u64..name.len() {
-        if name.byte(i) == 0u8 {
-            return .Err(op_fail("archive entry name contains NUL"))
-        }
-    }
-    let hdr = std.bytes.Bytes.zeroed(512u64)
-    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+priv fn ops_tar_fill_header(mut hb: [u8], name: str, size: u64, mode: u32, flag: u8, mtime: u64) {
     let nb: [u8] = name
     ops_put_bytes_at(mut hb, 0u64, nb)
     ops_tar_octal(mut hb, 100u64, 8u64, (mode & 0o777u32).to_u64())
@@ -79,6 +69,20 @@ priv fn ops_tar_header(name: str, size: u64, mode: u32, flag: u8, mtime: u64) ->
     let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
     ops_put_bytes_at(mut hb, 257u64, magic)
     ops_tar_set_checksum(mut hb)
+}
+
+priv fn ops_tar_header(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -> Result<Vec<u8>, OpError> {
+    if name.len() == 0u64 || name.len() > 100u64 {
+        return .Err(op_fail("archive entry name is too long: ${name}"))
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return .Err(op_fail("archive entry name contains NUL"))
+        }
+    }
+    let hdr = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    ops_tar_fill_header(mut hb, name, size, mode, flag, mtime)
     .Ok(std.bytes.Bytes.into_vec(move hdr))
 }
 
@@ -145,7 +149,12 @@ priv fn ops_tar_headers(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
+/// Streaming read/write chunk for regular file payloads and archive verification.
 const OPS_BACKUP_CHUNK_BYTES: u64 = 65_536u64
+/// TAR bytes accumulated before one gzip member is emitted. Blood 0.0.28 only exposes one-shot
+/// gzip compression (`std.compress.gzip` has no streaming encoder), so larger members reduce
+/// per-member header/CRC/deflate re-initialization while keeping memory bounded to a few MiB.
+const OPS_BACKUP_GZIP_CHUNK_BYTES: u64 = 4_194_304u64
 const OPS_BACKUP_MAX_ENTRIES: u64 = 100_000u64
 
 priv fn ops_backup_tar_limits() -> archives.TarLimits {
@@ -265,8 +274,8 @@ priv fn ops_backup_stream_new() -> OpsBackupStream {
         out_pos: 0u64,
         tar_bytes: 0u64,
         entries: 0u64,
-        tar_buf: Vec.with_capacity<u8>(OPS_BACKUP_CHUNK_BYTES),
-        gz_buf: Vec.with_capacity<u8>(OPS_BACKUP_CHUNK_BYTES),
+        tar_buf: Vec.with_capacity<u8>(OPS_BACKUP_GZIP_CHUNK_BYTES),
+        gz_buf: Vec.with_capacity<u8>(OPS_BACKUP_GZIP_CHUNK_BYTES),
         file_buf: std.bytes.Bytes.with_capacity(OPS_BACKUP_CHUNK_BYTES),
         scratch: std.compress.deflate.CompressScratch.new(),
         hasher: hash.Sha256.new(),
@@ -277,7 +286,7 @@ priv fn ops_backup_flush(fd: std.os.Fd, mut bw: OpsBackupStream, force: bool) ->
     if bw.tar_buf.len() == 0u64 {
         return .Ok(())
     }
-    if !force && bw.tar_buf.len() < OPS_BACKUP_CHUNK_BYTES {
+    if !force && bw.tar_buf.len() < OPS_BACKUP_GZIP_CHUNK_BYTES {
         return .Ok(())
     }
     bw.gz_buf.clear()
@@ -301,8 +310,8 @@ priv fn ops_backup_flush(fd: std.os.Fd, mut bw: OpsBackupStream, force: bool) ->
 priv fn ops_backup_push_bytes(fd: std.os.Fd, mut bw: OpsBackupStream, data: [u8]) -> Result<(), OpError> needs { std.sys.Fs } {
     let off = 0u64
     while off < data.len {
-        let avail = if bw.tar_buf.len() < OPS_BACKUP_CHUNK_BYTES {
-            OPS_BACKUP_CHUNK_BYTES - bw.tar_buf.len()
+        let avail = if bw.tar_buf.len() < OPS_BACKUP_GZIP_CHUNK_BYTES {
+            OPS_BACKUP_GZIP_CHUNK_BYTES - bw.tar_buf.len()
         } else {
             0u64
         }
@@ -314,7 +323,7 @@ priv fn ops_backup_push_bytes(fd: std.os.Fd, mut bw: OpsBackupStream, data: [u8]
         let take = if rem < avail { rem } else { avail }
         bw.tar_buf.push_bytes(data[off..off + take])
         off = off + take
-        if bw.tar_buf.len() >= OPS_BACKUP_CHUNK_BYTES {
+        if bw.tar_buf.len() >= OPS_BACKUP_GZIP_CHUNK_BYTES {
             ops_backup_flush(fd, mut bw, true)?
         }
     }
@@ -322,10 +331,10 @@ priv fn ops_backup_push_bytes(fd: std.os.Fd, mut bw: OpsBackupStream, data: [u8]
 }
 
 priv fn ops_backup_push_zeros(fd: std.os.Fd, mut bw: OpsBackupStream, count: u64) -> Result<(), OpError> needs { std.sys.Fs } {
-    let zeros: [u8; 512] = [0u8; 512]
+    let zeros: [u8; 4096] = [0u8; 4096]
     let left = count
     while left > 0u64 {
-        let take = if left < 512u64 { left } else { 512u64 }
+        let take = if left < 4096u64 { left } else { 4096u64 }
         ops_backup_push_bytes(fd, mut bw, zeros[0u64..take])?
         left = left - take
     }
@@ -355,6 +364,47 @@ priv fn ops_backup_reserve_entry(mut bw: OpsBackupStream, header_bytes: u64, siz
     .Ok(())
 }
 
+/// Appends one validated TAR entry header. Short names are encoded directly into the pending
+/// TAR chunk (no per-entry Vec allocation); PAX headers for long names use the shared encoder.
+priv fn ops_backup_append_header(
+    fd: std.os.Fd,
+    mut bw: OpsBackupStream,
+    name: str,
+    size: u64,
+    mode: u32,
+    flag: u8,
+    mtime: u64,
+) -> Result<(), OpError> needs { std.sys.Fs } {
+    let is_dir = flag == 53u8
+    let payload = if is_dir { 0u64 } else { size }
+    if name.len() == 0u64 {
+        return .Err(op_fail("archive entry name is empty"))
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return .Err(op_fail("archive entry name contains NUL"))
+        }
+    }
+    if name.len() <= 100u64 {
+        ops_backup_reserve_entry(mut bw, 512u64, payload, is_dir)?
+        if OPS_BACKUP_GZIP_CHUNK_BYTES - bw.tar_buf.len() < 512u64 {
+            ops_backup_flush(fd, mut bw, true)?
+        }
+        let start = bw.tar_buf.len()
+        bw.tar_buf.resize_u8(start + 512u64, 0u8)
+        let hb: [u8] = bw.tar_buf.slice_mut(start, start + 512u64)
+        ops_tar_fill_header(mut hb, name, payload, mode, flag, mtime)
+        if bw.tar_buf.len() >= OPS_BACKUP_GZIP_CHUNK_BYTES {
+            ops_backup_flush(fd, mut bw, true)?
+        }
+        return .Ok(())
+    }
+    let header = ops_tar_headers(name, payload, mode, flag, mtime)?
+    ops_backup_reserve_entry(mut bw, header.len(), payload, is_dir)?
+    ops_backup_push_bytes(fd, mut bw, header.view_of())?
+    .Ok(())
+}
+
 priv fn ops_backup_append_bytes(
     fd: std.os.Fd,
     mut bw: OpsBackupStream,
@@ -366,9 +416,7 @@ priv fn ops_backup_append_bytes(
 ) -> Result<(), OpError> needs { std.sys.Fs } {
     let is_dir = flag == 53u8
     let safe_mode = ops_backup_safe_mode(mode, is_dir)
-    let header = ops_tar_headers(path.clone(), if is_dir { 0u64 } else { data.len }, safe_mode, flag, mtime)?
-    ops_backup_reserve_entry(mut bw, header.len(), data.len, is_dir)?
-    ops_backup_push_bytes(fd, mut bw, header.view_of())?
+    ops_backup_append_header(fd, mut bw, path, if is_dir { 0u64 } else { data.len }, safe_mode, flag, mtime)?
     if !is_dir {
         ops_backup_push_bytes(fd, mut bw, data)?
         let pad = ops_pad_for_tar(data.len)
@@ -417,9 +465,7 @@ priv fn ops_backup_append_file_stream(
     }
     let file_size = st.len
     let safe_mode = ops_backup_safe_mode(st.mode.to_u32(), false)
-    let header = ops_tar_headers(rel.clone(), file_size, safe_mode, 48u8, 0u64)?
-    ops_backup_reserve_entry(mut bw, header.len(), file_size, false)?
-    ops_backup_push_bytes(fd, mut bw, header.view_of())?
+    ops_backup_append_header(fd, mut bw, rel, file_size, safe_mode, 48u8, 0u64)?
     let off = 0u64
     while off < file_size {
         let rem = file_size - off
@@ -470,14 +516,21 @@ priv fn ops_tar_append_tree(
         .Ok(v) => v,
         .Err(_) => return .Err(op_fail("cannot read backup tree '${dir}'")),
     }
-    let names = Vec.with_capacity<str>(entries.len())
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
     for entry in entries {
-        names.push(entry.name.clone())
-    }
-    names.sort()
-    for name in names {
-        let rel = if relative.len() == 0u64 { name.clone() } else { "${relative}/${name}" }
+        let rel = if relative.len() == 0u64 { entry.name.clone() } else { "${relative}/${entry.name}" }
         let path = host.path_join(root_dir, rel.clone())
+        if entry.kind is .Symlink {
+            return .Err(op_fail("refusing to archive the symlink ${path}"))
+        }
+        if entry.kind is .File {
+            // `list` already reported a regular file; open+stat_fd validates kind/mode/size
+            // without a redundant lstat before the open.
+            ops_backup_append_file_stream(fd, mut bw, rel, path)?
+            continue
+        }
         let .Some(st) = doc_lstat_opt(path.clone()) else {
             return .Err(op_fail("cannot inspect '${path}'"))
         }
@@ -488,7 +541,7 @@ priv fn ops_tar_append_tree(
             ops_backup_append_bytes(fd, mut bw, rel.clone(), st.mode.to_u32(), 53u8, 0u64, b"")?
             ops_tar_append_tree(fd, mut bw, root_dir, rel)?
         } else if st.kind is .File {
-            ops_backup_append_file_stream(fd, mut bw, rel.clone(), path.clone())?
+            ops_backup_append_file_stream(fd, mut bw, rel, path)?
         } else {
             return .Err(op_fail("refusing to archive the special file ${path}"))
         }

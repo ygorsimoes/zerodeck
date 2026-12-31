@@ -175,7 +175,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("apps/policy", gp_str_list(["binfmt", "contracts"])),
         g_set("apps/recover", gp_str_list(["recover_reader"])),
         g_set("apps/release", gp_str_list([
-            "archives", "contracts", "dns_native", "hash", "gateway_fetch", "host",
+            "archives", "contracts", "dns_native", "git", "hash", "gateway_fetch", "host",
             "md", "network_policy", "semver", "tar", "tls_native", "toml", "trust_crypto",
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
@@ -284,6 +284,14 @@ priv fn g_rules() -> GraphRuleSet {
         GraphViaGrant {
             via: gp_str_list(["http", tls_io_name.clone()]),
             caps: gp_sorted_unique(gp_str_list(["Fs", "Net"])),
+        },
+        GraphViaGrant {
+            via: gp_str_list(["git", "diff"]),
+            caps: [],
+        },
+        GraphViaGrant {
+            via: gp_str_list(["git", "walk"]),
+            caps: gp_sorted_unique(gp_str_list(["Env", "Fs"])),
         },
     ]
 

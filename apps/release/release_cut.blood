@@ -52,8 +52,7 @@ priv fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         }
     }
     let plan: ReleasePlan = compute_plan_remote(
-        cfg.clone(), opts.root.clone(), opts.channel.clone(), source.clone(), opts.cliff.clone(),
-        opts.version.clone(),
+        cfg.clone(), opts.root.clone(), opts.channel.clone(), source.clone(), opts.version.clone(),
     )?
     match plan.blocked_reason.clone() {
         .Some(reason) => return .Err(reason),
@@ -98,19 +97,18 @@ priv fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
             }
             .None => plan.changelog_base_ref.clone(),
         }
-        let sections: str = cliff_output(
-            opts.root.clone(), clone.clone(), source.clone(), plan.version_base_sha.clone(),
-            plan.tag.clone(), opts.cliff.clone(), .None, opts.offline, cfg.repo.clone(),
+        let sections: str = changelog_output(
+            clone.clone(), source.clone(), plan.version_base_sha.clone(), !opts.offline,
+            cfg.repo.clone(),
         )?
         let day: str = today_utc()
         let entry: str = "## [${plan.version}](https://github.com/${cfg.repo}/compare/${previous_ref}...v${plan.version}) (${day})\n\n${sections}\n"
         let new_changelog: str = prepend_changelog(base_changelog, entry)
         ops_write_text_file(path_join(clone.clone(), "CHANGELOG.md"), new_changelog)?
     }
-    let body_template: str = ops_root_join(opts.root.clone(), "deploy/update/release-notes/body.md.tera")
-    let changes: str = cliff_output(
-        opts.root.clone(), clone.clone(), source.clone(), plan.notes_base_sha.clone(),
-        plan.tag.clone(), opts.cliff.clone(), .Some(body_template), opts.offline, cfg.repo.clone(),
+    let changes: str = release_notes_output(
+        clone.clone(), source.clone(), plan.notes_base_sha.clone(), !opts.offline,
+        cfg.repo.clone(),
     )?
     let highlights: str = read_highlights(opts.root.clone(), source.clone(), plan.version.clone())
     let body: str = compose_body(

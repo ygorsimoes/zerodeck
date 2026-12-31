@@ -1,4 +1,4 @@
-/// Captured subprocess execution helper for git, docker, node and git-cliff.
+/// Captured subprocess execution helper for git, docker and node.
 namespace release
 
 /// Captured exit code and stdout/stderr of one finished subprocess.

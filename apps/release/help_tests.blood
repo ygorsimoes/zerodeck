@@ -6,12 +6,13 @@ test "subcommand help returns specific usage distinct from root help" {
     assert root_help.contains("Usage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]")
     assert subcommand_help_text([]) == .Some(root_help.clone())
 
-    let cases: [str; 30] = [
+    let cases: [str; 31] = [
         "pin",
         "versions",
         "archive",
         "assets",
         "body",
+        "changelog",
         "package",
         "manifest",
         "plan",

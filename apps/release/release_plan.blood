@@ -8,7 +8,6 @@ priv fn compute_plan_remote(
     root: str,
     channel: str,
     source: str,
-    cliff: str,
     explicit_version: Option<str>,
 ) -> Result<ReleasePlan, str>
     needs {
@@ -174,7 +173,7 @@ priv fn compute_plan_remote(
     }
 
     let next_stable_mut: str = bumped_version(
-        root.clone(), source.clone(), version_base_sha.clone(), stable_floor.clone(), cliff.clone(),
+        root.clone(), source.clone(), version_base_sha.clone(), stable_floor.clone(),
     )?
     if stable_greater(floor.clone(), next_stable_mut.clone()) {
         next_stable_mut = floor.clone()

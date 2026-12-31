@@ -138,8 +138,7 @@ priv fn run_publish_command(
             }
         }
         let version_opt: Option<str> = optional_arg(args, "--version")
-        let cliff: str = env_first(["ZERODECK_CLIFF_BIN", "GIT_CLIFF_BIN"], "git-cliff")
-        match compute_plan_remote(cfg, globals.root.clone(), channel, source, cliff, version_opt) {
+        match compute_plan_remote(cfg, globals.root.clone(), channel, source, version_opt) {
             .Ok(plan) => {
                 let text: str = write_plan_json(plan)
                 match optional_arg(args, "--output") {
@@ -170,7 +169,6 @@ priv fn run_publish_command(
         let version: Option<str> = optional_arg(args, "--version")
         let tag: Option<str> = optional_arg(args, "--tag")
         let offline: bool = arg_present(args, "--offline")
-        let cliff: str = env_first(["ZERODECK_CLIFF_BIN", "GIT_CLIFF_BIN"], "git-cliff")
         let opts = CutOptions {
             root: globals.root.clone(),
             channel,
@@ -179,7 +177,6 @@ priv fn run_publish_command(
             version,
             tag,
             offline,
-            cliff,
         }
         match cut_release(cfg, opts) {
             .Ok(outcome) => write_stdout(cut_outcome_json(outcome).trim().clone()),

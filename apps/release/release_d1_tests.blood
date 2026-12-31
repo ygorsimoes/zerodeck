@@ -722,8 +722,6 @@ priv fn d1_seed_release_repo(base: str) -> (str, str, str) needs { std.sys.Fs, s
     d1_write_text("${root}/packages/contracts/version.blood", contract)
     d1_write_text("${root}/apps/recover/version.blood", recover)
     d1_write_text("${root}/apps/release/package.blood", "Package {\n    name: \"release\"\n    version: \"${key_version}\"\n}\n")
-    d1_write_text("${root}/cliff.toml", "# fixture cliff config\n")
-    d1_write_text("${root}/deploy/update/release-notes/body.md.tera", "{{ changes }}\n")
     d1_write_text("${root}/CHANGELOG.md", "# Changelog\n\n## [0.1.7](https://example.invalid/compare/v0.1.6...v0.1.7) (2026-01-01)\n\n### Features\n\n* old\n")
     let _ = d1_git(root.clone(), ["add", "-A"])
     let _ = d1_git(root.clone(), ["commit", "--quiet", "-m", "chore: baseline"])
@@ -745,20 +743,6 @@ priv fn d1_seed_release_repo(base: str) -> (str, str, str) needs { std.sys.Fs, s
     (root, source_sha, base_sha)
 }
 
-priv fn d1_fake_cliff_script(base: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let path: str = "${base}/fake-git-cliff"
-    let text: str = "#!/bin/sh\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"--bumped-version\" ]; then echo \"zerodeck-baseline/v0.1.8\"; exit 0; fi\ndone\ncase \"$$*\" in\n  *--body-file*) printf '### Features\\n\\n- New release feature\\n' ;;\n  *) printf '### Features\\n\\n* New release feature\\n' ;;\nesac\n"
-    d1_script(path.clone(), text)
-    path
-}
-
-priv fn d1_fake_cliff_version(base: str, version: str) -> str needs { std.sys.Fs, std.test.Asserts } {
-    let path: str = "${base}/fake-git-cliff-${version}"
-    let text: str = "#!/bin/sh\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"--bumped-version\" ]; then echo \"zerodeck-baseline/v${version}\"; exit 0; fi\ndone\ncase \"$$*\" in\n  *--body-file*) printf '### Features\\n\\n- New release feature\\n' ;;\n  *) printf '### Features\\n\\n* New release feature\\n' ;;\nesac\n"
-    d1_script(path.clone(), text)
-    path
-}
-
 priv fn d1_seed_first_release_repo(base: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts, std.sys.Env } {
     let origin: str = "${base}/origin.git"
     let root: str = "${base}/repo"
@@ -778,8 +762,6 @@ priv fn d1_seed_first_release_repo(base: str) -> (str, str, str) needs { std.sys
     d1_write_text("${root}/packages/contracts/version.blood", contract)
     d1_write_text("${root}/apps/recover/version.blood", recover)
     d1_write_text("${root}/apps/release/package.blood", "Package {\n    name: \"release\"\n    version: \"${key_version}\"\n}\n")
-    d1_write_text("${root}/cliff.toml", "# fixture cliff config\n")
-    d1_write_text("${root}/deploy/update/release-notes/body.md.tera", "{{ changes }}\n")
     d1_write_text("${root}/CHANGELOG.md", "# Changelog\n\n## [0.1.0](https://example.invalid/compare/v0.0.0...v0.1.0) (2026-01-01)\n")
     let _ = d1_git(root.clone(), ["add", "-A"])
     let _ = d1_git(root.clone(), ["commit", "--quiet", "-m", "chore: declare 0.1.0"])
@@ -830,7 +812,6 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, base_sha) = d1_seed_release_repo(base.clone())
-        let cliff: str = d1_fake_cliff_script(base.clone())
         let releases_json: str = d1_releases_json_one(100u64, "v0.1.7", false, false, true, "[]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
@@ -840,7 +821,7 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
         }
         let result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener, releases_json.clone(), 404u16) }
-            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable", source_sha.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -884,7 +865,7 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
         }
         let beta_result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener2, releases_json.clone(), 404u16) }
-            let res = compute_plan_remote(cfg2, root.clone(), "beta", source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg2, root.clone(), "beta", source_sha.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -898,7 +879,7 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
             .Err(err) => std.test.fail_msg("beta plan: ${err}"),
         }
         // Invalid inputs fail before any network call.
-        assert compute_plan_remote(cfg.clone(), root, "nightly", source_sha, cliff, .None) is .Err(_)
+        assert compute_plan_remote(cfg.clone(), root, "nightly", source_sha, .None) is .Err(_)
     }
 }
 
@@ -908,7 +889,6 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, base_sha) = d1_seed_first_release_repo(base.clone())
-        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0")
 
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
@@ -918,7 +898,7 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
         }
         let stable_result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener, "[]", 404u16) }
-            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable", source_sha.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -955,7 +935,7 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
         }
         let beta_result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener2, "[]", 404u16) }
-            let res = compute_plan_remote(cfg2, root.clone(), "beta", source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg2, root.clone(), "beta", source_sha.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -979,7 +959,6 @@ test "D1 plan returns a blocked plan for an empty repeat once stable v0.1.0 is p
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, _) = d1_seed_first_release_repo(base.clone())
         let _ = d1_git(root.clone(), ["tag", "v0.1.0", source_sha.clone()])
-        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0")
         let releases_json: str = d1_releases_json_one(100u64, "v0.1.0", false, false, true, "[]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
@@ -989,7 +968,7 @@ test "D1 plan returns a blocked plan for an empty repeat once stable v0.1.0 is p
         }
         let result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan_n(listener, releases_json.clone(), 404u16, 1u64) }
-            let res = compute_plan_remote(cfg, root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg, root.clone(), "stable", source_sha.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -1013,7 +992,6 @@ test "D1 plan allows stable v0.1.0 promotion after only a beta release exists" {
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, _) = d1_seed_first_release_repo(base.clone())
-        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0")
         let releases_json: str = d1_releases_json_one(101u64, "v0.1.0-beta.1", false, true, true, "[]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
@@ -1023,7 +1001,7 @@ test "D1 plan allows stable v0.1.0 promotion after only a beta release exists" {
         }
         let result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener, releases_json.clone(), 404u16) }
-            let res = compute_plan_remote(cfg, root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg, root.clone(), "stable", source_sha.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -1104,7 +1082,6 @@ test "D1 cut creates tag-only commit, draft and pipeline dispatch over loopback 
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, baseline_sha) = d1_seed_release_repo(base.clone())
-        let cliff: str = d1_fake_cliff_script(base.clone())
         let releases_json: str = d1_releases_json_one(100u64, "v0.1.7", false, false, true, "[]")
         let create_capture: str = "${base}/create.json"
         let dispatch_capture: str = "${base}/dispatch.json"
@@ -1122,7 +1099,6 @@ test "D1 cut creates tag-only commit, draft and pipeline dispatch over loopback 
             version: .None,
             tag: .None,
             offline: true,
-            cliff,
         }
         let result: Result<CutOutcome, str> = scope {
             let server = fork { d1_serve_cut(listener, releases_json.clone(), create_capture.clone(), dispatch_capture.clone()) }
@@ -1166,6 +1142,8 @@ test "D1 cut creates tag-only commit, draft and pipeline dispatch over loopback 
         assert created_text.contains("\"body\":\"# ZeroDeck v0.1.8")
         assert created_text.contains("<!-- zerodeck-assets -->")
         assert created_text.contains("compare/v0.1.7...v0.1.8")
+        assert created_text.contains("### ✨ Features")
+        assert created_text.contains("- New release feature")
         let target_commit: str = match ops_json_str(created_doc.clone(), "target_commitish") { .Some(v) => v, .None => "" }
         assert target_commit.len == 40u64
 

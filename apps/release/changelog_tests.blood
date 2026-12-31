@@ -1,0 +1,165 @@
+/// Tests for the native `pkg/git` changelog renderer and version bump policy.
+namespace release
+
+priv fn ct_run(program: str, args: [str]) -> ProcOutput needs { std.sys.Process, std.test.Asserts } {
+    match run_program(program.clone(), args) {
+        .Ok(out) => out,
+        .Err(err) => {
+            std.test.fail_msg("run ${program}: ${err}")
+            ProcOutput { code: 1i32, stdout: "", stderr: err }
+        }
+    }
+}
+
+priv fn ct_git(root: str, args: [str]) -> ProcOutput needs { std.sys.Process, std.test.Asserts } {
+    let full: Vec<str> = ["-C", root.clone()]
+    for a in args {
+        full.push(a.clone())
+    }
+    ct_run("git", full)
+}
+
+priv fn ct_commit(
+    root: str,
+    message: str,
+    timestamp: str,
+) needs { std.sys.Process, std.test.Asserts } {
+    let script: str = "cd \"$1\" && GIT_AUTHOR_DATE=\"$2\" GIT_COMMITTER_DATE=\"$2\" git commit --quiet --allow-empty -m \"$3\""
+    let out: ProcOutput = ct_run(
+        "sh", ["-c", script.clone(), "sh", root.clone(), timestamp.clone(), message.clone()],
+    )
+    assert out.success()
+}
+
+priv fn ct_init_repo(root: str, tag: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    try {
+        std.sys.Fs.make_dir_all(root.clone())?
+    } catch {
+        e => std.test.fail_msg("mkdir ${root}: ${e.kind}"),
+    }
+    assert ct_git(root.clone(), ["init", "--quiet", "--initial-branch=main"]).success()
+    assert ct_git(root.clone(), ["config", "user.name", "test"]).success()
+    assert ct_git(root.clone(), ["config", "user.email", "test@example.com"]).success()
+    ct_commit(root.clone(), "chore: baseline", "2025-01-01T00:00:00Z")
+    assert ct_git(root, ["tag", tag.clone()]).success()
+}
+
+priv fn ct_commit_at(
+    root: str,
+    n: u64,
+    message: str,
+) needs { std.sys.Process, std.test.Asserts } {
+    let secs: u64 = n + 1u64
+    let tens: u64 = secs / 10u64
+    let ones: u64 = secs % 10u64
+    let stamp: str = "2025-01-02T00:00:${tens}${ones}Z".clone()
+    ct_commit(root, message, stamp)
+}
+
+test "changelog renders cliff.toml groups, order, scopes, and links" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-changelog")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        ct_init_repo(root.clone(), "v1.0.0".clone())
+        ct_commit_at(root.clone(), 1u64, "feat(ui): first feature (#10)")
+        ct_commit_at(root.clone(), 2u64, "fix: second fix (#11)")
+        ct_commit_at(root.clone(), 3u64, "perf(core): third perf")
+        ct_commit_at(root.clone(), 4u64, "docs: fourth docs")
+        ct_commit_at(root.clone(), 5u64, "revert: fifth revert")
+        ct_commit_at(root.clone(), 6u64, "feat(security): sixth security (#12)")
+        ct_commit_at(root.clone(), 7u64, "fix(security): seventh security fix")
+        ct_commit_at(root.clone(), 8u64, "feat(release): eighth release tooling (#13)")
+        ct_commit_at(root.clone(), 9u64, "chore: skipped chore")
+        ct_commit_at(root.clone(), 10u64, "refactor!: breaking refactor")
+        ct_commit_at(root.clone(), 11u64, "not conventional")
+        ct_commit_at(root.clone(), 12u64, "feat(scope)!: breaking feature")
+        ct_commit_at(root.clone(), 13u64, "fix(a/b): scope with slash")
+        ct_commit_at(root.clone(), 14u64, "feat: hello WORLD foo")
+        ct_commit_at(root.clone(), 15u64, "FEAT: uppercase type")
+        ct_commit_at(root.clone(), 16u64, "chore!: breaking chore")
+
+        let expected: str = "\n\n### ⏪ Reverts\n\n* Fifth revert\n\n\n\n### ♻️ Code Refactoring\n\n* Breaking refactor\n\n\n\n### ⚡ Performance Improvements\n\n* **core:** Third perf\n\n\n\n### ✨ Features\n\n* **ui:** First feature\n* **scope:** Breaking feature\n* Hello WORLD foo\n\n\n\n### 🐛 Bug Fixes\n\n* Second fix\n* **a/b:** Scope with slash\n\n\n\n### 📚 Documentation\n\n* Fourth docs\n\n\n\n### 🔐 Security\n\n* **security:** Sixth security\n* **security:** Seventh security fix\n\n\n\n### 🔧 Miscellaneous Chores\n\n* Breaking chore\n\n\n\n### 🛠️ Release Tooling\n\n* **release:** Eighth release tooling\n"
+
+        match changelog_output(root.clone(), "HEAD", "v1.0.0", false, "o/r") {
+            .Ok(got) => {
+                assert got == expected
+                assert !got.contains("(#10)")
+                assert !got.contains("(#13)")
+                assert !got.contains("Skipped chore")
+                assert !got.contains("Uppercase type")
+                assert !got.contains("Not conventional")
+            }
+            .Err(err) => std.test.fail_msg("offline changelog: ${err}"),
+        }
+        match changelog_output(root.clone(), "HEAD", "v1.0.0", true, "o/r") {
+            .Ok(got) => {
+                assert got.contains("([#10](https://github.com/o/r/pull/10))")
+                assert got.contains("([#11](https://github.com/o/r/pull/11))")
+                assert got.contains("([#12](https://github.com/o/r/pull/12))")
+                assert got.contains("([#13](https://github.com/o/r/pull/13))")
+                assert !got.contains("(#10)")
+            }
+            .Err(err) => std.test.fail_msg("linked changelog: ${err}"),
+        }
+        let body_expected: str = "\n\n### ⏪ Reverts\n\n- Fifth revert\n\n\n\n\n\n### ♻️ Code Refactoring\n\n- Breaking refactor\n\n\n\n\n\n### ⚡ Performance Improvements\n\n- **core:** Third perf\n\n\n\n\n\n### ✨ Features\n\n- **ui:** First feature\n- **scope:** Breaking feature\n- Hello WORLD foo\n\n\n\n\n\n### 🐛 Bug Fixes\n\n- Second fix\n- **a/b:** Scope with slash\n\n\n\n\n\n### 📚 Documentation\n\n- Fourth docs\n\n\n\n\n\n### 🔐 Security\n\n- **security:** Sixth security\n- **security:** Seventh security fix\n\n\n\n\n\n### 🔧 Miscellaneous Chores\n\n- Breaking chore\n\n\n\n\n\n<details>\n<summary>🛠️ Release Tooling</summary>\n\n\n- **release:** Eighth release tooling\n\n\n</details>\n"
+        match release_notes_output(root, "HEAD", "v1.0.0", false, "o/r") {
+            .Ok(got) => assert got == body_expected,
+            .Err(err) => std.test.fail_msg("release notes: ${err}"),
+        }
+    }
+}
+
+priv fn ct_bump(root: str, base_sha: str, version: str) -> Result<str, str> needs { std.sys.Fs } {
+    bumped_version(root.clone(), "HEAD", base_sha, version)
+}
+
+test "changelog bump policy matches pre-1.0 and post-1.0 git-cliff rules" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-bump")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base_dir: str = std.r#test.TempDir.path(td).clone()
+        let cases: [[str; 2]; 11] = [
+            ["0.1.7", "feat: a"],
+            ["0.1.7", "fix: a"],
+            ["0.1.7", "perf: a"],
+            ["0.1.7", "docs: a"],
+            ["0.1.7", "refactor!: a"],
+            ["0.1.7", "chore!: a"],
+            ["0.1.7", "deps!: a"],
+            ["0.1.7", "feat: a\n\nBREAKING CHANGE: api"],
+            ["1.2.3", "feat: a"],
+            ["1.2.3", "fix: a"],
+            ["1.2.3", "feat!: a"],
+        ]
+        let want: [str; 11] = [
+            "0.1.8", "0.1.8", "0.1.8", "0.1.7", "0.1.7", "0.1.7", "0.1.7",
+            "0.2.0", "1.3.0", "1.2.4", "2.0.0",
+        ]
+        let i: u64 = 0u64
+        while i < 11u64 {
+            let repo: str = "${base_dir}/repo${i}"
+            let version: str = cases[i][0u64].clone()
+            ct_init_repo(repo.clone(), "v${version}".clone())
+            let base_sha: str = ct_git(repo.clone(), ["rev-parse", "HEAD"]).stdout.trim().clone()
+            ct_commit_at(repo.clone(), 1u64, cases[i][1u64].clone())
+            match ct_bump(repo, base_sha, version) {
+                .Ok(got) => {
+                    if got != want[i] {
+                        std.test.fail_msg("case ${i}: expected ${want[i]}, got ${got}")
+                    }
+                }
+                .Err(err) => std.test.fail_msg("case ${i}: ${err}"),
+            }
+            i += 1u64
+        }
+        // No releasable commits leaves the baseline version unchanged.
+        let repo: str = "${base_dir}/empty"
+        ct_init_repo(repo.clone(), "v0.1.7".clone())
+        let base_sha: str = ct_git(repo.clone(), ["rev-parse", "HEAD"]).stdout.trim().clone()
+        match ct_bump(repo, base_sha, "0.1.7".clone()) {
+            .Ok(got) => assert got == "0.1.7",
+            .Err(err) => std.test.fail_msg("empty range: ${err}"),
+        }
+    }
+}

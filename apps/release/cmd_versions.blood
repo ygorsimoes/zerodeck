@@ -269,5 +269,41 @@ priv fn run_versions_command(
             .Ok(()) => write_stdout("wrote ${output}"),
             .Err(err) => fail_and_exit("body failed: ${err}"),
         }
+    } else if cmd == "changelog" {
+        let from_ref: str = require_arg(args, "--from")
+        let to_ref: str = optional_arg(args, "--to").unwrap_or("HEAD".clone())
+        let include_links: bool = !arg_present(args, "--offline")
+        let body: bool = arg_present(args, "--release-notes")
+        let rendered: Result<str, str> = if body {
+            release_notes_output(
+                globals.root.clone(), to_ref.clone(), from_ref.clone(), include_links,
+                globals.repo.clone(),
+            )
+        } else {
+            changelog_output(
+                globals.root.clone(), to_ref, from_ref, include_links, globals.repo.clone(),
+            )
+        }
+        match rendered {
+            .Ok(text) => {
+                match optional_arg(args, "--output") {
+                    .Some(path) => {
+                        let bytes: [u8] = text
+                        let res: Result<(), std.sys.IoError> = try {
+                            std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match res {
+                            .Ok(()) => write_stdout("wrote ${path}"),
+                            .Err(err) => fail_and_exit("changelog output failed: ${err.kind}"),
+                        }
+                    }
+                    .None => write_stdout(text),
+                }
+            }
+            .Err(err) => fail_and_exit("changelog failed: ${err}"),
+        }
     }
 }

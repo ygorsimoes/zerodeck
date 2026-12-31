@@ -105,7 +105,7 @@ priv fn main_run() needs {
     if cmd == "pin" {
         run_pin_command(globals, args.view_of())
     } else if cmd == "versions" || cmd == "archive" || cmd == "assets" || cmd == "manifest"
-        || cmd == "candidate" || cmd == "body" {
+        || cmd == "candidate" || cmd == "body" || cmd == "changelog" {
         run_versions_command(cmd, globals, token, args.view_of())
     } else if cmd == "package" || cmd == "doctor" {
         run_package_command(cmd, globals, token, args.view_of())

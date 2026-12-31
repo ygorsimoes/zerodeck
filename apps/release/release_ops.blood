@@ -51,16 +51,15 @@ pub struct ReleasePlan {
 }
 
 /// Inputs for cutting a release: root, channel, operation (`release|prepare|publish`),
-/// optional SHA/version/tag, offline mode and `git-cliff` binary.
+/// optional SHA/version/tag and offline mode.
 pub struct CutOptions {
-    pub root: str,
-    pub channel: str,
-    pub operation: str,
-    pub sha: Option<str>,
-    pub version: Option<str>,
-    pub tag: Option<str>,
-    pub offline: bool,
-    pub cliff: str,
+    pub root: str
+    pub channel: str
+    pub operation: str
+    pub sha: Option<str>
+    pub version: Option<str>
+    pub tag: Option<str>
+    pub offline: bool
 }
 
 /// Result of a cut or publish dispatch: tag, optional version/source/resumed fields, release id

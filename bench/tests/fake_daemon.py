@@ -5,8 +5,8 @@ It mirrors the one observable contract the lifecycle needs: printing
 `zerodeckd listening on http://<host>:<port>` after binding a real LISTEN socket.
 Modes: graceful (default), ignore-term, orphan-leader, exit-early, no-listen.
 EXT-10 note: the Blood port is blocked because `bench` exposes only one package entry (`bench.main`);
-a standalone test daemon binary would require a second workspace package and change the 45-package
-policy graph and lock surface.
+a standalone Blood test daemon binary would require a second workspace package or entry, changing the
+44-package policy graph and lock surface (tracked in B11b; kept as the documented Python blocker).
 """
 
 from __future__ import annotations

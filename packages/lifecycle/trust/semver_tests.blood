@@ -2,7 +2,7 @@
 namespace trust
 
 fn sv_ok(raw: str) -> bool {
-    parse_semver(raw.clone()).is_some()
+    primitives.parse_semver(raw.clone()).is_some()
 }
 
 test "strict SemVer 2.0.0 oracle edge vectors" {
@@ -62,14 +62,14 @@ test "strict SemVer rejects malformed core, prerelease and build vectors" {
 }
 
 test "strict SemVer build metadata is ignored for precedence" {
-    let .Some(base) = parse_semver("1.2.3".clone()) else { assert false; return }
-    let .Some(with_build) = parse_semver("1.2.3+001".clone()) else { assert false; return }
-    let .Some(other_build) = parse_semver("1.2.3+build.999".clone()) else { assert false; return }
+    let .Some(base) = primitives.parse_semver("1.2.3".clone()) else { assert false; return }
+    let .Some(with_build) = primitives.parse_semver("1.2.3+001".clone()) else { assert false; return }
+    let .Some(other_build) = primitives.parse_semver("1.2.3+build.999".clone()) else { assert false; return }
     assert cmp_semver(base.clone(), with_build.clone()) == 0i32
     assert cmp_semver(with_build, other_build) == 0i32
 
-    let .Some(pre) = parse_semver("1.2.3-alpha.1+001".clone()) else { assert false; return }
-    let .Some(release) = parse_semver("1.2.3".clone()) else { assert false; return }
+    let .Some(pre) = primitives.parse_semver("1.2.3-alpha.1+001".clone()) else { assert false; return }
+    let .Some(release) = primitives.parse_semver("1.2.3".clone()) else { assert false; return }
     assert cmp_semver(pre, release) == -1i32
 }
 

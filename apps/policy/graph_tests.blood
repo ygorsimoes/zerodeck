@@ -78,7 +78,7 @@ priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
 
 priv fn gt_errors_contain(errors: [str], needle: str) -> bool {
     for err in errors {
-        if std.text.contains(err.clone(), needle.clone()) {
+        if std.text.contains(err.clone(), needle) {
             return true
         }
     }

@@ -3,11 +3,7 @@ namespace host
 
 /// Saturating unsigned addition (`u64::MAX` on overflow).
 pub fn sat_add(a: u64, b: u64) -> u64 {
-    if a > U64_MAX - b {
-        U64_MAX
-    } else {
-        a + b
-    }
+    primitives.sat_add(a, b)
 }
 
 /// Checked unsigned addition; returns `.None` on overflow.
@@ -50,21 +46,10 @@ priv fn is_ascii_alnum(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
-}
 
 /// Validates a 64-character lowercase hex SHA-256 digest.
 pub fn is_valid_sha256(value: str) -> bool {
-    if value.len() != 64u64 {
-        return false
-    }
-    for i in 0u64..64u64 {
-        if !is_lower_hex_byte(value.byte(i)) {
-            return false
-        }
-    }
-    true
+    primitives.is_valid_sha256(value)
 }
 
 /// Validates a 64-character ASCII hex SHA-256 digest (either case).

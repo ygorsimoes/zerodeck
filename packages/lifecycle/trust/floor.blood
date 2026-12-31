@@ -120,7 +120,7 @@ priv fn check_pinned_root(
     candidate_root: str,
     kind: RootKind,
 ) -> Result<str, RejectReason> {
-    if !is_valid_sha256(candidate_root) {
+    if !primitives.is_valid_sha256(candidate_root) {
         return .Err(.InvalidDigest { field: kind.as_str(), value: candidate_root.clone() })
     }
     match existing_root {
@@ -139,10 +139,10 @@ priv fn check_pinned_root(
 }
 
 priv fn check_min_updater(min_updater: str, updater_version: str) -> Result<(), RejectReason> {
-    let .Some(req) = parse_semver(min_updater) else {
+    let .Some(req) = primitives.parse_semver(min_updater) else {
         return .Err(.InvalidVersion { field: "min_updater", value: min_updater.clone() })
     }
-    let .Some(cur) = parse_semver(updater_version) else {
+    let .Some(cur) = primitives.parse_semver(updater_version) else {
         return .Err(.InvalidVersion { field: "updater_version", value: updater_version.clone() })
     }
     if cmp_semver(req, cur) > 0i32 {
@@ -198,7 +198,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                     floor,
                 })
             }
-            let .Some(cand_ver) = parse_semver(version) else {
+            let .Some(cand_ver) = primitives.parse_semver(version) else {
                 return .Reject(.InvalidVersion { field: "version", value: version.clone() })
             }
             match check_min_updater(min_updater, updater_version) {
@@ -207,7 +207,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
             }
             match installed_version {
                 .Some(inst_raw) => {
-                    let .Some(inst_ver) = parse_semver(inst_raw) else {
+                    let .Some(inst_ver) = primitives.parse_semver(inst_raw) else {
                         return .Reject(.InvalidVersion { field: "installed_version", value: inst_raw.clone() })
                     }
                     if cmp_semver(cand_ver, inst_ver) < 0i32 && !allow_downgrade {
@@ -261,7 +261,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                     floor,
                 })
             }
-            if parse_semver(version).is_none() {
+            if primitives.parse_semver(version).is_none() {
                 return .Reject(.InvalidVersion { field: "version", value: version.clone() })
             }
             match check_min_updater(min_updater, updater_version) {
@@ -358,7 +358,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
-            if pr == 0u64 || !is_valid_sha256(digest) {
+            if pr == 0u64 || !primitives.is_valid_sha256(digest) {
                 return .Reject(.InvalidDigest { field: "preview_digest", value: digest.clone() })
             }
             let key = revocation_key(pr, digest)

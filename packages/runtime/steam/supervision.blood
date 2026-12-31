@@ -122,7 +122,7 @@ pub fn CefMachine.report_bootstrap(
             m.injection_in_flight = false
             m.has_next_retry = false
             m.has_next_probe = true
-            m.next_probe_at_ns = sat_add(now_ns, m.timing.incompatible_probe_ns)
+            m.next_probe_at_ns = primitives.sat_add(now_ns, m.timing.incompatible_probe_ns)
         }
         .Failed => {
             m.client = CefClientStatus {

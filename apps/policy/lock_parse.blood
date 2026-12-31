@@ -62,7 +62,7 @@ pub fn is_ascii_ws(b: u8) -> bool {
 
 /// True for ASCII decimal digits.
 pub fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
+    std.text.is_ascii_digit(b)
 }
 
 /// True for lowercase ASCII hexadecimal digits.

@@ -2,13 +2,6 @@
 /// bounded streaming downloads, negative cases and the host transaction hand-off.
 namespace installer
 
-/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
-/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
-priv fn on_test_skip(reason: str) {
-    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
-    let _ = dbg(msg)
-}
-
 struct OnlineRoute {
     pub path: str,
     pub status: u16,
@@ -82,7 +75,7 @@ fn on_serve(listener: std.os.Fd, routes: Vec<OnlineRoute>, count: u64) needs { s
                 let first = std.text.split(req.clone(), "\r\n")[0u64].trim().clone()
                 let parts = first.split(" ")
                 let target: str = if parts.len() > 1u64 { parts[1u64].clone() } else { "".clone() }
-                match on_find_route(routes.clone(), target.trim().clone()) {
+                match on_find_route(routes, target.trim().clone()) {
                     .Some(route) => on_respond(conn, route),
                     .None => it_http_respond(conn, "404 Not Found".clone(), "not found".clone()),
                 }
@@ -422,7 +415,7 @@ test "online download streams bounded bytes and rejects hash or size divergence"
 test "online install installs signed channel through host and persists monotonic sequence" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
-            on_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-online-install")?
@@ -508,7 +501,7 @@ test "online install installs signed channel through host and persists monotonic
 test "online install rejects archive digest mismatch before host mutation" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.StaticResolver([gateway_fetch.loopback_dns_entry_for_testing("updates.test")]), tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
-            on_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-online-hash")?
@@ -566,7 +559,7 @@ test "online install rejects archive digest mismatch before host mutation" {
 }
 
 test "online exact release descriptor verifies and plans" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteralPool } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-online-exact")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base: str = td.path().clone()
@@ -699,7 +692,7 @@ fn on_run_cmd(program: str, args: [str]) -> i32 needs { std.sys.Process } {
 fn on_wait_port(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
     let i = 0u64
     while i < attempts {
-        let text_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
         if text_opt is .Some(raw) {
             let p_opt: Option<u64> = try std.num.parse_u64(raw.trim())
             if p_opt is .Some(p) {
@@ -715,7 +708,7 @@ fn on_wait_port(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std
 }
 
 test "online download rejects an untrusted TLS certificate" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteralPool } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-online-tls")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base: str = td.path().clone()

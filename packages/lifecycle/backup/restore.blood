@@ -71,7 +71,7 @@ pub fn plan_restore(
             return .Err(.DuplicatePath { path: entry.path.clone() })
         }
         let _ = seen_paths.insert_str_view(entry.path)
-        total_entry_bytes = sat_add(total_entry_bytes, entry.size)
+        total_entry_bytes = primitives.sat_add(total_entry_bytes, entry.size)
         if total_entry_bytes > MAX_BACKUP_BYTES {
             return .Err(.ArchiveTooLarge { size: total_entry_bytes, max: MAX_BACKUP_BYTES })
         }

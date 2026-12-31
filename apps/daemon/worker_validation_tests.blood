@@ -220,7 +220,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
                                         _ => .None
                                     }
                                     if child_text is .Some(text) {
-                                        if text.contains(marker.clone()) { return true }
+                                        if text.contains(marker) { return true }
                                     }
                                 }
                             }
@@ -234,7 +234,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
                         _ => .None
                     }
                     if text_opt is .Some(text) {
-                        if text.contains(marker.clone()) { return true }
+                        if text.contains(marker) { return true }
                     }
                 }
             }
@@ -412,7 +412,7 @@ test "W3-2.3 manifest backend executes native binary over DECKY_PLUGIN_SOCKET wi
 }
 
 test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and verified bytes" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-remotebin")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -429,20 +429,20 @@ test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and 
         let helper_sha = w_sha256(helper_path.clone())?
 
         let port_file = "${root}/http.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        req.arg(port_file.clone())
-        req.arg(serve_dir.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+
+        let stop = std.sync.WaitFlag.new()
+
+        scope {
+
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+
+            defer {
+
+                std.sync.WaitFlag.notify_all(stop)
+
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+
+            }
         let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -504,6 +504,8 @@ test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and 
         assert actual == helper_content
         let st = std.sys.Fs.lstat(staged)?
         assert (st.mode.to_u32() & 0o777u32) == 0o755u32
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 
@@ -524,7 +526,7 @@ priv fn wv_send_nb(fd: std.os.Fd, data: [u8]) -> u64 needs { std.sys.Net } {
 }
 
 test "W3-2.8 unterminated >4MiB worker stream is bounded and kills the worker" {
-    provide { std.sys.Host, processes.SpawnHost } {
+    provide { TestHostSpawn } {
         let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
             .Ok(p) => move p,
             .Err(_) => {
@@ -602,7 +604,7 @@ test "W3-2.8 unterminated >4MiB worker stream is bounded and kills the worker" {
 }
 
 test "W3-2.8 complete IPC line larger than 4MiB is rejected instead of parsed as a reply" {
-    provide { std.sys.Host, processes.SpawnHost } {
+    provide { TestHostSpawn } {
         let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
             .Ok(p) => move p,
             .Err(_) => {
@@ -693,7 +695,7 @@ test "W3-2.8 complete IPC line larger than 4MiB is rejected instead of parsed as
 }
 
 test "W3-2.8 enqueue_call refuses a single IPC call line larger than 4MiB" {
-    provide { std.sys.Host, processes.SpawnHost } {
+    provide { TestHostSpawn } {
         let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
             .Ok(p) => move p,
             .Err(_) => {
@@ -752,7 +754,7 @@ test "W3-2.8 enqueue_call refuses a single IPC call line larger than 4MiB" {
 }
 
 test "W3-2.8 enqueue_call bounds queued caller IPC bytes to 8MiB per plugin" {
-    provide { std.sys.Host, processes.SpawnHost } {
+    provide { TestHostSpawn } {
         let out_pair = match (try std.sys.Unix.pair_nonblocking()) {
             .Ok(p) => move p,
             .Err(_) => {
@@ -801,7 +803,7 @@ test "W3-2.8 enqueue_call bounds queued caller IPC bytes to 8MiB per plugin" {
         let rejected = false
         let calls = 0u64
         while calls < 12u64 {
-            if !w.enqueue_call("call-${calls}", "echo", one_mb_args.clone()) {
+            if !w.enqueue_call("call-${calls}", "echo", one_mb_args) {
                 rejected = true
                 break
             }

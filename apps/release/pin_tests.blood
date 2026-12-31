@@ -357,10 +357,10 @@ test "pin check: literal image tags fail in each consumer" {
         pt_make_check_fixture(root.clone())
         for rel in ["justfile".clone(), "scripts/dev.sh".clone(), ".github/actions/blood-image/action.yml".clone()] {
             for version in [PT_OLD_VERSION.clone(), "1.0.0".clone()] {
-                let original: str = pt_read(root.clone(), rel.clone())
-                pt_write(root.clone(), rel.clone(), "${original}# zerodeck-blood-dev:${version}\n")
-                pt_check_fails(root.clone(), [rel.clone(), "hardcoded".clone()])
-                pt_write(root.clone(), rel.clone(), original)
+                let original: str = pt_read(root, rel)
+                pt_write(root, rel, "${original}# zerodeck-blood-dev:${version}\n")
+                pt_check_fails(root, [rel.clone(), "hardcoded".clone()])
+                pt_write(root, rel, original)
             }
         }
     }
@@ -736,7 +736,7 @@ test "pin check: missing pin file fails" {
 priv fn pt_snapshot(root: str, rels: [str]) -> Vec<str> needs { std.sys.Fs, std.test.Asserts } {
     let out: Vec<str> = []
     for rel in rels {
-        out.push(pt_read(root.clone(), rel.clone()))
+        out.push(pt_read(root, rel.clone()))
     }
     out
 }
@@ -795,12 +795,12 @@ test "pin upgrade: rewrites pin workspace and allowlist only" {
             ".github/workflows/ci.yml".clone(),
             ".github/ISSUE_TEMPLATE/bug.yml".clone(),
         ] {
-            let text: str = pt_read(root.clone(), rel.clone())
+            let text: str = pt_read(root, rel.clone())
             assert text.contains(PT_NEW_VERSION)
             assert !text.contains(PT_OLD_VERSION)
         }
         for rel in ["docs/guides/checksums.md".clone(), "tools/blood/README.md".clone()] {
-            let text: str = pt_read(root.clone(), rel)
+            let text: str = pt_read(root, rel)
             assert text.contains(PT_NEW_AMD64)
             assert text.contains(PT_NEW_ARM64)
             assert !text.contains(PT_OLD_AMD64)
@@ -934,7 +934,7 @@ test "pin upgrade: semver ordering and invalid versions rejected" {
         let before_workspace: str = pt_read(root.clone(), "workspace.blood".clone())
         for version in ["0.0.25".clone(), "0.0.24".clone(), "0.0".clone(), "0.0.26.1".clone(), "v0.0.26".clone(), "00.0.26".clone()] {
             let result = pt_cli(
-                root.clone(),
+                root,
                 "upgrade".clone(),
                 [
                     version.clone(),
@@ -948,8 +948,8 @@ test "pin upgrade: semver ordering and invalid versions rejected" {
             )
             assert result.exit_code != 0u8
             assert pt_stderr(result).contains("error:")
-            assert pt_read(root.clone(), "tools/blood/toolchain.env".clone()) == before_pin
-            assert pt_read(root.clone(), "workspace.blood".clone()) == before_workspace
+            assert pt_read(root, "tools/blood/toolchain.env".clone()) == before_pin
+            assert pt_read(root, "workspace.blood".clone()) == before_workspace
         }
     }
 }

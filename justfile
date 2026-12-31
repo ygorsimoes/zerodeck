@@ -1220,6 +1220,14 @@ _fuzz-all seconds: _blood-build-policy
     # --seeds START:COUNT lane alongside the VM --fuzz lane. Every lane runs independently so
     # a refusal or failure in one lane never hides the others.
     lanes=(
+        "apps/cli|seeds|1:4"
+        "apps/cli|fuzz|{{ seconds }}s"
+        "apps/installer|seeds|1:4"
+        "apps/installer|fuzz|{{ seconds }}s"
+        "apps/policy|seeds|1:4"
+        "apps/policy|fuzz|{{ seconds }}s"
+        "packages/terminal|seeds|1:4"
+        "packages/terminal|fuzz|{{ seconds }}s"
         "packages/platform/archives|seeds|1:8"
         "packages/platform/archives|fuzz|{{ seconds }}s"
         "packages/runtime/ws_session|fuzz|{{ seconds }}s"

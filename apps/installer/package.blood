@@ -27,4 +27,5 @@ Package {
         Dep { name: "trust", caps: [] }
         Dep { name: "trust_crypto", caps: [], allow_ffi: true }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

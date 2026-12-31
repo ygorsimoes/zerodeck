@@ -74,6 +74,11 @@ class InstallerCliE2ETest(unittest.TestCase):
         cls.bin = Path(os.environ.get("ZERODECK_INSTALL_BIN", str(DEFAULT_BIN)))
         if not cls.bin.is_file() or not os.access(cls.bin, os.X_OK):
             raise unittest.SkipTest(f"compiled installer not found at {cls.bin}")
+        cls.signer = Path(
+            os.environ.get("ZERODECK_SIGNER_BIN", str(cls.bin.parent / "zerodeck-signer"))
+        )
+        if not cls.signer.is_file() or not os.access(cls.signer, os.X_OK):
+            raise unittest.SkipTest(f"compiled signer not found at {cls.signer}")
         cls.tmp = Path(tempfile.mkdtemp(prefix="zd-installer-cli-e2e."))
         cls.keys = cls.tmp / "keys.json"
         cls.manifest = cls.tmp / "install.json"
@@ -91,9 +96,9 @@ class InstallerCliE2ETest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     @classmethod
-    def _openssl(cls, *args):
+    def _signer_cmd(cls, *args):
         return subprocess.run(
-            ["openssl", *args],
+            [str(cls.signer), *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=True,
@@ -101,14 +106,8 @@ class InstallerCliE2ETest(unittest.TestCase):
 
     @classmethod
     def _write_signed_fixture(cls):
-        priv = cls.tmp / "key.pem"
-        cls._openssl(
-            "genpkey", "-algorithm", "ED25519", "-out", str(priv),
-        )
-        pub_der = cls._openssl(
-            "pkey", "-in", str(priv), "-pubout", "-outform", "DER",
-        )
-        pub_hex = pub_der[-32:].hex()
+        priv = cls.tmp / "key.bin"
+        pub_hex = cls._signer_cmd("keygen", "--output", str(priv)).decode("utf-8").strip()
         cls.keys.write_text(json.dumps({"keys": [pub_hex]}) + "\n", encoding="utf-8")
 
         manual_digest = hashlib.sha256(b"manual-archive").hexdigest()
@@ -142,12 +141,10 @@ class InstallerCliE2ETest(unittest.TestCase):
         def sign(raw: bytes, path: Path) -> None:
             raw_path = path.with_suffix(path.suffix + ".raw")
             raw_path.write_bytes(raw)
-            sig = cls._openssl(
-                "pkeyutl", "-sign", "-inkey", str(priv), "-rawin",
-                "-in", str(raw_path),
+            cls._signer_cmd(
+                "sign", "--key", str(priv), "--input", str(raw_path), "--output", str(path),
             )
             raw_path.unlink()
-            path.write_text(sig.hex() + "\n", encoding="utf-8")
 
         cls.manifest.write_bytes(manifest_bytes)
         sign(manifest_bytes, cls.manifest_sig)

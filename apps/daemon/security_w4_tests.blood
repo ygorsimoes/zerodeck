@@ -151,7 +151,7 @@ test "W4-P0-02 root plugin is refused when python_host_dir is owner-only uid 100
     if !is_root {
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let trusted_td = std.r#test.TempDir.new_in("/opt", "zc-w4-root-plugin-1001")?
         defer std.r#test.TempDir.close_quiet(move trusted_td)
         let root = trusted_td.path()
@@ -203,7 +203,7 @@ test "W4-P0-02 spawn_plugin_worker must not execute user-site usercustomize from
     if !is_root {
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p002-usersite")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

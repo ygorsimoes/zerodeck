@@ -287,7 +287,7 @@ priv fn seed_blood_fixture(root: str, version: str) needs { std.sys.Fs, std.test
 
 priv fn errs_contain(errs: [str], needle: str) -> bool {
     for e in errs {
-        if e.contains(needle.clone()) {
+        if e.contains(needle) {
             return true
         }
     }

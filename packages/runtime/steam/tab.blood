@@ -1,9 +1,6 @@
 /// Loopback WebSocket URL validation and GamepadUI tab matching.
 namespace steam
 
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 0x30u8 && b <= 0x39u8
-}
 
 priv fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
@@ -27,7 +24,7 @@ priv fn parse_valid_port(raw: [u8]) -> bool {
     let i: u64 = 0u64
     while i < raw.len() {
         let b = raw[i]
-        if !is_ascii_digit(b) {
+        if !std.text.is_ascii_digit(b) {
             return false
         }
         val = val * 10u64 + (b - 0x30u8).to_u64()
@@ -45,7 +42,7 @@ priv fn is_ipv4_loopback(host: [u8]) -> bool {
         let val: u64 = 0u64
         while i < host.len() && host[i] != 0x2Eu8 {
             let b = host[i]
-            if !is_ascii_digit(b) || digits >= 3u64 {
+            if !std.text.is_ascii_digit(b) || digits >= 3u64 {
                 return false
             }
             val = val * 10u64 + (b - 0x30u8).to_u64()

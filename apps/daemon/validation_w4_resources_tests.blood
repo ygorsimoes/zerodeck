@@ -33,7 +33,7 @@ priv fn w4_parse_pid(raw: str) -> i32 {
 }
 
 test "P1-10 admin command timeout must terminate the detached child process" {
-    provide { std.sys.Host, storage.SafeFsHost, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p110")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -85,7 +85,7 @@ test "P1-10 admin command timeout must terminate the detached child process" {
         let pid: i32 = -1i32
         let wait_deadline = std.sys.Clock.now() + 5_000_000_000u64
         while std.sys.Clock.now() < wait_deadline {
-            let text_opt: Option<str> = try std.sys.Fs.read_text(pid_file.clone())
+            let text_opt: Option<str> = try std.sys.Fs.read_text(pid_file)
             if text_opt is .Some(t) {
                 let parsed = w4_parse_pid(t)
                 if parsed > 0i32 {
@@ -117,7 +117,7 @@ test "P1-10 admin command timeout must terminate the detached child process" {
 }
 
 test "W4-PERF-8 blocking HTTP plugin RPC must not accumulate pending_events without draining" {
-    provide { std.sys.Host, processes.SpawnHost } {
+    provide { TestHostSpawn } {
         let pair = match (try std.sys.Unix.pair_nonblocking()) {
             .Ok(p) => move p,
             .Err(_) => { std.test.fail_msg("pair_nonblocking sock failed"); return }

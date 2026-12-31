@@ -1,13 +1,6 @@
 /// Tests for `zerodeck-install` CLI, offline host transaction flow, and reports.
 namespace installer
 
-/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
-/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
-priv fn it_test_skip(reason: str) {
-    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
-    let _ = dbg(msg)
-}
-
 fn put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
     let i = 0u64
     while i < src.len {
@@ -396,7 +389,7 @@ test "report JSON keeps result, stage, error code, target and warnings" {
 }
 
 test "install without TTY and without --yes fails closed before any mutation" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteral } {
         let td = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move td)
         let root = td.join("root")?
@@ -429,9 +422,9 @@ test "install without TTY and without --yes fails closed before any mutation" {
 }
 
 test "host install validates pair, writes files/journal/marker, preserves foreign file, and is idempotent" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteral } {
         if !host_fs.is_root() {
-            it_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -529,9 +522,9 @@ test "host install validates pair, writes files/journal/marker, preserves foreig
 }
 
 test "host check and validation reject invalid pair, divergent identity, expected drift, and missing origin without mutating" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteral } {
         if !host_fs.is_root() {
-            it_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -698,7 +691,7 @@ fn it_serve_readyz(
                 let req = it_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
                 if std.text.contains(first.clone(), " /auth/token ") {
-                    it_http_respond(conn, "200 OK".clone(), token.clone())
+                    it_http_respond(conn, "200 OK".clone(), token)
                 } else if std.text.contains(first.clone(), " /readyz ") {
                     if std.text.contains(req.clone(), "x-decky-auth: ${token}") || std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
                         let body = "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":true,\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
@@ -759,9 +752,9 @@ fn it_manifest_and_signature(
 }
 
 test "local signed manifest verifies, plans and installs through the host transaction" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteralPool } {
         if !host_fs.is_root() {
-            it_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -872,9 +865,9 @@ test "local signed manifest verifies, plans and installs through the host transa
 }
 
 test "host install rolls back when authenticated readiness reports the wrong build id" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteralPool } {
         if !host_fs.is_root() {
-            it_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -957,7 +950,7 @@ test "install.sh local archive entry point delegates to host and rejects online 
 test "host_fs check_ownership rejects a real file owned by another uid via SafeFsHost" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         if !host_fs.is_root() {
-            it_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -1007,7 +1000,7 @@ layer LowSpaceSafeFs(free_bytes: u64): storage.SafeFs {
 test "host install refuses when statvfs reports insufficient free disk space" {
     provide { LowSpaceSafeFs(1024u64), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
         if !host_fs.is_root() {
-            it_test_skip("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.test.TempDir.new()?
@@ -1168,9 +1161,9 @@ test "DXB-19 --no-sudo authorization failure hint does not tell user to approve 
     let mapped_in = map_fs_error(.NotRoot)
     assert std.text.contains(mapped_in.next_step.clone(), "Approve the sudo prompt")
     // Verify override logic on install --no-sudo path when euid != 0.
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost, storage.SafeFsHost } {
+    provide { TestInstallerRuntimeLiteral } {
         if host_fs.is_root() {
-            it_test_skip("requires non-root privileges")
+            test_skip("requires non-root privileges")
             return
         }
         let td = std.test.TempDir.new()?

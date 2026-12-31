@@ -1,0 +1,563 @@
+/// Shared test helpers for `apps/daemon` test files.
+namespace daemon
+
+/// Minimal test-harness skip primitive: emits a structured marker that
+/// `zerodeck-policy test-gate` counts and reports as `skipped=<test>: <reason>` while
+/// `blood test` still runs the file.
+fn test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+/// Builds the common daemon configuration used by test fixtures.
+fn test_daemon_config(
+    root: str,
+    port: u16,
+    build_id: str,
+    invocation_id: str,
+) -> DaemonConfig needs { std.sys.Fs } {
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir: "${root}/plugins",
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: build_id.clone(),
+        invocation_id: invocation_id.clone(),
+        safe_mode: false,
+        check_config: false,
+        healthcheck: false,
+        frontend_dir: .None,
+        update_status_path: .None,
+        host_user: .None,
+        host_uid,
+        host_gid,
+        host_groups: Vec.new<u32>(),
+        update_root: root.clone(),
+        controller_path: "${root}/bin/zerodeckctl",
+        cef_debugger_base_url: "http://127.0.0.1:18080",
+        cef_frontend_base_url: "http://127.0.0.1:1337",
+        disable_cef: false,
+    }
+}
+
+/// Builds the common gateway configuration used by daemon tests.
+fn test_gateway_cfg(
+    build_id: str,
+    invocation_id: str,
+    auth_token: str,
+    python_host_ready: bool,
+    safe_mode: bool,
+) -> gateway_http.GatewayConfig {
+    gateway_http.GatewayConfig {
+        version: "0.1.7",
+        build_id: build_id.clone(),
+        python_host_ready,
+        safe_mode,
+        invocation_id: invocation_id.clone(),
+        auth_token: auth_token.clone(),
+    }
+}
+
+/// Builds the common loopback gateway server configuration used by daemon tests.
+fn test_server_cfg(max_conns: u64, drain_ms: u64) -> gateway_http.GatewayServerConfig {
+    gateway_http.GatewayServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        max_conns,
+        drain_ms,
+        tick_ms: 5u64,
+    }
+}
+
+/// Builds the integration test daemon configuration shared across daemon suites.
+fn integration_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
+    let cfg = test_daemon_config(root, 0u16, "integration-test", "it-invocation");
+    cfg.cef_debugger_base_url = "http://127.0.0.1:8080";
+    cfg.cef_frontend_base_url = "";
+    cfg
+}
+
+/// Shared native runtime provider stack for daemon integration tests.
+layer TestDaemonRuntime = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    std.tasks.PoolTasks,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.LiteralResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+    tls.Disabled,
+}
+
+/// Shared native host stack without the pool/CEF-disabled layer.
+layer TestNativeHosts = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.LiteralResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+}
+
+/// Shared native host stack with plaintext TLS disabled.
+layer TestNativeHostsDisabled = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    std.tasks.PoolTasks,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.LiteralResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+    tls.Disabled,
+}
+
+/// Shared safe-fs + spawn stack with plaintext fetch TLS.
+layer TestSafeSpawnHosts = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    std.tasks.PoolTasks,
+    processes.SpawnHost,
+    gateway_fetch.LiteralResolver,
+    gateway_fetch.DisabledFetchTls,
+}
+
+/// Shared host + literal resolver + plaintext fetch TLS stack.
+layer TestHostResolver = {
+    std.sys.Host,
+    gateway_fetch.LiteralResolver,
+    gateway_fetch.DisabledFetchTls,
+}
+
+/// Shared host + spawn stack.
+layer TestHostSpawn = {
+    std.sys.Host,
+    processes.SpawnHost,
+}
+
+/// Shared host + safe-fs stack.
+layer TestHostSafeFs = {
+    std.sys.Host,
+    storage.SafeFsHost,
+}
+
+priv const FIXTURE_WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv fn fixture_header_complete(view: [u8]) -> bool {
+    if view.len() < 4u64 {
+        return false
+    }
+    let i = 0u64
+    while i + 3u64 < view.len() {
+        if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn fixture_read_http_request(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
+    let req = std.bytes.Bytes.with_capacity(4096u64)
+    let rounds = 0u64
+    while rounds < 64u64 {
+        let n_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut req, 4096u64)?)
+        } catch {
+            err => .Err(err)
+        }
+        match n_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                if fixture_header_complete(req.view_of()) {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+        rounds = rounds + 1u64
+    }
+    req
+}
+
+priv fn fixture_request_text(req: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(req.view_of())
+}
+
+priv fn fixture_request_path(req_text: str) -> str {
+    let first = ""
+    for line in std.text.split(req_text.clone(), "\r\n") {
+        if first.is_empty() {
+            first = line.clone()
+        }
+    }
+    let parts = Vec.new<str>()
+    for part in std.text.split(first, " ") {
+        parts.push(part.clone())
+    }
+    if parts.len() < 2u64 {
+        return ""
+    }
+    parts[1u64].clone()
+}
+
+priv fn fixture_header_value(req_text: str, wanted_lower: str) -> Option<str> {
+    for line in std.text.split(req_text.clone(), "\r\n") {
+        let colon = std.bytes.find_byte(line, 0u64, line.len(), 58u8)
+        if colon < line.len() {
+            let name_raw = std.text.trim(line[0u64..colon].clone())
+            let name_lower = std.text.ascii_lower_str(name_raw)
+            if name_lower == wanted_lower {
+                return .Some(std.text.trim(line[(colon + 1u64)..line.len()].clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn fixture_send_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.send(fd, bytes)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn fixture_send_http(
+    fd: std.os.Fd,
+    status: str,
+    content_type: str,
+    body: [u8],
+) -> bool needs { std.sys.Net } {
+    let head = "HTTP/1.0 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    if !fixture_send_all(fd, head) {
+        return false
+    }
+    if body.len() == 0u64 {
+        return true
+    }
+    fixture_send_all(fd, body)
+}
+
+priv fn fixture_static_rel(path: str) -> Option<str> {
+    let clean = path.clone()
+    let i = 0u64
+    while i < path.len() && clean.len() == path.len() {
+        if path.byte(i) == 63u8 {
+            clean = path[0u64..i].clone()
+        }
+        i = i + 1u64
+    }
+    if !clean.starts_with("/") {
+        return .None
+    }
+    let rel = clean[1u64..clean.len()].clone()
+    if rel.is_empty() || rel.contains("\\") || rel.contains("%") {
+        return .None
+    }
+    let segments = 0u64
+    for segment in std.text.split(rel.clone(), "/") {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return .None
+        }
+        segments = segments + 1u64
+    }
+    if segments == 0u64 {
+        .None
+    } else {
+        .Some(rel)
+    }
+}
+
+priv fn fixture_handle_static(conn: std.os.Fd, directory: str)
+    needs { std.sys.Net, std.sys.Fs } {
+    let req = fixture_read_http_request(conn)
+    let req_text = fixture_request_text(req.clone())
+    let path = fixture_request_path(req_text)
+    let .Some(rel) = fixture_static_rel(path) else {
+        let _ = fixture_send_http(conn, "404 Not Found", "text/plain", b"not found")
+        return
+    }
+    let full = "${directory}/${rel}"
+    let body_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+    match body_opt {
+        .Some(body) => {
+            let _ = fixture_send_http(conn, "200 OK", "application/octet-stream", body.view_of())
+        },
+        .None => {
+            let _ = fixture_send_http(conn, "404 Not Found", "text/plain", b"not found")
+        },
+    }
+}
+
+priv fn fixture_publish_port(port_file: str, port: u16) -> bool needs { std.sys.Fs } {
+    let tmp = "${port_file}.tmp"
+    match (try std.sys.Fs.write(tmp.clone(), std.bytes.of_str("${port}\n"))) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    match (try std.sys.Fs.rename(tmp, port_file)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Publishes a loopback static file server port file and serves `directory` until `stop` is set.
+fn serve_static_http(port_file: str, directory: str, stop: std.sync.WaitFlag)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?)
+    } catch {
+        err => .Err(err)
+    }
+    let listener = match listen_res {
+        .Ok(fd) => fd,
+        .Err(_) => return,
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    match (try std.sys.Net.set_nonblocking(listener, true)) {
+        .Ok(_) => {}
+        .Err(_) => return,
+    }
+    if !fixture_publish_port(port_file, port) {
+        return
+    }
+    while !std.sync.WaitFlag.is_set(stop) {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                fixture_handle_static(conn, directory)
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+        }
+    }
+}
+
+priv fn fixture_ws_accept_key(client_key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(client_key.len() + FIXTURE_WS_GUID.len())
+    buf.push_str(client_key)
+    buf.push_str(FIXTURE_WS_GUID)
+    let digest: [u8; 20] = hash.sha1(buf.view_of())
+    let out = [0u8; 28]
+    let _ = std.enc.base64_encode_into(digest, std.enc.Base64.Standard, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+priv fn fixture_send_ws_text(conn: std.os.Fd, text: str) needs { std.sys.Net } {
+    let frame = std.bytes.Bytes.with_capacity(text.len() + 4u64)
+    frame.push_byte(0x81u8)
+    let len = text.len()
+    if len < 126u64 {
+        frame.push_byte(len.to_u8())
+    } else if len < 65536u64 {
+        frame.push_byte(126u8)
+        frame.push_byte((len >> 8u64).to_u8())
+        frame.push_byte((len & 255u64).to_u8())
+    } else {
+        frame.push_byte(127u8)
+        for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+            frame.push_byte(((len >> shift) & 255u64).to_u8())
+        }
+    }
+    frame.push_str(text)
+    let _ = fixture_send_all(conn, frame.view_of())
+}
+
+priv fn fixture_json_id(text: str) -> u64 {
+    let needle = "\"id\":"
+    let n = text.len()
+    let needle_len = needle.len()
+    let i = 0u64
+    while i + needle_len <= n {
+        let matched = true
+        for j in 0u64..needle_len {
+            if text.byte(i + j) != needle.byte(j) {
+                matched = false
+            }
+        }
+        if matched {
+            let p = i + needle_len
+            while p < n && (text.byte(p) == 32u8 || text.byte(p) == 9u8) {
+                p = p + 1u64
+            }
+            let start = p
+            let value = 0u64
+            let digits = 0u64
+            while p < n && text.byte(p) >= 48u8 && text.byte(p) <= 57u8 && digits < 18u64 {
+                value = value * 10u64 + (text.byte(p) - 48u8).to_u64()
+                p = p + 1u64
+                digits = digits + 1u64
+            }
+            if p > start {
+                return value
+            }
+        }
+        i = i + 1u64
+    }
+    1u64
+}
+
+priv fn fixture_cdp_ws_loop(conn: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if buf.len() < 2u64 {
+            match (try std.sys.Net.recv_upto(conn, mut buf, 4096u64)) {
+                .Ok(0u64) => return,
+                .Ok(_) => {},
+                .Err(_) => return,
+            }
+            if buf.len() < 2u64 {
+                continue
+            }
+        }
+        let opcode = buf.view_of()[0u64] & 15u8
+        let masked = (buf.view_of()[1u64] & 128u8) != 0u8
+        let len7 = (buf.view_of()[1u64] & 127u8).to_u64()
+        let header_len = if len7 == 126u64 { 4u64 } else if len7 == 127u64 { 10u64 } else { 2u64 }
+        if buf.len() < header_len {
+            match (try std.sys.Net.recv_upto(conn, mut buf, 4096u64)) {
+                .Ok(0u64) => return,
+                .Ok(_) => {},
+                .Err(_) => return,
+            }
+            continue
+        }
+        let length = if len7 == 126u64 {
+            (buf.view_of()[2u64].to_u64() << 8u64) | buf.view_of()[3u64].to_u64()
+        } else if len7 == 127u64 {
+            let v = 0u64
+            for i in 0u64..8u64 {
+                v = (v << 8u64) | buf.view_of()[2u64 + i].to_u64()
+            }
+            v
+        } else {
+            len7
+        }
+        let mask_at = header_len
+        let payload_at = if masked { header_len + 4u64 } else { header_len }
+        if buf.len() < payload_at + length {
+            match (try std.sys.Net.recv_upto(conn, mut buf, 4096u64)) {
+                .Ok(0u64) => return,
+                .Ok(_) => {},
+                .Err(_) => return,
+            }
+            continue
+        }
+        let payload = std.bytes.Bytes.with_capacity(length)
+        for i in 0u64..length {
+            let raw = buf.view_of()[payload_at + i]
+            let val = if masked { raw ^ buf.view_of()[mask_at + (i % 4u64)] } else { raw }
+            payload.push_byte(val)
+        }
+        buf.consume(payload_at + length)
+        if opcode == 8u8 {
+            return
+        }
+        if opcode == 9u8 {
+            continue
+        }
+        if opcode == 1u8 {
+            let text = match (try std.bytes.to_str(payload.view_of())) {
+                .Ok(s) => s.clone(),
+                .Err(_) => "".clone(),
+            }
+            let id = fixture_json_id(text)
+            let reply = "{\"id\":${id},\"result\":{\"result\":{\"type\":\"undefined\"}}}"
+            fixture_send_ws_text(conn, reply)
+            return
+        }
+    }
+}
+
+priv fn fixture_handle_cdp(conn: std.os.Fd, port: u16) needs { std.sys.Net } {
+    let req = fixture_read_http_request(conn)
+    let req_text = fixture_request_text(req.clone())
+    let path = fixture_request_path(req_text.clone())
+    if path.starts_with("/json") {
+        let body = "[{\"id\":\"ctx-1\",\"title\":\"SharedJSContext\",\"url\":\"https://steamloopback.host/index.html\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${port}/devtools/page/ctx-1\"}]"
+        let body_bytes = std.bytes.of_str(body)
+        let _ = fixture_send_http(conn, "200 OK", "application/json", body_bytes.view_of())
+        return
+    }
+    if path.starts_with("/devtools/") {
+        let key_opt = fixture_header_value(req_text, "sec-websocket-key")
+        let .Some(key) = key_opt else {
+            let _ = fixture_send_http(conn, "400 Bad Request", "text/plain", b"missing key")
+            return
+        }
+        let accept = fixture_ws_accept_key(key)
+        let handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+        if !fixture_send_all(conn, handshake) {
+            return
+        }
+        fixture_cdp_ws_loop(conn)
+        return
+    }
+    let _ = fixture_send_http(conn, "404 Not Found", "text/plain", b"")
+}
+
+/// Publishes a loopback fake CDP HTTP/WebSocket server port file until `stop` is set.
+fn serve_fake_cdp(port_file: str, stop: std.sync.WaitFlag)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?)
+    } catch {
+        err => .Err(err)
+    }
+    let listener = match listen_res {
+        .Ok(fd) => fd,
+        .Err(_) => return,
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    match (try std.sys.Net.set_nonblocking(listener, true)) {
+        .Ok(_) => {}
+        .Err(_) => return,
+    }
+    if !fixture_publish_port(port_file, port) {
+        return
+    }
+    while !std.sync.WaitFlag.is_set(stop) {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                fixture_handle_cdp(conn, port)
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+        }
+    }
+}

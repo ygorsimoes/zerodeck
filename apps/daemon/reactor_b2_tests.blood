@@ -285,22 +285,9 @@ test "B28-E-08 live /readyz reports python_host_ready and additive startup_phase
         gateway_http.NoGatewayBackend,
     } {
         let auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let gw_cfg = gateway_http.GatewayConfig {
-            version: "0.1.7",
-            build_id: "b2-readyz-test",
-            python_host_ready: false,
-            frontend_ready: true,
-            safe_mode: false,
-            invocation_id: "inv-b2",
-            auth_token: auth.clone(),
-        }
-        let srv_cfg = gateway_http.GatewayServerConfig {
-            host: "127.0.0.1",
-            port: 0u16,
-            max_conns: 16u64,
-            drain_ms: 1000u64,
-            tick_ms: 5u64,
-        }
+        let gw_cfg = test_gateway_cfg("b2-readyz-test".clone(), "inv-b2".clone(), auth.clone(), false, false)
+        gw_cfg.frontend_ready = true
+        let srv_cfg = test_server_cfg(16u64, 1000u64)
         let queue = gateway_http.WsDetachQueue.new()
         defer queue.release()
         let server = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?

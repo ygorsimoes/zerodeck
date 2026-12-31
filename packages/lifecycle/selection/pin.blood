@@ -47,17 +47,17 @@ priv fn choose_pin(
     if !is_safe_target(desc.target) {
         return .Reason(.UnsafeTarget { target: desc.target.clone() })
     }
-    if !is_valid_sha256(desc.digest) {
+    if !primitives.is_valid_sha256(desc.digest) {
         return .Reason(.InvalidDigest { value: desc.digest.clone() })
     }
-    let .Some(cand_ver) = parse_semver(desc.version) else {
+    let .Some(cand_ver) = primitives.parse_semver(desc.version) else {
         return .Reason(.InvalidVersion { field: "version", value: desc.version.clone() })
     }
     if str_contains(backend.quarantined, desc.digest) {
         return .Reason(.Quarantined { digest: desc.digest.clone() })
     }
     if !current_version.is_empty() {
-        let .Some(inst_ver) = parse_semver(current_version) else {
+        let .Some(inst_ver) = primitives.parse_semver(current_version) else {
             return .Reason(.InvalidVersion { field: "current_version", value: current_version.clone() })
         }
         if cmp_semver(cand_ver, inst_ver) == 0i32 {

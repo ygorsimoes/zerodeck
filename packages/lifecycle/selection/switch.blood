@@ -21,7 +21,7 @@ pub fn preview_switch(
     if expires_s <= now_s {
         return .Error(.PreviewExpired { expires: expires_s, now: now_s })
     }
-    if !is_valid_sha256(entry.digest) {
+    if !primitives.is_valid_sha256(entry.digest) {
         return .Error(.InvalidDigest { value: entry.digest.clone() })
     }
     if str_contains(state.quarantined, entry.digest) {
@@ -238,7 +238,7 @@ pub fn bump(
     if state.pending.is_some() {
         return .Error(.PendingInFlight)
     }
-    if !is_valid_sha256(new_generation) {
+    if !primitives.is_valid_sha256(new_generation) {
         return .Error(.InvalidDigest { value: new_generation.clone() })
     }
     if str_contains(state.quarantined, new_generation) {

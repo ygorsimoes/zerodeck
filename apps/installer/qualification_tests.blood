@@ -7,13 +7,6 @@
 /// `dist/lifecycle-result.json`.
 namespace installer
 
-/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
-/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
-priv fn qt_test_skip(reason: str) {
-    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
-    let _ = dbg(msg)
-}
-
 struct QtProc {
     pub code: i32,
     pub stdout: str,
@@ -202,7 +195,7 @@ fn qt_repack_walk(mut out: std.bytes.Bytes, base: str, rel: str) needs { std.sys
     }
     for entry in entries {
         let child_rel: str = if rel.len == 0u64 { entry.name.clone() } else { "${rel}/${entry.name}" }
-        let full: str = host.path_join(base.clone(), child_rel.clone())
+        let full: str = host.path_join(base, child_rel.clone())
         let st = try {
             std.sys.Fs.lstat(full.clone())?
         } catch {
@@ -210,7 +203,7 @@ fn qt_repack_walk(mut out: std.bytes.Bytes, base: str, rel: str) needs { std.sys
         }
         if st.kind is .Dir {
             qt_append_tar_entry(mut out, "${child_rel}/".clone(), true, 0o755u32, Vec.new<u8>())
-            qt_repack_walk(mut out, base.clone(), child_rel)
+            qt_repack_walk(mut out, base, child_rel)
         } else if st.kind is .File {
             let data: Vec<u8> = try {
                 std.sys.Fs.read(full.clone())?
@@ -424,29 +417,15 @@ fn qt_clone_manual(
 }
 
 test "qualification packaged lifecycle scenarios consume candidate archives" {
-    provide {
-        storage.SafeFsHost,
-        std.sys.SystemFs,
-        std.sys.SystemEnv,
-        std.sys.SystemProcess,
-        std.sys.Clock.Live,
-        std.sys.SystemStdio,
-        std.sys.Random.Live,
-        std.sys.Net.Live,
-        std.sys.Poll.Live,
-        gateway_fetch.LiteralResolver,
-        tls_native.TlsHost,
-        tls_native.NativeTls,
-        trust_crypto.SodiumHost,
-    } {
+    provide { TestInstallerRuntimeLiteral } {
         let manual_opt = std.sys.Env.var("ZERODECK_LIFECYCLE_MANUAL")
         let managed_opt = std.sys.Env.var("ZERODECK_LIFECYCLE_MANAGED")
         let .Some(manual_archive) = manual_opt else {
-            qt_test_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
+            test_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
             return
         }
         let .Some(managed_archive) = managed_opt else {
-            qt_test_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
+            test_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
             return
         }
         let .Some(expected_manual) = std.sys.Env.var("ZERODECK_LIFECYCLE_MANUAL_SHA256") else {

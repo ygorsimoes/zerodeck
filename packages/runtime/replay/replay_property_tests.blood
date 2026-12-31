@@ -16,7 +16,7 @@ test "an admitted id is never admitted twice while its completion is retained" {
             let id = t.uint_span(0u64, 8u64)
             let route = if t.bool() { "utilities/ping" } else { "loader/call_plugin_method" }
             let args = if t.bool() { "[]" } else { "[1]" }
-            let out = admit(mut cache, now, scope.clone(), WS_CODE_CALL, id, route, args)
+            let out = admit(mut cache, now, scope, WS_CODE_CALL, id, route, args)
             match out {
                 .Leader { key, .. } => {
                     let expected = prop_reply(id)
@@ -27,7 +27,7 @@ test "an admitted id is never admitted twice while its completion is retained" {
                     if cache.completed_count() > capacity || cache.completed_count() > DEFAULT_CACHE_CAPACITY {
                         return false
                     }
-                    let again = admit(mut cache, now, scope.clone(), WS_CODE_CALL, id, route, args)
+                    let again = admit(mut cache, now, scope, WS_CODE_CALL, id, route, args)
                     match again {
                         .Replay { reply } => {
                             if reply != expected {
@@ -70,7 +70,7 @@ test "default cache stays within 256 completions and pending limits under random
             }
             let route = if t.bool() { "utilities/ping" } else { "loader/call_plugin_method" }
             let code = if t.uint_span(0u64, 7u64) == 0u64 { WS_CODE_FULL_SYNC } else { WS_CODE_CALL }
-            let out = admit(mut cache, now, scope.clone(), code, id, route, args)
+            let out = admit(mut cache, now, scope, code, id, route, args)
             match out {
                 .Leader { key, .. } => {
                     let _ = cache.complete(now, key, prop_reply(id))

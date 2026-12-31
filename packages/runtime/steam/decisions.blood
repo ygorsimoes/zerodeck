@@ -50,7 +50,7 @@ pub fn CefMachine.next_decision(mut m: CefMachine, now_ns: u64) -> Decision {
             let deadline = if m.has_confirm_deadline { m.confirm_deadline_ns } else { now_ns }
             let confirm_wait = sat_sub(deadline, now_ns)
             if now_ns >= m.next_discovery_at_ns {
-                m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+                m.next_discovery_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
                 .Discover
             } else {
                 .Wait { duration_ns: min_u64(confirm_wait, sat_sub(m.next_discovery_at_ns, now_ns)) }

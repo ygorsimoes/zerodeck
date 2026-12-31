@@ -73,7 +73,7 @@ priv fn r13_seed_dist(dist: str, tag: str) needs { std.sys.Fs, std.test.Asserts 
         [installer_asset_name("x86_64".clone()), "installer-helper-bytes"],
     ]
     for pair in files {
-        r13_write_text(path_join(dist.clone(), pair[0].clone()), pair[1].clone())
+        r13_write_text(path_join(dist, pair[0].clone()), pair[1].clone())
     }
 }
 
@@ -411,7 +411,7 @@ test "candidate manifest generation hashes the manual archive systemd units" {
         let checksum_names: Vec<str> = checksum_assets(tag.clone(), "x86_64".clone())
         let digests: Vec<str> = []
         for name in checksum_names.clone() {
-            let d: str = match sha256_file(path_join(dist.clone(), name.clone())) {
+            let d: str = match sha256_file(path_join(dist, name.clone())) {
                 .Ok(v) => v,
                 .Err(err) => {
                     std.test.fail_msg(err)

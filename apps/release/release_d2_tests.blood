@@ -100,7 +100,7 @@ priv fn d2_seed_dist(dist: str, tag: str, include_recover: bool) needs { std.sys
         INSTALL.clone(),
     ]
     for name in names {
-        let p: str = path_join(dist.clone(), name.clone())
+        let p: str = path_join(dist, name.clone())
         let d: str = d2_sha_file(p.clone())
         records.push(AssetRecord { name: name.clone(), sha256: d, size: d2_file_size(p) })
     }
@@ -580,13 +580,13 @@ priv fn d2_serve_channel_remote(
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
             if path.contains("/contents/${channel}.json.sig".clone()) {
-                r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(sig_path.clone()).view_of())
+                r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(sig_path).view_of())
             } else if path.contains("/contents/${channel}-install.json.sig".clone()) {
-                r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(install_sig_path.clone()).view_of())
+                r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(install_sig_path).view_of())
             } else if path.contains("/contents/${channel}-install.json".clone()) {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_read_bytes(install_path.clone()).view_of())
+                r13h_respond(conn, 200u16, "application/json".clone(), d2_read_bytes(install_path).view_of())
             } else {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_read_bytes(doc_path.clone()).view_of())
+                r13h_respond(conn, 200u16, "application/json".clone(), d2_read_bytes(doc_path).view_of())
             }
             std.sys.Net.close_quiet(move conn)
             n = n + 1u64
@@ -904,14 +904,14 @@ priv fn d2_serve_update(
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
             if req.method == "GET" && path == "/repos/o/r/releases" {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(releases_json.clone()).view_of())
+                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(releases_json).view_of())
             } else if req.method == "GET" && path == "/repos/o/r/releases/tags/v1.2.3" {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(release_json.clone()).view_of())
+                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(release_json).view_of())
             } else if req.method == "GET" && path == "/repos/o/r/commits/v1.2.3" {
                 r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj("{\"sha\":\"${commit_sha}\"}".clone()).view_of())
             } else if req.method == "GET" && path.starts_with("/repos/o/r/releases/assets/".clone()) {
                 let id: u64 = r13h_asset_id_from_path(path.clone())
-                let asset_path: str = if id == 1u64 { info.managed.clone() } else if id == 2u64 { info.manual.clone() } else if id == 3u64 { info.installer.clone() } else if id == 4u64 { info.launcher.clone() } else if id == 5u64 { info.install_script.clone() } else { "".clone() }
+                let asset_path: str = if id == 1u64 { info.managed } else if id == 2u64 { info.manual } else if id == 3u64 { info.installer } else if id == 4u64 { info.launcher } else if id == 5u64 { info.install_script } else { "".clone() }
                 if asset_path.len == 0u64 {
                     r13h_respond(conn, 404u16, "application/json".clone(), d2_bobj("{\"message\":\"Not Found\"}".clone()).view_of())
                 } else {
@@ -997,7 +997,7 @@ priv fn d2_preview_serve(
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
             if req.method == "GET" && path == "/repos/o/r/releases/1" {
-                let text: str = d2_preview_release_json(release_id, tag.clone(), draft, prerelease, immutable, upload_url.clone(), assets.view_of())
+                let text: str = d2_preview_release_json(release_id, tag, draft, prerelease, immutable, upload_url, assets.view_of())
                 r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(text).view_of())
             } else if req.method == "POST" && path.starts_with("/uploads/repos/o/r/releases/1/assets".clone()) {
                 let name: str = r13h_query_name(req.target.clone())
@@ -1018,7 +1018,7 @@ priv fn d2_preview_serve(
                     draft = false
                     immutable = true
                     prerelease = true
-                    let text: str = d2_preview_release_json(release_id, tag.clone(), draft, prerelease, immutable, upload_url.clone(), assets.view_of())
+                    let text: str = d2_preview_release_json(release_id, tag, draft, prerelease, immutable, upload_url, assets.view_of())
                     r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(text).view_of())
                 }
             } else if req.method == "GET" && path.starts_with("/repos/o/r/releases/assets/".clone()) {

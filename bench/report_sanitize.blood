@@ -30,17 +30,13 @@ priv fn sanitize_stop(byte: u8) -> bool {
         || byte == 125u8
 }
 
-priv fn ascii_lower(byte: u8) -> u8 {
-    if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
-}
-
 priv fn starts_at_ci(text: str, at: u64, marker: str) -> bool {
     if at + marker.len > text.len {
         return false
     }
     let i: u64 = 0u64
     while i < marker.len {
-        if ascii_lower(text.byte(at + i)) != ascii_lower(marker.byte(i)) {
+        if std.text.ascii_lower(text.byte(at + i)) != std.text.ascii_lower(marker.byte(i)) {
             return false
         }
         i = i + 1u64

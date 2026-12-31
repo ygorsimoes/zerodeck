@@ -24,11 +24,6 @@ pub struct ReleaseTag {
     pub version: SemVer,
 }
 
-@inline
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
-}
-
 /// Parses a non-negative decimal integer without leading zeros (unless the whole string is `"0"`).
 priv fn parse_core_num(s: str) -> Option<u64> {
     if s.len == 0u64 {
@@ -41,7 +36,7 @@ priv fn parse_core_num(s: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < s.len {
         let c: u8 = s.byte(i)
-        if !is_ascii_digit(c) {
+        if !std.text.is_ascii_digit(c) {
             return .None
         }
         let d: u64 = (c - 48u8).to_u64()
@@ -64,21 +59,15 @@ priv fn parse_positive_num(s: str) -> Option<u64> {
 
 /// Parses strict SemVer: numeric core without leading zeros plus optional prerelease/build identifiers.
 pub fn parse_semver(text: str) -> Option<SemVer> {
-    if text.len == 0u64 {
+    let .Some(parsed) = primitives.parse_semver(text) else {
         return .None
     }
-    let parsed: Option<semver.Version> = try { .Some(semver.Version.parse(text)?) } catch { _ => .None }
-    let .Some(version) = parsed else {
-        return .None
-    }
-    let pre: str = semver.Prerelease.as_str(version.pre).to_owned()
-    let build: str = semver.BuildMetadata.as_str(version.build).to_owned()
     .Some(SemVer {
-        major: version.major,
-        minor: version.minor,
-        patch: version.patch,
-        pre,
-        build,
+        major: parsed.major,
+        minor: parsed.minor,
+        patch: parsed.patch,
+        pre: parsed.pre,
+        build: parsed.build,
         raw: text.clone(),
     })
 }
@@ -186,7 +175,7 @@ pub fn is_stable_version(text: str) -> bool {
 
 /// Checks if a string is a 64-character lowercase hexadecimal SHA-256 digest.
 pub fn is_lower_hex_sha256(s: str) -> bool {
-    s.len == 64u64 && std.enc.is_lower_hex(s)
+    primitives.is_valid_sha256(s)
 }
 
 /// Checks if a string is a non-zero 64-character lowercase hexadecimal SHA-256 digest.

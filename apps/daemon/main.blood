@@ -1341,9 +1341,12 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                     let _ = queue.drain_into(mut ws_loop, now_ns)
                 }
 
-                // Drive WebSocket I/O using the deadline-driven wait cap.
-                match (try ws_loop.step_at(now_ns, .Some(next_ws_wait_ns))) {
+                // Drive WebSocket I/O using the deadline-driven wait cap. `step` samples the
+                // clock after the blocking poll and we refresh `now_ns` for the whole tick so
+                // deadlines and the next wait plan use post-wait time.
+                match (try ws_loop.step(.Some(next_ws_wait_ns))) {
                     .Ok(report) => {
+                        now_ns = std.sys.Clock.now()
                         for closed in report.closed {
                             rt_state.coord.on_disconnect(closed.token.raw)
                         }
@@ -1407,9 +1410,6 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                             cfg.python_host_dir,
                             cfg.update_root,
                         ))
-                        let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
-                        last_readiness = cur
-                        server.update_readiness(last_readiness.clone())
                         let _ = notify.ready()
                         if ready_raw >= 0i32 {
                             let fd = std.os.from_raw(ready_raw)
@@ -1424,12 +1424,13 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                             std.sys.Net.close_quiet(move fd)
                         }
                     }
-                } else {
-                    let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
-                    if cur != last_readiness {
-                        last_readiness = cur
-                        server.update_readiness(last_readiness.clone())
-                    }
+                }
+                // Refresh live readiness on every turn so starting workers update `/readyz`
+                // before the overall startup settles.
+                let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+                if cur != last_readiness {
+                    last_readiness = cur
+                    server.update_readiness(last_readiness.clone())
                 }
 
                 // Compute exact deadline-driven waits for the next turn.

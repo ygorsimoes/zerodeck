@@ -113,7 +113,7 @@ priv fn dispatch_invoke_plugin(
     method_name: str,
     args_json: str,
     legacy: bool = false,
-) -> Vec<OutboundWs> needs { std.sys.Net, std.sys.Process } {
+) -> Vec<OutboundWs> needs { std.sys.Net, std.sys.Process, std.sys.Poll } {
     if coord.safe_mode {
         return coord.fail_ipc(now_ns, ipc_id, "SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins")
     }
@@ -407,13 +407,13 @@ priv fn poll_workers_with_jobs(
     dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
 }
 
-priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     stop_all_workers_within(move workers, 2000u64)
 }
 
 /// Stops every worker in parallel under one shared SIGTERM budget, escalating remaining process
 /// groups to SIGKILL once the shared deadline passes.
-priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     let pids = Vec.new<i32>()
     let done = Vec.new<bool>()
     for w in move workers {
@@ -442,7 +442,10 @@ priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64)
             startup_deadline_ns: _,
             startup_observe_deadline_ns: _,
             startup_expected_uid: _,
+            io_poller,
+            io_events: _,
         } = move w
+        close_worker_poller_option(move io_poller)
         std.sys.Net.close_quiet(move sock)
         std.sys.Net.close_quiet(move out_fd)
         std.sys.Net.close_quiet(move err_fd)
@@ -512,7 +515,7 @@ priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64)
     }
 }
 
-priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll } {
     let .Some(st) = move taken else {
         return
     }
@@ -521,7 +524,7 @@ priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { pr
     stop_all_workers(move workers)
 }
 
-priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll } {
     let .Some(st) = move taken else {
         return
     }
@@ -540,7 +543,7 @@ priv fn stop_runtime_leftover_within_logged(
     ws_detach_item_rejected: u64,
     ws_rejected_bytes: u64,
     ws_frame_rejected: u64,
-) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Poll } {
     let .Some(st) = move taken else {
         return
     }

@@ -270,6 +270,7 @@ pub fn spawn_plugin_worker(
     std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
     let worker = start_plugin_worker(cfg, plugin, gen_seq, std.sys.Clock.now())?

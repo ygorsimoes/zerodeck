@@ -141,7 +141,7 @@ pub fn DaemonRuntime.take_pair(rt: DaemonRuntime) -> (Option<DaemonRuntimeState>
     )
 }
 
-priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) {
+priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) needs { std.sys.Poll } {
     if move pending is .Some(st) {
         let DaemonRuntimeState { coord: _, workers, watch: _ } = move st
         for w in move workers {
@@ -149,8 +149,10 @@ priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) {
                 sock,
                 out_fd,
                 err_fd,
+                io_poller,
                 ..
             } = move w
+            close_worker_poller_option(move io_poller)
             let _ = std.os.into_raw(move sock)
             let _ = std.os.into_raw(move out_fd)
             let _ = std.os.into_raw(move err_fd)
@@ -159,7 +161,7 @@ priv fn consume_pending_state(move pending: Option<DaemonRuntimeState>) {
 }
 
 /// Parks the runtime state in the slot so HTTP handlers can access it during `server.step()`.
-pub fn DaemonRuntime.put(rt: DaemonRuntime, move state: DaemonRuntimeState) {
+pub fn DaemonRuntime.put(rt: DaemonRuntime, move state: DaemonRuntimeState) needs { std.sys.Poll } {
     let pending: Option<DaemonRuntimeState> = .Some(move state)
     std.sync.Shared.with<std.sync.Mutex<DaemonRuntimeSlot>, ()>(
         rt.inner,

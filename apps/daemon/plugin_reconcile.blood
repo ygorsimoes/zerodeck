@@ -386,6 +386,7 @@ pub fn advance_starting_workers(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Fs,
+    std.sys.Poll,
 } {
     let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
     for w in move old {
@@ -435,6 +436,7 @@ pub fn reconcile_plugin_workers_at(
     std.sys.Unix,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
     advance_starting_workers(mut coord, mut workers, now_ns)
@@ -544,6 +546,7 @@ pub fn reconcile_plugin_workers(
     std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
     let start = std.sys.Clock.now()

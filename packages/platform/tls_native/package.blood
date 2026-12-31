@@ -16,7 +16,8 @@ Package {
     src: "."
     version: "0.1.0"
     caps: [.Net, .Clock]
-    test_caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+    // `.Scheduler` is required by `std.tasks.PoolTasks` (`fork`) in `tls_native_tests.blood`.
+    test_caps: [.Net, .Clock, .Fs, .Process, .Scheduler]
     ffi: Ffi {
         symbols: [
             "zc_tls_connect_fd",

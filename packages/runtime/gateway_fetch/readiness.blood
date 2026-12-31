@@ -27,6 +27,7 @@ pub enum ReadyFetchError {
     Network { detail: str },
     Http { path: str, status: u16 },
     Malformed { detail: str },
+    NotReady { detail: str },
 }
 
 /// Human-readable diagnostic message for a readiness failure.
@@ -36,6 +37,7 @@ pub fn ReadyFetchError.message(err: ReadyFetchError) -> str {
         .Network { detail } => "readiness request failed: ${detail}",
         .Http { path, status } => "readiness request `${path}` returned HTTP ${status}",
         .Malformed { detail } => "malformed readiness response: ${detail}",
+        .NotReady { detail } => "daemon not ready: ${detail}",
     }
 }
 
@@ -251,7 +253,7 @@ pub fn verify_ready_identity(
         })
     }
     if !observed.python_host_ready {
-        return .Err(.Malformed { detail: "python host is not ready" })
+        return .Err(.NotReady { detail: "python host is not ready" })
     }
     .Ok(())
 }

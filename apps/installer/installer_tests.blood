@@ -710,6 +710,55 @@ fn it_serve_readyz(
     }
 }
 
+fn it_ready_body(
+    version: str,
+    build_id: str,
+    invocation: str,
+    python_ready: bool,
+) -> str {
+    let flag: str = if python_ready { "true".clone() } else { "false".clone() }
+    "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":${flag},\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
+}
+
+fn it_serve_readyz_sequence(
+    listener: std.os.Fd,
+    token: str,
+    bodies: [str],
+) needs { std.sys.Net } {
+    for body in bodies {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                let req = it_http_read(conn)
+                let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
+                if std.text.contains(first.clone(), " /auth/token ") {
+                    it_http_respond(conn, "200 OK".clone(), token.clone())
+                } else {
+                    it_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Err(_) => break,
+        }
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                let req = it_http_read(conn)
+                let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
+                if std.text.contains(first.clone(), " /readyz ") {
+                    if std.text.contains(req.clone(), "x-decky-auth: ${token}") || std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
+                        it_http_respond(conn, "200 OK".clone(), body)
+                    } else {
+                        it_http_respond(conn, "403 Forbidden".clone(), "forbidden".clone())
+                    }
+                } else {
+                    it_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
 fn it_stateful_systemctl(base: str, name: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
     let log = host.path_join(base.clone(), "${name}.log")
     let state_file = host.path_join(base.clone(), "${name}.state")
@@ -917,6 +966,124 @@ test "host install rolls back when authenticated readiness reports the wrong bui
         assert !std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
         assert !std.sys.Fs.exists(host.path_join(controller.clone(), "bin/zerodeckctl"))?
         assert !std.sys.Fs.exists(host.path_join(root.clone(), "state/update.json"))?
+    }
+}
+
+test "host install retries readiness while python host is not ready" {
+    provide { TestInstallerRuntimeLiteralPool } {
+        if !host_fs.is_root() {
+            test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let root = td.join("root")?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+        let mut_cli = match parse_host_args(
+            manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake_systemctl.clone(), false, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        let host_cli = HostCli {
+            start: true,
+            ready_url: "http://127.0.0.1:${port}".clone(),
+            ..mut_cli
+        }
+        let outcome: Result<HostOutcome, MappedError> = scope {
+            let srv = fork {
+                it_serve_readyz_sequence(listener, "tok".clone(), [
+                    it_ready_body("0.1.7".clone(), "build-a".clone(), "inv-new".clone(), false),
+                    it_ready_body("0.1.7".clone(), "build-a".clone(), "inv-new".clone(), true),
+                ])
+            }
+            let res = run_host(host_cli)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Ok(done) => {
+                assert done.version == "0.1.7"
+                assert done.build_id == "build-a"
+            }
+            .Err(failed) => {
+                std.test.fail_msg("host install failed: ${failed.detail}")
+                return
+            }
+        }
+        assert std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
+    }
+}
+
+test "host install rolls back when readiness body is malformed" {
+    provide { TestInstallerRuntimeLiteralPool } {
+        if !host_fs.is_root() {
+            test_skip("requires root privileges")
+            return
+        }
+        let td = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
+        let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let (listener, port) = it_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let root = td.join("root")?
+        let controller = td.join("controller")?
+        let systemd_dir = td.join("systemd")?
+        let config_dir = td.join("config")?
+        let keep_dir = td.join("keep")?
+        let data_dir = td.join("data")?
+        let mut_cli = match parse_host_args(
+            manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
+            root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
+            data_dir.clone(), fake_systemctl.clone(), false, .None, .None,
+        ) {
+            .Ok(c) => c,
+            .Err(_) => {
+                std.test.fail_msg("host args parse failed")
+                return
+            }
+        }
+        let host_cli = HostCli {
+            start: true,
+            ready_url: "http://127.0.0.1:${port}".clone(),
+            ..mut_cli
+        }
+        let outcome: Result<HostOutcome, MappedError> = scope {
+            let srv = fork {
+                it_serve_readyz_sequence(listener, "tok".clone(), ["not valid JSON".clone()])
+            }
+            let res = run_host(host_cli)
+            let _ = std.tasks.Task.join_ok<()>(move srv)
+            res
+        }
+        match outcome {
+            .Err(mapped) => {
+                assert mapped.stage == "daemon_readiness"
+                assert mapped.code == "DAEMON_READINESS_FAILED"
+                assert std.text.contains(mapped.detail.clone(), "malformed readiness response")
+                assert std.text.contains(mapped.detail.clone(), "/readyz is not valid JSON")
+            }
+            .Ok(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
     }
 }
 

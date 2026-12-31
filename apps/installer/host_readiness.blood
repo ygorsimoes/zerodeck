@@ -12,6 +12,7 @@ priv fn retryable_ready_error(err: gateway_fetch.ReadyFetchError) -> bool {
     match err {
         .Network { .. } => true,
         .Malformed { .. } => false,
+        .NotReady { .. } => true,
         .InvalidEndpoint { .. } => false,
         .Http { status, .. } => status == 408u16 || status == 429u16 || (status >= 500u16 && status <= 599u16),
     }

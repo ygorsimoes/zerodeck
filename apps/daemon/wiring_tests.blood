@@ -795,19 +795,13 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
         let port_file = "${root}/cdp.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_cdp_server.py".clone())
-        req.arg(port_file.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_fake_cdp(port_file.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let .Some(cdp_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -898,6 +892,8 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
             let invalid = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 5u64, "zerodeck/cef/confirm", "[{\"instance\":1}]")
             assert w_json_error_name(invalid) == "ValueError"
         }
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 
@@ -962,20 +958,13 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
         w_chmod(served_zip.clone(), 0o644u32)
         let zip_sha = w_sha256(served_zip.clone())?
         let port_file = "${root}/http.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        req.arg(port_file.clone())
-        req.arg(serve_dir.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -1027,11 +1016,13 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
             let un = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 5u64, "loader/uninstall_plugin", "[\"FixturePlug\",true]")
             assert un.contains("\"type\":1")
         }
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 
 test "live daemon WS remote plugin install resolves DNS hostname via SystemResolver" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-remote-dns")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1046,20 +1037,13 @@ test "live daemon WS remote plugin install resolves DNS hostname via SystemResol
         w_chmod(served_zip.clone(), 0o644u32)
         let zip_sha = w_sha256(served_zip.clone())?
         let port_file = "${root}/http.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        req.arg(port_file.clone())
-        req.arg(serve_dir.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -1095,6 +1079,8 @@ test "live daemon WS remote plugin install resolves DNS hostname via SystemResol
             let un = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 2u64, "loader/uninstall_plugin", "[\"FixturePlug\",true]")
             assert un.contains("\"type\":1")
         }
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 

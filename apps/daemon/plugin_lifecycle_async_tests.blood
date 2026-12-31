@@ -163,20 +163,13 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         let helper_bytes = std.sys.Fs.read(helper_path.clone())?
         let helper_sha = hash.sha256_hex(helper_bytes.view_of())
         let port_file = "${root}/http.port"
-        let srv = processes.SpawnRequest.new(resolve_python_bin(.None))
-        srv.arg("-u".clone())
-        srv.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        srv.arg(port_file.clone())
-        srv.arg(serve_dir.clone())
-        srv.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        srv.new_pgroup()
-        let child = srv.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let deadline = std.sys.Clock.now() + 5_000_000_000u64
         let http_port = 0u16
         while http_port == 0u16 && std.sys.Clock.now() < deadline {
@@ -249,5 +242,7 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         assert text == helper_content
         let st = std.sys.Fs.lstat(staged)?
         assert (st.mode.to_u32() & 0o777u32) == 0o755u32
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }

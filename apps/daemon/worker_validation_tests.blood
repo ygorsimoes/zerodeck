@@ -429,20 +429,20 @@ test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and 
         let helper_sha = w_sha256(helper_path.clone())?
 
         let port_file = "${root}/http.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        req.arg(port_file.clone())
-        req.arg(serve_dir.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+
+        let stop = std.sync.WaitFlag.new()
+
+        scope {
+
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+
+            defer {
+
+                std.sync.WaitFlag.notify_all(stop)
+
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+
+            }
         let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -504,6 +504,8 @@ test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and 
         assert actual == helper_content
         let st = std.sys.Fs.lstat(staged)?
         assert (st.mode.to_u32() & 0o777u32) == 0o755u32
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 

@@ -233,12 +233,12 @@ test "rejects missing allowlist entry and duplicate json keys" {
 }
 
 test "temp fixture dirs cover valid, missing lock, missing sidecar, and comments" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-lic")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-lic"
+        std.sys.Fs.make_dir_all(td.clone())?
 
         let missing: LicenseReport = check_license_opts(LicenseOpts {
-            root: td.path().clone(),
+            root: td.clone(),
             lock_path: .None,
             licenses_path: .None,
             json: false,
@@ -246,12 +246,12 @@ test "temp fixture dirs cover valid, missing lock, missing sidecar, and comments
         assert !missing.is_ok()
         assert errors_contain(missing.errors.view_of(), "package.lock is missing")
 
-        let lock_file: str = std.r#test.TempDir.join(td, "package.lock")?
-        let meta_file: str = std.r#test.TempDir.join(td, "package-licenses.json")?
+        let lock_file: str = std.path.join(td, "package.lock")
+        let meta_file: str = std.path.join(td, "package-licenses.json")
         write_fixture(lock_file, "// comment mentioning LockedDep { name: \"fake\" }\n${valid_lock()}")
 
         let no_meta: LicenseReport = check_license_opts(LicenseOpts {
-            root: td.path().clone(),
+            root: td.clone(),
             lock_path: .None,
             licenses_path: .None,
             json: false,
@@ -261,7 +261,7 @@ test "temp fixture dirs cover valid, missing lock, missing sidecar, and comments
 
         write_fixture(meta_file, valid_meta())
         let ok: LicenseReport = check_license_opts(LicenseOpts {
-            root: td.path().clone(),
+            root: td.clone(),
             lock_path: .None,
             licenses_path: .None,
             json: false,

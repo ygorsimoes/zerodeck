@@ -20,10 +20,8 @@ test "render_blood_badge matches committed docs/assets/badge-blood.svg byte for 
 }
 
 test "website_update_badge detects stale badge in check mode and rewrites otherwise" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zc-website-badge")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let root: str = td.path()
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-website-badge"
         ws_test_write(root.clone(), "workspace.blood", "Workspace {\n    toolchain: \"1.2.3\"\n    members: []\n}\n")?
         ws_test_write(root.clone(), "docs/assets/badge-blood.svg", "<svg>stale</svg>\n")?
 
@@ -53,10 +51,8 @@ test "website_update_badge detects stale badge in check mode and rewrites otherw
 }
 
 test "website_sync_docs mirrors allowlist, strips wrapped H1, skips blockquotes and writes manifest" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zc-website-sync")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let root: str = td.path()
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-website-sync"
         ws_test_write(root.clone(), "docs/README.md", "# Docs\n\n[Guide](guides/steamdeck.md)\n")?
         ws_test_write(root.clone(), "docs/meta.json", "{\"title\":\"Documentation\"}\n")?
         ws_test_write(root.clone(), "docs/guides/quickstart.md", "# Quickstart\n\nStart here.\n")?
@@ -90,10 +86,8 @@ test "website_sync_docs mirrors allowlist, strips wrapped H1, skips blockquotes 
 }
 
 test "website_collect_dist_issues checks prefixes, resolution and HTML fragments" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zc-website-dist")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let dist: str = td.path()
+    provide { std.sys.MemFs } {
+        let dist: str = "/zc-website-dist"
         ws_test_write(dist.clone(), "index.html", "<a href=\"#start\">S</a><a href=\"#%E2%82%AC\">E</a><a href=\"https://example.com/#x\">X</a><a href=\"/zerodeck/docs/#a&amp;b\">C</a><section id=\"start\"></section><section id=\"€\"></section>")?
         ws_test_write(dist.clone(), "docs/index.html", "<h2 id=\"a&amp;b\"></h2>")?
 

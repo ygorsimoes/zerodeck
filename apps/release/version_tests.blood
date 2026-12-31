@@ -6,7 +6,7 @@
 namespace release
 
 priv fn write_file(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
-    let dir: str = parent_dir(path)
+    let dir: str = parent_dir(path).clone()
     if dir != "." {
         try {
             std.sys.Fs.make_dir_all(dir)?
@@ -155,9 +155,8 @@ test "canonical asset names match assets.rs" {
 }
 
 test "rejects invalid versions" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-badver")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+let td = "/zd-rel-badver"
         let bad_list: [str; 5] = [
             "1.2",
             "1.2.3-alpha",
@@ -166,7 +165,7 @@ test "rejects invalid versions" {
             "1.2.3.4",
         ]
         for bad in bad_list {
-            let root = std.r#test.TempDir.join(td, "case-${bad}")?
+            let root = std.path.join(td, "case-${bad}")
             seed_fixture(root, "0.1.7", true)
             match try_bump_version(root, bad) {
                 .Err(msg) => assert msg.contains("expected a SemVer"),
@@ -177,11 +176,10 @@ test "rejects invalid versions" {
 }
 
 test "bumps stable and beta versions across every marker" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-bump")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+let td = "/zd-rel-bump"
 
-        let stable = std.r#test.TempDir.join(td, "stable")?
+        let stable = std.path.join(td, "stable")
         seed_fixture(stable, "0.1.7", true)
         match try_bump_version(stable, "1.2.3") {
             .Ok(()) => {}
@@ -200,7 +198,7 @@ test "bumps stable and beta versions across every marker" {
         assert try_check_versions(stable) is .Ok("1.2.3")
         assert try_sync_versions(stable) is .Ok("1.2.3")
 
-        let beta = std.r#test.TempDir.join(td, "beta")?
+        let beta = std.path.join(td, "beta")
         seed_fixture(beta, "0.1.7", true)
         match try_bump_version(beta, "1.2.4-beta.1") {
             .Ok(()) => {}
@@ -215,12 +213,11 @@ test "bumps stable and beta versions across every marker" {
 }
 
 test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-cross")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+let td = "/zd-rel-cross"
 
         // VERSION disagrees with Cargo.toml -> fail closed.
-        let diverge = std.r#test.TempDir.join(td, "diverge")?
+        let diverge = std.path.join(td, "diverge")
         seed_fixture(diverge, "0.1.7", true)
         write_file("${diverge}/VERSION", "0.2.0\n")
         match try_check_versions(diverge) {
@@ -229,7 +226,7 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         }
 
         // Invalid VERSION file -> abort.
-        let bad_ver = std.r#test.TempDir.join(td, "bad-ver")?
+        let bad_ver = std.path.join(td, "bad-ver")
         seed_fixture(bad_ver, "0.1.7", true)
         write_file("${bad_ver}/VERSION", "not-a-semver\n")
         match try_check_versions(bad_ver) {
@@ -238,12 +235,12 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         }
 
         // Historical tree with only Cargo.toml (no VERSION) still validates.
-        let legacy = std.r#test.TempDir.join(td, "legacy")?
+        let legacy = std.path.join(td, "legacy")
         seed_fixture(legacy, "0.1.7", false)
         assert try_check_versions(legacy) is .Ok("0.1.7")
 
         // Missing # x-zerodeck-version marker -> bump aborts without mutating VERSION.
-        let missing_marker = std.r#test.TempDir.join(td, "missing-marker")?
+        let missing_marker = std.path.join(td, "missing-marker")
         seed_fixture(missing_marker, "0.1.7", true)
         write_file("${missing_marker}/Cargo.toml", "[workspace.package]\nversion = \"0.1.7\"\n")
         match try_bump_version(missing_marker, "0.2.0") {
@@ -253,7 +250,7 @@ test "enforces VERSION equality with Cargo.toml and aborts on invalid markers" {
         assert read_file("${missing_marker}/VERSION").trim() == "0.1.7"
 
         // Diverging pyproject.toml -> check fails.
-        let bad_py = std.r#test.TempDir.join(td, "bad-py")?
+        let bad_py = std.path.join(td, "bad-py")
         seed_fixture(bad_py, "0.1.8-beta.1", true)
         write_file("${bad_py}/hosts/python/pyproject.toml", sample_pyproject("0.1.8-beta.1"))
         match try_check_versions(bad_py) {
@@ -295,10 +292,9 @@ priv fn errs_contain(errs: [str], needle: str) -> bool {
 }
 
 test "syncs every Blood version declaration without Cargo" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-blood-sync")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let root = std.r#test.TempDir.join(td, "blood")?
+    provide { std.sys.MemFs } {
+let td = "/zd-rel-blood-sync"
+        let root = std.path.join(td, "blood")
         seed_blood_fixture(root, "0.1.7")
         assert try_check_versions(root) is .Ok("0.1.7")
         write_file("${root}/VERSION", "1.2.4-beta.1\n")
@@ -329,11 +325,10 @@ test "syncs every Blood version declaration without Cargo" {
 }
 
 test "versions check fails closed on missing or invalid VERSION" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-ver-fail")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+let td = "/zd-rel-ver-fail"
 
-        let missing = std.r#test.TempDir.join(td, "missing")?
+        let missing = std.path.join(td, "missing")
         try {
             std.sys.Fs.make_dir_all(missing)?
         } catch {
@@ -348,7 +343,7 @@ test "versions check fails closed on missing or invalid VERSION" {
         let invalid_cases: [str; 3] = ["not-a-semver\n", "0.1.7+build.1\n", "0.1.7-\n"]
         let idx: u64 = 0u64
         for bad in invalid_cases {
-            let root = std.r#test.TempDir.join(td, "bad-${idx}")?
+            let root = std.path.join(td, "bad-${idx}")
             seed_blood_fixture(root, "0.1.7")
             write_file("${root}/VERSION", bad)
             assert try_check_versions_all(root) is .Err(_)
@@ -359,12 +354,11 @@ test "versions check fails closed on missing or invalid VERSION" {
 }
 
 test "versions check reports every mismatch class" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-ver-classes")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+let td = "/zd-rel-ver-classes"
 
         // Multiple stale targets are all reported in one run.
-        let multi = std.r#test.TempDir.join(td, "multi")?
+        let multi = std.path.join(td, "multi")
         seed_blood_fixture(multi, "0.1.7")
         write_file("${multi}/apps/controller/package.blood", "Package {\n    name: \"controller\"\n    version: \"0.1.6\"\n}\n")
         write_file("${multi}/tools/dto-gen/package.blood", "Package {\n    name: \"dto_gen\"\n    version: \"0.1.5\"\n}\n")
@@ -394,7 +388,7 @@ test "versions check reports every mismatch class" {
         }
 
         // Forbidden patterns, custom version constants, hardcoded literals, and missing consumption.
-        let src = std.r#test.TempDir.join(td, "src")?
+        let src = std.path.join(td, "src")
         seed_blood_fixture(src, "0.1.7")
         // Comments and *_tests.blood must be ignored.
         write_file(
@@ -408,7 +402,7 @@ test "versions check reports every mismatch class" {
         assert try_check_versions_all(src) is .Ok("0.1.7")
 
         // A URL containing `//` inside a string must not mask a hardcoded version on the same line.
-        let url_src = std.r#test.TempDir.join(td, "url-src")?
+        let url_src = std.path.join(td, "url-src")
         seed_blood_fixture(url_src, "0.1.7")
         write_file(
             "${url_src}/apps/controller/url.blood",
@@ -438,7 +432,7 @@ test "versions check reports every mismatch class" {
         }
 
         // Empty apps/ directory fails.
-        let empty_apps = std.r#test.TempDir.join(td, "empty-apps")?
+        let empty_apps = std.path.join(td, "empty-apps")
         try {
             std.sys.Fs.make_dir_all("${empty_apps}/apps")?
         } catch {
@@ -455,7 +449,7 @@ test "versions check reports every mismatch class" {
         }
 
         // Missing generated markers causes sync_versions to fail without mutating package.blood.
-        let bad_marker = std.r#test.TempDir.join(td, "bad-marker")?
+        let bad_marker = std.path.join(td, "bad-marker")
         seed_blood_fixture(bad_marker, "0.1.7")
         write_file("${bad_marker}/VERSION", "0.2.0\n")
         write_file("${bad_marker}/packages/contracts/version.blood", "namespace contracts.version\n")
@@ -463,7 +457,7 @@ test "versions check reports every mismatch class" {
         assert read_file("${bad_marker}/apps/controller/package.blood").contains("version: \"0.1.7\"")
 
         // Missing apps/recover/version.blood is flagged by check and recreated by sync.
-        let missing_rec = std.r#test.TempDir.join(td, "missing-rec")?
+        let missing_rec = std.path.join(td, "missing-rec")
         seed_blood_fixture(missing_rec, "0.1.7")
         try {
             std.sys.Fs.remove("${missing_rec}/apps/recover/version.blood")?

@@ -202,6 +202,26 @@ priv layer ProbeFs(st: ProbeHandle): std.sys.Fs needs { std.sys.Fs } {
     fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_nofollow(path, atime, mtime)? }
     fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_fd(fd, atime, mtime)? }
 }
+
+/// Thin wrapping `storage.SafeFs` that counts payload reads, since `SafePath` reads native
+/// descriptors through `SafeFs.pread_raw` rather than `std.sys.Fs.read_at`.
+priv layer ProbeSafeFs(st: ProbeHandle): storage.SafeFs needs { storage.SafeFs } {
+    fn open_root(path: str) -> i32 { storage.SafeFs.open_root(path) }
+    fn open_component(dirfd: i32, name: str, is_last: bool) -> i32 { storage.SafeFs.open_component(dirfd, name, is_last) }
+    fn lstat_owner(path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
+        storage.SafeFs.lstat_owner(path, mut uid_out, mut gid_out)
+    }
+    fn statvfs_free_bytes(path: str, mut free_bytes_out: u64) -> i32 {
+        storage.SafeFs.statvfs_free_bytes(path, mut free_bytes_out)
+    }
+    fn fstat_raw(fd: i32, mut out: std.sys.Stat) -> i32 { storage.SafeFs.fstat_raw(fd, mut out) }
+    fn pread_raw(fd: i32, mut buf: [u8], offset: i64) -> i64 {
+        st.on_read()
+        storage.SafeFs.pread_raw(fd, mut buf, offset)
+    }
+    fn close_fd(fd: i32) { storage.SafeFs.close_fd(fd) }
+}
+
 priv fn count_substring(text: str, needle: str) -> u64 {
     let count = 0u64
     let start = 0u64
@@ -398,6 +418,7 @@ test "filepicker replay and rejection skip the directory listing" {
         std.sys.Fs.write("${root}/a.txt", std.bytes.of_str("a"))?
         std.sys.Fs.write("${root}/b.txt", std.bytes.of_str("b"))?
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.filepicker_home = root.clone()
         coord.filepicker_roots = [root.clone()]
         let scope = replay.SyncScope.Session("fp-replay")
@@ -436,7 +457,7 @@ test "asset metadata validation does not read payload bytes and keeps the SafePa
     let probe_layer = probe.share()
     defer probe.release()
     defer probe_layer.release()
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
+    provide { storage.SafeFsHost, ProbeSafeFs(probe_layer), std.sys.SystemFs, std.sys.SystemEnv, ProbeFs(probe_layer) } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-asset-meta")?
         defer std.r#test.TempDir.close_quiet(move td)
         let plugins_dir = td.path()

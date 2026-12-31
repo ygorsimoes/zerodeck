@@ -129,6 +129,7 @@ priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { pr
     }
     let DaemonRuntimeState { coord, workers, watch: _ } = move st
     admin_shutdown_jobs(mut coord)
+    coord.release()
     stop_all_workers(move workers)
 }
 
@@ -138,6 +139,7 @@ priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, bud
     }
     let DaemonRuntimeState { coord, workers, watch: _ } = move st
     admin_shutdown_jobs(mut coord)
+    coord.release()
     stop_all_workers_within(move workers, budget_ms)
 }
 
@@ -182,6 +184,7 @@ priv fn stop_runtime_leftover_within_logged(
     coord.counters.worker_orphaned_calls = orphaned_total
     std.sys.Stdio.eprintln(format_counters_snapshot(coord.counters.clone()))
     admin_shutdown_jobs(mut coord)
+    coord.release()
     stop_all_workers_within(move workers, budget_ms)
 }
 

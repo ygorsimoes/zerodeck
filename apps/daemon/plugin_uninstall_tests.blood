@@ -283,6 +283,7 @@ test "F03 uninstall reports partial purge on tree removal failure and retry conv
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
@@ -301,7 +302,7 @@ test "F03 uninstall reports partial purge on tree removal failure and retry conv
         }
         assert fs.failures() == 1u64
         assert std.sys.Fs.exists("/plugins/Demo")? is true
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
         assert coord.inventory_revision == rev0
         assert coord.disabled_plugins.len() == 1u64
         assert coord.settings_json == settings_before
@@ -313,7 +314,7 @@ test "F03 uninstall reports partial purge on tree removal failure and retry conv
         assert std.sys.Fs.exists("/plugins/.Demo.previous-old")? is false
         assert std.sys.Fs.exists("/settings/Demo")? is false
         assert std.sys.Fs.exists("/data/Demo")? is false
-        assert find_known_plugin(coord.clone(), "Demo") is .None
+        assert find_known_plugin(coord, "Demo") is .None
         assert coord.inventory_revision == rev0 + 1u64
         assert coord.disabled_plugins.len() == 0u64
         assert coord.plugin_order.len() == 0u64
@@ -329,6 +330,7 @@ test "F03 uninstall reports journal backup removal failure and retry converges" 
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let rev0 = coord.inventory_revision
         fs.add_rule("remove_tree", "/plugins/.Demo.previous-old", 1u64, std.os.EACCES)
@@ -347,13 +349,13 @@ test "F03 uninstall reports journal backup removal failure and retry converges" 
         assert fs.failures() == 1u64
         assert std.sys.Fs.exists("/plugins/Demo")? is true
         assert std.sys.Fs.exists("/plugins/.Demo.previous-old")? is true
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
         assert coord.inventory_revision == rev0
 
         assert uninstall_plugin_managed(mut coord, "Demo", true, 2000u64) is .Ok("true")
         assert std.sys.Fs.exists("/plugins/Demo")? is false
         assert std.sys.Fs.exists("/plugins/.Demo.previous-old")? is false
-        assert find_known_plugin(coord.clone(), "Demo") is .None
+        assert find_known_plugin(coord, "Demo") is .None
         assert coord.inventory_revision == rev0 + 1u64
     }
 }
@@ -365,6 +367,7 @@ test "F03 uninstall reports data purge failure and retry converges" {
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
@@ -383,14 +386,14 @@ test "F03 uninstall reports data purge failure and retry converges" {
         }
         assert fs.failures() == 1u64
         assert std.sys.Fs.exists("/data/Demo")? is true
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
         assert coord.inventory_revision == rev0
         assert coord.settings_json == settings_before
 
         assert uninstall_plugin_managed(mut coord, "Demo", true, 2000u64) is .Ok("true")
         assert std.sys.Fs.exists("/data/Demo")? is false
         assert std.sys.Fs.exists("/settings/Demo")? is false
-        assert find_known_plugin(coord.clone(), "Demo") is .None
+        assert find_known_plugin(coord, "Demo") is .None
         assert coord.inventory_revision == rev0 + 1u64
     }
 }
@@ -402,6 +405,7 @@ test "F03 uninstall reports loader persist failure after tree removal and retry 
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
@@ -419,14 +423,14 @@ test "F03 uninstall reports loader persist failure after tree removal and retry 
         }
         assert fs.failures() == 1u64
         assert std.sys.Fs.exists("/plugins/Demo")? is false
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
         assert coord.inventory_revision == rev0
         assert coord.settings_json == settings_before
         assert coord.disabled_plugins.len() == 1u64
         assert !coord.settings_dirty
 
         assert uninstall_plugin_managed(mut coord, "Demo", false, 2000u64) is .Ok("true")
-        assert find_known_plugin(coord.clone(), "Demo") is .None
+        assert find_known_plugin(coord, "Demo") is .None
         assert coord.inventory_revision == rev0 + 1u64
         assert coord.disabled_plugins.len() == 0u64
         let loader = std.sys.Fs.read_text("/settings/loader.json")?.clone()
@@ -441,6 +445,7 @@ test "F03 uninstall treats ENOENT as success and preserves foreign journal" {
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugin_manager_ready = true
         coord.plugins_dir = "/plugins"
         coord.settings_dir = "/settings"
@@ -473,7 +478,7 @@ test "F03 uninstall treats ENOENT as success and preserves foreign journal" {
         assert fs.failures() == 0u64
         assert std.sys.Fs.exists(foreign_path.clone())? is true
         assert std.sys.Fs.read(foreign_path)?.view_of() == foreign_bytes.view_of()
-        assert find_known_plugin(coord.clone(), "Demo") is .None
+        assert find_known_plugin(coord, "Demo") is .None
         let loader = std.sys.Fs.read_text("/settings/loader.json")?.clone()
         assert !loader.contains("Demo")
     }
@@ -486,6 +491,7 @@ test "F03 uninstall RPC returns an error frame instead of true on failure" {
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let rev0 = coord.inventory_revision
         fs.add_rule("remove_tree", "/plugins/Demo", 1u64, std.os.EACCES)
@@ -513,7 +519,7 @@ test "F03 uninstall RPC returns an error frame instead of true on failure" {
             }
         }
         assert coord.inventory_revision == rev0
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
     }
 }
 
@@ -524,6 +530,7 @@ test "F03 uninstall treats non-ENOENT lstat errors as failures, not absence" {
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let rev0 = coord.inventory_revision
         fs.add_rule("stat", "/plugins/.zerodeck-install-Demo.json", 1u64, std.os.EACCES)
@@ -541,10 +548,10 @@ test "F03 uninstall treats non-ENOENT lstat errors as failures, not absence" {
         }
         assert fs.failures() == 1u64
         assert std.sys.Fs.exists("/plugins/Demo")? is true
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
         assert coord.inventory_revision == rev0
         assert uninstall_plugin_managed(mut coord, "Demo", true, 2000u64) is .Ok("true")
-        assert find_known_plugin(coord.clone(), "Demo") is .None
+        assert find_known_plugin(coord, "Demo") is .None
     }
 }
 
@@ -555,6 +562,7 @@ test "F03 uninstall partial purge keeps pending RPCs until durable purge succeed
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         pu_pending_call(mut coord, "Demo")
         fs.add_rule("remove_tree", "/plugins/Demo", 1u64, std.os.EIO)
@@ -571,7 +579,7 @@ test "F03 uninstall partial purge keeps pending RPCs until durable purge succeed
         }
         assert coord.pending.len() == 1u64
         assert coord.deferred_ws_outputs.len() == 0u64
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
 
         assert uninstall_plugin_managed(mut coord, "Demo", true, 2000u64) is .Ok("true")
         assert coord.pending.len() == 0u64
@@ -632,6 +640,7 @@ test "F03 uninstall refuses to delete a journal belonging to another install ide
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         let other = match plugins.begin(
             "Demo",
@@ -664,6 +673,6 @@ test "F03 uninstall refuses to delete a journal belonging to another install ide
         assert std.sys.Fs.exists(journal_path.clone())? is true
         assert std.sys.Fs.read(journal_path)?.view_of() == other_bytes.view_of()
         assert std.sys.Fs.exists("/plugins/Demo")? is true
-        assert find_known_plugin(coord.clone(), "Demo") is .Some(_)
+        assert find_known_plugin(coord, "Demo") is .Some(_)
     }
 }

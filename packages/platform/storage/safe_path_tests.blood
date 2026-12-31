@@ -14,7 +14,7 @@ fn str_of(v: Vec<u8>) -> str fails { std.Malformed } {
     std.bytes.to_str(v.view_of())?
 }
 
-fn is_open_escape(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.sys.Fs } {
+fn is_open_escape(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.sys.Fs, SafeFs } {
     match move res {
         .Ok(o) => {
             o.close()
@@ -25,7 +25,7 @@ fn is_open_escape(move res: Result<OpenedPath, PlatformError>) -> bool needs { s
     }
 }
 
-fn is_open_io(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.sys.Fs } {
+fn is_open_io(move res: Result<OpenedPath, PlatformError>) -> bool needs { std.sys.Fs, SafeFs } {
     match move res {
         .Ok(o) => {
             o.close()

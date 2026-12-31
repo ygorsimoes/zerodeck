@@ -124,6 +124,7 @@ test "async local plugin install job completes without blocking the reactor" {
         let zip_bytes = std.sys.Fs.read(zip.clone())?
         let sha = hash.sha256_hex(zip_bytes.view_of())
         let coord = lca_coord(root.clone(), false)
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let req = InstallRequest {
             url_or_path: zip.clone(),
             is_remote: false,
@@ -213,6 +214,7 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         let zip_bytes = std.sys.Fs.read(zip_path.clone())?
         let zip_sha = hash.sha256_hex(zip_bytes.view_of())
         let coord = lca_coord(root.clone(), false)
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
         let req = InstallRequest {
             url_or_path: "http://127.0.0.1:${http_port}/plugin.zip".clone(),

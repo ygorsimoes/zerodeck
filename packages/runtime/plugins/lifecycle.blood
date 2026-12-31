@@ -515,7 +515,7 @@ pub struct PreflightInput {
 
 /// Outcome of pure spawn preflight before invoking OS spawn.
 @derive(Eq)
-priv enum PreflightDecision {
+pub enum PreflightDecision {
     Allow { require_root_ownership_check: bool },
     SkipPassive,
     SkipDisabled,

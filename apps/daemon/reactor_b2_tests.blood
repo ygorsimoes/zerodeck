@@ -152,6 +152,7 @@ test "B28-E-01 refresh_update_status_at performs zero lstat syscalls within TTL"
         std.sys.Fs.make_dir_all("/state")?
         std.sys.Fs.write("/state/update-check.json", std.bytes.of_str("{\"schema\":1,\"outcome\":\"up_to_date\"}"))?
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let t0: u64 = 5_000_000_000u64
         init_update_status(mut coord, .Some("/state/update-check.json"), t0)
         assert counter.count() == 1u64
@@ -177,6 +178,7 @@ test "B28-E-01 refresh_update_status_at performs zero lstat syscalls within TTL"
 
 test "B28-E-01 watch_next_deadline_ns returns None with no active debug plugins" {
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let watch = WatchRuntimeState.new()
     assert watch_next_deadline_ns(watch, coord, false, 1_000_000_000u64) is .None
     assert watch_next_deadline_ns(watch, coord, true, 1_000_000_000u64) is .None
@@ -204,6 +206,7 @@ test "B28-E-16 loader/set_setting marks settings_dirty without synchronous durab
         fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugin_manager_ready = true
         coord.settings_dir = "/settings"
         coord.settings_json = "{}"
@@ -234,6 +237,7 @@ test "B28-E-16 async settings writer coalesces mutations and flushes durably on 
         std.sys.Fs.make_dir_all(settings_dir.clone())?
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = settings_dir.clone()
         coord.settings_json = "{\"a\":1}"
         coord.settings_dirty = true

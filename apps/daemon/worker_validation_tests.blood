@@ -273,6 +273,7 @@ test "W3-2.1 decky.emit type 2 events reach WebSocket clients as loader/plugin_e
             workers.push_linear(move w)
             defer stop_all_workers(move workers)
             let coord = CallCoordinator.new()
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = move open_test_server(queue) else {
                 assert false
                 return
@@ -458,6 +459,7 @@ test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and 
         let zip_sha = w_sha256(zip_path)?
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugins_dir = plugins_dir.clone()
         coord.settings_dir = "${root}/settings"
         coord.data_dir = "${root}/data"

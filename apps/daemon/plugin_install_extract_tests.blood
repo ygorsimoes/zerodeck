@@ -390,6 +390,7 @@ test "large ZIP entry yields reactor turns and allows other install work between
         jobs.push_linear(big_job)
         defer dispose_plugin_install_jobs(move jobs)
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let workers = Vec.new_linear<PluginWorker>()
         defer stop_all_workers(move workers)
 

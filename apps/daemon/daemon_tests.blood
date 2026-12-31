@@ -284,9 +284,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
         let req = processes.SpawnRequest.new("/bin/sh")
         req.arg("-c")
         req.arg("trap '' TERM; printf READY; sleep 30")
-        let spawned = req.spawn()?
-        let out_fd = std.os.from_raw(spawned.out_fd)
-        let err_fd = std.os.from_raw(spawned.err_fd)
+        let (spawned_pid, out_fd, err_fd) = req.spawn()?.into_parts()
         let ready = std.bytes.Bytes.with_capacity(16u64)
         let _ = try std.sys.Fs.read_some_max(out_fd, mut ready, 16u64)
         let pair = match (try std.sys.Unix.pair_nonblocking()) {
@@ -294,7 +292,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
             .Err(err) => {
                 std.sys.Net.close_quiet(move out_fd)
                 std.sys.Net.close_quiet(move err_fd)
-                let _ = try processes.wait_kill_timeout(spawned.pid, 9i32, 1000u64)
+                let _ = try processes.wait_kill_timeout(spawned_pid, 9i32, 1000u64)
                 fail err
             }
         }
@@ -310,7 +308,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
                 passive: false,
                 root_flag: false,
             },
-            pid: spawned.pid,
+            pid: spawned_pid,
             generation: "gen-stubborn-1",
             state: plugins.PluginState.Running,
             sock: sock_a,
@@ -334,6 +332,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
     provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let scope = replay.SyncScope.Session("route-table-test")
     let id: u64 = 1u64
     for r in contracts.routes.WS_ROUTES {
@@ -381,6 +380,7 @@ test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts
     provide { TestHostResolver } {
 
     let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let scope = replay.SyncScope.Session("id41-session")
 
     // Call 1 occupies the single execution permit.
@@ -650,7 +650,23 @@ test "PluginDirCache resolves by manifest name without rescanning on repeated lo
     }
 }
 
-priv fn serializer_test_worker(name: str, state: plugins.PluginState, pid: i32, dead: bool) -> PluginWorker {
+priv fn serializer_test_worker(name: str, state: plugins.PluginState, pid: i32, dead: bool) -> PluginWorker needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sock = std.sys.Fs.open("/dev/null", .Read)?
+    let out_fd = match (try std.sys.Fs.open("/dev/null", .Read)) {
+        .Ok(f) => f,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move sock)
+            fail err
+        },
+    }
+    let err_fd = match (try std.sys.Fs.open("/dev/null", .Read)) {
+        .Ok(f) => f,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move sock)
+            std.sys.Fs.close_quiet(move out_fd)
+            fail err
+        },
+    }
     PluginWorker {
         info: DiscoveredPlugin {
             name: name.clone(),
@@ -666,9 +682,9 @@ priv fn serializer_test_worker(name: str, state: plugins.PluginState, pid: i32, 
         pid,
         generation: "gen-${name}",
         state,
-        sock: std.os.from_raw(-1i32),
-        out_fd: std.os.from_raw(-1i32),
-        err_fd: std.os.from_raw(-1i32),
+        sock: move sock,
+        out_fd: move out_fd,
+        err_fd: move err_fd,
         rx_buf: std.bytes.Bytes.new(),
         tx_buf: std.bytes.Bytes.new(),
         scratch: std.bytes.Bytes.new(),
@@ -746,6 +762,7 @@ test "parse_ipc_message forwards raw res and event args" {
 test "build_live_plugins_json and build_live_health_json match DTO wire bytes at P=20" {
     provide { TestHostSafeFs } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugin_manager_ready = true
         let catalog = Vec.with_capacity<DiscoveredPlugin>(20u64)
         for i in 0u64..20u64 {
@@ -788,9 +805,10 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
             last_spawned_at_ns: 0u64,
         })
         let workers = Vec.new_linear<PluginWorker>()
-        workers.push_linear(serializer_test_worker("Plug2", plugins.PluginState.Running, 0i32, false))
-        workers.push_linear(serializer_test_worker("Plug4", plugins.PluginState.Running, 0i32, true))
-        workers.push_linear(serializer_test_worker("Plug6", plugins.PluginState.Starting, 0i32, false))
+        defer dispose_serializer_workers(move workers)
+        workers.push_linear(serializer_test_worker("Plug2", plugins.PluginState.Running, 0i32, false)?)
+        workers.push_linear(serializer_test_worker("Plug4", plugins.PluginState.Running, 0i32, true)?)
+        workers.push_linear(serializer_test_worker("Plug6", plugins.PluginState.Starting, 0i32, false)?)
 
         let order = Vec.with_capacity<u64>(20u64)
         order.push(19u64)
@@ -854,17 +872,17 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
             .Err(_) => "",
         }
 
-        let plugins_json = build_live_plugins_json(coord.clone(), workers)
-        let health_json = build_live_health_json(coord.clone(), workers)
+        let plugins_json = build_live_plugins_json(coord, workers)
+        let health_json = build_live_health_json(coord, workers)
         assert plugins_json == expected_plugins_text
         assert health_json == expected_health_text
-        dispose_serializer_workers(move workers)
     }
 }
 
 test "health RSS cache reuses a sample within TTL and refreshes after it" {
     provide { TestHostSafeFs } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugin_manager_ready = true
         coord.last_reactor_now_ns = 5_000_000_000u64
         coord.plugins.push(DiscoveredPlugin {
@@ -878,19 +896,19 @@ test "health RSS cache reuses a sample within TTL and refreshes after it" {
             directory: "Live",
         })
         let workers = Vec.new_linear<PluginWorker>()
+        defer dispose_serializer_workers(move workers)
         let pid = std.os.current_pid().to_i32()
-        workers.push_linear(serializer_test_worker("Live", plugins.PluginState.Running, pid, false))
-        let first = build_live_health_json(coord.clone(), workers)
+        workers.push_linear(serializer_test_worker("Live", plugins.PluginState.Running, pid, false)?)
+        let first = build_live_health_json(coord, workers)
         assert first.contains("\"rss_bytes\":")
         assert workers.items[0u64].rss_sample_pid.get() == pid.to_i64()
         assert workers.items[0u64].rss_sample_ns.get() == 5_000_000_000u64
         workers.items[0u64].rss_sample_bytes.set(987654321i64)
-        let cached = build_live_health_json(coord.clone(), workers)
+        let cached = build_live_health_json(coord, workers)
         assert cached.contains("\"rss_bytes\":987654321")
         coord.last_reactor_now_ns = 7_000_000_000u64
-        let refreshed = build_live_health_json(coord.clone(), workers)
+        let refreshed = build_live_health_json(coord, workers)
         assert !refreshed.contains("\"rss_bytes\":987654321")
-        dispose_serializer_workers(move workers)
     }
 }
 

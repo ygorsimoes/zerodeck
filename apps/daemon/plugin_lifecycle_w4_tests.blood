@@ -311,9 +311,9 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
                 return
             }
         }
-        let built_pid = built.pid
-        std.sys.Net.close_quiet(std.os.from_raw(built.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(built.err_fd))
+        let (built_pid, built_out, built_err) = built.into_parts()
+        std.sys.Net.close_quiet(move built_out)
+        std.sys.Net.close_quiet(move built_err)
         let build_status = processes.wait_kill_timeout(built_pid, 0i32, 30_000u64)?
         if build_status != 0i32 {
             std.test.fail_msg("zip builder failed with exit status ${build_status}")
@@ -359,9 +359,9 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
                 return
             }
         }
-        let watcher_pid = watcher.pid
-        std.sys.Net.close_quiet(std.os.from_raw(watcher.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(watcher.err_fd))
+        let (watcher_pid, watcher_out, watcher_err) = watcher.into_parts()
+        std.sys.Net.close_quiet(move watcher_out)
+        std.sys.Net.close_quiet(move watcher_err)
         defer {
             let _ = try processes.wait_kill_timeout(watcher_pid, 9i32, 2000u64)
         }
@@ -371,6 +371,7 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
         }
 
         let coord = w4_coord_unit(root.clone(), false)
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let req = InstallRequest {
             url_or_path: old_zip.clone(),
             is_remote: false,
@@ -790,8 +791,7 @@ priv fn w4_run_p104_daemon(
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
-    let ready_tx_raw = std.os.into_raw(move ready_tx)
-    let ready_rx_raw = std.os.into_raw(move ready_rx)
+    let ready_rx_raw = ready_rx.borrow().raw_fd()
     let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
     let req = processes.SpawnRequest.new("/usr/bin/python3")
     req.arg("-c")
@@ -805,12 +805,20 @@ priv fn w4_run_p104_daemon(
     req.env("PATH", "/usr/bin:/bin")
     req.env("PYTHONDONTWRITEBYTECODE", "1")
     req.inherit_fd(ready_rx_raw)
-    let child = req.spawn()?
-    std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
-    std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-    std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-    let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
-    let _ = processes.wait_kill(child.pid, 0i32)?
+    let spawned = match (try { req.spawn()? }) {
+        .Ok(sp) => sp,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move ready_tx)
+            std.sys.Net.close_quiet(move ready_rx)
+            fail err
+        },
+    }
+    let (child_pid, child_out, child_err) = spawned.into_parts()
+    std.sys.Net.close_quiet(move ready_rx)
+    std.sys.Net.close_quiet(move child_out)
+    std.sys.Net.close_quiet(move child_err)
+    let exit_code = run_daemon_with_ready(cfg, .Some(move ready_tx))
+    let _ = processes.wait_kill(child_pid, 0i32)?
     let exists = std.sys.Fs.exists(result_path.clone())?
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?
@@ -1015,8 +1023,7 @@ priv fn w4_run_p105_daemon(
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
-    let ready_tx_raw = std.os.into_raw(move ready_tx)
-    let ready_rx_raw = std.os.into_raw(move ready_rx)
+    let ready_rx_raw = ready_rx.borrow().raw_fd()
     let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
     let req = processes.SpawnRequest.new("/usr/bin/python3")
     req.arg("-c")
@@ -1028,12 +1035,20 @@ priv fn w4_run_p105_daemon(
     req.env("PATH", "/usr/bin:/bin")
     req.env("PYTHONDONTWRITEBYTECODE", "1")
     req.inherit_fd(ready_rx_raw)
-    let child = req.spawn()?
-    std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
-    std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-    std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-    let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
-    let _ = processes.wait_kill(child.pid, 0i32)?
+    let spawned = match (try { req.spawn()? }) {
+        .Ok(sp) => sp,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move ready_tx)
+            std.sys.Net.close_quiet(move ready_rx)
+            fail err
+        },
+    }
+    let (child_pid, child_out, child_err) = spawned.into_parts()
+    std.sys.Net.close_quiet(move ready_rx)
+    std.sys.Net.close_quiet(move child_out)
+    std.sys.Net.close_quiet(move child_err)
+    let exit_code = run_daemon_with_ready(cfg, .Some(move ready_tx))
+    let _ = processes.wait_kill(child_pid, 0i32)?
     let exists = std.sys.Fs.exists(result_path.clone())?
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?

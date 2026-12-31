@@ -132,13 +132,13 @@ priv fn run_daemon(cfg: DaemonConfig) -> i32 needs {
     tls_native.TlsClient,
     tls.Tls,
 } {
-    run_daemon_with_ready(cfg, -1i32)
+    run_daemon_with_ready(cfg, .None)
 }
 
 /// Runs the daemon and, when `ready_raw` is open, writes `READY\n` to it and closes it right after
 /// `sd_notify("READY=1")`. The HTTP listener opens before the Python-host probe and plugin worker
 /// probes settle so `/healthz` responds early while `/readyz` reports live probe/worker readiness.
-priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs {
+priv fn run_daemon_with_ready(cfg: DaemonConfig, move ready_in: Option<std.os.Fd>) -> i32 needs {
     std.sys.Stdio,
     std.sys.Env,
     std.sys.Fs,
@@ -157,10 +157,12 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
     tls_native.TlsClient,
     tls.Tls,
 } {
-    let ready_raw = ready_raw_in
+    let ready = ready_in
     defer {
-        if ready_raw >= 0i32 {
-            std.sys.Net.close_quiet(std.os.from_raw(ready_raw))
+        let taken = move ready
+        match move taken {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => (),
         }
     }
     let boot_start_ns = std.sys.Clock.now()
@@ -206,6 +208,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         .Some(uid) => uid == 0u32,
         .None => {
             std.sys.Stdio.eprintln("zerodeckd cannot determine effective uid; refusing to start")
+            coord.release()
             return 1i32
         }
     }
@@ -330,9 +333,8 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
         boot_start_ns,
         mut initial_probe_outcome,
         move pending_probe,
-        mut ready_raw,
+        mut ready,
     )
-    ready_raw = outcome.ready_raw
 
     let ws_connection_rejected = queue.rejected_connections()
     let ws_detach_item_rejected = queue.rejected_detach_items()

@@ -115,13 +115,16 @@ priv fn wrap_output(text: str, width: u64) -> str {
 }
 
 /// Real stdout width in cells when `stdout_tty` is true; `0` for pipes/CI or unknown size.
-priv fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
+priv fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Fs, std.sys.Tty } {
     if !stdout_tty {
         return 0u64
     }
-    let fd: std.os.Fd = std.os.from_raw(1i32)
+    let fd: std.os.Fd = match (try std.sys.Fs.open("/dev/stdout", .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return 0u64,
+    }
     let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
-    let _ = std.os.into_raw(move fd)
+    std.sys.Fs.close_quiet(move fd)
     match size {
         .Some(ws) => if ws.cols >= 20u16 { ws.cols.to_u64() } else { 0u64 },
         .None => 0u64,
@@ -129,6 +132,6 @@ priv fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
 }
 
 /// Current stdout descriptor width for non-dashboard output (TTY only).
-priv fn current_terminal_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+priv fn current_terminal_width() -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
     terminal_width(std.sys.Stdio.is_tty(1i32))
 }

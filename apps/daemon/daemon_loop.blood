@@ -5,7 +5,6 @@ priv struct LoopOutcome {
     exit_reason: ExitReason,
     notified_stopping: bool,
     shutdown_deadline_ns: u64,
-    ready_raw: i32,
 }
 
 priv fn poll_python_probe_step(
@@ -91,7 +90,7 @@ priv fn emit_startup_ready_if_settled(
     boot_start_ns: u64,
     boot_deadline: u64,
     now_ns: u64,
-    mut ready_raw: i32,
+    mut ready: Option<std.os.Fd>,
 ) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, notify.NotifyHost } {
     let settled = eff_cfg.safe_mode || !has_starting_workers(rt_state.workers) || now_ns >= boot_deadline
     if !settled {
@@ -117,17 +116,19 @@ priv fn emit_startup_ready_if_settled(
         cfg.update_root,
     ))
     let _ = notify.ready()
-    if ready_raw >= 0i32 {
-        let fd = std.os.from_raw(ready_raw)
-        ready_raw = -1i32
-        let ready_msg: [u8] = "READY\n"
-        let _ = try {
-            std.sys.Fs.write_all(fd, ready_msg)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        std.sys.Net.close_quiet(move fd)
+    let taken = std.mem.replace<Option<std.os.Fd>>(mut ready, .None)
+    match move taken {
+        .Some(fd) => {
+            let ready_msg: [u8] = "READY\n"
+            let _ = try {
+                std.sys.Fs.write_all(fd, ready_msg)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
     }
     true
 }
@@ -188,7 +189,7 @@ priv fn run_reactor_loop(
     boot_start_ns: u64,
     mut initial_probe_outcome: Option<PythonProbeOutcome>,
     move pending_probe: Vec<PendingPythonProbe>,
-    mut ready_raw: i32,
+    mut ready: Option<std.os.Fd>,
 ) -> LoopOutcome needs {
     std.sys.Stdio,
     std.sys.Env,
@@ -344,7 +345,7 @@ priv fn run_reactor_loop(
                         boot_start_ns,
                         boot_deadline,
                         now_ns,
-                        mut ready_raw,
+                        mut ready,
                     )
                 }
                 // Refresh live readiness on every turn so starting workers update `/readyz`
@@ -424,5 +425,5 @@ priv fn run_reactor_loop(
     std.sync.Sink.release<SettingsWriteResult>(move sw_res_sink)
     std.sync.Channel.release<SettingsWriteResult>(move sw_res_ch)
     std.sync.Channel.release<SettingsWriteCmd>(move sw_cmd_ch)
-    LoopOutcome { exit_reason, notified_stopping, shutdown_deadline_ns, ready_raw }
+    LoopOutcome { exit_reason, notified_stopping, shutdown_deadline_ns }
 }

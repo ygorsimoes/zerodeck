@@ -297,11 +297,9 @@ priv fn start_native_worker(
             return .Err("native backend spawn failed for ${plugin.name}: ${storage.io_error_detail(e)}")
         }
     }
-    let out_fd = std.os.from_raw(spawned.out_fd)
-    let err_fd = std.os.from_raw(spawned.err_fd)
+    let (pid, out_fd, err_fd) = spawned.into_parts()
     let _ = try std.sys.Net.set_nonblocking(out_fd, true)
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
-    let pid = spawned.pid
     let _ = try std.sys.Net.set_nonblocking(listener, true)
     .Ok(PluginWorker {
         info: plugin.clone(),

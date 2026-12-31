@@ -177,6 +177,14 @@ priv fn process_cef_decisions(
                 )
                 match opened {
                     .Ok(client) => {
+                        let old_discover = move coord.cef_pending_discover
+                        match move old_discover {
+                            .Some(old_op) => {
+                                let CefPendingDiscover { client: old_client, depth: _ } = move old_op
+                                old_client.close()
+                            },
+                            .None => (),
+                        }
                         coord.cef_pending_discover = .Some(CefPendingDiscover {
                             client,
                             depth: depth + 1u64,
@@ -215,6 +223,14 @@ priv fn process_cef_decisions(
                         )
                         match opened {
                             .Ok(client) => {
+                                let old_inject = move coord.cef_pending_inject
+                                match move old_inject {
+                                    .Some(old_op) => {
+                                        let CefPendingInject { client: old_client, depth: _ } = move old_op
+                                        old_client.close()
+                                    },
+                                    .None => (),
+                                }
                                 coord.cef_pending_inject = .Some(CefPendingInject {
                                     client,
                                     depth: depth + 1u64,
@@ -260,7 +276,8 @@ priv fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
     }
     let m = taken
 
-    match std.mem.replace<Option<CefPendingDiscover>>(mut coord.cef_pending_discover, .None) {
+    let old_discover = move coord.cef_pending_discover
+    match move old_discover {
         .Some(op) => {
             let depth = op.depth
             match op.client.step(now_ns) {
@@ -270,6 +287,8 @@ priv fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
                     return
                 }
                 step => {
+                    let CefPendingDiscover { client, depth: _ } = move op
+                    client.close()
                     let res: Result<Vec<steam.CdpTabDescriptor>, steam.CefError> = match step {
                         .Done { status, body } => {
                             if status != 200u16 {
@@ -283,16 +302,20 @@ priv fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
                     }
                     let ev = cef_cdp.discovery_result_to_event(res)
                     let next = m.apply(ev, now_ns)
+                    coord.cef_pending_discover = .None
                     let _ = process_cef_decisions(mut coord, mut m, next, now_ns, depth);
                     coord.cef_machine = .Some(m);
                     return
                 }
             }
         }
-        .None => {}
+        .None => {
+            coord.cef_pending_discover = .None
+        }
     }
 
-    match std.mem.replace<Option<CefPendingInject>>(mut coord.cef_pending_inject, .None) {
+    let old_inject = move coord.cef_pending_inject
+    match move old_inject {
         .Some(op) => {
             let depth = op.depth
             match op.client.step(now_ns) {
@@ -302,6 +325,8 @@ priv fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
                     return
                 }
                 step => {
+                    let CefPendingInject { client, depth: _ } = move op
+                    client.close()
                     let res: Result<(), steam.CefError> = match step {
                         .Done => .Ok(()),
                         .Failed { err } => .Err(err),
@@ -309,13 +334,16 @@ priv fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
                     }
                     let ev = cef_cdp.evaluate_result_to_event(res)
                     let next = m.apply(ev, now_ns)
+                    coord.cef_pending_inject = .None
                     let _ = process_cef_decisions(mut coord, mut m, next, now_ns, depth);
                     coord.cef_machine = .Some(m);
                     return
                 }
             }
         }
-        .None => {}
+        .None => {
+            coord.cef_pending_inject = .None
+        }
     }
 
     let decisions = m.apply(.Tick, now_ns)

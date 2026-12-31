@@ -203,7 +203,7 @@ test "dashboard --json delegates the snapshot to the controller status query" {
 }
 
 test "dashboard without a terminal is rejected before raw mode or controller access" {
-    provide { std.sys.Stdio.Null, std.sys.Process.Test, std.sys.SystemEnv, TtyFake } {
+    provide { std.sys.Stdio.Null, std.sys.Process.Test, std.sys.SystemFs, std.sys.SystemEnv, TtyFake } {
     let flags = dash_flags("/tmp/zd-dash-noroot", "/tmp/zd-dash-noctl")
     let env = TargetEnv {
         euid: 0u32,

@@ -1785,15 +1785,14 @@ priv fn admin_direct_ipc_id(coord: CallCoordinator) -> str {
 }
 
 /// Legacy direct entry point: starts an asynchronous check and returns `AdminPending` immediately.
-priv fn admin_check_json(coord: CallCoordinator) -> Result<str, (str, str)> needs {
+priv fn admin_check_json(mut coord: CallCoordinator) -> Result<str, (str, str)> needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
 } {
-    let local = coord.clone()
-    let ipc_id = admin_direct_ipc_id(local)
+    let ipc_id = admin_direct_ipc_id(coord)
     let now_ns = std.sys.Clock.now()
-    match start_admin_route(mut local, "zerodeck/system/check", "[]", ipc_id, now_ns) {
+    match start_admin_route(mut coord, "zerodeck/system/check", "[]", ipc_id, now_ns) {
         .Ok(.Some(r)) => .Ok(r),
         .Ok(.None) => .Err(("AdminPending", "administrative check started")),
         .Err(err) => .Err(err),
@@ -1802,7 +1801,7 @@ priv fn admin_check_json(coord: CallCoordinator) -> Result<str, (str, str)> need
 
 /// Legacy direct entry point: starts an asynchronous plan and returns `AdminPending` immediately.
 priv fn admin_plan_json(
-    coord: CallCoordinator,
+    mut coord: CallCoordinator,
     action_value: std.json.Value,
     now_ns: u64,
 ) -> Result<str, (str, str)> needs {
@@ -1813,52 +1812,49 @@ priv fn admin_plan_json(
         .Ok(a) => a,
         .Err(msg) => return .Err(("ValueError", msg)),
     }
-    let local = coord.clone()
-    if !local.admin_available {
+    if !coord.admin_available {
         return .Err(("AdminUnavailableError", "QAM administration is unavailable"))
     }
-    if local.admin_last_plan_ns != 0u64 && now_ns >= local.admin_last_plan_ns && now_ns - local.admin_last_plan_ns < 1_000_000_000u64 {
+    if coord.admin_last_plan_ns != 0u64 && now_ns >= coord.admin_last_plan_ns && now_ns - coord.admin_last_plan_ns < 1_000_000_000u64 {
         return .Err(("AdminRejected", "a plan was created less than a second ago; wait before trying again"))
     }
-    local.admin_last_plan_ns = now_ns
-    let ipc_id = admin_direct_ipc_id(local)
-    let next_id = local.next_ipc_id
-    local.next_ipc_id = next_id + 1u64
-    match admin_start_plan_job(mut local, action, ipc_id, now_ns) {
+    coord.admin_last_plan_ns = now_ns
+    let ipc_id = admin_direct_ipc_id(coord)
+    let next_id = coord.next_ipc_id
+    coord.next_ipc_id = next_id + 1u64
+    match admin_start_plan_job(mut coord, action, ipc_id, now_ns) {
         .Ok(()) => .Err(("AdminPending", "administrative plan started")),
         .Err(err) => .Err(err),
     }
 }
 
 /// Legacy direct entry point: starts an asynchronous apply and returns immediately.
-priv fn admin_apply_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
+priv fn admin_apply_json(mut coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
 } {
-    let local = coord.clone()
-    let ipc_id = admin_direct_ipc_id(local)
-    let next_id = local.next_ipc_id
-    local.next_ipc_id = next_id + 1u64
+    let ipc_id = admin_direct_ipc_id(coord)
+    let next_id = coord.next_ipc_id
+    coord.next_ipc_id = next_id + 1u64
     let now_ns = std.sys.Clock.now()
-    match admin_start_apply_job(mut local, plan_id, ipc_id, now_ns) {
+    match admin_start_apply_job(mut coord, plan_id, ipc_id, now_ns) {
         .Ok(()) => .Err(("AdminPending", "administrative apply started")),
         .Err(err) => .Err(err),
     }
 }
 
 /// Legacy direct entry point: starts an asynchronous cancel and returns immediately.
-priv fn admin_cancel_json(coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
+priv fn admin_cancel_json(mut coord: CallCoordinator, plan_id: str) -> Result<str, (str, str)> needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
 } {
-    let local = coord.clone()
-    let ipc_id = admin_direct_ipc_id(local)
-    let next_id = local.next_ipc_id
-    local.next_ipc_id = next_id + 1u64
+    let ipc_id = admin_direct_ipc_id(coord)
+    let next_id = coord.next_ipc_id
+    coord.next_ipc_id = next_id + 1u64
     let now_ns = std.sys.Clock.now()
-    match admin_start_cancel_job(mut local, plan_id, ipc_id, now_ns) {
+    match admin_start_cancel_job(mut coord, plan_id, ipc_id, now_ns) {
         .Ok(()) => .Err(("AdminPending", "administrative cancel started")),
         .Err(err) => .Err(err),
     }

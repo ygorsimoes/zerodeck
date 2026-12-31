@@ -55,6 +55,7 @@ test "all 25 WS routes dispatch with their expected contract behavior" {
 
     for r in contracts.routes.WS_ROUTES {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let scope = replay.SyncScope.Session("routes-test")
         let args = valid_args_for(r.name.clone())
         let act = coord.handle_call(
@@ -104,6 +105,7 @@ test "FULL_SYNC re-executes only the 8 frozen replay-safe routes" {
 
     for r in contracts.routes.WS_ROUTES {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let scope = replay.SyncScope.Session("fullsync-test")
         let act = coord.handle_call(
             1000u64,
@@ -136,6 +138,7 @@ test "argument parsers mirror args.rs validation and error messages" {
     provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let scope = replay.SyncScope.Session("args-test")
 
     let fp_type = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
@@ -213,6 +216,7 @@ test "settings routes read, write dotted paths and reject managed keys" {
     provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let scope = replay.SyncScope.Session("settings-test")
     let set_act = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 1u64, route: "loader/set_setting", args_json: "[\"demo.theme\",\"dark\"]" }, "[]", "[]")
@@ -236,6 +240,7 @@ test "update_status reports installed identity and handles never/checked/unreada
     provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     coord.version = "1.2.3"
     coord.build_id = "build-9"
     coord.safe_mode = true
@@ -276,6 +281,7 @@ test "update_status reports installed identity and handles never/checked/unreada
 test "admin status is typed without controller probe and admin plan/apply validate contract" {
     provide { TestHostResolver } {
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let scope = replay.SyncScope.Session("admin-test")
     let status = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 2u64, route: "zerodeck/system/status", args_json: "[]" }, "[]", "[]")
@@ -309,12 +315,14 @@ test "admin status is typed without controller probe and admin plan/apply valida
 test "cef routes report CefUnavailableError and validate confirmations when enabled" {
     provide { TestHostResolver } {
     let unavailable = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { unavailable.release() } }
     let scope = replay.SyncScope.Session("cef-test")
     let act = unavailable.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 1u64, route: "zerodeck/cef/confirm", args_json: "[]" }, "[]", "[]")
     assert act is .SendNow { frame: .Error { name: "CefUnavailableError", .. } }
 
     let available = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { available.release() } }
     available.cef_available = true
     available.cef_machine = .Some(steam.CefMachine.new("i", steam.CefTiming.default(), true, .Auto, 1000u64))
     let missing = available.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
@@ -333,6 +341,7 @@ test "enable and disable routes update coordinator state for loaded plugins" {
     provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let scope = replay.SyncScope.Session("enable-disable-test")
     let disable = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 1u64, route: "loader/disable_plugin", args_json: "[\"ci-echo\"]" }, plugin_fixture_json(), "[]")
@@ -359,6 +368,7 @@ test "filepicker route lists jailed entries and rejects path escape" {
         std.sys.Fs.create_dir("${root}/alpha")?
         std.sys.Fs.write("${root}/notes.txt", std.bytes.of_str("hello"))?
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.filepicker_home = root.clone()
         coord.filepicker_roots = [root.clone()]
         let scope = replay.SyncScope.Session("filepicker-test")

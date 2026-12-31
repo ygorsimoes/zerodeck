@@ -1,0 +1,61 @@
+---
+interface Props {
+  size?: 'hero' | 'compact';
+  showWordmark?: boolean;
+  class?: string;
+}
+
+const { size = 'hero', showWordmark = true, class: className = '' } = Astro.props;
+const isHero = size === 'hero';
+---
+
+<span class={`zd-brand-lockup ${isHero ? 'zd-brand-lockup-hero' : 'zd-brand-lockup-compact'} ${className}`}>
+  <svg
+    class="zd-droplet"
+    viewBox="0 0 28 36"
+    width={isHero ? 36 : 16}
+    height={isHero ? 46 : 20}
+    fill="none"
+    aria-hidden="true"
+  >
+    <path
+      d="M14 1.5C14 1.5 2.5 15.2 2.5 23.2C2.5 29.7 7.65 34.5 14 34.5C20.35 34.5 25.5 29.7 25.5 23.2C25.5 15.2 14 1.5 14 1.5Z"
+      fill="var(--zd-accent)"
+    />
+    <path
+      d="M10.5 22.5C10.5 24.8 11.7 27.1 13.5 28.4"
+      stroke="var(--color-fd-background)"
+      stroke-width="2"
+      stroke-linecap="square"
+    />
+  </svg>
+  {showWordmark && (
+    <svg
+      class="zd-wordmark"
+      viewBox="0 0 368 48"
+      width={isHero ? 368 : 138}
+      height={isHero ? 48 : 18}
+      fill="currentColor"
+      role="img"
+      aria-label="ZeroDeck"
+    >
+      <title>ZeroDeck</title>
+      {/* Z */}
+      <path d="M0 0h38v10L15 38h23v10H0V38L23 10H0z" />
+      {/* E */}
+      <path d="M46 0h38v10H57v9h22v10H57v9h27v10H46z" />
+      {/* R */}
+      <path d="M92 0h28c8 0 13 5 13 13 0 6-3 10-8 12l9 23h-12l-7-21h-12v21H92V0zm11 10v9h14c3 0 5-1.5 5-4.5S120 10 117 10h-14z" />
+      {/* O */}
+      <path d="M142 0h38v48h-38V0zm11 10v28h16V10h-16z" />
+      {/* D */}
+      <path d="M188 0h26c10 0 15 6 15 16v16c0 10-5 16-15 16h-26V0zm11 10v28h13c4 0 6-2 6-6V16c0-4-2-6-6-6h-13z" />
+      {/* E */}
+      <path d="M237 0h38v10h-27v9h22v10h-22v9h27v10h-38z" />
+      {/* C */}
+      <path d="M283 0h38v10h-27v28h27v10h-38z" />
+      {/* K */}
+      <path d="M329 0h11v19l15-19h13l-17 21 17 27h-13l-12-20-3 4v16h-11z" />
+    </svg>
+  )}
+</span>

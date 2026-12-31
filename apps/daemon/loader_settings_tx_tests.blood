@@ -3,11 +3,11 @@ namespace daemon
 
 priv fn lt_seed(mut coord: CallCoordinator, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     coord.plugin_manager_ready = true
-    coord.plugins_dir = "/plugins".clone()
-    coord.settings_dir = "/settings".clone()
-    coord.data_dir = "/data".clone()
+    coord.plugins_dir = "/plugins"
+    coord.settings_dir = "/settings"
+    coord.data_dir = "/data"
     coord.plugins.push(pu_plugin(name.clone(), name.clone()))
-    coord.settings_json = "{}".clone()
+    coord.settings_json = "{}"
     coord.disabled_plugins = Vec.new<str>()
     coord.plugin_order = Vec.new<str>()
     coord.settings_dirty = false
@@ -19,15 +19,15 @@ priv fn lt_pending_call(mut coord: CallCoordinator, name: str) {
     let subs = Vec.new<u64>()
     subs.push(7u64)
     coord.pending.push(PendingCall {
-        ipc_id: "ipc-1".clone(),
+        ipc_id: "ipc-1",
         plugin_name: name.clone(),
-        method_name: "ping".clone(),
-        args_json: "[]".clone(),
+        method_name: "ping",
+        args_json: "[]",
         key: replay.DedupKey {
-            scope: replay.SyncScope.Session("settings-tx".clone()),
+            scope: replay.SyncScope.Session("settings-tx"),
             id: 42u64,
-            route: "loader/call_plugin_method".clone(),
-            args_key: "[]".clone(),
+            route: "loader/call_plugin_method",
+            args_key: "[]",
         },
         subscribers: subs,
     })
@@ -40,13 +40,13 @@ test "F04 disable persist failure leaves state, revision and events unchanged; r
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
-        lt_seed(mut coord, "Demo".clone())?
-        lt_pending_call(mut coord, "Demo".clone())
+        lt_seed(mut coord, "Demo")?
+        lt_pending_call(mut coord, "Demo")
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
-        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
 
-        match set_plugin_disabled(mut coord, "Demo".clone(), true, 1000u64) {
+        match set_plugin_disabled(mut coord, "Demo", true, 1000u64) {
             .Ok(value) => {
                 std.test.fail_msg("disable reported success `${value}` despite loader.json persist failure")
                 return
@@ -67,7 +67,7 @@ test "F04 disable persist failure leaves state, revision and events unchanged; r
         let before = std.sys.Fs.read_text("/settings/loader.json")?.clone()
         assert before == "{}"
 
-        assert set_plugin_disabled(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert set_plugin_disabled(mut coord, "Demo", true, 2000u64) is .Ok("true")
         assert coord.disabled_plugins.len() == 1u64
         assert coord.disabled_plugins[0u64] == "Demo"
         assert coord.settings_json.contains("\"disabledPlugins\":[\"Demo\"]")
@@ -90,12 +90,12 @@ test "F04 order persist failure leaves order, revision and events unchanged; ret
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
-        lt_seed(mut coord, "Demo".clone())?
+        lt_seed(mut coord, "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
         let order = Vec.new<str>()
-        order.push("Demo".clone())
-        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+        order.push("Demo")
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
 
         match set_plugin_order_managed(mut coord, order.clone()) {
             .Ok(value) => {
@@ -136,12 +136,12 @@ test "F04 post-rename durability failure reports indeterminate commit without mu
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
-        lt_seed(mut coord, "Demo".clone())?
+        lt_seed(mut coord, "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
-        fs.add_rule("sync_dir_os", "/settings".clone(), 1u64, std.os.EIO)
+        fs.add_rule("sync_dir_os", "/settings", 1u64, std.os.EIO)
 
-        match set_plugin_disabled(mut coord, "Demo".clone(), true, 1000u64) {
+        match set_plugin_disabled(mut coord, "Demo", true, 1000u64) {
             .Ok(value) => {
                 std.test.fail_msg("disable reported success `${value}` despite directory durability failure")
                 return
@@ -159,7 +159,7 @@ test "F04 post-rename durability failure reports indeterminate commit without mu
         let published = std.sys.Fs.read_text("/settings/loader.json")?.clone()
         assert published.contains("\"disabledPlugins\":[\"Demo\"]")
 
-        assert set_plugin_disabled(mut coord, "Demo".clone(), true, 2000u64) is .Ok("true")
+        assert set_plugin_disabled(mut coord, "Demo", true, 2000u64) is .Ok("true")
         assert coord.disabled_plugins.len() == 1u64
         assert coord.inventory_revision == rev0 + 1u64
     }
@@ -172,29 +172,29 @@ test "F04 dirty settings tick retries with backoff, logs stable codes, and bound
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
         std.sys.Fs.make_dir_all("/settings")?
         std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
-        fs.add_rule("rename_os", "loader.json".clone(), SETTINGS_PERSIST_MAX_ATTEMPTS + 5u64, std.os.EIO)
+        fs.add_rule("rename_os", "loader.json", SETTINGS_PERSIST_MAX_ATTEMPTS + 5u64, std.os.EIO)
 
         let retry = SettingsPersistRetry.new()
         let t0: u64 = 1_000_000_000u64
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t0)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, t0)
         assert retry.attempts == 1u64
         assert retry.next_attempt_at_ns == t0 + SETTINGS_PERSIST_BACKOFF_BASE_NS
         assert coord.settings_dirty
         assert fs.failures() == 1u64
 
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, retry.next_attempt_at_ns - 1u64)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, retry.next_attempt_at_ns - 1u64)
         assert retry.attempts == 1u64
         assert fs.failures() == 1u64
 
         let now = retry.next_attempt_at_ns
         let guard = 0u64
         while retry.attempts < SETTINGS_PERSIST_MAX_ATTEMPTS && guard < 16u64 {
-            persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, now)
+            persist_settings_if_dirty(mut coord, "/settings", mut retry, now)
             if retry.next_attempt_at_ns > now {
                 now = retry.next_attempt_at_ns
             } else {
@@ -205,7 +205,7 @@ test "F04 dirty settings tick retries with backoff, logs stable codes, and bound
         assert retry.attempts == SETTINGS_PERSIST_MAX_ATTEMPTS
         assert fs.failures() == SETTINGS_PERSIST_MAX_ATTEMPTS
         assert coord.settings_dirty
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, now + 10_000_000_000u64)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, now + 10_000_000_000u64)
         assert retry.attempts == SETTINGS_PERSIST_MAX_ATTEMPTS
         assert fs.failures() == SETTINGS_PERSIST_MAX_ATTEMPTS
 
@@ -224,23 +224,23 @@ test "F04 dirty settings tick retry persists durable state after transient failu
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
         std.sys.Fs.make_dir_all("/settings")?
         std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
-        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
 
         let retry = SettingsPersistRetry.new()
         let t0: u64 = 1_000_000_000u64
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t0)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, t0)
         assert coord.settings_dirty
         assert retry.attempts == 1u64
         let before = std.sys.Fs.read_text("/settings/loader.json")?.clone()
         assert before == "{}"
 
         let t1 = retry.next_attempt_at_ns
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t1)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, t1)
         assert !coord.settings_dirty
         assert retry.attempts == 0u64
         assert retry.next_attempt_at_ns == 0u64
@@ -256,7 +256,7 @@ priv fn settings_fake_failure(mut res_sink: std.sync.Sink<SettingsWriteResult>, 
     let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
         seq,
         ok: false,
-        err_name: "BackendError".clone(),
+        err_name: "BackendError",
         err_msg: "${CODE_SETTINGS_PERSIST_FAILED}: injected failure".clone(),
     })
 }
@@ -264,8 +264,8 @@ priv fn settings_fake_failure(mut res_sink: std.sync.Sink<SettingsWriteResult>, 
 test "R1-01 async settings writer retries a new mutation after retry exhaustion" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
 
         let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
@@ -277,7 +277,7 @@ test "R1-01 async settings writer retries a new mutation after retry exhaustion"
         let now: u64 = 1_000_000_000u64
         let attempt: u64 = 0u64
         while attempt < SETTINGS_PERSIST_MAX_ATTEMPTS {
-            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, now)
             assert st.in_flight
             assert st.retry.attempts == attempt + 1u64
             match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
@@ -288,7 +288,7 @@ test "R1-01 async settings writer retries a new mutation after retry exhaustion"
                 }
             }
             settings_fake_failure(mut res_sink, st.in_flight_seq)
-            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, now)
             assert !st.in_flight
             now = if st.retry.next_attempt_at_ns > 0u64 {
                 st.retry.next_attempt_at_ns
@@ -302,10 +302,10 @@ test "R1-01 async settings writer retries a new mutation after retry exhaustion"
         assert coord.settings_dirty
 
         // A new mutation after abandonment must reset the retry budget and be persisted.
-        coord.settings_json = "{\"demo\":{\"x\":2}}".clone()
+        coord.settings_json = "{\"demo\":{\"x\":2}}"
         coord.settings_dirty = true
         let later = now + 10_000_000_000u64
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, later)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, later)
         assert st.in_flight
         assert st.retry.attempts == 1u64
         assert st.in_flight_json.contains("\"x\":2")
@@ -319,10 +319,10 @@ test "R1-01 async settings writer retries a new mutation after retry exhaustion"
         let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
             seq: st.in_flight_seq,
             ok: true,
-            err_name: "".clone(),
-            err_msg: "".clone(),
+            err_name: "",
+            err_msg: "",
         })
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, later)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, later)
         assert !st.in_flight
         assert !coord.settings_dirty
         assert st.retry.attempts == 0u64
@@ -339,8 +339,8 @@ test "R1-01 async settings writer retries a new mutation after retry exhaustion"
 test "R1-01 shutdown attempts a final flush even after retry abandonment" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
 
         let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
@@ -354,11 +354,11 @@ test "R1-01 shutdown attempts a final flush even after retry abandonment" {
         let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
             seq: expected_seq,
             ok: true,
-            err_name: "".clone(),
-            err_msg: "".clone(),
+            err_name: "",
+            err_msg: "",
         })
 
-        flush_and_stop_settings_writer(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 2_000_000_000u64)
+        flush_and_stop_settings_writer(mut coord, "/settings", mut st, cmd_sink, res_ch, 2_000_000_000u64)
         assert !coord.settings_dirty
         assert !st.in_flight
         match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
@@ -411,8 +411,8 @@ test "R1-04 loader/set_setting defers ACK until durable writer success" {
         std.sys.Stdio.Capture,
     } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{}"
         let scope = replay.SyncScope.Session("r1-04-success")
         let act = coord.handle_call(
             1000u64,
@@ -440,7 +440,7 @@ test "R1-04 loader/set_setting defers ACK until durable writer success" {
         let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
         let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
         let st = AsyncSettingsState.new()
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, 1_000_000_000u64)
         assert st.in_flight
         match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
             .Ok(.Write { .. }) => {}
@@ -454,10 +454,10 @@ test "R1-04 loader/set_setting defers ACK until durable writer success" {
         let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
             seq: st.in_flight_seq,
             ok: true,
-            err_name: "".clone(),
-            err_msg: "".clone(),
+            err_name: "",
+            err_msg: "",
         })
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, 1_000_000_000u64)
         assert !st.in_flight
         assert !coord.settings_dirty
         assert coord.cache.in_flight_count() == 0u64
@@ -491,8 +491,8 @@ test "R1-04 loader/set_setting returns an error ACK after retry exhaustion" {
         std.sys.Stdio.Capture,
     } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{}"
         let scope = replay.SyncScope.Session("r1-04-failure")
         let act = coord.handle_call(
             1000u64,
@@ -518,11 +518,11 @@ test "R1-04 loader/set_setting returns an error ACK after retry exhaustion" {
         let now: u64 = 1_000_000_000u64
         let attempt: u64 = 0u64
         while attempt < SETTINGS_PERSIST_MAX_ATTEMPTS {
-            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, now)
             assert st.in_flight
             let _ = std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch)
             settings_fake_failure(mut res_sink, st.in_flight_seq)
-            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, now)
             now = if st.retry.next_attempt_at_ns > 0u64 {
                 st.retry.next_attempt_at_ns
             } else {
@@ -560,8 +560,8 @@ test "R1-02 newer mutation stays dirty and defers its own ACK across a stale asy
         std.sys.Stdio.Capture,
     } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{}"
         let scope = replay.SyncScope.Session("r1-02-ordering")
         let act_a = coord.handle_call(
             1000u64,
@@ -578,7 +578,7 @@ test "R1-02 newer mutation stays dirty and defers its own ACK across a stale asy
         let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
         let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
         let st = AsyncSettingsState.new()
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, 1_000_000_000u64)
         assert st.in_flight
         let _ = std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch)
 
@@ -598,10 +598,10 @@ test "R1-02 newer mutation stays dirty and defers its own ACK across a stale asy
         let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
             seq: st.in_flight_seq,
             ok: true,
-            err_name: "".clone(),
-            err_msg: "".clone(),
+            err_name: "",
+            err_msg: "",
         })
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_002u64)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, 1_000_000_002u64)
         // Old write completed only ACK #1; the newer snapshot is still dirty and now in flight.
         assert coord.settings_dirty
         assert coord.deferred_ws_outputs.len() == 1u64
@@ -614,10 +614,10 @@ test "R1-02 newer mutation stays dirty and defers its own ACK across a stale asy
         let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
             seq: st.in_flight_seq,
             ok: true,
-            err_name: "".clone(),
-            err_msg: "".clone(),
+            err_name: "",
+            err_msg: "",
         })
-        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_003u64)
+        step_async_settings_persist(mut coord, "/settings", mut st, cmd_sink, res_ch, 1_000_000_003u64)
         assert !coord.settings_dirty
         assert coord.deferred_ws_outputs.len() == 2u64
         assert coord.deferred_ws_outputs[1u64].text.contains("\"id\":2")

@@ -32,23 +32,23 @@ priv fn tg_defaults() -> std.Vec<str> {
 }
 
 test "test-gate classifies skip categories" {
-    assert classify_skip("requires root privileges".clone()) == "root"
-    assert classify_skip("requires non-root privileges".clone()) == "root"
-    assert classify_skip("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id".clone()) == "platform"
-    assert classify_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED".clone()) == "feature"
-    assert classify_skip("missing optional frobnitz daemon".clone()) == "other"
+    assert classify_skip("requires root privileges") == "root"
+    assert classify_skip("requires non-root privileges") == "root"
+    assert classify_skip("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id") == "platform"
+    assert classify_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED") == "feature"
+    assert classify_skip("missing optional frobnitz daemon") == "other"
 }
 
 test "test-gate handles non-ASCII output around literal matches" {
-    assert gg_lit_at("caf€".clone(), 0u64, "caf".clone())
-    assert gg_lit_at("caf€".clone(), 3u64, "€".clone())
-    assert !gg_lit_at("caf€".clone(), 4u64, "€".clone())
-    assert !gg_lit_at("caf€".clone(), 0u64, "caf€!".clone())
-    assert classify_skip("requires caf€ §5.4 root privileges".clone()) == "root"
-    assert classify_skip("requires caf€ §5.4 linux".clone()) == "platform"
+    assert gg_lit_at("caf€", 0u64, "caf")
+    assert gg_lit_at("caf€", 3u64, "€")
+    assert !gg_lit_at("caf€", 4u64, "€")
+    assert !gg_lit_at("caf€", 0u64, "caf€!")
+    assert classify_skip("requires caf€ §5.4 root privileges") == "root"
+    assert classify_skip("requires caf€ §5.4 linux") == "platform"
 
     let sample: str = "demo.unicode §5.4 caf€ (depth 0, Direct) native\n  pass cases=1\ndemo_tests.blood:10: BLOOD_TEST_SKIP_V1 requires caf€ §5.4 non-root privileges\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
-    let allowed: std.Vec<str> = ["requires caf€ §5.4 non-root privileges".clone()]
+    let allowed: std.Vec<str> = ["requires caf€ §5.4 non-root privileges"]
     let res: ProcessResult = tg_run_sample(sample, 0i32, false, allowed.view_of(), true)
     assert res.exit_code == 0i32
     assert res.unexpected.len() == 0u64
@@ -68,9 +68,9 @@ test "test-gate parses real qualification sample and rewrites counters" {
     assert res.skipped[0u64].test_name == "installer.qualification packaged lifecycle scenarios consume candidate archives"
     assert res.skipped[0u64].category == "feature"
     assert res.skipped[0u64].reason == "requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED"
-    assert tg_has_line(res.lines.view_of(), "skipped [feature] installer.qualification packaged lifecycle scenarios consume candidate archives: requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED".clone())
-    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=1 executed=0 passed=0 failed=0 skipped=1 refused=0".clone())
-    assert tg_has_line(res.lines.view_of(), "skip categories: feature=1".clone())
+    assert tg_has_line(res.lines.view_of(), "skipped [feature] installer.qualification packaged lifecycle scenarios consume candidate archives: requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
+    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=1 executed=0 passed=0 failed=0 skipped=1 refused=0")
+    assert tg_has_line(res.lines.view_of(), "skip categories: feature=1")
 }
 
 test "test-gate classifies all repo categories and hides passing rows" {
@@ -81,9 +81,9 @@ test "test-gate classifies all repo categories and hides passing rows" {
     assert res.category_counts.feature == 1u64
     assert res.category_counts.platform == 1u64
     assert res.category_counts.root == 2u64
-    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=5 executed=1 passed=1 failed=0 skipped=4 refused=0".clone())
-    assert tg_has_line(res.lines.view_of(), "skip categories: feature=1 platform=1 root=2".clone())
-    assert !tg_has_line(res.lines.view_of(), "contracts.route table matches wire spec".clone())
+    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=5 executed=1 passed=1 failed=0 skipped=4 refused=0")
+    assert tg_has_line(res.lines.view_of(), "skip categories: feature=1 platform=1 root=2")
+    assert !tg_has_line(res.lines.view_of(), "contracts.route table matches wire spec")
 }
 
 test "test-gate strips ANSI sequences around marker and summary" {
@@ -93,7 +93,7 @@ test "test-gate strips ANSI sequences around marker and summary" {
     assert res.exit_code == 0i32
     assert res.unexpected.len() == 0u64
     assert res.category_counts.platform == 1u64
-    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=1 executed=0 passed=0 failed=0 skipped=1 refused=0".clone())
+    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=1 executed=0 passed=0 failed=0 skipped=1 refused=0")
 }
 
 test "test-gate counts multi-marker and repeated test blocks once" {
@@ -103,15 +103,15 @@ test "test-gate counts multi-marker and repeated test blocks once" {
     assert res.exit_code == 0i32
     assert res.skipped.len() == 2u64
     assert res.category_counts.root == 1u64
-    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=2 executed=1 passed=1 failed=0 skipped=1 refused=0".clone())
-    assert tg_has_line(res.lines.view_of(), "skip categories: root=1".clone())
+    assert tg_has_line(res.lines.view_of(), "ok listed=0 picked=2 executed=1 passed=1 failed=0 skipped=1 refused=0")
+    assert tg_has_line(res.lines.view_of(), "skip categories: root=1")
 
     let sample2: str = "pkg.first (depth 0, Direct) native\n  pass cases=1\npkg_tests.blood:10: BLOOD_TEST_SKIP_V1 requires root privileges\npkg_tests.blood:11: BLOOD_TEST_SKIP_V1 requires non-root privileges\npkg.second (depth 0, Direct) native\n  pass cases=1\npkg_tests.blood:20: BLOOD_TEST_SKIP_V1 requires root privileges\nok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0\n"
     let res2: ProcessResult = tg_run_sample(sample2, 0i32, false, allowed.view_of(), true)
     assert res2.exit_code == 0i32
     assert res2.category_counts.root == 2u64
-    assert tg_has_line(res2.lines.view_of(), "ok listed=0 picked=3 executed=1 passed=1 failed=0 skipped=2 refused=0".clone())
-    assert tg_has_line(res2.lines.view_of(), "skip categories: root=2".clone())
+    assert tg_has_line(res2.lines.view_of(), "ok listed=0 picked=3 executed=1 passed=1 failed=0 skipped=2 refused=0")
+    assert tg_has_line(res2.lines.view_of(), "skip categories: root=2")
 }
 
 test "test-gate keeps failing skipped blocks and orphaned markers fail closed" {
@@ -119,8 +119,8 @@ test "test-gate keeps failing skipped blocks and orphaned markers fail closed" {
     let sample: str = "pkg.partial_fail (depth 0, Direct) native\n  fail panic\npkg_tests.blood:10: BLOOD_TEST_SKIP_V1 requires root privileges\nfail listed=0 picked=2 executed=2 passed=1 failed=1 skipped=0 refused=0\n"
     let res: ProcessResult = tg_run_sample(sample, 1i32, false, allowed.view_of(), true)
     assert res.exit_code == 1i32
-    assert tg_has_line(res.lines.view_of(), "  fail panic".clone())
-    assert tg_has_line(res.lines.view_of(), "fail listed=0 picked=2 executed=1 passed=1 failed=1 skipped=1 refused=0".clone())
+    assert tg_has_line(res.lines.view_of(), "  fail panic")
+    assert tg_has_line(res.lines.view_of(), "fail listed=0 picked=2 executed=1 passed=1 failed=1 skipped=1 refused=0")
 
     let orphan: str = "BLOOD_TEST_SKIP_V1 unexpected outside block\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
     let res2: ProcessResult = tg_run_sample(orphan, 0i32, false, allowed.view_of(), true)
@@ -133,7 +133,7 @@ test "test-gate keeps failing skipped blocks and orphaned markers fail closed" {
 
 test "test-gate CLI stdin failure, exact allowlist, overrides and argument parsing" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv } {
-        let unknown: GateRun = execute_test_gate_with_input(["--stdin".clone(), "--rc".clone(), "0".clone()], TG_UNKNOWN_SAMPLE.clone())
+        let unknown: GateRun = execute_test_gate_with_input(["--stdin", "--rc", "0"], TG_UNKNOWN_SAMPLE.clone())
         assert unknown.exit_code == 1u8
         assert std.text.contains(unknown.stdout.clone(), "skipped [other] demo.mystery test: missing optional frobnitz daemon")
         assert std.text.contains(unknown.stdout.clone(), "skip categories: other=1")
@@ -149,7 +149,7 @@ test "test-gate CLI stdin failure, exact allowlist, overrides and argument parsi
         assert near_miss.unexpected.len() == 1u64
 
         let allowed_cli: GateRun = execute_test_gate_with_input(
-            ["--stdin".clone(), "--rc".clone(), "0".clone(), "--allow-skip-reason".clone(), "missing optional frobnitz daemon".clone()],
+            ["--stdin", "--rc", "0", "--allow-skip-reason", "missing optional frobnitz daemon"],
             TG_UNKNOWN_SAMPLE.clone(),
         )
         assert allowed_cli.exit_code == 0u8
@@ -157,7 +157,7 @@ test "test-gate CLI stdin failure, exact allowlist, overrides and argument parsi
         assert std.text.contains(allowed_cli.stdout.clone(), "skipped [other] demo.mystery test")
 
         let no_default: GateRun = execute_test_gate_with_input(
-            ["--stdin".clone(), "--rc".clone(), "0".clone(), "--no-default-allowlist".clone(), "--allow-skip-reason".clone(), "requires non-root privileges".clone()],
+            ["--stdin", "--rc", "0", "--no-default-allowlist", "--allow-skip-reason", "requires non-root privileges"],
             TG_MIXED_SAMPLE.clone(),
         )
         assert no_default.exit_code == 1u8
@@ -165,14 +165,14 @@ test "test-gate CLI stdin failure, exact allowlist, overrides and argument parsi
         assert !std.text.contains(no_default.stderr.clone(), "unexpected skipped [root] installer.DXB-19")
 
         let zero_default: GateRun = execute_test_gate_with_input(
-            ["--stdin".clone(), "--rc".clone(), "0".clone(), "--no-default-allowlist".clone()],
+            ["--stdin", "--rc", "0", "--no-default-allowlist"],
             TG_QUALIFICATION_SAMPLE.clone(),
         )
         assert zero_default.exit_code == 1u8
         assert std.text.contains(zero_default.stderr.clone(), "FAIL (unexpected skip(s): 1)")
 
         let allow_unexpected: GateRun = execute_test_gate_with_input(
-            ["--stdin".clone(), "--rc".clone(), "0".clone(), "--allow-unexpected-skips".clone()],
+            ["--stdin", "--rc", "0", "--allow-unexpected-skips"],
             TG_UNKNOWN_SAMPLE.clone(),
         )
         assert allow_unexpected.exit_code == 0u8
@@ -180,7 +180,7 @@ test "test-gate CLI stdin failure, exact allowlist, overrides and argument parsi
         assert std.text.contains(allow_unexpected.stdout.clone(), "skipped [other] demo.mystery test")
 
         let preserved: GateRun = execute_test_gate_with_input(
-            ["--stdin".clone(), "--rc".clone(), "2".clone()],
+            ["--stdin", "--rc", "2"],
             TG_QUALIFICATION_SAMPLE.clone(),
         )
         assert preserved.exit_code == 2u8
@@ -189,12 +189,12 @@ test "test-gate CLI stdin failure, exact allowlist, overrides and argument parsi
 
 test "test-gate parses harness args and rejects missing or invalid values" {
     match parse_harness_args([
-        "--allow-skip-reason=custom reason".clone(),
-        "--no-default-allowlist".clone(),
-        "--engine".clone(),
-        "native".clone(),
-        "--".clone(),
-        "--allow-unexpected-skips".clone(),
+        "--allow-skip-reason=custom reason",
+        "--no-default-allowlist",
+        "--engine",
+        "native",
+        "--",
+        "--allow-unexpected-skips",
     ]) {
         .Ok(opts) => {
             assert opts.allowed_reasons.len() == 1u64
@@ -208,7 +208,7 @@ test "test-gate parses harness args and rejects missing or invalid values" {
         }
         .Err(_) => std.test.fail_msg("expected parsed harness args"),
     }
-    assert parse_harness_args(["--allow-skip-reason".clone()]).is_err()
-    assert parse_harness_args(["--rc".clone()]).is_err()
-    assert parse_harness_args(["--rc".clone(), "nope".clone()]).is_err()
+    assert parse_harness_args(["--allow-skip-reason"]).is_err()
+    assert parse_harness_args(["--rc"]).is_err()
+    assert parse_harness_args(["--rc", "nope"]).is_err()
 }

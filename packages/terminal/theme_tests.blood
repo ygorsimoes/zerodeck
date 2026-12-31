@@ -66,7 +66,7 @@ test "plain paint help and error preserve bytes without ANSI escapes" {
 
 test "colored paint help and error use semantic roles and strip back to plain" {
     let theme = Theme.color()
-    let painted = theme.paint(.Danger, "boom".clone())
+    let painted = theme.paint(.Danger, "boom")
     assert std.text.contains(painted.clone(), "\x1b[1;38;2;248;81;73m")
     assert strip_sgr(painted) == "boom"
 
@@ -85,11 +85,11 @@ test "colored paint help and error use semantic roles and strip back to plain" {
 
 test "color helpers preserve non-ASCII UTF-8" {
     let theme = Theme.color()
-    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".clone()
+    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}"
     let styled = theme.paint(.Danger, text.clone())
     assert styled.contains("\x1b[")
     assert strip_sgr(styled) == text
-    assert strip_sgr("\x1b[1;38;2;255;90;31mcaf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}\x1b[0m".clone()) == text
+    assert strip_sgr("\x1b[1;38;2;255;90;31mcaf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}\x1b[0m") == text
 }
 
 const HELP: str = r#"ZeroDeck plugin loader

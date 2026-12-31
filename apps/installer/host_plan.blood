@@ -2,19 +2,19 @@
 namespace installer
 
 priv fn capture_service(systemctl: str) -> Result<host.ServiceState, host_fs.HostFsError> needs { std.sys.Process } {
-    let active = match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+    let active = match host_fs.is_active(systemctl.clone(), "zerodeck.service") {
         .Ok(v) => v,
         .Err(err) => return .Err(err.clone()),
     }
-    let enabled = match host_fs.is_enabled(systemctl.clone(), "zerodeck.service".clone()) {
+    let enabled = match host_fs.is_enabled(systemctl.clone(), "zerodeck.service") {
         .Ok(v) => v,
         .Err(err) => return .Err(err.clone()),
     }
-    let recovery = match host_fs.is_enabled(systemctl.clone(), "zerodeck-recovery.service".clone()) {
+    let recovery = match host_fs.is_enabled(systemctl.clone(), "zerodeck-recovery.service") {
         .Ok(v) => v,
         .Err(err) => return .Err(err.clone()),
     }
-    let timer = match host_fs.is_enabled(systemctl.clone(), "zerodeck-check.timer".clone()) {
+    let timer = match host_fs.is_enabled(systemctl.clone(), "zerodeck-check.timer") {
         .Ok(v) => v,
         .Err(err) => return .Err(err.clone()),
     }

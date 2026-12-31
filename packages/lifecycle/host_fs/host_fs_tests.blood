@@ -312,11 +312,11 @@ test "fake systemctl output interpretation: active, main pid, invocation id, and
         let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '${log}'\ncase \"$1\" in\n  is-active)\n    if [ \"$3\" = \"--\" ]; then echo active; exit 0; fi\n    exit 0;;\n  is-enabled) exit 0;;\n  show)\n    case \"$2\" in\n      --property=MainPID) echo 4321;;\n      --property=InvocationID) echo 0123456789abcdef0123456789abcdef;;\n      *) exit 1;;\n    esac\n    exit 0;;\n  *) exit 0;;\nesac\n"
         let fake = td.join("systemctl")?
         write_text(fake.clone(), script, 0o755u32)?
-        assert is_active(fake.clone(), "zerodeck.service".clone()) is .Ok(true)
-        assert is_enabled(fake.clone(), "zerodeck.service".clone()) is .Ok(true)
-        assert main_pid(fake.clone(), "zerodeck.service".clone()) == .Ok(4321u32)
-        assert invocation_id(fake.clone(), "zerodeck.service".clone()) == .Ok("0123456789abcdef0123456789abcdef".clone())
-        let st = match query_state(fake.clone(), "zerodeck.service".clone()) {
+        assert is_active(fake.clone(), "zerodeck.service") is .Ok(true)
+        assert is_enabled(fake.clone(), "zerodeck.service") is .Ok(true)
+        assert main_pid(fake.clone(), "zerodeck.service") == .Ok(4321u32)
+        assert invocation_id(fake.clone(), "zerodeck.service") == .Ok("0123456789abcdef0123456789abcdef")
+        let st = match query_state(fake.clone(), "zerodeck.service") {
             .Ok(s) => s,
             .Err(_) => {
                 std.test.fail_msg("query_state failed")

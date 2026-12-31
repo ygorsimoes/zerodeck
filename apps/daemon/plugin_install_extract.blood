@@ -12,7 +12,7 @@ priv fn write_full_at(fd: std.os.Fd, offset: u64, data: [u8]) -> Result<(), (str
         match res {
             .Ok(n) => {
                 if n == 0u64 {
-                    return .Err(("BackendError", "short write persisting plugin data".clone()))
+                    return .Err(("BackendError", "short write persisting plugin data"))
                 }
                 written = written + n
             }
@@ -115,7 +115,7 @@ priv fn step_install_job_extract_prep(
             let r = archives.ZipReader.from_fd(move fd, archives.ZipLimits.default())?
             .Ok(r)
         } catch {
-            _ => .Err(("ArchiveError", "invalid or unsafe ZIP archive".clone())),
+            _ => .Err(("ArchiveError", "invalid or unsafe ZIP archive")),
         }
         match zr {
             .Ok(r) => {
@@ -144,7 +144,7 @@ priv fn step_install_job_extract_prep(
             let r = archives.TarReader.from_fd(move fd, archives.TarLimits.default())?
             .Ok(r)
         } catch {
-            _ => .Err(("ArchiveError", "invalid or unsafe TAR archive".clone())),
+            _ => .Err(("ArchiveError", "invalid or unsafe TAR archive")),
         }
         match tr {
             .Ok(r) => {
@@ -176,7 +176,7 @@ priv fn step_install_job_extract_zip(
     if !job.extract_active {
         let zr_opt = std.mem.replace<Option<archives.ZipReader>>(mut job.zip_reader, .None)
         let .Some(reader) = zr_opt else {
-            return .Err(("ArchiveError", "missing ZIP reader".clone()))
+            return .Err(("ArchiveError", "missing ZIP reader"))
         }
         let entries = archives.ZipReader.entries(reader)
         if job.extract_index >= entries.len() {
@@ -192,7 +192,7 @@ priv fn step_install_job_extract_zip(
             .Err(_) => {
                 archives.ZipReader.close(move reader)
                 clear_job_extract_src_fd(mut job)
-                return .Err(("ArchiveError", "archive entry has unsafe writable permissions".clone()))
+                return .Err(("ArchiveError", "archive entry has unsafe writable permissions"))
             }
         }
         let dest = "${job.raw_dir}/${entry.path}"
@@ -233,21 +233,21 @@ priv fn step_install_job_extract_zip(
         clear_job_extract_src_fd(mut job)
         clear_job_zip_reader(mut job)
         job.extract_active = false
-        return .Err(("ArchiveError", "missing ZIP entry stream".clone()))
+        return .Err(("ArchiveError", "missing ZIP entry stream"))
     }
     let src_opt = std.mem.replace<Option<std.os.Fd>>(mut job.extract_src_fd, .None)
     let .Some(src_fd) = src_opt else {
         clear_job_extract_fd(mut job)
         clear_job_zip_reader(mut job)
         job.extract_active = false
-        return .Err(("ArchiveError", "missing ZIP archive descriptor".clone()))
+        return .Err(("ArchiveError", "missing ZIP archive descriptor"))
     }
     let fd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.extract_fd, .None)
     let .Some(fd) = fd_opt else {
         std.sys.Fs.close_quiet(move src_fd)
         clear_job_zip_reader(mut job)
         job.extract_active = false
-        return .Err(("ArchiveError", "missing extracted file descriptor".clone()))
+        return .Err(("ArchiveError", "missing extracted file descriptor"))
     }
 
     let budget_left = INSTALL_EXTRACT_BUDGET_BYTES
@@ -264,7 +264,7 @@ priv fn step_install_job_extract_zip(
             let n = stream.next(src_fd, mut part, max_step)?
             .Ok(n)
         } catch {
-            _ => .Err(("ArchiveError", "ZIP entry is corrupt or fails CRC verification".clone())),
+            _ => .Err(("ArchiveError", "ZIP entry is corrupt or fails CRC verification")),
         }
         match step_res {
             .Ok(.Some(_)) => {
@@ -273,11 +273,11 @@ priv fn step_install_job_extract_zip(
                     || job.extract_total > MAX_PLUGIN_EXTRACT_BYTES - plen
                     || job.extract_entry_bytes > MAX_PLUGIN_EXTRACT_BYTES - plen
                 {
-                    failure = .Some(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+                    failure = .Some(("ArchiveError", "archive exceeds the maximum extracted size"))
                     break
                 }
                 if plen == 0u64 {
-                    failure = .Some(("ArchiveError", "ZIP entry is corrupt or fails CRC verification".clone()))
+                    failure = .Some(("ArchiveError", "ZIP entry is corrupt or fails CRC verification"))
                     break
                 }
                 match write_full_at(fd, job.extract_entry_bytes, part.view_of()) {
@@ -330,7 +330,7 @@ priv fn step_install_job_extract_zip(
         std.sys.Fs.close_quiet(move src_fd)
         clear_job_zip_reader(mut job)
         job.extract_active = false
-        return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+        return .Err(("ArchiveError", "archive exceeds the maximum extracted size"))
     }
     job.extract_total = job.extract_total + n
     job.extract_index = job.extract_index + 1u64
@@ -359,13 +359,13 @@ priv fn step_install_job_extract_tar(
     if !job.extract_active {
         let tr_opt = std.mem.replace<Option<archives.TarReader>>(mut job.tar_reader, .None)
         let .Some(reader) = tr_opt else {
-            return .Err(("ArchiveError", "missing TAR reader".clone()))
+            return .Err(("ArchiveError", "missing TAR reader"))
         }
         let next_res: Result<Option<archives.TarEntry>, (str, str)> = try {
             let n = reader.next_entry()?
             .Ok(n)
         } catch {
-            _ => .Err(("ArchiveError", "invalid or unsafe TAR entry".clone())),
+            _ => .Err(("ArchiveError", "invalid or unsafe TAR entry")),
         }
         match next_res {
             .Ok(.None) => {
@@ -379,7 +379,7 @@ priv fn step_install_job_extract_tar(
                     .Ok(()) => {}
                     .Err(_) => {
                         archives.TarReader.close(move reader)
-                        return .Err(("ArchiveError", "archive entry has unsafe writable permissions".clone()))
+                        return .Err(("ArchiveError", "archive entry has unsafe writable permissions"))
                     }
                 }
                 let dest = "${job.raw_dir}/${entry.path}"
@@ -419,13 +419,13 @@ priv fn step_install_job_extract_tar(
     let .Some(reader) = reader_opt else {
         clear_job_extract_fd(mut job)
         job.extract_active = false
-        return .Err(("ArchiveError", "missing TAR reader".clone()))
+        return .Err(("ArchiveError", "missing TAR reader"))
     }
     let fd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.extract_fd, .None)
     let .Some(fd) = fd_opt else {
         archives.TarReader.close(move reader)
         job.extract_active = false
-        return .Err(("ArchiveError", "missing extracted file descriptor".clone()))
+        return .Err(("ArchiveError", "missing extracted file descriptor"))
     }
 
     let budget_left = INSTALL_EXTRACT_BUDGET_BYTES
@@ -442,7 +442,7 @@ priv fn step_install_job_extract_tar(
             let n = reader.next_data(mut part, max_step)?
             .Ok(n)
         } catch {
-            _ => .Err(("ArchiveError", "truncated TAR entry".clone())),
+            _ => .Err(("ArchiveError", "truncated TAR entry")),
         }
         match step_res {
             .Ok(.Some(_)) => {
@@ -451,11 +451,11 @@ priv fn step_install_job_extract_tar(
                     || job.extract_total > MAX_PLUGIN_EXTRACT_BYTES - plen
                     || job.extract_entry_bytes > MAX_PLUGIN_EXTRACT_BYTES - plen
                 {
-                    failure = .Some(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+                    failure = .Some(("ArchiveError", "archive exceeds the maximum extracted size"))
                     break
                 }
                 if plen == 0u64 {
-                    failure = .Some(("ArchiveError", "truncated TAR entry".clone()))
+                    failure = .Some(("ArchiveError", "truncated TAR entry"))
                     break
                 }
                 match write_full_at(fd, job.extract_entry_bytes, part.view_of()) {
@@ -504,7 +504,7 @@ priv fn step_install_job_extract_tar(
     if n > MAX_PLUGIN_EXTRACT_BYTES || job.extract_total > MAX_PLUGIN_EXTRACT_BYTES - n {
         archives.TarReader.close(move reader)
         job.extract_active = false
-        return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+        return .Err(("ArchiveError", "archive exceeds the maximum extracted size"))
     }
     job.extract_total = job.extract_total + n
     job.extract_active = false
@@ -558,7 +558,7 @@ priv fn step_install_job_stage(
         };
         job.staged_dir = extracted.staged_dir.clone()
         job.wrapper_dir = extracted.wrapper_dir.clone()
-        let staged_plugin = match discover_single_plugin(job.staged_dir.clone(), "staged".clone()) {
+        let staged_plugin = match discover_single_plugin(job.staged_dir.clone(), "staged") {
             .Ok(p) => p,
             .Err(msg) => return .Err(("ArchiveError", msg)),
         }
@@ -572,7 +572,7 @@ priv fn step_install_job_stage(
             .Err(err) => return .Err(install_error_code(err)),
         }
         if coord.safe_mode {
-            return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+            return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
         }
         match reserve_plugin_install_name(mut coord, staged_plugin.name.clone(), job.ipc_id.clone()) {
             .Ok(()) => {}
@@ -580,20 +580,20 @@ priv fn step_install_job_stage(
         }
         if job.verify_dir.len() > 0u64 {
             remove_tree_quiet(job.verify_dir.clone())
-            job.verify_dir = "".clone()
+            job.verify_dir = ""
         }
         if job.temp_download.len() > 0u64 {
             remove_path_quiet(job.temp_download.clone())
-            job.temp_download = "".clone()
+            job.temp_download = ""
         }
         job.staged_plugin = .Some(staged_plugin)
     }
     let .Some(staged_plugin) = job.staged_plugin.clone() else {
-        return .Err(("BackendError", "missing staged plugin".clone()))
+        return .Err(("BackendError", "missing staged plugin"))
     };
     if staged_plugin.remote_binary.len() > 0u64 {
         if !job.remote {
-            return .Err(("BackendError", "offline archives with remote_binary assets are not supported".clone()))
+            return .Err(("BackendError", "offline archives with remote_binary assets are not supported"))
         }
         job.phase = INSTALL_JOB_REMOTE_BINARIES
         job.remote_bin_index = 0u64

@@ -134,7 +134,7 @@ priv fn step_install_job_activate(
     gateway_fetch.FetchTls,
 } {
     let .Some(staged_plugin) = job.staged_plugin.clone() else {
-        return .Err(("BackendError", "missing staged plugin".clone()))
+        return .Err(("BackendError", "missing staged plugin"))
     }
     let daemon_is_root = match std.os.current_euid() {
         .Some(uid) => uid == 0u32,
@@ -211,10 +211,10 @@ priv fn step_install_job_activate(
     let rev_bytes = std.bytes.of_str("${job.actual_sha}\\n")
     let id_bytes = std.bytes.of_str("${install_id}\\n")
     if storage.write_durable_mode("${job.staged_dir}/${plugins.PLUGIN_REVISION_FILE}", rev_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
-        return .Err(("BackendError", "cannot record plugin revision".clone()))
+        return .Err(("BackendError", "cannot record plugin revision"))
     }
     if storage.write_durable_mode("${job.staged_dir}/${plugins.INSTALL_ID_FILE}", id_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
-        return .Err(("BackendError", "cannot record plugin install identity".clone()))
+        return .Err(("BackendError", "cannot record plugin install identity"))
     }
     match write_journal(journal_path.clone(), journal) {
         .Ok(()) => {}
@@ -239,7 +239,7 @@ priv fn step_install_job_activate(
             .Ok(.Some(_)) => {
                 if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
                     remove_path_quiet(journal_path.clone())
-                    return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+                    return .Err(("BackendError", "cannot park the existing plugin tree"))
                 }
             }
             .Ok(.None) => {}
@@ -267,7 +267,7 @@ priv fn step_install_job_activate(
             if restored_ok {
                 remove_path_quiet(journal_path.clone())
             }
-            return .Err(("BackendError", "cannot move the installed plugin into place".clone()))
+            return .Err(("BackendError", "cannot move the installed plugin into place"))
         }
     }
     let published = match plugins.on_published(journal) {
@@ -288,7 +288,7 @@ priv fn step_install_job_activate(
         if restored_ok {
             remove_path_quiet(journal_path.clone())
         }
-        return .Err(("BackendError", "cannot record plugin install publication".clone()))
+        return .Err(("BackendError", "cannot record plugin install publication"))
     }
     let published_pending = PendingReplacement {
         directory: target_dir_name.clone(),
@@ -363,7 +363,7 @@ priv fn step_install_job_wait_worker(
     let cand_opt = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .None)
     let .Some(worker) = cand_opt else {
         rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
-        return .Err(("BackendError", "missing candidate worker".clone()))
+        return .Err(("BackendError", "missing candidate worker"))
     };
     let mut_worker = worker
     match poll_worker_startup(mut mut_worker, now_ns) {
@@ -380,7 +380,7 @@ priv fn step_install_job_wait_worker(
             let _ = mut_worker.stop()
             let name = match job.discovered.clone() {
                 .Some(d) => d.name.clone(),
-                .None => "".clone(),
+                .None => "",
             }
             rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
             return .Err(("PluginFailedError", "plugin `${name}` failed startup readiness probe: ${reason}"))
@@ -407,10 +407,10 @@ priv fn step_install_job_confirm(
     gateway_fetch.FetchTls,
 } {
     let .Some(pending) = job.pending.clone() else {
-        return .Err(("BackendError", "missing pending transaction".clone()))
+        return .Err(("BackendError", "missing pending transaction"))
     };
     let .Some(discovered) = job.discovered.clone() else {
-        return .Err(("BackendError", "missing discovered candidate".clone()))
+        return .Err(("BackendError", "missing discovered candidate"))
     };
     let confirmed = match plugins.on_confirmed(pending.journal) {
         .Ok(j) => j,

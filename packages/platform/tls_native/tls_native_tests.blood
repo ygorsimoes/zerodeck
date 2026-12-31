@@ -276,7 +276,7 @@ test "GET, HEAD, SNI, untrusted CA rejection, and wrong hostname rejection" {
 
         scope {
             let srv = fork {
-                let _ = run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py".clone(), cert.clone(), key.clone(), port_file.clone(), "4", "tls".clone()])
+                let _ = run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py", cert.clone(), key.clone(), port_file.clone(), "4", "tls"])
             }
             let port_opt = wait_port_file(port_file, 150u64)
             let .Some(port) = port_opt else {

@@ -30,7 +30,7 @@ test "controller dashboard paints a frame and restores raw mode and alternate sc
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dash")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
-        let cli = match parse_cli(["--root".clone(), root.clone(), "dashboard".clone()]) {
+        let cli = match parse_cli(["--root", root, "dashboard"]) {
             .Ok(c) => c,
             .Err(_) => {
                 assert false
@@ -66,11 +66,11 @@ test "controller dashboard --json returns the status snapshot while json before 
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-dash-json")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
-        let snapshot = run_cli(["--root".clone(), root.clone(), "dashboard".clone(), "--json".clone()])
+        let snapshot = run_cli(["--root", root, "dashboard", "--json"])
         assert snapshot.exit_code == 0u8
         assert snapshot.stdout.contains("\"available\":false")
         assert snapshot.stdout.contains("\"schema\":1")
-        let before = run_cli(["--json".clone(), "dashboard".clone()])
+        let before = run_cli(["--json", "dashboard"])
         assert before.exit_code == 1u8
         assert before.stderr.contains("--json is not supported")
     }

@@ -19,7 +19,7 @@ struct D2Dist {
 priv fn d2_sha_file(path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
     match sha256_file(path.clone()) {
         .Ok(v) => v,
-        .Err(err) => { std.test.fail_msg("hash ${path}: ${err}"); "".clone() },
+        .Err(err) => { std.test.fail_msg("hash ${path}: ${err}"); "" },
     }
 }
 
@@ -45,13 +45,13 @@ priv fn d2_entries_for_manual(wrapper: str, version: str, build_id: str) -> Vec<
         name: "${wrapper}/systemd/zerodeck.service".clone(),
         is_dir: false,
         mode: 0o644u32,
-        data: d2_bobj("[Unit]\nDescription=test\n".clone()),
+        data: d2_bobj("[Unit]\nDescription=test\n"),
     })
     entries.push(TarWriteEntry {
         name: "${wrapper}/systemd/zerodeck-check.timer".clone(),
         is_dir: false,
         mode: 0o644u32,
-        data: d2_bobj("[Timer]\nOnCalendar=daily\n".clone()),
+        data: d2_bobj("[Timer]\nOnCalendar=daily\n"),
     })
     entries
 }
@@ -59,7 +59,7 @@ priv fn d2_entries_for_manual(wrapper: str, version: str, build_id: str) -> Vec<
 priv fn d2_entries_for_managed(build_id: str, version: str) -> Vec<TarWriteEntry> {
     let entries: Vec<TarWriteEntry> = []
     entries.push(TarWriteEntry {
-        name: "release.json".clone(),
+        name: "release.json",
         is_dir: false,
         mode: 0o644u32,
         data: d2_bobj("{\"schema\":1,\"version\":\"${version}\",\"build_id\":\"${build_id}\"}\n".clone()),
@@ -81,21 +81,21 @@ priv fn d2_seed_dist(dist: str, tag: str, include_recover: bool) needs { std.sys
         .Ok(b) => b,
         .Err(err) => { std.test.fail_msg("managed tar: ${err}"); Vec.new<u8>() },
     }
-    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
-    let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
+    let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
+    let managed_name: str = managed_asset_name(tag.clone(), "x86_64")
     r13_write_file(path_join(dist.clone(), manual_name.clone()), manual_gz.view_of())
     r13_write_file(path_join(dist.clone(), managed_name.clone()), managed_gz.view_of())
-    r13_write_text(path_join(dist.clone(), installer_asset_name("x86_64".clone())), "installer-helper\n")
+    r13_write_text(path_join(dist.clone(), installer_asset_name("x86_64")), "installer-helper\n")
     r13_write_text(path_join(dist.clone(), LAUNCHER.clone()), "[Desktop Entry]\n")
     r13_write_text(path_join(dist.clone(), INSTALL.clone()), "#!/bin/sh\necho install\n")
     if include_recover {
-        r13_write_text(path_join(dist.clone(), recover_asset_name("x86_64".clone())), "recover-helper\n")
+        r13_write_text(path_join(dist.clone(), recover_asset_name("x86_64")), "recover-helper\n")
     }
     let records: Vec<AssetRecord> = []
     let names: Vec<str> = [
         manual_name.clone(),
         managed_name.clone(),
-        installer_asset_name("x86_64".clone()),
+        installer_asset_name("x86_64"),
         LAUNCHER.clone(),
         INSTALL.clone(),
     ]
@@ -105,25 +105,25 @@ priv fn d2_seed_dist(dist: str, tag: str, include_recover: bool) needs { std.sys
         records.push(AssetRecord { name: name.clone(), sha256: d, size: d2_file_size(p) })
     }
     if include_recover {
-        let rn: str = recover_asset_name("x86_64".clone())
+        let rn: str = recover_asset_name("x86_64")
         let p: str = path_join(dist.clone(), rn.clone())
         let d: str = d2_sha_file(p.clone())
         records.push(AssetRecord { name: rn, sha256: d, size: d2_file_size(p) })
     }
     let units: str = match units_digest_from_archive(path_join(dist.clone(), manual_name.clone())) {
         .Ok(u) => u,
-        .Err(err) => { std.test.fail_msg("units digest: ${err}"); "".clone() },
+        .Err(err) => { std.test.fail_msg("units digest: ${err}"); "" },
     }
     let candidate: str = format_candidate_json(
         tag.clone(),
         version,
-        "stable".clone(),
+        "stable",
         123u64,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "v${version}-build".clone(),
-        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-        "full".clone(),
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "full",
         units,
         records.view_of(),
     )
@@ -131,12 +131,12 @@ priv fn d2_seed_dist(dist: str, tag: str, include_recover: bool) needs { std.sys
 }
 
 priv fn d2_dist_info(dist: str, tag: str) -> D2Dist needs { std.sys.Fs, std.test.Asserts } {
-    let manual: str = path_join(dist.clone(), manual_asset_name(tag.clone(), "x86_64".clone()))
-    let managed: str = path_join(dist.clone(), managed_asset_name(tag.clone(), "x86_64".clone()))
-    let installer: str = path_join(dist.clone(), installer_asset_name("x86_64".clone()))
+    let manual: str = path_join(dist.clone(), manual_asset_name(tag.clone(), "x86_64"))
+    let managed: str = path_join(dist.clone(), managed_asset_name(tag.clone(), "x86_64"))
+    let installer: str = path_join(dist.clone(), installer_asset_name("x86_64"))
     let launcher: str = path_join(dist.clone(), LAUNCHER.clone())
     let install_script: str = path_join(dist.clone(), INSTALL.clone())
-    let recover_name: str = recover_asset_name("x86_64".clone())
+    let recover_name: str = recover_asset_name("x86_64")
     let recover_path: str = path_join(dist.clone(), recover_name.clone())
     let recover_digest: Option<str> = match sha256_file(recover_path) {
         .Ok(v) => .Some(v),
@@ -174,20 +174,20 @@ priv fn d2_predicate_fixture(
         tag: tag.clone(),
         source_sha: source_sha.clone(),
         source_ref: "refs/tags/${tag}".clone(),
-        release_id: "7".clone(),
+        release_id: "7",
         run_id: 42u64,
         run_attempt: 1u64,
-        harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
-        platform: "linux-x86_64".clone(),
-        suite: "lifecycle-v2".clone(),
+        harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        platform: "linux-x86_64",
+        suite: "lifecycle-v2",
         profile: profile.clone(),
         scenarios: if profile == "pr" {
             let v: Vec<str> = []
-            v.push("install".clone()); v.push("confirm".clone()); v.push("recovery".clone()); v.push("negative-identity".clone())
+            v.push("install"); v.push("confirm"); v.push("recovery"); v.push("negative-identity")
             v
         } else {
             let v: Vec<str> = []
-            v.push("install".clone()); v.push("confirm".clone()); v.push("baseline".clone()); v.push("upgrade".clone()); v.push("rollback".clone()); v.push("recovery".clone()); v.push("negative-identity".clone())
+            v.push("install"); v.push("confirm"); v.push("baseline"); v.push("upgrade"); v.push("rollback"); v.push("recovery"); v.push("negative-identity")
             v
         },
         completed_at: 1_800_000_000u64,
@@ -197,7 +197,7 @@ priv fn d2_predicate_fixture(
         launcher_sha256: launcher_sha.clone(),
         install_sha256: install_sha.clone(),
         host_sha256: host_sha.clone(),
-        units_sha256: std.text.repeat("d".clone(), 64u64),
+        units_sha256: std.text.repeat("d", 64u64),
         recover_sha256: .None,
     }
     let text: str = predicate_to_json(p)
@@ -208,7 +208,7 @@ priv fn d2_predicate_fixture(
 priv fn d2_key(base: str, seed: [u8; 32], prefix: str) -> (str, str) needs { std.sys.Fs, std.test.Asserts, trust_crypto.SodiumHost } {
     let key_path: str = path_join(base.clone(), "${prefix}.key".clone())
     r13_write_seed_key(key_path.clone(), seed)
-    let pk_opt = trust_crypto.public_key(seed.clone())
+    let pk_opt = trust_crypto.public_key(seed)
     let pk: [u8; 32] = match pk_opt {
         .Some(p) => p,
         .None => { std.test.fail_msg("derive key"); [0u8; 32] },
@@ -240,7 +240,7 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-qual")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let dist: str = path_join(base.clone(), "dist".clone())
+        let dist: str = path_join(base.clone(), "dist")
         let tag: str = "v0.2.0"
         d2_seed_dist(dist.clone(), tag.clone(), false)
         let info: D2Dist = d2_dist_info(dist.clone(), tag.clone())
@@ -248,13 +248,13 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         let input = PredicateInput {
             dist: dist.clone(),
             tag: tag.clone(),
-            profile: "full".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            profile: "full",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             source_ref: "refs/tags/${tag}".clone(),
-            release_id: "123".clone(),
+            release_id: "123",
             run_id: 456u64,
             run_attempt: 2u64,
-            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             scenarios: scenario_list.clone(),
             completed_at: 1_800_000_000u64,
             expected_manual_sha256: info.manual_digest.clone(),
@@ -277,16 +277,16 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         let bad = PredicateInput {
             dist: dist.clone(),
             tag: tag.clone(),
-            profile: "full".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            profile: "full",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             source_ref: "refs/tags/${tag}".clone(),
-            release_id: "123".clone(),
+            release_id: "123",
             run_id: 456u64,
             run_attempt: 2u64,
-            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             scenarios: scenario_list.clone(),
             completed_at: 1_800_000_000u64,
-            expected_manual_sha256: std.text.repeat("c".clone(), 64u64),
+            expected_manual_sha256: std.text.repeat("c", 64u64),
             expected_managed_sha256: info.managed_digest.clone(),
         }
         match build_predicate(bad) {
@@ -303,13 +303,13 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         let incomplete = PredicateInput {
             dist: dist.clone(),
             tag: tag.clone(),
-            profile: "full".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            profile: "full",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             source_ref: "refs/tags/${tag}".clone(),
-            release_id: "123".clone(),
+            release_id: "123",
             run_id: 456u64,
             run_attempt: 2u64,
-            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             scenarios: mut_short.clone(),
             completed_at: 1_800_000_000u64,
             expected_manual_sha256: info.manual_digest.clone(),
@@ -323,13 +323,13 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         // Duplicate and unknown scenarios.
         let mut_dup: Vec<str> = []
         for s in scenario_list.clone() { mut_dup.push(s.clone()) }
-        mut_dup.push("install".clone())
-        match q_validate_scenarios("full".clone(), mut_dup.view_of()) {
+        mut_dup.push("install")
+        match q_validate_scenarios("full", mut_dup.view_of()) {
             .Err(err) => assert err.contains("duplicate"),
             .Ok(_) => assert false,
         }
-        let unknown: Vec<str> = ["install".clone(), "made-up".clone()]
-        match q_validate_scenarios("pr".clone(), unknown.view_of()) {
+        let unknown: Vec<str> = ["install", "made-up"]
+        match q_validate_scenarios("pr", unknown.view_of()) {
             .Err(err) => assert err.contains("unknown"),
             .Ok(_) => assert false,
         }
@@ -338,31 +338,31 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         let zero_sha = PredicateInput {
             dist: dist.clone(),
             tag: tag.clone(),
-            profile: "full".clone(),
-            source_sha: "0000000000000000000000000000000000000000".clone(),
+            profile: "full",
+            source_sha: "0000000000000000000000000000000000000000",
             source_ref: "refs/tags/${tag}".clone(),
-            release_id: "123".clone(),
+            release_id: "123",
             run_id: 456u64,
             run_attempt: 2u64,
-            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             scenarios: scenario_list.clone(),
             completed_at: 1_800_000_000u64,
             expected_manual_sha256: info.manual_digest.clone(),
             expected_managed_sha256: info.managed_digest.clone(),
         }
         assert build_predicate(zero_sha) is .Err(_)
-        let mut_zero = Predicate { schema: 2u32, tag: tag.clone(), source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(), source_ref: "refs/tags/${tag}".clone(), release_id: "123".clone(), run_id: 456u64, run_attempt: 2u64, harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(), platform: "linux-x86_64".clone(), suite: "lifecycle-v2".clone(), profile: "full".clone(), scenarios: scenario_list.clone(), completed_at: 1u64, manual_sha256: info.manual_digest.clone(), managed_sha256: info.managed_digest.clone(), installer_sha256: info.installer_digest.clone(), launcher_sha256: info.launcher_digest.clone(), install_sha256: info.install_digest.clone(), host_sha256: info.installer_digest.clone(), units_sha256: std.text.repeat("d".clone(), 64u64), recover_sha256: .None }
+        let mut_zero = Predicate { schema: 2u32, tag: tag.clone(), source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source_ref: "refs/tags/${tag}".clone(), release_id: "123", run_id: 456u64, run_attempt: 2u64, harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", platform: "linux-x86_64", suite: "lifecycle-v2", profile: "full", scenarios: scenario_list.clone(), completed_at: 1u64, manual_sha256: info.manual_digest.clone(), managed_sha256: info.managed_digest.clone(), installer_sha256: info.installer_digest.clone(), launcher_sha256: info.launcher_digest.clone(), install_sha256: info.install_digest.clone(), host_sha256: info.installer_digest.clone(), units_sha256: std.text.repeat("d", 64u64), recover_sha256: .None }
         let _ = mut_zero
         let sentinel = PredicateInput {
             dist: dist.clone(),
-            tag: "v0.0.0".clone(),
-            profile: "full".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-            source_ref: "refs/tags/v0.0.0".clone(),
-            release_id: "123".clone(),
+            tag: "v0.0.0",
+            profile: "full",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source_ref: "refs/tags/v0.0.0",
+            release_id: "123",
             run_id: 456u64,
             run_attempt: 2u64,
-            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             scenarios: scenario_list.clone(),
             completed_at: 1_800_000_000u64,
             expected_manual_sha256: info.manual_digest.clone(),
@@ -371,7 +371,7 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         assert build_predicate(sentinel) is .Err(_)
 
         // JSON round-trip, tamper detection and atomic write.
-        let output: str = path_join(base.clone(), "nested/predicate.json".clone())
+        let output: str = path_join(base.clone(), "nested/predicate.json")
         assert write_predicate_file(output.clone(), predicate.clone()) is .Ok(())
         let read_back = match read_and_verify_predicate(output.clone()) {
             .Ok(p) => p,
@@ -379,13 +379,13 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         }
         assert read_back.tag == tag
         let text: str = std.sys.Fs.read_text(output.clone())?
-        let tampered = text.replace("\"schema\":2".clone(), "\"schema\":3".clone())
+        let tampered = text.replace("\"schema\":2", "\"schema\":3")
         assert tampered != text
         match parse_predicate_text(tampered) {
             .Ok(p) => assert verify_predicate(p) is .Err(_),
             .Err(_) => {}
         }
-        let digest_tampered = text.replace(info.managed_digest.clone(), std.text.repeat("0".clone(), 64u64))
+        let digest_tampered = text.replace(info.managed_digest.clone(), std.text.repeat("0", 64u64))
         match parse_predicate_text(digest_tampered) {
             .Ok(p) => assert verify_predicate(p) is .Err(_),
             .Err(_) => {}
@@ -396,13 +396,13 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
         let missing = PredicateInput {
             dist: dist,
             tag,
-            profile: "full".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-            source_ref: "refs/tags/v0.2.0".clone(),
-            release_id: "123".clone(),
+            profile: "full",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source_ref: "refs/tags/v0.2.0",
+            release_id: "123",
             run_id: 456u64,
             run_attempt: 2u64,
-            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+            harness_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             scenarios: scenario_list,
             completed_at: 1_800_000_000u64,
             expected_manual_sha256: info.manual_digest,
@@ -417,7 +417,7 @@ test "D2 qualification builds and verifies a v2 predicate from exact bytes and r
 
 test "D2 lifecycle result parsing validates suite profile and scenarios" {
     let ok = "{\"suite\":\"lifecycle-v2\",\"profile\":\"pr\",\"scenarios\":[\"install\",\"confirm\",\"recovery\",\"negative-identity\"]}\n"
-    match parse_lifecycle_result(ok.clone()) {
+    match parse_lifecycle_result(ok) {
         .Ok(r) => {
             assert r.suite == "lifecycle-v2"
             assert r.profile == "pr"
@@ -436,17 +436,17 @@ test "D2 provenance verify-build and verify-qualification consume synthetic atte
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-prov")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let dist: str = path_join(base.clone(), "dist".clone())
+        let dist: str = path_join(base.clone(), "dist")
         let tag: str = "v0.2.0"
         d2_seed_dist(dist.clone(), tag.clone(), false)
         let info: D2Dist = d2_dist_info(dist.clone(), tag.clone())
-        let source_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
-        let predicate_path: str = path_join(base.clone(), "attestation.json".clone())
+        let source_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let predicate_path: str = path_join(base.clone(), "attestation.json")
         d2_predicate_fixture(
             predicate_path.clone(),
             tag.clone(),
             source_sha.clone(),
-            "full".clone(),
+            "full",
             info.manual_digest.clone(),
             info.managed_digest.clone(),
             info.installer_digest.clone(),
@@ -454,17 +454,17 @@ test "D2 provenance verify-build and verify-qualification consume synthetic atte
             info.install_digest.clone(),
             info.installer_digest.clone(),
         )
-        let gh_ok: str = d2_fake_gh(base.clone(), predicate_path.clone(), "ok".clone())
+        let gh_ok: str = d2_fake_gh(base.clone(), predicate_path.clone(), "ok")
         assert verify_build_provenance(
             gh_ok.clone(),
-            "o/r".clone(),
+            "o/r",
             info.managed.clone(),
             tag.clone(),
             source_sha.clone(),
             "refs/tags/${tag}".clone(),
         ) is .Ok(())
         // The sigstore CLI was invoked with the exact tag ref, signer workflow and deny flag.
-        let log_text: str = std.sys.Fs.read_text(path_join(base.clone(), "gh-ok.log".clone()))?
+        let log_text: str = std.sys.Fs.read_text(path_join(base.clone(), "gh-ok.log"))?
         assert log_text.contains("release-pipeline.yml")
         assert log_text.contains("--source-ref refs/tags/v0.2.0")
         assert log_text.contains("--deny-self-hosted-runners")
@@ -472,15 +472,15 @@ test "D2 provenance verify-build and verify-qualification consume synthetic atte
         let expected = QualificationExpectation {
             source_sha: source_sha.clone(),
             source_ref: "refs/tags/${tag}".clone(),
-            release_id: .Some("7".clone()),
+            release_id: .Some("7"),
             release: .None,
         }
         match verify_qualification_provenance(
             gh_ok.clone(),
-            "o/r".clone(),
+            "o/r",
             info.managed.clone(),
             tag.clone(),
-            "full".clone(),
+            "full",
             expected.clone(),
         ) {
             .Ok(p) => {
@@ -492,13 +492,13 @@ test "D2 provenance verify-build and verify-qualification consume synthetic atte
         // Wrong source ref / profile / tag fails before any gh invocation.
         let bad_ref = QualificationExpectation {
             source_sha: source_sha.clone(),
-            source_ref: "refs/heads/main".clone(),
+            source_ref: "refs/heads/main",
             release_id: .None,
             release: .None,
         }
-        assert verify_qualification_provenance(gh_ok.clone(), "o/r".clone(), info.managed.clone(), tag.clone(), "full".clone(), bad_ref) is .Err(_)
-        assert verify_qualification_provenance(gh_ok.clone(), "o/r".clone(), info.managed.clone(), tag.clone(), "nightly".clone(), expected.clone()) is .Err(_)
-        assert verify_qualification_provenance(gh_ok.clone(), "o/r".clone(), info.managed.clone(), tag.clone(), "pr".clone(), expected.clone()) is .Err(_)
+        assert verify_qualification_provenance(gh_ok.clone(), "o/r", info.managed.clone(), tag.clone(), "full", bad_ref) is .Err(_)
+        assert verify_qualification_provenance(gh_ok.clone(), "o/r", info.managed.clone(), tag.clone(), "nightly", expected.clone()) is .Err(_)
+        assert verify_qualification_provenance(gh_ok.clone(), "o/r", info.managed.clone(), tag.clone(), "pr", expected.clone()) is .Err(_)
 
         // Asset digest mismatch against the release rejects the evidence.
         let release_obj = GithubRelease {
@@ -507,13 +507,13 @@ test "D2 provenance verify-build and verify-qualification consume synthetic atte
             draft: false,
             prerelease: false,
             immutable: true,
-            target_commitish: "".clone(),
-            body: "".clone(),
-            upload_url: "".clone(),
+            target_commitish: "",
+            body: "",
+            upload_url: "",
             assets: [
-                GithubAsset { id: 1u64, name: manual_asset_name(tag.clone(), "x86_64".clone()), size: 1u64, digest: .Some("sha256:${info.manual_digest}".clone()) },
-                GithubAsset { id: 2u64, name: managed_asset_name(tag.clone(), "x86_64".clone()), size: 1u64, digest: .Some("sha256:${std.text.repeat("f".clone(), 64u64)}".clone()) },
-                GithubAsset { id: 3u64, name: installer_asset_name("x86_64".clone()), size: 1u64, digest: .Some("sha256:${info.installer_digest}".clone()) },
+                GithubAsset { id: 1u64, name: manual_asset_name(tag.clone(), "x86_64"), size: 1u64, digest: .Some("sha256:${info.manual_digest}".clone()) },
+                GithubAsset { id: 2u64, name: managed_asset_name(tag.clone(), "x86_64"), size: 1u64, digest: .Some("sha256:${std.text.repeat("f", 64u64)}".clone()) },
+                GithubAsset { id: 3u64, name: installer_asset_name("x86_64"), size: 1u64, digest: .Some("sha256:${info.installer_digest}".clone()) },
                 GithubAsset { id: 4u64, name: LAUNCHER.clone(), size: 1u64, digest: .Some("sha256:${info.launcher_digest}".clone()) },
                 GithubAsset { id: 5u64, name: INSTALL.clone(), size: 1u64, digest: .Some("sha256:${info.install_digest}".clone()) },
             ],
@@ -521,39 +521,39 @@ test "D2 provenance verify-build and verify-qualification consume synthetic atte
         let release_expected = QualificationExpectation {
             source_sha: source_sha.clone(),
             source_ref: "refs/tags/${tag}".clone(),
-            release_id: .Some("7".clone()),
+            release_id: .Some("7"),
             release: .Some(release_obj),
         }
-        match verify_qualification_provenance(gh_ok.clone(), "o/r".clone(), info.managed.clone(), tag.clone(), "full".clone(), release_expected) {
+        match verify_qualification_provenance(gh_ok.clone(), "o/r", info.managed.clone(), tag.clone(), "full", release_expected) {
             .Err(err) => assert ProvenanceError.message(err).contains("digest does not match"),
             .Ok(_) => assert false,
         }
 
-        let gh_missing: str = d2_fake_gh(base.clone(), predicate_path.clone(), "missing".clone())
-        match verify_qualification_provenance(gh_missing, "o/r".clone(), info.managed.clone(), tag.clone(), "full".clone(), expected.clone()) {
+        let gh_missing: str = d2_fake_gh(base.clone(), predicate_path.clone(), "missing")
+        match verify_qualification_provenance(gh_missing, "o/r", info.managed.clone(), tag.clone(), "full", expected.clone()) {
             .Err(err) => assert err.is_missing() && ProvenanceError.message(err).contains("no release-qualification/v2 attestation"),
             .Ok(_) => assert false,
         }
-        let gh_fail: str = d2_fake_gh(base.clone(), predicate_path, "fail".clone())
-        match verify_build_provenance(gh_fail.clone(), "o/r".clone(), info.managed.clone(), tag.clone(), source_sha.clone(), "refs/tags/${tag}".clone()) {
+        let gh_fail: str = d2_fake_gh(base.clone(), predicate_path, "fail")
+        match verify_build_provenance(gh_fail.clone(), "o/r", info.managed.clone(), tag.clone(), source_sha.clone(), "refs/tags/${tag}".clone()) {
             .Err(err) => assert !err.is_missing() && ProvenanceError.message(err).contains("no accepted build provenance"),
             .Ok(_) => assert false,
         }
-        match verify_qualification_provenance(gh_fail, "o/r".clone(), info.managed.clone(), tag.clone(), "full".clone(), expected) {
+        match verify_qualification_provenance(gh_fail, "o/r", info.managed.clone(), tag.clone(), "full", expected) {
             .Err(err) => assert !err.is_missing() && ProvenanceError.message(err).contains("gh attestation verify failed"),
             .Ok(_) => assert false,
         }
 
         // Allowlist requires all identity fields exactly.
-        let allow_path: str = path_join(base.clone(), "allowlist.json".clone())
+        let allow_path: str = path_join(base.clone(), "allowlist.json")
         r13_write_text(allow_path.clone(), "{\"schema\":1,\"releases\":[{\"tag\":\"v0.1.8\",\"sourceSha\":\"${source_sha}\",\"manualSha256\":\"${info.manual_digest}\",\"managedSha256\":\"${info.managed_digest}\",\"profile\":\"full\"}]}\n")
         let allowlist: Allowlist = match allowlist_load(allow_path) {
             .Ok(a) => a,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        assert allowlist_contains(allowlist.clone(), "v0.1.8".clone(), source_sha.clone(), info.manual_digest.clone(), info.managed_digest.clone(), "full".clone())
-        assert !allowlist_contains(allowlist.clone(), "v0.1.8".clone(), source_sha.clone(), info.manual_digest.clone(), info.managed_digest.clone(), "pr".clone())
-        assert !allowlist_contains(allowlist, "v0.1.9".clone(), source_sha, info.manual_digest, info.managed_digest, "full".clone())
+        assert allowlist_contains(allowlist.clone(), "v0.1.8", source_sha.clone(), info.manual_digest.clone(), info.managed_digest.clone(), "full")
+        assert !allowlist_contains(allowlist.clone(), "v0.1.8", source_sha.clone(), info.manual_digest.clone(), info.managed_digest.clone(), "pr")
+        assert !allowlist_contains(allowlist, "v0.1.9", source_sha, info.manual_digest, info.managed_digest, "full")
     }
 }
 
@@ -580,13 +580,13 @@ priv fn d2_serve_channel_remote(
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
             if path.contains("/contents/${channel}.json.sig".clone()) {
-                r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(sig_path).view_of())
+                r13h_respond(conn, 200u16, "application/octet-stream", d2_read_bytes(sig_path).view_of())
             } else if path.contains("/contents/${channel}-install.json.sig".clone()) {
-                r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(install_sig_path).view_of())
+                r13h_respond(conn, 200u16, "application/octet-stream", d2_read_bytes(install_sig_path).view_of())
             } else if path.contains("/contents/${channel}-install.json".clone()) {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_read_bytes(install_path).view_of())
+                r13h_respond(conn, 200u16, "application/json", d2_read_bytes(install_path).view_of())
             } else {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_read_bytes(doc_path).view_of())
+                r13h_respond(conn, 200u16, "application/json", d2_read_bytes(doc_path).view_of())
             }
             std.sys.Net.close_quiet(move conn)
             n = n + 1u64
@@ -599,18 +599,18 @@ test "D2 sign-channel writes signed channel and install manifest verified locall
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-channel")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let dist: str = path_join(base.clone(), "dist".clone())
+        let dist: str = path_join(base.clone(), "dist")
         let tag: str = "v1.2.3"
         d2_seed_dist(dist.clone(), tag.clone(), false)
         let info: D2Dist = d2_dist_info(dist.clone(), tag.clone())
-        let (key_path, root_path) = d2_key(base.clone(), [7u8; 32], "channel".clone())
-        let (wrong_key, wrong_root) = d2_key(base.clone(), [8u8; 32], "wrong".clone())
-        let predicate_path: str = path_join(base.clone(), "attestation.json".clone())
+        let (key_path, root_path) = d2_key(base.clone(), [7u8; 32], "channel")
+        let (wrong_key, wrong_root) = d2_key(base.clone(), [8u8; 32], "wrong")
+        let predicate_path: str = path_join(base.clone(), "attestation.json")
         d2_predicate_fixture(
             predicate_path.clone(),
             tag.clone(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-            "full".clone(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "full",
             info.manual_digest.clone(),
             info.managed_digest.clone(),
             info.installer_digest.clone(),
@@ -618,29 +618,29 @@ test "D2 sign-channel writes signed channel and install manifest verified locall
             info.install_digest.clone(),
             info.installer_digest.clone(),
         )
-        let gh: str = d2_fake_gh(base.clone(), predicate_path.clone(), "ok".clone())
-        let out: str = path_join(base.clone(), "channels".clone())
+        let gh: str = d2_fake_gh(base.clone(), predicate_path.clone(), "ok")
+        let out: str = path_join(base.clone(), "channels")
         let opts = SignChannelOptions {
             archive: info.managed.clone(),
             manual: info.manual.clone(),
             tag: tag.clone(),
-            channel: "stable".clone(),
-            repository: "o/r".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            channel: "stable",
+            repository: "o/r",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             sequence: 7u64,
             key: key_path.clone(),
             out: out.clone(),
-            min_updater: "0.1.0".clone(),
+            min_updater: "0.1.0",
             expires_days: 90u64,
         }
         let outcome = match sign_release_channel(gh.clone(), opts.clone(), .None, false) {
             .Ok(o) => o,
             .Err(err) => { std.test.fail_msg("sign channel: ${ProvenanceError.message(err)}"); return },
         }
-        assert outcome.document == path_join(out.clone(), "stable.json".clone())
-        assert outcome.install == path_join(out.clone(), "stable-install.json".clone())
+        assert outcome.document == path_join(out.clone(), "stable.json")
+        assert outcome.install == path_join(out.clone(), "stable-install.json")
         assert outcome.signature == "${outcome.document}.sig"
-        let verified = match verify_channel_directory(out.clone(), "stable".clone(), root_path.clone(), .Some(tag.clone())) {
+        let verified = match verify_channel_directory(out.clone(), "stable", root_path.clone(), .Some(tag.clone())) {
             .Ok(d) => d,
             .Err(err) => { std.test.fail_msg("verify channel: ${ProvenanceError.message(err)}"); return },
         }
@@ -649,51 +649,51 @@ test "D2 sign-channel writes signed channel and install manifest verified locall
         assert verified.target == "v1.2.3/${base_name(info.managed.clone())}"
 
         // Expected tag mismatch, wrong trusted root, tampered document and expired doc fail closed.
-        match verify_channel_directory(out.clone(), "stable".clone(), root_path.clone(), .Some("v2.0.0".clone())) {
+        match verify_channel_directory(out.clone(), "stable", root_path.clone(), .Some("v2.0.0")) {
             .Err(err) => assert ProvenanceError.message(err).contains("selects"),
             .Ok(_) => assert false,
         }
-        assert verify_channel_directory(out.clone(), "stable".clone(), wrong_root.clone(), .Some(tag.clone())) is .Err(_)
+        assert verify_channel_directory(out.clone(), "stable", wrong_root.clone(), .Some(tag.clone())) is .Err(_)
         let original: Vec<u8> = d2_read_bytes(outcome.document.clone())
         let tampered_text: str = std.text.from_utf8_lossy(original.view_of()).clone()
         r13_write_text(outcome.document.clone(), "${tampered_text} ")
-        assert verify_channel_directory(out.clone(), "stable".clone(), root_path.clone(), .None) is .Err(_)
+        assert verify_channel_directory(out.clone(), "stable", root_path.clone(), .None) is .Err(_)
         r13_write_file(outcome.document.clone(), original.view_of())
 
         // Expired document.
-        let expired_out: str = path_join(base.clone(), "channels-expired".clone())
+        let expired_out: str = path_join(base.clone(), "channels-expired")
         let mut_expired = opts.clone()
         mut_expired.out = expired_out.clone()
         mut_expired.expires_days = 0u64
         assert sign_release_channel(gh.clone(), mut_expired, .None, false) is .Ok(_)
-        match verify_channel_directory(expired_out, "stable".clone(), root_path.clone(), .None) {
+        match verify_channel_directory(expired_out, "stable", root_path.clone(), .None) {
             .Err(err) => assert ProvenanceError.message(err).contains("expired"),
             .Ok(_) => assert false,
         }
 
         // Symlinked metadata is rejected.
-        let link_dir: str = path_join(base.clone(), "channels-link".clone())
+        let link_dir: str = path_join(base.clone(), "channels-link")
         try { std.sys.Fs.make_dir_all(link_dir.clone())? }
-        try { std.sys.Fs.symlink(outcome.document.clone(), path_join(link_dir.clone(), "stable.json".clone()))? }
-        match verify_channel_directory(link_dir, "stable".clone(), root_path.clone(), .None) {
+        try { std.sys.Fs.symlink(outcome.document.clone(), path_join(link_dir.clone(), "stable.json"))? }
+        match verify_channel_directory(link_dir, "stable", root_path.clone(), .None) {
             .Err(err) => assert ProvenanceError.message(err).contains("symbolic link"),
             .Ok(_) => assert false,
         }
 
         // Stable rejects a prerelease before invoking provenance or writing files.
         let beta_tag: str = "v1.2.3-beta.1"
-        let beta_out: str = path_join(base.clone(), "channels-beta".clone())
+        let beta_out: str = path_join(base.clone(), "channels-beta")
         let beta_opts = SignChannelOptions {
             archive: info.managed.clone(),
             manual: info.manual.clone(),
-            tag: beta_tag.clone(),
-            channel: "stable".clone(),
-            repository: "o/r".clone(),
-            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+            tag: beta_tag,
+            channel: "stable",
+            repository: "o/r",
+            source_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             sequence: 8u64,
             key: key_path.clone(),
             out: beta_out.clone(),
-            min_updater: "0.1.0".clone(),
+            min_updater: "0.1.0",
             expires_days: 90u64,
         }
         match sign_release_channel(gh.clone(), beta_opts, .None, false) {
@@ -704,13 +704,13 @@ test "D2 sign-channel writes signed channel and install manifest verified locall
         // Remote verification against a loopback channels host.
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let remote_res = scope {
-            let server = fork { d2_serve_channel_remote(listener, "stable".clone(), outcome.document.clone(), outcome.signature.clone(), outcome.install.clone(), outcome.install_signature.clone(), 4u64) }
-            let res = verify_channel_remote_checked(cfg.clone(), "stable".clone(), root_path.clone(), .Some(tag.clone()))
+            let server = fork { d2_serve_channel_remote(listener, "stable", outcome.document.clone(), outcome.signature.clone(), outcome.install.clone(), outcome.install_signature.clone(), 4u64) }
+            let res = verify_channel_remote_checked(cfg.clone(), "stable", root_path.clone(), .Some(tag.clone()))
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -721,13 +721,13 @@ test "D2 sign-channel writes signed channel and install manifest verified locall
         }
         let (listener2, port2) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener2) }
-        let cfg2 = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port2}", .None) {
+        let cfg2 = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port2}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let mismatch_res = scope {
-            let server = fork { d2_serve_channel_remote(listener2, "stable".clone(), outcome.document.clone(), outcome.signature.clone(), outcome.install.clone(), outcome.install_signature.clone(), 4u64) }
-            let res = verify_channel_remote_checked(cfg2.clone(), "stable".clone(), root_path.clone(), .Some("v9.9.9".clone()))
+            let server = fork { d2_serve_channel_remote(listener2, "stable", outcome.document.clone(), outcome.signature.clone(), outcome.install.clone(), outcome.install_signature.clone(), 4u64) }
+            let res = verify_channel_remote_checked(cfg2.clone(), "stable", root_path.clone(), .Some("v9.9.9"))
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -743,31 +743,31 @@ priv fn d2_previous_docs(out: str, tag: str, info: D2Dist, key: str, sequence: u
     try { std.sys.Fs.make_dir_all(out.clone())? }
     let doc: ChannelDocument = ChannelDocument {
         schema: 1u32,
-        channel: "stable".clone(),
+        channel: "stable",
         sequence,
         expires,
-        version: "1.2.3".clone(),
+        version: "1.2.3",
         digest: info.managed_digest.clone(),
         size: d2_file_size(info.managed.clone()),
-        build_id: "v1.2.3-build".clone(),
-        min_updater: "0.1.0".clone(),
+        build_id: "v1.2.3-build",
+        min_updater: "0.1.0",
         target: "v1.2.3/${base_name(info.managed.clone())}".clone(),
     }
     let install: InstallManifestDocument = InstallManifestDocument {
         schema: 1u32,
-        channel: "stable".clone(),
+        channel: "stable",
         sequence,
         expires,
-        version: "1.2.3".clone(),
-        build_id: "v1.2.3-build".clone(),
+        version: "1.2.3",
+        build_id: "v1.2.3-build",
         tag: tag.clone(),
         manual: NamedAsset { name: base_name(info.manual.clone()), digest: info.manual_digest.clone(), size: d2_file_size(info.manual.clone()) },
         managed: NamedAsset { name: base_name(info.managed.clone()), digest: info.managed_digest.clone(), size: d2_file_size(info.managed.clone()) },
     }
-    let doc_path: str = path_join(out.clone(), "stable.json".clone())
+    let doc_path: str = path_join(out.clone(), "stable.json")
     r13_write_text(doc_path.clone(), channel_document_to_json(doc))
     let _ = sign_channel_document(doc_path, key.clone())
-    let install_path: str = path_join(out.clone(), "stable-install.json".clone())
+    let install_path: str = path_join(out.clone(), "stable-install.json")
     r13_write_text(install_path.clone(), install_manifest_to_json(install))
     let _ = sign_channel_document(install_path, key)
 }
@@ -777,19 +777,19 @@ test "D2 update-channels reconciles immutable releases with authenticated monoto
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-update")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let dist: str = path_join(base.clone(), "dist".clone())
+        let dist: str = path_join(base.clone(), "dist")
         let tag: str = "v1.2.3"
         d2_seed_dist(dist.clone(), tag.clone(), false)
         let info: D2Dist = d2_dist_info(dist.clone(), tag.clone())
-        let source_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
-        let (key_path, root_path) = d2_key(base.clone(), [7u8; 32], "channel".clone())
-        let (wrong_key, _) = d2_key(base.clone(), [8u8; 32], "wrong".clone())
-        let predicate_path: str = path_join(base.clone(), "attestation.json".clone())
+        let source_sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let (key_path, root_path) = d2_key(base.clone(), [7u8; 32], "channel")
+        let (wrong_key, _) = d2_key(base.clone(), [8u8; 32], "wrong")
+        let predicate_path: str = path_join(base.clone(), "attestation.json")
         d2_predicate_fixture(
             predicate_path.clone(),
             tag.clone(),
             source_sha.clone(),
-            "full".clone(),
+            "full",
             info.manual_digest.clone(),
             info.managed_digest.clone(),
             info.installer_digest.clone(),
@@ -797,14 +797,14 @@ test "D2 update-channels reconciles immutable releases with authenticated monoto
             info.install_digest.clone(),
             info.installer_digest.clone(),
         )
-        let gh: str = d2_fake_gh(base.clone(), predicate_path, "ok".clone())
-        let channels: str = path_join(base.clone(), "channels".clone())
+        let gh: str = d2_fake_gh(base.clone(), predicate_path, "ok")
+        let channels: str = path_join(base.clone(), "channels")
         // Existing authenticated but expired documents force a re-sign with a higher sequence.
         d2_previous_docs(channels.clone(), tag.clone(), info.clone(), key_path.clone(), 1_900_000_000u64, 1u64)
 
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
@@ -819,15 +819,15 @@ test "D2 update-channels reconciles immutable releases with authenticated monoto
             false,
             false,
             true,
-            "".clone(),
+            "",
             "[{\"id\":1,\"name\":\"${managed_name}\",\"size\":${d2_file_size(info.managed.clone())},\"digest\":\"sha256:${info.managed_digest}\"},{\"id\":2,\"name\":\"${manual_name}\",\"size\":${d2_file_size(info.manual.clone())},\"digest\":\"sha256:${info.manual_digest}\"},{\"id\":3,\"name\":\"${installer_name}\",\"size\":${d2_file_size(info.installer.clone())},\"digest\":\"sha256:${info.installer_digest}\"},{\"id\":4,\"name\":\"${launcher_name}\",\"size\":${d2_file_size(info.launcher.clone())},\"digest\":\"sha256:${info.launcher_digest}\"},{\"id\":5,\"name\":\"${install_name}\",\"size\":${d2_file_size(info.install_script.clone())},\"digest\":\"sha256:${info.install_digest}\"}]".clone(),
         )
         let releases_json: str = "[${release_json}]".clone()
         let opts = UpdateChannelsOptions {
-            repository: "o/r".clone(),
+            repository: "o/r",
             directory: channels.clone(),
             key: key_path.clone(),
-            allowlist: path_join(base.clone(), "missing-allowlist.json".clone()),
+            allowlist: path_join(base.clone(), "missing-allowlist.json"),
             trusted_root: root_path.clone(),
         }
         let outcome_ref = scope {
@@ -844,17 +844,17 @@ test "D2 update-channels reconciles immutable releases with authenticated monoto
         assert outcome.testing == .Some(tag.clone())
         assert outcome.beta is .None
         assert outcome.changed
-        let stable_doc = match verify_channel_directory(channels.clone(), "stable".clone(), root_path.clone(), .Some(tag.clone())) {
+        let stable_doc = match verify_channel_directory(channels.clone(), "stable", root_path.clone(), .Some(tag.clone())) {
             .Ok(d) => d,
             .Err(err) => { std.test.fail_msg("verify stable: ${ProvenanceError.message(err)}"); return },
         }
         assert stable_doc.sequence > 1_900_000_000u64
-        let testing_doc = match verify_channel_directory(channels.clone(), "testing".clone(), root_path.clone(), .Some(tag.clone())) {
+        let testing_doc = match verify_channel_directory(channels.clone(), "testing", root_path.clone(), .Some(tag.clone())) {
             .Ok(d) => d,
             .Err(err) => { std.test.fail_msg("verify testing: ${ProvenanceError.message(err)}"); return },
         }
         assert testing_doc.version == "1.2.3"
-        let descriptor_path: str = path_join(channels.clone(), "releases/v1.2.3/install-release.json".clone())
+        let descriptor_path: str = path_join(channels.clone(), "releases/v1.2.3/install-release.json")
         let keys: Vec<[u8; 32]> = match load_trusted_root(root_path.clone()) {
             .Ok(k) => k,
             .Err(err) => { std.test.fail_msg(err); return },
@@ -868,17 +868,17 @@ test "D2 update-channels reconciles immutable releases with authenticated monoto
         assert desc.managed.digest == info.managed_digest
 
         // Tampered previous metadata never authenticates a sequence and fails closed.
-        let tampered_dir: str = path_join(base.clone(), "channels-tampered".clone())
+        let tampered_dir: str = path_join(base.clone(), "channels-tampered")
         d2_previous_docs(tampered_dir.clone(), tag.clone(), info.clone(), key_path.clone(), 1_900_000_000u64, 1u64)
-        let tampered_doc_path: str = path_join(tampered_dir.clone(), "stable-install.json".clone())
+        let tampered_doc_path: str = path_join(tampered_dir.clone(), "stable-install.json")
         let tampered_text: str = "${std.sys.Fs.read_text(tampered_doc_path.clone())?} "
         r13_write_text(tampered_doc_path, tampered_text)
-        match ch_previous_sequence(tampered_dir, "stable".clone(), keys) {
+        match ch_previous_sequence(tampered_dir, "stable", keys) {
             .Err(_) => {}
             .Ok(_) => assert false,
         }
         // A signing key absent from trusted-root is rejected before any API call.
-        let early_cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:1", .None) {
+        let early_cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:1", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
@@ -904,21 +904,21 @@ priv fn d2_serve_update(
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
             if req.method == "GET" && path == "/repos/o/r/releases" {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(releases_json).view_of())
+                r13h_respond(conn, 200u16, "application/json", d2_bobj(releases_json).view_of())
             } else if req.method == "GET" && path == "/repos/o/r/releases/tags/v1.2.3" {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(release_json).view_of())
+                r13h_respond(conn, 200u16, "application/json", d2_bobj(release_json).view_of())
             } else if req.method == "GET" && path == "/repos/o/r/commits/v1.2.3" {
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj("{\"sha\":\"${commit_sha}\"}".clone()).view_of())
-            } else if req.method == "GET" && path.starts_with("/repos/o/r/releases/assets/".clone()) {
+                r13h_respond(conn, 200u16, "application/json", d2_bobj("{\"sha\":\"${commit_sha}\"}".clone()).view_of())
+            } else if req.method == "GET" && path.starts_with("/repos/o/r/releases/assets/") {
                 let id: u64 = r13h_asset_id_from_path(path.clone())
-                let asset_path: str = if id == 1u64 { info.managed } else if id == 2u64 { info.manual } else if id == 3u64 { info.installer } else if id == 4u64 { info.launcher } else if id == 5u64 { info.install_script } else { "".clone() }
+                let asset_path: str = if id == 1u64 { info.managed } else if id == 2u64 { info.manual } else if id == 3u64 { info.installer } else if id == 4u64 { info.launcher } else if id == 5u64 { info.install_script } else { "" }
                 if asset_path.len == 0u64 {
-                    r13h_respond(conn, 404u16, "application/json".clone(), d2_bobj("{\"message\":\"Not Found\"}".clone()).view_of())
+                    r13h_respond(conn, 404u16, "application/json", d2_bobj("{\"message\":\"Not Found\"}").view_of())
                 } else {
-                    r13h_respond(conn, 200u16, "application/octet-stream".clone(), d2_read_bytes(asset_path).view_of())
+                    r13h_respond(conn, 200u16, "application/octet-stream", d2_read_bytes(asset_path).view_of())
                 }
             } else {
-                r13h_respond(conn, 404u16, "application/json".clone(), d2_bobj("{\"message\":\"unexpected route\"}".clone()).view_of())
+                r13h_respond(conn, 404u16, "application/json", d2_bobj("{\"message\":\"unexpected route\"}").view_of())
             }
             std.sys.Net.close_quiet(move conn)
             reqs = reqs + 1u64
@@ -998,14 +998,14 @@ priv fn d2_preview_serve(
             let path: str = r13h_path_only(req.target.clone())
             if req.method == "GET" && path == "/repos/o/r/releases/1" {
                 let text: str = d2_preview_release_json(release_id, tag, draft, prerelease, immutable, upload_url, assets.view_of())
-                r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(text).view_of())
-            } else if req.method == "POST" && path.starts_with("/uploads/repos/o/r/releases/1/assets".clone()) {
+                r13h_respond(conn, 200u16, "application/json", d2_bobj(text).view_of())
+            } else if req.method == "POST" && path.starts_with("/uploads/repos/o/r/releases/1/assets") {
                 let name: str = r13h_query_name(req.target.clone())
                 let id: u64 = next_id
                 next_id = next_id + 1u64
                 assets.push(D2PAsset { id, name: name.clone(), data: req.body.clone() })
                 let text: str = "{\"id\":${id},\"name\":\"${name}\"}"
-                r13h_respond(conn, 201u16, "application/json".clone(), d2_bobj(text).view_of())
+                r13h_respond(conn, 201u16, "application/json", d2_bobj(text).view_of())
             } else if req.method == "PATCH" && path == "/repos/o/r/releases/1" {
                 let body: std.json.Value = match (try std.json.Value.parse_bytes(req.body.view_of())) {
                     .Ok(v) => v,
@@ -1013,15 +1013,15 @@ priv fn d2_preview_serve(
                 }
                 let has_tag: bool = body.get_view("tag_name") is .Some(_)
                 if !has_tag {
-                    r13h_respond(conn, 422u16, "application/json".clone(), d2_bobj("{\"message\":\"PATCH must resend tag_name\"}".clone()).view_of())
+                    r13h_respond(conn, 422u16, "application/json", d2_bobj("{\"message\":\"PATCH must resend tag_name\"}").view_of())
                 } else {
                     draft = false
                     immutable = true
                     prerelease = true
                     let text: str = d2_preview_release_json(release_id, tag, draft, prerelease, immutable, upload_url, assets.view_of())
-                    r13h_respond(conn, 200u16, "application/json".clone(), d2_bobj(text).view_of())
+                    r13h_respond(conn, 200u16, "application/json", d2_bobj(text).view_of())
                 }
-            } else if req.method == "GET" && path.starts_with("/repos/o/r/releases/assets/".clone()) {
+            } else if req.method == "GET" && path.starts_with("/repos/o/r/releases/assets/") {
                 let id: u64 = r13h_asset_id_from_path(path.clone())
                 let found_idx: u64 = 0u64
                 let found: bool = false
@@ -1033,12 +1033,12 @@ priv fn d2_preview_serve(
                     }
                 }
                 if found {
-                    r13h_respond(conn, 200u16, "application/octet-stream".clone(), assets[found_idx].data.view_of())
+                    r13h_respond(conn, 200u16, "application/octet-stream", assets[found_idx].data.view_of())
                 } else {
-                    r13h_respond(conn, 404u16, "application/json".clone(), d2_bobj("{\"message\":\"Not Found\"}".clone()).view_of())
+                    r13h_respond(conn, 404u16, "application/json", d2_bobj("{\"message\":\"Not Found\"}").view_of())
                 }
             } else {
-                r13h_respond(conn, 404u16, "application/json".clone(), d2_bobj("{\"message\":\"unexpected route\"}".clone()).view_of())
+                r13h_respond(conn, 404u16, "application/json", d2_bobj("{\"message\":\"unexpected route\"}").view_of())
             }
             std.sys.Net.close_quiet(move conn)
             n = n + 1u64
@@ -1060,15 +1060,15 @@ priv fn d2_preview_input(
     let managed_asset: PreviewAsset = preview_asset_from_path(managed)?
     let input = DescriptorInput {
         pr,
-        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-        tested_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
-        base_sha: "cccccccccccccccccccccccccccccccccccccccc".clone(),
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        tested_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        base_sha: "cccccccccccccccccccccccccccccccccccccccc",
         run_id,
         run_attempt: 1u64,
         artifact_id,
         scope: scope.clone(),
-        version: "0.2.0".clone(),
-        build_id: "v0.2.0-build".clone(),
+        version: "0.2.0",
+        build_id: "v0.2.0-build",
         managed: managed_asset,
         manual: if scope == "full" { .Some(preview_asset_from_path(manual)?) } else { .None },
         installer: if scope == "full" { .Some(preview_asset_from_path(installer)?) } else { .None },
@@ -1086,20 +1086,20 @@ test "D2 preview prepare and verify builds schema 1/2 descriptors and rejects ta
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-preview-prep")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let dist: str = path_join(base.clone(), "dist".clone())
+        let dist: str = path_join(base.clone(), "dist")
         let tag: str = "v0.2.0"
         d2_seed_dist(dist.clone(), tag.clone(), true)
         let info: D2Dist = d2_dist_info(dist.clone(), tag.clone())
-        let (key_path, root_path) = d2_key(base.clone(), [9u8; 32], "preview".clone())
-        let (wrong_key, _) = d2_key(base.clone(), [10u8; 32], "preview-wrong".clone())
-        let recover_path: str = path_join(dist.clone(), recover_asset_name("x86_64".clone()))
+        let (key_path, root_path) = d2_key(base.clone(), [9u8; 32], "preview")
+        let (wrong_key, _) = d2_key(base.clone(), [10u8; 32], "preview-wrong")
+        let recover_path: str = path_join(dist.clone(), recover_asset_name("x86_64"))
 
         // Managed preview descriptor (schema 1).
-        let managed_input: DescriptorInput = match d2_preview_input(7u64, 9u64, 10u64, "managed".clone(), info.managed.clone(), info.manual.clone(), info.installer.clone(), recover_path.clone(), info.clone()) {
+        let managed_input: DescriptorInput = match d2_preview_input(7u64, 9u64, 10u64, "managed", info.managed.clone(), info.manual.clone(), info.installer.clone(), recover_path.clone(), info.clone()) {
             .Ok(i) => i,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        let managed_out: str = path_join(base.clone(), "preview-descriptor.json".clone())
+        let managed_out: str = path_join(base.clone(), "preview-descriptor.json")
         let managed_input_path: str = preview_input_path(managed_out.clone());
         assert write_descriptor_input_file(managed_input_path.clone(), managed_input) is .Ok(())
         let managed_outcome = match prepare_preview(managed_input_path, key_path.clone(), managed_out.clone()) {
@@ -1120,7 +1120,7 @@ test "D2 preview prepare and verify builds schema 1/2 descriptors and rejects ta
         assert verified.size == d2_file_size(info.managed.clone())
 
         // Invalid signature, wrong key, tampered document and expiry fail closed.
-        let bad_sig: str = path_join(base.clone(), "bad.sig".clone())
+        let bad_sig: str = path_join(base.clone(), "bad.sig")
         r13_write_text(bad_sig.clone(), "00\n")
         assert verify_descriptor_with_key(managed_out.clone(), bad_sig, key_path.clone(), 1_700_000_000u64) is .Err(_)
         assert verify_descriptor_with_key(managed_out.clone(), managed_outcome.signature.clone(), wrong_key, 1_700_000_000u64) is .Err(_)
@@ -1134,11 +1134,11 @@ test "D2 preview prepare and verify builds schema 1/2 descriptors and rejects ta
         }
 
         // Full preview descriptor (schema 2 with asset table and units digest).
-        let full_input: DescriptorInput = match d2_preview_input(8u64, 11u64, 12u64, "full".clone(), info.managed.clone(), info.manual.clone(), info.installer.clone(), recover_path, info.clone()) {
+        let full_input: DescriptorInput = match d2_preview_input(8u64, 11u64, 12u64, "full", info.managed.clone(), info.manual.clone(), info.installer.clone(), recover_path, info.clone()) {
             .Ok(i) => i,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        let full_out: str = path_join(base.clone(), "preview-descriptor-full.json".clone())
+        let full_out: str = path_join(base.clone(), "preview-descriptor-full.json")
         let full_input_path: str = preview_input_path(full_out.clone());
         assert write_descriptor_input_file(full_input_path.clone(), full_input) is .Ok(())
         let full_outcome = match prepare_preview(full_input_path, key_path.clone(), full_out.clone()) {
@@ -1156,7 +1156,7 @@ test "D2 preview prepare and verify builds schema 1/2 descriptors and rejects ta
         assert assets.managed.digest == info.managed_digest
         assert assets.manual.digest == info.manual_digest
         assert assets.installer.digest == info.installer_digest
-        assert assets.recover.digest == info.recover_digest.clone().unwrap_or("".clone())
+        assert assets.recover.digest == info.recover_digest.clone().unwrap_or("")
         assert assets.units.len == 64u64
 
         // Descriptor asset set validation rejects a missing or modified file.
@@ -1180,16 +1180,16 @@ priv fn d2_preview_entry(pr: u64, digest: str) -> PreviewIndexEntry {
         pr,
         tag: "preview-pr-${pr}-run-9-attempt-1".clone(),
         release_id: 1u64,
-        scope: "managed".clone(),
-        tested_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        scope: "managed",
+        tested_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         digest: digest.clone(),
         size: 10u64,
-        managed: "managed.tar.gz".clone(),
+        managed: "managed.tar.gz",
         manual: .None,
         installer: .None,
         recover: .None,
-        descriptor: "descriptor.json".clone(),
-        descriptor_signature: "descriptor.json.sig".clone(),
+        descriptor: "descriptor.json",
+        descriptor_signature: "descriptor.json.sig",
         expires: 4_000_000_000u64,
     }
 }
@@ -1199,9 +1199,9 @@ test "D2 preview index and revocation are signed monotonic and reject replay tam
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-preview-index")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let (key_path, root_path) = d2_key(base.clone(), [9u8; 32], "preview".clone())
-        let (_, wrong_root) = d2_key(base.clone(), [10u8; 32], "wrong".clone())
-        let digest: str = std.text.repeat("a".clone(), 64u64)
+        let (key_path, root_path) = d2_key(base.clone(), [9u8; 32], "preview")
+        let (_, wrong_root) = d2_key(base.clone(), [10u8; 32], "wrong")
+        let digest: str = std.text.repeat("a", 64u64)
         let entries: Vec<PreviewIndexEntry> = [d2_preview_entry(7u64, digest.clone())]
         let revocations: Vec<str> = []
         let index = PreviewIndex {
@@ -1211,7 +1211,7 @@ test "D2 preview index and revocation are signed monotonic and reject replay tam
             revocations,
             entries,
         }
-        let index_path: str = path_join(base.clone(), "previews.json".clone())
+        let index_path: str = path_join(base.clone(), "previews.json")
         assert write_signed_index(index.clone(), key_path.clone(), index_path.clone()) is .Ok(())
         let verified = match verify_signed_index(index_path.clone(), "${index_path}.sig".clone(), root_path.clone(), 0u64, 1_700_000_000u64) {
             .Ok(i) => i,
@@ -1238,7 +1238,7 @@ test "D2 preview index and revocation are signed monotonic and reject replay tam
         r13_write_file(index_path.clone(), original.view_of())
 
         // Revocation preserves history, advances the sequence and is idempotent.
-        let revoked_path: str = path_join(base.clone(), "previews-revoked.json".clone())
+        let revoked_path: str = path_join(base.clone(), "previews-revoked.json")
         match revoke_preview(index_path.clone(), 7u64, digest.clone(), key_path.clone(), revoked_path.clone(), 3u64) {
             .Ok(changed) => assert changed,
             .Err(err) => { std.test.fail_msg("revoke: ${err}"); return },
@@ -1256,11 +1256,11 @@ test "D2 preview index and revocation are signed monotonic and reject replay tam
             .Err(err) => std.test.fail_msg("idempotent revoke: ${err}"),
         }
         // A tampered existing index is never re-signed.
-        let tampered_index: str = path_join(base.clone(), "previews-tampered.json".clone())
+        let tampered_index: str = path_join(base.clone(), "previews-tampered.json")
         let tampered_doc: str = "${std.sys.Fs.read_text(revoked_path.clone())?} "
         r13_write_text(tampered_index.clone(), tampered_doc)
         r13_write_file("${tampered_index}.sig".clone(), d2_read_bytes("${revoked_path}.sig".clone()).view_of())
-        let out_bad: str = path_join(base.clone(), "previews-bad-out.json".clone())
+        let out_bad: str = path_join(base.clone(), "previews-bad-out.json")
         assert revoke_preview(tampered_index, 8u64, digest, key_path, out_bad, 9u64) is .Err(_)
         // Managed upsert is idempotent and monotonic.
         let seed_index = PreviewIndex { schema: 1u32, sequence: 1u64, expires: 4_000_000_000u64, revocations: Vec.new<str>(), entries: Vec.new<PreviewIndexEntry>() }
@@ -1280,18 +1280,18 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d2-preview-publish")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let dist: str = path_join(base.clone(), "dist".clone())
+        let dist: str = path_join(base.clone(), "dist")
         let tag_version: str = "v0.2.0"
         d2_seed_dist(dist.clone(), tag_version.clone(), true)
         let info: D2Dist = d2_dist_info(dist.clone(), tag_version.clone())
-        let (key_path, root_path) = d2_key(base.clone(), [9u8; 32], "preview".clone())
-        let (wrong_key, _) = d2_key(base.clone(), [10u8; 32], "wrong".clone())
-        let recover_path: str = path_join(dist.clone(), recover_asset_name("x86_64".clone()))
-        let managed_input = match d2_preview_input(7u64, 42u64, 9u64, "managed".clone(), info.managed.clone(), info.manual.clone(), info.installer.clone(), recover_path, info.clone()) {
+        let (key_path, root_path) = d2_key(base.clone(), [9u8; 32], "preview")
+        let (wrong_key, _) = d2_key(base.clone(), [10u8; 32], "wrong")
+        let recover_path: str = path_join(dist.clone(), recover_asset_name("x86_64"))
+        let managed_input = match d2_preview_input(7u64, 42u64, 9u64, "managed", info.managed.clone(), info.manual.clone(), info.installer.clone(), recover_path, info.clone()) {
             .Ok(i) => i,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        let descriptor_path: str = path_join(base.clone(), "descriptor.json".clone())
+        let descriptor_path: str = path_join(base.clone(), "descriptor.json")
         let input_path: str = preview_input_path(descriptor_path.clone());
         assert write_descriptor_input_file(input_path.clone(), managed_input) is .Ok(())
         let prepare = match prepare_preview(input_path, key_path.clone(), descriptor_path.clone()) {
@@ -1301,11 +1301,11 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
         let preview_tag: str = prepare.tag.clone()
 
         // Wrong descriptor key / tampered archive fail before any network call.
-        let early_cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:1", .None) {
+        let early_cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:1", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        let tampered_dir: str = path_join(base.clone(), "tampered".clone())
+        let tampered_dir: str = path_join(base.clone(), "tampered")
         try { std.sys.Fs.make_dir_all(tampered_dir.clone())? }
         let tampered_asset: str = path_join(tampered_dir, base_name(info.managed.clone()))
         r13_write_text(tampered_asset.clone(), "tampered managed bytes\n")
@@ -1318,7 +1318,7 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
             assets: bad_assets,
             index: .None,
             key: key_path.clone(),
-            output_index: path_join(base.clone(), "bad-index.json".clone()),
+            output_index: path_join(base.clone(), "bad-index.json"),
             sequence: 5u64,
             expires: 4_000_000_000u64,
         }
@@ -1326,7 +1326,7 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
             .Err(err) => assert err.contains("signed descriptor"),
             .Ok(_) => assert false,
         }
-        let bad_sig: str = path_join(base.clone(), "bad-descriptor.sig".clone())
+        let bad_sig: str = path_join(base.clone(), "bad-descriptor.sig")
         r13_write_text(bad_sig.clone(), "00\n")
         let good_assets: Vec<str> = [info.managed.clone()]
         let opts_bad_sig = PreviewPublishOptions {
@@ -1337,7 +1337,7 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
             assets: good_assets.clone(),
             index: .None,
             key: key_path.clone(),
-            output_index: path_join(base.clone(), "bad-sig-index.json".clone()),
+            output_index: path_join(base.clone(), "bad-sig-index.json"),
             sequence: 5u64,
             expires: 4_000_000_000u64,
         }
@@ -1353,7 +1353,7 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
             assets: good_assets.clone(),
             index: .None,
             key: wrong_key,
-            output_index: path_join(base.clone(), "bad-key-index.json".clone()),
+            output_index: path_join(base.clone(), "bad-key-index.json"),
             sequence: 5u64,
             expires: 4_000_000_000u64,
         }
@@ -1362,11 +1362,11 @@ test "D2 preview publish uploads immutable release assets and writes the signed 
         // Loopback GitHub API: GET release + 3 uploads + GET release + PATCH + GET release.
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        let index_path: str = path_join(base.clone(), "previews.json".clone())
+        let index_path: str = path_join(base.clone(), "previews.json")
         let opts = PreviewPublishOptions {
             tag: preview_tag.clone(),
             release_id: .Some(1u64),

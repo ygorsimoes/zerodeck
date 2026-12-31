@@ -38,9 +38,9 @@ test "installer color policy honors no-color non-TTY NO_COLOR CI and TERM=dumb" 
     assert !resolve_theme(false, true, false, false, true).is_colored()
     assert !resolve_theme(true, true, false, false, false).is_colored()
     assert !resolve_theme(true, true, false, false, true).is_colored()
-    assert no_color_requested(["--no-color".clone(), "install".clone()])
-    assert !no_color_requested(["install".clone()])
-    assert !no_color_requested(["--".clone(), "--no-color".clone()])
+    assert no_color_requested(["--no-color", "install"])
+    assert !no_color_requested(["install"])
+    assert !no_color_requested(["--", "--no-color"])
 }
 
 test "installer env_ci detects only a non-empty CI variable" {
@@ -60,10 +60,10 @@ test "installer env_ci detects only a non-empty CI variable" {
 
 test "installer plain presentation is byte-identical and has no ANSI escapes" {
     let mono = resolve_theme(true, true, false, false, false)
-    let plan = "plan: stable 0.1.7 -> v0.1.7 (100 bytes download)\nmanual: manual.tar (abc)\nmanaged: managed.tar (def)\nbuild build-a sequence 5 expires 10".clone()
-    let success = "installed host transaction for gen-1 (changed=true)".clone()
-    let report = "Installation report: /tmp/report.json".clone()
-    let error = "zerodeck-install: Installation failed. (install, INSTALL_FAILED)\n  detail: boom\n  next: run `zerodeck doctor`".clone()
+    let plan = "plan: stable 0.1.7 -> v0.1.7 (100 bytes download)\nmanual: manual.tar (abc)\nmanaged: managed.tar (def)\nbuild build-a sequence 5 expires 10"
+    let success = "installed host transaction for gen-1 (changed=true)"
+    let report = "Installation report: /tmp/report.json"
+    let error = "zerodeck-install: Installation failed. (install, INSTALL_FAILED)\n  detail: boom\n  next: run `zerodeck doctor`"
     assert style_output(mono, plan.clone()) == plan
     assert style_output(mono, success.clone()) == success
     assert style_output(mono, report.clone()) == report
@@ -72,45 +72,45 @@ test "installer plain presentation is byte-identical and has no ANSI escapes" {
     assert !style_error(mono, error).contains("\x1b[")
 
     let mapped = MappedError {
-        stage: "install".clone(),
-        code: "INSTALL_FAILED".clone(),
-        title: "Installation failed.".clone(),
-        detail: "boom".clone(),
-        next_step: "run `zerodeck doctor`".clone(),
+        stage: "install",
+        code: "INSTALL_FAILED",
+        title: "Installation failed.",
+        detail: "boom",
+        next_step: "run `zerodeck doctor`",
     }
     let plain = compose_mapped_error(mapped)
     assert plain == "zerodeck-install: Installation failed. (install, INSTALL_FAILED)\n  detail: boom\n  next: run `zerodeck doctor`"
     let empty = MappedError {
-        stage: "install".clone(),
-        code: "".clone(),
-        title: "".clone(),
-        detail: "".clone(),
-        next_step: "retry".clone(),
+        stage: "install",
+        code: "",
+        title: "",
+        detail: "",
+        next_step: "retry",
     }
     assert compose_mapped_error(empty) == "zerodeck-install:  (install, INSTALL_FAILED)\n  next: retry"
 }
 
 test "installer colored presentation uses theme roles and strips back to plain" {
     let color = resolve_theme(false, true, false, false, false)
-    let plan = "plan: stable 0.1.7 -> v0.1.7 (100 bytes download)\nmanual: manual.tar (abc)\nmanaged: managed.tar (def)\nbuild build-a sequence 5 expires 10".clone()
+    let plan = "plan: stable 0.1.7 -> v0.1.7 (100 bytes download)\nmanual: manual.tar (abc)\nmanaged: managed.tar (def)\nbuild build-a sequence 5 expires 10"
     let styled_plan = style_output(color, plan.clone())
     assert styled_plan.contains("\x1b[1;38;2;255;90;31m")
     assert styled_plan.contains("\x1b[38;2;88;166;255m")
     assert styled_plan.contains("\x1b[2;38;2;139;148;158m")
     assert pres_strip_sgr(styled_plan) == plan
 
-    let success = "installed host transaction for gen-1 (changed=true)".clone()
+    let success = "installed host transaction for gen-1 (changed=true)"
     let styled_success = style_output(color, success.clone())
     assert styled_success.contains("\x1b[38;2;63;185;80m")
     assert pres_strip_sgr(styled_success) == success
 
-    let report = "Installation report: /tmp/report.json".clone()
+    let report = "Installation report: /tmp/report.json"
     let styled_report = style_output(color, report.clone())
     assert styled_report.contains("\x1b[38;2;88;166;255m")
     assert styled_report.contains("\x1b[2;38;2;139;148;158m")
     assert pres_strip_sgr(styled_report) == report
 
-    let error = "zerodeck-install: Installation failed. (install, INSTALL_FAILED)\n  detail: boom\n  next: run `zerodeck doctor`".clone()
+    let error = "zerodeck-install: Installation failed. (install, INSTALL_FAILED)\n  detail: boom\n  next: run `zerodeck doctor`"
     let styled_error = style_error(color, error.clone())
     assert styled_error.contains("\x1b[1;38;2;248;81;73m")
     assert styled_error.contains("\x1b[1;38;2;255;90;31m")
@@ -128,7 +128,7 @@ test "installer colored presentation uses theme roles and strips back to plain" 
 }
 
 test "final stdout helper suppresses summaries for quiet json and elevation while keeping data" {
-    let summary = install_summary("0.1.7".clone(), "build-a".clone(), "gen-a".clone(), true)
+    let summary = install_summary("0.1.7", "build-a", "gen-a", true)
     assert summary == "Installed 0.1.7 (build-a); generation gen-a (changed=true)"
 
     // Normal human run keeps the unified summary.
@@ -136,12 +136,12 @@ test "final stdout helper suppresses summaries for quiet json and elevation whil
     // --quiet suppresses progress and the final human summary.
     assert final_stdout(true, false, false, false, .None, .None, summary.clone()) == .None
     // --json returns exactly the single JSON document.
-    let doc = "{\"generation\":\"gen-a\",\"changed\":true}".clone()
+    let doc = "{\"generation\":\"gen-a\",\"changed\":true}"
     assert final_stdout(false, true, false, false, .Some(doc.clone()), .None, summary.clone()) == .Some(doc.clone())
     // --quiet with --json still keeps the requested JSON document and suppresses the summary.
     assert final_stdout(true, true, false, false, .Some(doc.clone()), .None, summary.clone()) == .Some(doc.clone())
     // --check keeps its requested check/plan data.
-    let plan = "plan: stable 0.1.7".clone()
+    let plan = "plan: stable 0.1.7"
     assert final_stdout(false, false, true, false, .None, .Some(plan.clone()), summary.clone()) == .Some(plan.clone())
     assert final_stdout(true, false, true, false, .None, .Some(plan.clone()), summary.clone()) == .Some(plan.clone())
     assert final_stdout(false, true, true, false, .Some(doc.clone()), .Some(plan.clone()), summary.clone()) == .Some(doc.clone())
@@ -151,37 +151,37 @@ test "final stdout helper suppresses summaries for quiet json and elevation whil
 }
 
 test "verbose metadata reports operation and log path without secrets" {
-    let with_log = verbose_metadata("install".clone(), .Some("/tmp/install-report.json".clone()))
+    let with_log = verbose_metadata("install", .Some("/tmp/install-report.json"))
     assert with_log.len() == 2u64
     assert with_log[0u64] == "operation: install"
     assert with_log[1u64] == "log: /tmp/install-report.json"
-    let no_log = verbose_metadata("verify".clone(), .None)
+    let no_log = verbose_metadata("verify", .None)
     assert no_log.len() == 1u64
     assert no_log[0u64] == "operation: verify"
     for line in with_log {
         assert !line.contains("token")
         assert !line.contains("auth")
     }
-    assert verbose_requested(["--verbose".clone(), "install".clone()])
-    assert !verbose_requested(["install".clone()])
-    assert !verbose_requested(["--".clone(), "--verbose".clone()])
+    assert verbose_requested(["--verbose", "install"])
+    assert !verbose_requested(["install"])
+    assert !verbose_requested(["--", "--verbose"])
 }
 
 test "wrap_human keeps JSON untouched and wraps only interactive explanations" {
-    let json = "{\n  \"generation\": \"gen-1\"\n}".clone()
+    let json = "{\n  \"generation\": \"gen-1\"\n}"
     assert wrap_human(json.clone(), 20u64) == json
-    let text = "first time? run `zerodeck bootstrap` then check `zerodeck doctor`".clone()
+    let text = "first time? run `zerodeck bootstrap` then check `zerodeck doctor`"
     assert wrap_human(text.clone(), 0u64) == text
     let wrapped = wrap_human(text.clone(), 30u64)
     assert wrapped.contains("\n")
     assert wrapped.contains("`zerodeck bootstrap`")
-    assert terminal.display_width("`zerodeck doctor`".clone()) <= 30u64
+    assert terminal.display_width("`zerodeck doctor`") <= 30u64
 }
 
 test "installer colored output leaves machine-readable JSON payloads untouched" {
     let color = resolve_theme(false, true, false, false, false)
-    let object = "{\n  \"generation\": \"gen-1\",\n  \"changed\": true\n}".clone()
-    let array = "[{\"result\":\"success\"}]".clone()
+    let object = "{\n  \"generation\": \"gen-1\",\n  \"changed\": true\n}"
+    let array = "[{\"result\":\"success\"}]"
     assert style_output(color, object.clone()) == object
     assert style_output(color, array.clone()) == array
     assert !style_output(color, object).contains("\x1b[")
@@ -189,7 +189,7 @@ test "installer colored output leaves machine-readable JSON payloads untouched" 
 
 test "installer color helpers preserve non-ASCII UTF-8" {
     let color = resolve_theme(false, true, false, false, false)
-    let text = "installed host transaction caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".clone()
+    let text = "installed host transaction caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}"
     let styled = style_output(color, text.clone())
     assert styled.contains("\x1b[")
     assert pres_strip_sgr(styled) == text

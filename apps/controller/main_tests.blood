@@ -11,7 +11,7 @@ fn mt_write(path: str, text: str, mode: u32) needs { std.sys.Fs } {
 
 test "help and version print the public contract" {
     provide { TestControllerRuntime } {
-        let help = run_cli(["--help".clone()])
+        let help = run_cli(["--help"])
         assert help.exit_code == 0u8
         assert std.text.contains(help.stdout.clone(), "Usage: zerodeckctl")
         assert std.text.contains(help.stdout.clone(), "new verified archive")
@@ -21,36 +21,36 @@ test "help and version print the public contract" {
         assert std.text.contains(help.stdout.clone(), "recover")
         assert std.text.contains(help.stdout.clone(), "admin")
         assert std.text.contains(help.stdout.clone(), "steam-preflight")
-        let backup_help = run_cli(["backup".clone(), "--help".clone()])
+        let backup_help = run_cli(["backup", "--help"])
         assert backup_help.exit_code == 0u8
         assert std.text.contains(backup_help.stdout.clone(), "Usage: zerodeckctl backup")
         assert std.text.contains(backup_help.stdout.clone(), "new verified archive")
         assert std.text.contains(backup_help.stdout.clone(), "0600")
         assert backup_help.stdout != help.stdout
 
-        let admin_help = run_cli(["admin".clone(), "--help".clone()])
+        let admin_help = run_cli(["admin", "--help"])
         assert admin_help.exit_code == 0u8
         assert std.text.contains(admin_help.stdout.clone(), "Usage: zerodeckctl admin")
         assert std.text.contains(admin_help.stdout.clone(), "apply-env")
 
-        let adopt_help = run_cli(["adopt-plugin".clone(), "--help".clone()])
+        let adopt_help = run_cli(["adopt-plugin", "--help"])
         assert adopt_help.exit_code == 0u8
         assert std.text.contains(adopt_help.stdout.clone(), "--plugin-root")
         assert std.text.contains(adopt_help.stdout.clone(), "--expected-name")
 
-        let bootstrap_help = run_cli(["bootstrap".clone(), "--help".clone()])
+        let bootstrap_help = run_cli(["bootstrap", "--help"])
         assert bootstrap_help.exit_code == 0u8
         assert std.text.contains(bootstrap_help.stdout.clone(), "--generation")
 
-        let status_help = run_cli(["status".clone(), "--help".clone()])
+        let status_help = run_cli(["status", "--help"])
         assert status_help.exit_code == 0u8
         assert std.text.contains(status_help.stdout.clone(), "Usage: zerodeckctl status")
         assert status_help.stdout != help.stdout
 
-        let version = run_cli(["-V".clone()])
+        let version = run_cli(["-V"])
         assert version.exit_code == 0u8
         assert version.stdout == "zerodeckctl 0.1.0\n"
-        let version_long = run_cli(["--version".clone()])
+        let version_long = run_cli(["--version"])
         assert version_long.stdout == version.stdout
     }
 }
@@ -65,71 +65,71 @@ test "CLI rejects unsupported and malformed invocations with usage or runtime co
         let none = run_cli(Vec.new<str>().view_of())
         assert none.exit_code == 2u8
         assert std.text.contains(none.stderr.clone(), "a subcommand is required")
-        let unknown = run_cli(["bogus".clone()])
+        let unknown = run_cli(["bogus"])
         assert unknown.exit_code == 2u8
         assert std.text.contains(unknown.stderr.clone(), "unrecognized subcommand")
-        let unknown_flag = run_cli(["--bogus".clone()])
+        let unknown_flag = run_cli(["--bogus"])
         assert unknown_flag.exit_code == 2u8
         assert std.text.contains(unknown_flag.stderr.clone(), "unexpected argument")
 
-        let json_switch = run_cli(["--json".clone(), "switch".clone(), "stable".clone()])
+        let json_switch = run_cli(["--json", "switch", "stable"])
         assert json_switch.exit_code == 1u8
         assert std.text.contains(json_switch.stderr.clone(), "--json is not supported")
-        let json_dashboard = run_cli(["--json".clone(), "dashboard".clone()])
+        let json_dashboard = run_cli(["--json", "dashboard"])
         assert json_dashboard.exit_code == 1u8
         assert std.text.contains(json_dashboard.stderr.clone(), "--json is not supported")
-        let dashboard = run_cli(["dashboard".clone()])
+        let dashboard = run_cli(["dashboard"])
         assert dashboard.exit_code == 1u8
         assert std.text.contains(dashboard.stderr.clone(), "dashboard requires an interactive terminal")
         assert std.text.contains(dashboard.stderr.clone(), "zerodeck status --json")
 
-        let check_backup = run_cli(["backup".clone(), "--output".clone(), out.clone(), "--check".clone()])
+        let check_backup = run_cli(["backup", "--output", out.clone(), "--check"])
         assert check_backup.exit_code == 1u8
         assert std.text.contains(check_backup.stderr.clone(), "--check is not supported by `backup`")
         assert !std.sys.Fs.exists(out.clone())?
-        let yes_backup = run_cli(["--yes".clone(), "backup".clone(), "--output".clone(), out.clone()])
+        let yes_backup = run_cli(["--yes", "backup", "--output", out.clone()])
         assert yes_backup.exit_code == 1u8
         assert std.text.contains(yes_backup.stderr.clone(), "--yes is not supported")
         assert !std.sys.Fs.exists(out.clone())?
-        let check_switch = run_cli(["--check".clone(), "switch".clone(), "stable".clone()])
+        let check_switch = run_cli(["--check", "switch", "stable"])
         assert check_switch.exit_code == 1u8
         assert std.text.contains(check_switch.stderr.clone(), "--check is not supported")
-        let offline_switch = run_cli(["--offline".clone(), "switch".clone(), "stable".clone()])
+        let offline_switch = run_cli(["--offline", "switch", "stable"])
         assert offline_switch.exit_code == 1u8
         assert std.text.contains(offline_switch.stderr.clone(), "--offline is not supported")
-        let json_upgrade = run_cli(["--json".clone(), "upgrade".clone()])
+        let json_upgrade = run_cli(["--json", "upgrade"])
         assert json_upgrade.exit_code == 1u8
         assert std.text.contains(json_upgrade.stderr.clone(), "--json with `upgrade` requires `--check`")
 
-        let offline_update = run_cli(["--offline".clone(), "update".clone()])
+        let offline_update = run_cli(["--offline", "update"])
         assert offline_update.exit_code == 2u8
         assert std.text.contains(offline_update.stderr.clone(), "`--offline` requires `--check-only`")
-        let readonly_update = run_cli(["--read-only".clone(), "update".clone()])
+        let readonly_update = run_cli(["--read-only", "update"])
         assert readonly_update.exit_code == 2u8
         assert std.text.contains(readonly_update.stderr.clone(), "`--read-only` requires `--check-only`")
-        let conflict = run_cli(["--apply".clone(), "--check-only".clone(), "update".clone()])
+        let conflict = run_cli(["--apply", "--check-only", "update"])
         assert conflict.exit_code == 2u8
         assert std.text.contains(conflict.stderr.clone(), "cannot be used with `--check-only`")
-        let start_update = run_cli(["update".clone(), "--start".clone()])
+        let start_update = run_cli(["update", "--start"])
         assert start_update.exit_code == 2u8
         assert std.text.contains(start_update.stderr.clone(), "`--start` requires `--apply`")
-        let qam_missing = run_cli(["qam".clone()])
+        let qam_missing = run_cli(["qam"])
         assert qam_missing.exit_code == 2u8
-        let qam_bad = run_cli(["qam".clone(), "bogus".clone()])
+        let qam_bad = run_cli(["qam", "bogus"])
         assert qam_bad.exit_code == 2u8
-        let restore_missing = run_cli(["restore".clone()])
+        let restore_missing = run_cli(["restore"])
         assert restore_missing.exit_code == 2u8
-        let backup_missing = run_cli(["backup".clone()])
+        let backup_missing = run_cli(["backup"])
         assert backup_missing.exit_code == 2u8
-        let lines_low = run_cli(["logs".clone(), "--lines".clone(), "0".clone()])
+        let lines_low = run_cli(["logs", "--lines", "0"])
         assert lines_low.exit_code == 2u8
-        let lines_high = run_cli(["logs".clone(), "--lines".clone(), "1001".clone()])
+        let lines_high = run_cli(["logs", "--lines", "1001"])
         assert lines_high.exit_code == 2u8
-        let lines_bad = run_cli(["logs".clone(), "--lines".clone(), "abc".clone()])
+        let lines_bad = run_cli(["logs", "--lines", "abc"])
         assert lines_bad.exit_code == 2u8
-        let channel_bad = run_cli(["update".clone(), "--channel".clone(), "nightly".clone(), "--check-only".clone()])
+        let channel_bad = run_cli(["update", "--channel", "nightly", "--check-only"])
         assert channel_bad.exit_code == 2u8
-        let missing_root = run_cli(["--root".clone(), host.path_join(base.clone(), "missing"), "status".clone()])
+        let missing_root = run_cli(["--root", host.path_join(base.clone(), "missing"), "status"])
         assert missing_root.exit_code == 1u8
         assert std.text.contains(missing_root.stderr.clone(), "update root not found")
     }
@@ -144,7 +144,7 @@ test "status --json emits the controller document and human summary" {
             .Ok(()) => {}
             .Err(_) => assert false,
         }
-        let sha_text = std.text.repeat("a".clone(), 64u64)
+        let sha_text = std.text.repeat("a", 64u64)
         mt_write(current_path(root.clone()), "${sha_text}\n", 0o600u32)
         let st = state.empty()
         let .Some(id) = state.parse_generation_id(sha_text.clone()) else {
@@ -156,22 +156,22 @@ test "status --json emits the controller document and human summary" {
             selection: .Follow { channel: .Stable },
             data_schema: 1u32,
         })
-        st.last_result = .Some("upgraded to 0.1.7".clone())
+        st.last_result = .Some("upgraded to 0.1.7")
         let bytes = state.to_bytes(st)
         mt_write(state_path(root.clone()), "", 0o600u32)
         let raw = match (try std.bytes.to_str(bytes.view_of())) {
             .Ok(t) => t,
-            .Err(_) => "".clone(),
+            .Err(_) => "",
         }
         mt_write(state_path(root.clone()), raw, 0o600u32)
 
-        let json = run_cli(["--root".clone(), root.clone(), "status".clone(), "--json".clone()])
+        let json = run_cli(["--root", root.clone(), "status", "--json"])
         assert json.exit_code == 0u8
         assert std.text.contains(json.stdout.clone(), "\"active\": \"${sha_text}\"")
         assert std.text.contains(json.stdout.clone(), "\"rollback\": null")
         assert std.text.contains(json.stdout.clone(), "\"last_result\": \"upgraded to 0.1.7\"")
         assert std.text.contains(json.stdout.clone(), "\"quarantine\": []")
-        let human = run_cli(["--root".clone(), root.clone(), "status".clone()])
+        let human = run_cli(["--root", root.clone(), "status"])
         assert human.exit_code == 0u8
         assert std.text.contains(human.stdout.clone(), "active: ${sha_text}")
         assert std.text.contains(human.stdout.clone(), "last_result: upgraded to 0.1.7")
@@ -184,17 +184,17 @@ test "JSON flag after subcommand is accepted by every operation" {
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
         // status and doctor on an empty root still emit JSON.
-        let status = run_cli(["--root".clone(), root.clone(), "status".clone(), "--json".clone()])
+        let status = run_cli(["--root", root.clone(), "status", "--json"])
         assert status.exit_code == 0u8
         assert std.text.starts_with(status.stdout.clone(), "{")
-        let doctor = run_cli(["--root".clone(), root.clone(), "doctor".clone(), "--json".clone()])
+        let doctor = run_cli(["--root", root.clone(), "doctor", "--json"])
         assert std.text.starts_with(doctor.stdout.clone(), "{")
         // qam and logs via JSON flags.
-        let qam = run_cli(["--root".clone(), root.clone(), "qam".clone(), "status".clone(), "--json".clone()])
+        let qam = run_cli(["--root", root.clone(), "qam", "status", "--json"])
         assert qam.exit_code == 0u8
         assert std.text.contains(qam.stdout.clone(), "\"mode\": \"auto\"")
         // reset-cef failure still exits nonzero with an error line.
-        let reset = run_cli(["reset-cef".clone(), "--json".clone()])
+        let reset = run_cli(["reset-cef", "--json"])
         assert reset.exit_code == 1u8
         assert std.text.contains(reset.stderr.clone(), "invalid ZERODECK_READY_URL") || reset.exit_code == 1u8
     }
@@ -218,29 +218,29 @@ test "systemd unit entry points and documented admin/steam commands dispatch wit
         ])?
         provide { std.sys.Env.Fixed(move env_map) } {
             // Exact ExecStart/ExecStopPost vectors from deploy/systemd/*.service.
-            let exec_current = run_cli(["exec-current".clone(), "--root".clone(), root.clone()])
+            let exec_current = run_cli(["exec-current", "--root", root.clone()])
             assert exec_current.exit_code == 1u8
             assert std.text.contains(exec_current.stderr.clone(), "boot recovery")
-            let apply = run_cli(["apply".clone(), "--root".clone(), root.clone()])
+            let apply = run_cli(["apply", "--root", root.clone()])
             assert apply.exit_code == 1u8
             assert std.text.contains(apply.stderr.clone(), "no pending apply request")
-            let recover_after = run_cli(["recover-after-apply".clone(), "--root".clone(), root.clone()])
+            let recover_after = run_cli(["recover-after-apply", "--root", root.clone()])
             assert recover_after.exit_code == 0u8
-            let recover_boot = run_cli(["recover-boot".clone(), "--root".clone(), root.clone()])
+            let recover_boot = run_cli(["recover-boot", "--root", root.clone()])
             assert recover_boot.exit_code == 0u8
             assert std.sys.Fs.exists(host.path_join(root.clone(), "state/boot-recovery.json"))?
-            let admin_env = run_cli(["admin".clone(), "apply-env".clone(), "--root".clone(), root.clone()])
+            let admin_env = run_cli(["admin", "apply-env", "--root", root.clone()])
             assert admin_env.exit_code == 1u8
             assert std.text.contains(admin_env.stderr.clone(), "ZERODECK_ADMIN_PLAN is not set")
 
             // Documented recover/steam-preflight and admin subcommand surface.
-            mt_write(host.path_join(root.clone(), "state/apply.json"), "{\"kind\":\"upgrade\",\"generation\":\"${std.text.repeat("a".clone(), 64u64)}\"}", 0o600u32)
-            let recover_discard = run_cli(["--root".clone(), root.clone(), "recover".clone(), "--discard-request".clone()])
+            mt_write(host.path_join(root.clone(), "state/apply.json"), "{\"kind\":\"upgrade\",\"generation\":\"${std.text.repeat("a", 64u64)}\"}", 0o600u32)
+            let recover_discard = run_cli(["--root", root.clone(), "recover", "--discard-request"])
             assert recover_discard.exit_code == 0u8
             assert !std.sys.Fs.exists(host.path_join(root.clone(), "state/apply.json"))?
-            let recover = run_cli(["--root".clone(), root.clone(), "recover".clone()])
+            let recover = run_cli(["--root", root.clone(), "recover"])
             assert recover.exit_code == 0u8
-            let steam = run_cli(["--root".clone(), root.clone(), "steam-preflight".clone(), "--home".clone(), base.clone(), "--json".clone()])
+            let steam = run_cli(["--root", root.clone(), "steam-preflight", "--home", base.clone(), "--json"])
             if (std.os.current_euid() ?? 1u32) == 0u32 {
                 assert steam.exit_code == 1u8
                 assert std.text.contains(steam.stderr.clone(), "desktop user")
@@ -251,29 +251,29 @@ test "systemd unit entry points and documented admin/steam commands dispatch wit
                 assert std.text.contains(steam.stdout.clone(), "\"action\": \"observed\"")
                 assert std.text.contains(steam.stdout.clone(), "\"prerequisite\": \"unknown\"")
             }
-            let caps = run_cli(["--root".clone(), root.clone(), "admin".clone(), "capabilities".clone(), "--json".clone()])
+            let caps = run_cli(["--root", root.clone(), "admin", "capabilities", "--json"])
             assert caps.exit_code == 0u8
             assert std.text.contains(caps.stdout.clone(), "\"admin\": true")
             assert std.text.contains(caps.stdout.clone(), "apply-env")
-            let status = run_cli(["--root".clone(), root.clone(), "admin".clone(), "status".clone(), "--json".clone()])
+            let status = run_cli(["--root", root.clone(), "admin", "status", "--json"])
             assert status.exit_code == 0u8
             assert std.text.contains(status.stdout.clone(), "\"plan\"")
-            let op = run_cli(["--root".clone(), root.clone(), "admin".clone(), "operation".clone(), "00000000-0000-4000-8000-000000000001".clone(), "--json".clone()])
+            let op = run_cli(["--root", root.clone(), "admin", "operation", "00000000-0000-4000-8000-000000000001", "--json"])
             assert op.exit_code == 0u8
             assert op.stdout.trim() == "null"
-            let verify = run_cli(["--root".clone(), root.clone(), "admin".clone(), "verify".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone()])
+            let verify = run_cli(["--root", root.clone(), "admin", "verify", "--plan", "00000000-0000-4000-8000-000000000001"])
             assert verify.exit_code == 1u8
             assert std.text.contains(verify.stderr.clone(), "no admin plan is stored")
-            let authorize = run_cli(["--root".clone(), root.clone(), "admin".clone(), "authorize".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone(), "--yes".clone()])
+            let authorize = run_cli(["--root", root.clone(), "admin", "authorize", "--plan", "00000000-0000-4000-8000-000000000001", "--yes"])
             assert authorize.exit_code == 1u8
             assert std.text.contains(authorize.stderr.clone(), "no admin plan is stored")
-            let apply_plan = run_cli(["--root".clone(), root.clone(), "admin".clone(), "apply".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone()])
+            let apply_plan = run_cli(["--root", root.clone(), "admin", "apply", "--plan", "00000000-0000-4000-8000-000000000001"])
             assert apply_plan.exit_code == 1u8
             assert std.text.contains(apply_plan.stderr.clone(), "no admin plan is stored")
-            let cancel = run_cli(["--root".clone(), root.clone(), "admin".clone(), "cancel".clone(), "--plan".clone(), "00000000-0000-4000-8000-000000000001".clone(), "--json".clone()])
+            let cancel = run_cli(["--root", root.clone(), "admin", "cancel", "--plan", "00000000-0000-4000-8000-000000000001", "--json"])
             assert cancel.exit_code == 0u8
             assert std.text.contains(cancel.stdout.clone(), "\"cancelled\": false")
-            let plan = run_cli(["--root".clone(), root.clone(), "admin".clone(), "plan".clone(), "switch".clone(), "v0.1.7".clone()])
+            let plan = run_cli(["--root", root.clone(), "admin", "plan", "switch", "v0.1.7"])
             assert plan.exit_code == 1u8
             assert std.text.contains(plan.stderr.clone(), "not installed")
         }
@@ -305,20 +305,20 @@ test "DXB-11/16/17/21 doctor env fallback, systemctl flatten, logs reason, updat
         let env_map = std.sys.EnvMap.from([
             ("UNPRIVILEGED_PATH", hb.clone()),
             ("HOME", base.clone()),
-            ("PATH", "".clone()),
+            ("PATH", ""),
         ])?
         provide { std.sys.Env.Fixed(move env_map) } {
-            let doc = run_cli(["--root".clone(), root.clone(), "doctor".clone(), "--json".clone()])
+            let doc = run_cli(["--root", root.clone(), "doctor", "--json"])
             assert std.text.contains(doc.stdout.clone(), plugins) || std.text.contains(doc.stdout.clone(), "\"plugin store\"")
             assert !std.text.contains(doc.stdout.clone(), "failed: systemctl `")
 
             // DXB-21: update --check without catalog URLs mentions --offline.
-            let upd = run_cli(["--root".clone(), root.clone(), "update".clone(), "--check-only".clone()])
+            let upd = run_cli(["--root", root.clone(), "update", "--check-only"])
             assert upd.exit_code == 1u8
             assert std.text.contains(upd.stderr.clone(), "--offline")
 
             // DXB-17: missing journalctl includes error kind and mentions <home>/logs.
-            let logs = run_cli(["--root".clone(), root.clone(), "logs".clone()])
+            let logs = run_cli(["--root", root.clone(), "logs"])
             assert logs.exit_code == 1u8
             assert std.text.contains(logs.stderr.clone(), "cannot run journalctl:")
             assert std.text.contains(logs.stderr.clone(), "logs/daemon.log")
@@ -327,7 +327,7 @@ test "DXB-11/16/17/21 doctor env fallback, systemctl flatten, logs reason, updat
         }
 
         // DXB-16 unit check for flattening helper.
-        let nested = "systemctl `systemctl` for `` failed: not found".clone()
+        let nested = "systemctl `systemctl` for `` failed: not found"
         assert doc_flatten_systemctl_reason(nested) == "not found"
     }
 }

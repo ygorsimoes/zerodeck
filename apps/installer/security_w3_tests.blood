@@ -15,10 +15,10 @@ fn w3_build_managed_variant(
 ) -> Result<(str, str), host_fs.HostFsError> needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(8192u64)
     let body = "#!/bin/sh\n# ${daemon_marker}\n"
-    append_entry(mut out, "bin/zerodeckd".clone(), false, 0o755u32, file_bytes(body))
-    append_entry(mut out, "python/zerodeck_py_host".clone(), false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
-    append_entry(mut out, "frontend/index.js".clone(), false, 0o644u32, file_bytes("console.log('ok')\n"))
-    append_entry(mut out, "release.json".clone(), false, 0o644u32, file_bytes(release_json(version, build_id)))
+    append_entry(mut out, "bin/zerodeckd", false, 0o755u32, file_bytes(body))
+    append_entry(mut out, "python/zerodeck_py_host", false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
+    append_entry(mut out, "frontend/index.js", false, 0o644u32, file_bytes("console.log('ok')\n"))
+    append_entry(mut out, "release.json", false, 0o644u32, file_bytes(release_json(version, build_id)))
     let bytes = finish_tar(move out)
     let path = host.path_join(base.clone(), name)
     host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o644u32, false)?
@@ -40,7 +40,7 @@ test "W3-1.2 run_host must verify sha256 before extracting untrusted manual arch
         let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
 
         let cli = match parse_host_args(
-            bad_manual, wrong_sha.clone(), managed, managed_sha,
+            bad_manual, wrong_sha, managed, managed_sha,
             td.join("root")?, td.join("controller")?, td.join("systemd")?,
             td.join("config")?, td.join("keep")?, td.join("data")?,
             fake, true, .None, .None,
@@ -120,7 +120,7 @@ test "W3-1.2 run_host must not extract swapped managed archive after sha256_file
                 let text_opt: Option<str> = try {
                     .Some(std.sys.Fs.read_text(installed_bin)?)
                 } catch {
-                    _ => .None,
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
                 }
                 let text = text_opt ?? ""
                 if std.text.contains(text, "EVIL_DAEMON_SWAPPED") {

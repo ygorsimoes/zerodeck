@@ -23,12 +23,12 @@ priv fn w4_kill_quiet(pid: i32) needs { std.sys.Process } {
     if pid <= 0i32 {
         return
     }
-    let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)?; () } catch { _ => () }
+    let _ = std.sys.Process.kill(pid.to_u64(), 9i32) ?? ()
 }
 
 priv fn w4_parse_pid(raw: str) -> i32 {
     let trimmed = raw.trim().clone()
-    let val: i64 = try { std.num.parse_i64(trimmed)? } catch { _ => -1i64 }
+    let val: i64 = try { std.num.parse_i64(trimmed)? } catch { std.Overflow { .. } | std.Malformed { .. } => -1i64 }
     val.to_i32()
 }
 
@@ -48,21 +48,21 @@ test "P1-10 admin command timeout must terminate the detached child process" {
         coord.admin_available = true
         coord.update_root = root.clone()
         coord.controller_path = fake_ctl
-        coord.admin_authorization = "cli-only".clone()
+        coord.admin_authorization = "cli-only"
 
         let key = replay.DedupKey {
-            scope: .Session("w4-admin".clone()),
+            scope: .Session("w4-admin"),
             id: 1u64,
-            route: "zerodeck/system/check".clone(),
-            args_key: "[]".clone(),
+            route: "zerodeck/system/check",
+            args_key: "[]",
         }
         let subs = Vec.new<u64>()
         subs.push(77u64)
         coord.pending.push(PendingCall {
-            ipc_id: "admin-1".clone(),
+            ipc_id: "admin-1",
             plugin_name: ADMIN_PLUGIN_NAME.clone(),
-            method_name: "zerodeck/system/check".clone(),
-            args_json: "[]".clone(),
+            method_name: "zerodeck/system/check",
+            args_json: "[]",
             key,
             subscribers: subs,
             legacy: false,
@@ -193,8 +193,8 @@ test "W4-PERF-8 blocking HTTP plugin RPC must not accumulate pending_events with
         let reply = backend_call_plugin_locked(
             mut coord,
             mut workers,
-            "Emitter".clone(),
-            "ping".clone(),
+            "Emitter",
+            "ping",
             .None,
             .Some(false),
         )

@@ -71,11 +71,7 @@ priv fn wv_client_recv(mut c: WvClient, max_bytes: u64) -> u64 needs { std.sys.N
 }
 
 priv fn wv_bytes_to_str(data: [u8]) -> str {
-    try {
-        std.bytes.to_str(data)?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (std.bytes.to_str(data) ?? "")
 }
 
 priv fn wv_client_send_text(mut c: WvClient, text: str) -> bool needs { std.sys.Net } {
@@ -217,7 +213,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
                                     let child_text: Option<str> = try {
                                         .Some(std.sys.Fs.read_text(child_path.clone())?)
                                     } catch {
-                                        _ => .None
+                                        std.sys.IoError { .. } | std.Malformed { .. } => .None
                                     }
                                     if child_text is .Some(text) {
                                         if text.contains(marker) { return true }
@@ -231,7 +227,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
                     let text_opt: Option<str> = try {
                         .Some(std.sys.Fs.read_text(path.clone())?)
                     } catch {
-                        _ => .None
+                        std.sys.IoError { .. } | std.Malformed { .. } => .None
                     }
                     if text_opt is .Some(text) {
                         if text.contains(marker) { return true }
@@ -370,7 +366,7 @@ test "W3-2.3 manifest backend executes native binary over DECKY_PLUGIN_SOCKET wi
         chmod_path(plugin_dir, 0o755u32)
         chmod_path(bin_dir, 0o755u32)
         chmod_path("${bin_dir}/backend", 0o755u32)
-        let plugin = match discover_single_plugin(plugin_dir.clone(), "native-probe".clone()) {
+        let plugin = match discover_single_plugin(plugin_dir.clone(), "native-probe") {
             .Ok(p) => p,
             .Err(_) => {
                 std.test.fail_msg("native backend manifest did not discover")
@@ -473,10 +469,10 @@ test "W3-3 remote_binary package.json entry is downloaded to bin/ with 0755 and 
         let install_req = InstallRequest {
             url_or_path: "http://127.0.0.1:${http_port}/plugin.zip",
             is_remote: true,
-            expected_name: .Some("RemoteBin".clone()),
-            expected_version: .Some("1.0.0".clone()),
+            expected_name: .Some("RemoteBin"),
+            expected_version: .Some("1.0.0"),
             sha256: .Some(zip_sha),
-            install_type: "any".clone(),
+            install_type: "any",
             user_confirmed: false,
             directory_hint: .None,
         }
@@ -739,7 +735,7 @@ test "W3-2.8 enqueue_call refuses a single IPC call line larger than 4MiB" {
             tx_off: 0u64,
             dead: false,
         }
-        let filler = std.text.repeat("a".clone(), 4_200_000u64)
+        let filler = std.text.repeat("a", 4_200_000u64)
         let big_args = "[\"${filler}\"]"
         let accepted = w.enqueue_call("big", "echo", big_args)
         let tx_len = w.tx_buf.len()
@@ -798,7 +794,7 @@ test "W3-2.8 enqueue_call bounds queued caller IPC bytes to 8MiB per plugin" {
             tx_off: 0u64,
             dead: false,
         }
-        let filler = std.text.repeat("b".clone(), 1_000_000u64)
+        let filler = std.text.repeat("b", 1_000_000u64)
         let one_mb_args = "[\"${filler}\"]"
         let rejected = false
         let calls = 0u64

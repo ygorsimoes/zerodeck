@@ -190,7 +190,7 @@ test "confirm inherits previous selection for Unknown and keeps host-only transa
         selection: .Follow { channel: .Beta },
         data_schema: 1u32,
     })
-    let runtime = runtime_pending(id.clone(), .Some(gen(SHA_B)), gen(SHA_A), .Verifying)
+    let runtime = runtime_pending(id, .Some(gen(SHA_B)), gen(SHA_A), .Verifying)
     base.pending = .Some(runtime)
     let after = base.confirm()
     let .Some(c) = after.confirmed.clone() else { assert false; return }
@@ -209,7 +209,7 @@ test "confirm inherits previous selection for Unknown and keeps host-only transa
         min_controller: "0.1.0",
     }
     host_state.pending = .Some(PendingTransaction {
-        id: id.clone(),
+        id: id,
         operation: .Host { previous: .None, candidate: host.clone() },
         phase: .Confirmed,
         was_running: false,
@@ -234,8 +234,8 @@ test "confirm updates host candidate and removes preview when returning to its a
         pr: 7u64,
         tested_sha: "1111111111111111111111111111111111111111",
         scope: .Managed,
-        version: "0.3.0".clone(),
-        build_id: "b".clone(),
+        version: "0.3.0",
+        build_id: "b",
         digest: gen(SHA_B),
         assets: .None,
         anchor: .Some(ConfirmedGeneration {
@@ -256,7 +256,7 @@ test "confirm updates host candidate and removes preview when returning to its a
         data_schema: 1u32,
     })
     st.pending = .Some(PendingTransaction {
-        id: id.clone(),
+        id: id,
         operation: .HostAndRuntime {
             previous: .Some(gen(SHA_B)),
             candidate: gen(SHA_A),

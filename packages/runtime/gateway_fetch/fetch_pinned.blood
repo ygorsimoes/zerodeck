@@ -144,7 +144,7 @@ priv fn open_and_exchange_hop(
     if scheme == .Https {
         let sni_name: str = match pin.sni_name {
             .Some(s) => s.clone(),
-            .None => "".clone(),
+            .None => "",
         }
         let tls_stream = try {
             tls_native.TlsClient.connect_fd_with_ca(

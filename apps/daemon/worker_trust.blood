@@ -17,8 +17,8 @@ priv fn collect_path_facts(path: str) -> Vec<storage.PathFact> needs { std.sys.F
         "/${path}"
     }
     let prefixes = Vec.new<str>()
-    prefixes.push("/".clone())
-    let cur = "/".clone()
+    prefixes.push("/")
+    let cur = "/"
     if absolute != "/" {
         for raw in std.text.split(absolute, "/") {
             if raw.len() == 0u64 || raw == "." {
@@ -51,7 +51,7 @@ priv fn collect_path_facts(path: str) -> Vec<storage.PathFact> needs { std.sys.F
             }
             .Ok(.None) => facts.push(.Unreadable {
                 path: owned_prefix.clone(),
-                detail: "file owner uid unavailable".clone(),
+                detail: "file owner uid unavailable",
             }),
             .Err(err) => facts.push(.Unreadable {
                 path: owned_prefix.clone(),
@@ -85,7 +85,7 @@ priv fn collect_tree_facts(root: str) -> Vec<storage.TreeFact> needs { std.sys.F
         let owner = match storage.lstat_owner(path.clone()) {
             .Ok(.Some(o)) => o,
             .Ok(.None) => {
-                facts.push(.Unreadable { path: path.clone(), detail: "file owner uid unavailable".clone() })
+                facts.push(.Unreadable { path: path.clone(), detail: "file owner uid unavailable" })
                 continue
             }
             .Err(err) => {
@@ -172,11 +172,7 @@ priv fn validate_root_plugin_trust(cfg: DaemonConfig, plugin: DiscoveredPlugin) 
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
-    let entry_parent = try {
-        std.path.parent_in(.Posix, plugin.entrypoint.clone())?
-    } catch {
-        _ => "",
-    }
+    let entry_parent = (std.path.parent_in(.Posix, plugin.entrypoint.clone()) ?? "")
     if entry_parent.len() > 0u64 && entry_parent != plugin.dir && entry_parent != "/" {
         match check_root_plugin_tree(entry_parent, plugin.name.clone()) {
             .Ok(()) => {}
@@ -281,6 +277,6 @@ priv fn u64_hex16(v: u64) -> str {
     try {
         out.into_str()?
     } catch {
-        std.Malformed { .. } => "0".clone(),
+        std.Malformed { .. } => "0",
     }
 }

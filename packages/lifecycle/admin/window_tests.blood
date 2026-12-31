@@ -170,7 +170,7 @@ test "pending transaction stays live past the lease and projects a public phase"
         public_pending_phase: .Some(.Reconnecting),
     }
     let now = T0 + 901u64 * NS_S
-    let projected = window(.Some(op.clone()), markers.clone(), now)
+    let projected = window(.Some(op.clone()), markers, now)
     assert projected.live
     assert projected.action == .PersistPhase { phase: .Reconnecting }
     let .Some(reconnecting) = projected.operation else {
@@ -435,7 +435,7 @@ test "operation transitions keep terminal phases closed" {
     assert succeeded.finished_at_ns == .Some(T0 + 2u64)
     assert succeeded.error == .None
 
-    assert succeeded.clone().transition(.Failed { reason: "late".clone() }, T0 + 3u64)
+    assert succeeded.clone().transition(.Failed { reason: "late" }, T0 + 3u64)
         == .Err(.Terminal { phase: .Succeeded })
     assert succeeded.transition(.Progress { percent: 10u8 }, T0 + 3u64)
         == .Err(.Terminal { phase: .Succeeded })
@@ -451,7 +451,7 @@ test "operation transitions keep terminal phases closed" {
         == .Err(.InvalidProgress { percent: 101u8 })
     assert downloading.clone().transition(.Failed { reason: "" }, T0)
         == .Err(.MissingTerminalReason)
-    let .Ok(failed) = downloading.transition(.Failed { reason: "boom".clone() }, T0 + 4u64)
+    let .Ok(failed) = downloading.transition(.Failed { reason: "boom" }, T0 + 4u64)
     else {
         assert false
         return

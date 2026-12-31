@@ -105,8 +105,8 @@ priv fn cli_flag_fuzz_case(mut t: std.Tape) -> bool {
     let args = Vec.new<str>()
     let command = commands[t.pick(commands.len())]
     if t.bool() {
-        args.push("--root".clone())
-        args.push("/home/deck/.zerodeck".clone())
+        args.push("--root")
+        args.push("/home/deck/.zerodeck")
     }
     args.push(command.clone())
     let flag_count = t.uint_span(0u64, 5u64)

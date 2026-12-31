@@ -62,30 +62,30 @@ test "strict SemVer rejects malformed core, prerelease and build vectors" {
 }
 
 test "strict SemVer build metadata is ignored for precedence" {
-    let .Some(base) = primitives.parse_semver("1.2.3".clone()) else { assert false; return }
-    let .Some(with_build) = primitives.parse_semver("1.2.3+001".clone()) else { assert false; return }
-    let .Some(other_build) = primitives.parse_semver("1.2.3+build.999".clone()) else { assert false; return }
+    let .Some(base) = primitives.parse_semver("1.2.3") else { assert false; return }
+    let .Some(with_build) = primitives.parse_semver("1.2.3+001") else { assert false; return }
+    let .Some(other_build) = primitives.parse_semver("1.2.3+build.999") else { assert false; return }
     assert cmp_semver(base.clone(), with_build.clone()) == 0i32
     assert cmp_semver(with_build, other_build) == 0i32
 
-    let .Some(pre) = primitives.parse_semver("1.2.3-alpha.1+001".clone()) else { assert false; return }
-    let .Some(release) = primitives.parse_semver("1.2.3".clone()) else { assert false; return }
+    let .Some(pre) = primitives.parse_semver("1.2.3-alpha.1+001") else { assert false; return }
+    let .Some(release) = primitives.parse_semver("1.2.3") else { assert false; return }
     assert cmp_semver(pre, release) == -1i32
 }
 
 test "trust min_updater rejects invalid SemVer and accepts build metadata" {
-    match check_min_updater("1.2.3-01".clone(), "1.2.3".clone()) {
+    match check_min_updater("1.2.3-01", "1.2.3") {
         .Err(.InvalidVersion { field, value }) => {
             assert field == "min_updater"
             assert value == "1.2.3-01"
         }
         _ => assert false,
     }
-    match check_min_updater("1.2.3+001".clone(), "1.2.3".clone()) {
+    match check_min_updater("1.2.3+001", "1.2.3") {
         .Ok(()) => {}
         _ => assert false,
     }
-    match check_min_updater("1.2.4+build.001".clone(), "1.2.3".clone()) {
+    match check_min_updater("1.2.4+build.001", "1.2.3") {
         .Err(.UpdaterTooOld { required, current }) => {
             assert required == "1.2.4+build.001"
             assert current == "1.2.3"

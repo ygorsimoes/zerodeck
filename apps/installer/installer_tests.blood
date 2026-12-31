@@ -149,17 +149,17 @@ fn build_managed_archive(
     build_id: str,
 ) -> Result<(str, str), host_fs.HostFsError> needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(8192u64)
-    append_entry(mut out, "bin/zerodeckd".clone(), false, 0o755u32, file_bytes("#!/bin/sh\n"))
-    append_entry(mut out, "python/zerodeck_py_host".clone(), false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
-    append_entry(mut out, "frontend/index.js".clone(), false, 0o644u32, file_bytes("console.log('ok')\n"))
-    append_entry(mut out, "release.json".clone(), false, 0o644u32, file_bytes(release_json(version, build_id)))
+    append_entry(mut out, "bin/zerodeckd", false, 0o755u32, file_bytes("#!/bin/sh\n"))
+    append_entry(mut out, "python/zerodeck_py_host", false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
+    append_entry(mut out, "frontend/index.js", false, 0o644u32, file_bytes("console.log('ok')\n"))
+    append_entry(mut out, "release.json", false, 0o644u32, file_bytes(release_json(version, build_id)))
     let bytes = finish_tar(move out)
     let path = host.path_join(base.clone(), name)
     host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o644u32, false)?
     .Ok((path, sha256_hex(bytes.view_of())))
 }
 
-fn write_fake_systemctl(base: str, name: str, active: bool, enabled: bool) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
+priv fn write_fake_systemctl(base: str, name: str, active: bool, enabled: bool) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
     let log = host.path_join(base.clone(), "${name}.log")
     let active_cmd = if active { "exit 0" } else { "echo inactive; exit 3" }
     let enabled_cmd = if enabled { "exit 0" } else { "exit 1" }
@@ -173,11 +173,7 @@ fn systemctl_log(base: str, name: str) -> Result<str, host_fs.HostFsError> needs
     let log = host.path_join(base.clone(), "${name}.log")
     match host_fs.read_regular_bounded(log, 65536u64, false) {
         .Ok(bytes) => {
-            let text = try {
-                std.bytes.to_str(bytes.view_of())?
-            } catch {
-                std.Malformed { .. } => "",
-            }
+            let text = (std.bytes.to_str(bytes.view_of()) ?? "")
             .Ok(text)
         }
         .Err(_) => .Ok(""),
@@ -347,21 +343,21 @@ test "CLI parser matches Rust flags, conflicts, defaults, and usage errors" {
 test "report JSON keeps result, stage, error code, target and warnings" {
     let r = Report.empty(.Failure)
     let mapped = MappedError {
-        stage: "integrity".clone(),
-        code: "INTEGRITY_MISMATCH".clone(),
-        title: "t".clone(),
-        detail: "d".clone(),
-        next_step: "n".clone(),
+        stage: "integrity",
+        code: "INTEGRITY_MISMATCH",
+        title: "t",
+        detail: "d",
+        next_step: "n",
     }
     let r2 = r.with_stage(mapped.stage.clone(), .Some(mapped.code.clone()))
     let r3 = Report {
         result: r2.result,
         stage: r2.stage.clone(),
         error_code: r2.error_code.clone(),
-        version: .Some("1.0.0".clone()),
-        build_id: .Some("build-a".clone()),
-        generation: .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()),
-        recovery_result: .Some("required".clone()),
+        version: .Some("1.0.0"),
+        build_id: .Some("build-a"),
+        generation: .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        recovery_result: .Some("required"),
         previous_service_ready: .Some(true),
         warnings: {
             let w = Vec.with_capacity<str>(2u64)
@@ -378,7 +374,7 @@ test "report JSON keeps result, stage, error code, target and warnings" {
     assert std.text.contains(json.clone(), "\"build_id\":\"build-a\"")
     assert std.text.contains(json.clone(), "\"previous_service_ready\":true")
     assert std.text.contains(json.clone(), "\"warnings\":[\"cleanup pending\",\"second\"]")
-    let file_json = report_file_json("install".clone(), r3, 12u64, 123456u64, "op-1".clone())
+    let file_json = report_file_json("install", r3, 12u64, 123456u64, "op-1")
     assert std.text.contains(file_json.clone(), "\"schema\":1")
     assert std.text.contains(file_json.clone(), "\"operation_id\":\"op-1\"")
     assert std.text.contains(file_json.clone(), "\"operation\":\"install\"")
@@ -583,7 +579,7 @@ test "host check and validation reject invalid pair, divergent identity, expecte
         let expected_cli = parse_host_args(
             manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(),
             root.clone(), controller.clone(), systemd_dir.clone(), config_dir.clone(), keep_dir.clone(),
-            data_dir.clone(), fake.clone(), false, .Some("9.9.9".clone()), .None,
+            data_dir.clone(), fake.clone(), false, .Some("9.9.9"), .None,
         ).ok().unwrap_or(check_cli.clone())
         match run_host(expected_cli) {
             .Err(e) => {
@@ -661,7 +657,7 @@ fn it_http_respond(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } 
     let resp = std.bytes.Bytes.new()
     resp.push_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
     resp.push_str(body)
-    let _ = try { std.sys.Net.send(fd, resp.view_of())?; () } catch { _ => () };
+    let _ = std.sys.Net.send(fd, resp.view_of()) ?? ();
 }
 
 fn it_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -691,16 +687,16 @@ fn it_serve_readyz(
                 let req = it_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
                 if std.text.contains(first.clone(), " /auth/token ") {
-                    it_http_respond(conn, "200 OK".clone(), token)
+                    it_http_respond(conn, "200 OK", token)
                 } else if std.text.contains(first.clone(), " /readyz ") {
                     if std.text.contains(req.clone(), "x-decky-auth: ${token}") || std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
                         let body = "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":true,\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
-                        it_http_respond(conn, "200 OK".clone(), body)
+                        it_http_respond(conn, "200 OK", body)
                     } else {
-                        it_http_respond(conn, "403 Forbidden".clone(), "forbidden".clone())
+                        it_http_respond(conn, "403 Forbidden", "forbidden")
                     }
                 } else {
-                    it_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                    it_http_respond(conn, "404 Not Found", "not found")
                 }
                 std.sys.Net.close_quiet(move conn)
             }
@@ -716,7 +712,7 @@ fn it_ready_body(
     invocation: str,
     python_ready: bool,
 ) -> str {
-    let flag: str = if python_ready { "true".clone() } else { "false".clone() }
+    let flag: str = if python_ready { "true" } else { "false" }
     "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":${flag},\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
 }
 
@@ -730,10 +726,10 @@ fn it_serve_readyz_sequence(
             .Ok(conn) => {
                 let req = it_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
-                if std.text.contains(first.clone(), " /auth/token ") {
-                    it_http_respond(conn, "200 OK".clone(), token.clone())
+                if std.text.contains(first, " /auth/token ") {
+                    it_http_respond(conn, "200 OK", token.clone())
                 } else {
-                    it_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                    it_http_respond(conn, "404 Not Found", "not found")
                 }
                 std.sys.Net.close_quiet(move conn)
             }
@@ -743,14 +739,14 @@ fn it_serve_readyz_sequence(
             .Ok(conn) => {
                 let req = it_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
-                if std.text.contains(first.clone(), " /readyz ") {
+                if std.text.contains(first, " /readyz ") {
                     if std.text.contains(req.clone(), "x-decky-auth: ${token}") || std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
-                        it_http_respond(conn, "200 OK".clone(), body)
+                        it_http_respond(conn, "200 OK", body)
                     } else {
-                        it_http_respond(conn, "403 Forbidden".clone(), "forbidden".clone())
+                        it_http_respond(conn, "403 Forbidden", "forbidden")
                     }
                 } else {
-                    it_http_respond(conn, "404 Not Found".clone(), "not found".clone())
+                    it_http_respond(conn, "404 Not Found", "not found")
                 }
                 std.sys.Net.close_quiet(move conn)
             }
@@ -811,11 +807,11 @@ test "local signed manifest verifies, plans and installs through the host transa
         let base = td.path()
         let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
         let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
-        let (manifest, signature, keys) = it_manifest_and_signature(base.clone(), manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(), "0.1.7".clone(), "build-a".clone())?
+        let (manifest, signature, keys) = it_manifest_and_signature(base.clone(), manual.clone(), manual_sha.clone(), managed.clone(), managed_sha.clone(), "0.1.7", "build-a")?
 
         let verify_args: Vec<str> = [
-            "verify".clone(), "--manifest".clone(), manifest.clone(), "--signature".clone(), signature.clone(),
-            "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
+            "verify", "--manifest", manifest.clone(), "--signature", signature.clone(),
+            "--keys", keys.clone(), "--channel", "stable",
         ]
         match parse(verify_args) {
             .Ok(parsed) => match execute(parsed) {
@@ -831,8 +827,8 @@ test "local signed manifest verifies, plans and installs through the host transa
             }
         }
         let plan_args: Vec<str> = [
-            "plan".clone(), "--manifest".clone(), manifest.clone(), "--signature".clone(), signature.clone(),
-            "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(), "--free-bytes".clone(), "999999999".clone(),
+            "plan", "--manifest", manifest.clone(), "--signature", signature.clone(),
+            "--keys", keys.clone(), "--channel", "stable", "--free-bytes", "999999999",
         ]
         match parse(plan_args) {
             .Ok(parsed) => match execute(parsed) {
@@ -848,7 +844,7 @@ test "local signed manifest verifies, plans and installs through the host transa
             }
         }
 
-        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl")?
         let (listener, port) = it_listen()?
         defer std.sys.Net.close_quiet(move listener)
         let root = td.join("root")?
@@ -858,19 +854,19 @@ test "local signed manifest verifies, plans and installs through the host transa
         let keep_dir = td.join("keep")?
         let data_dir = td.join("data")?
         let install_args: Vec<str> = [
-            "install".clone(),
-            "--package".clone(), manual.clone(), "--sha256".clone(), manual_sha.clone(),
-            "--generation".clone(), managed.clone(), "--generation-sha256".clone(), managed_sha.clone(),
-            "--manifest".clone(), manifest.clone(), "--signature".clone(), signature.clone(), "--keys".clone(), keys.clone(),
-            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
-            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
-            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
-            "--systemctl".clone(), fake_systemctl.clone(), "--ready-url".clone(), "http://127.0.0.1:${port}".clone(),
-            "--yes".clone(), "--no-sudo".clone(), "--start".clone(),
+            "install",
+            "--package", manual.clone(), "--sha256", manual_sha.clone(),
+            "--generation", managed.clone(), "--generation-sha256", managed_sha.clone(),
+            "--manifest", manifest.clone(), "--signature", signature.clone(), "--keys", keys.clone(),
+            "--root", root.clone(), "--controller-root", controller.clone(),
+            "--systemd-dir", systemd_dir.clone(), "--config-dir", config_dir.clone(),
+            "--keep-list-dir", keep_dir.clone(), "--data-dir", data_dir.clone(),
+            "--systemctl", fake_systemctl.clone(), "--ready-url", "http://127.0.0.1:${port}".clone(),
+            "--yes", "--no-sudo", "--start",
         ]
         let outcome: Result<Done, Failed> = match parse(install_args) {
             .Ok(parsed) => scope {
-                let srv = fork { it_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "build-a".clone(), "inv-new".clone(), 2u64) }
+                let srv = fork { it_serve_readyz(listener, "tok", "0.1.7", "build-a", "inv-new", 2u64) }
                 let res = execute(parsed)
                 let _ = std.tasks.Task.join_ok<()>(move srv)
                 res
@@ -890,15 +886,15 @@ test "local signed manifest verifies, plans and installs through the host transa
         assert std.sys.Fs.exists(host.path_join(root.clone(), "current"))?
         assert std.sys.Fs.exists(host.path_join(controller.clone(), "bin/zerodeckctl"))?
         assert std.sys.Fs.exists(host_fs.marker_path(root.clone()))?
-        let log = systemctl_log(base.clone(), "systemctl".clone())?
+        let log = systemctl_log(base.clone(), "systemctl")?
         assert std.text.contains(log.clone(), "start --no-block zerodeck.service")
 
         // Online install rejects plain HTTP without explicit --allow-http before any network I/O.
         let online_args: Vec<str> = [
-            "install".clone(), "--keys".clone(), keys.clone(), "--root".clone(), host.path_join(base.clone(), "online-root").clone(),
-            "--metadata-url".clone(), "http://127.0.0.1:9/channels".clone(),
-            "--targets-url".clone(), "http://127.0.0.1:9/releases".clone(),
-            "--yes".clone(), "--no-sudo".clone(),
+            "install", "--keys", keys.clone(), "--root", host.path_join(base.clone(), "online-root").clone(),
+            "--metadata-url", "http://127.0.0.1:9/channels",
+            "--targets-url", "http://127.0.0.1:9/releases",
+            "--yes", "--no-sudo",
         ]
         match parse(online_args) {
             .Ok(parsed) => match execute(parsed) {
@@ -924,7 +920,7 @@ test "host install rolls back when authenticated readiness reports the wrong bui
         let base = td.path()
         let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
         let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
-        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl")?
         let (listener, port) = it_listen()?
         defer std.sys.Net.close_quiet(move listener)
         let root = td.join("root")?
@@ -950,7 +946,7 @@ test "host install rolls back when authenticated readiness reports the wrong bui
             ..mut_cli
         }
         let outcome: Result<HostOutcome, MappedError> = scope {
-            let srv = fork { it_serve_readyz(listener, "tok".clone(), "0.1.7".clone(), "wrong-build".clone(), "inv-new".clone(), 2u64) }
+            let srv = fork { it_serve_readyz(listener, "tok", "0.1.7", "wrong-build", "inv-new", 2u64) }
             let res = run_host(host_cli)
             let _ = std.tasks.Task.join_ok<()>(move srv)
             res
@@ -980,7 +976,7 @@ test "host install retries readiness while python host is not ready" {
         let base = td.path()
         let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
         let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
-        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl")?
         let (listener, port) = it_listen()?
         defer std.sys.Net.close_quiet(move listener)
         let root = td.join("root")?
@@ -1007,9 +1003,9 @@ test "host install retries readiness while python host is not ready" {
         }
         let outcome: Result<HostOutcome, MappedError> = scope {
             let srv = fork {
-                it_serve_readyz_sequence(listener, "tok".clone(), [
-                    it_ready_body("0.1.7".clone(), "build-a".clone(), "inv-new".clone(), false),
-                    it_ready_body("0.1.7".clone(), "build-a".clone(), "inv-new".clone(), true),
+                it_serve_readyz_sequence(listener, "tok", [
+                    it_ready_body("0.1.7", "build-a", "inv-new", false),
+                    it_ready_body("0.1.7", "build-a", "inv-new", true),
                 ])
             }
             let res = run_host(host_cli)
@@ -1041,7 +1037,7 @@ test "host install rolls back when readiness body is malformed" {
         let base = td.path()
         let (manual, manual_sha) = build_manual_archive(base.clone(), "manual.tar", "0.1.7", "build-a", true)?
         let (managed, managed_sha) = build_managed_archive(base.clone(), "managed.tar", "0.1.7", "build-a")?
-        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl".clone())?
+        let fake_systemctl = it_stateful_systemctl(base.clone(), "systemctl")?
         let (listener, port) = it_listen()?
         defer std.sys.Net.close_quiet(move listener)
         let root = td.join("root")?
@@ -1068,7 +1064,7 @@ test "host install rolls back when readiness body is malformed" {
         }
         let outcome: Result<HostOutcome, MappedError> = scope {
             let srv = fork {
-                it_serve_readyz_sequence(listener, "tok".clone(), ["not valid JSON".clone()])
+                it_serve_readyz_sequence(listener, "tok", ["not valid JSON"])
             }
             let res = run_host(host_cli)
             let _ = std.tasks.Task.join_ok<()>(move srv)
@@ -1089,8 +1085,8 @@ test "host install rolls back when readiness body is malformed" {
 
 test "install.sh local archive entry point delegates to host and rejects online mode" {
     provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null } {
-        let cmd = std.sys.command("bash".clone())
-        std.sys.arg(mut cmd, "deploy/update/tests/install-local-e2e.sh".clone())
+        let cmd = std.sys.command("bash")
+        std.sys.arg(mut cmd, "deploy/update/tests/install-local-e2e.sh")
         cmd.stdout = std.sys.Stream.Capture
         cmd.stderr = std.sys.Stream.Capture
         match (try std.sys.Process.run_status(cmd)) {
@@ -1219,7 +1215,7 @@ test "DXC-10 installer root and subcommand help print Usage and real flags" {
     assert std.text.contains(root.clone(), "bootstrap")
     assert std.text.contains(root.clone(), "adopt-plugin")
 
-    match parse(["verify".clone(), "--help".clone()]) {
+    match parse(["verify", "--help"]) {
         .Err(err) => {
             assert err.kind == .Help
             assert err.exit_code() == 0u8
@@ -1229,7 +1225,7 @@ test "DXC-10 installer root and subcommand help print Usage and real flags" {
         }
         .Ok(_) => assert false,
     }
-    match parse(["plan".clone(), "--help".clone()]) {
+    match parse(["plan", "--help"]) {
         .Err(err) => {
             assert err.kind == .Help
             assert err.exit_code() == 0u8
@@ -1239,7 +1235,7 @@ test "DXC-10 installer root and subcommand help print Usage and real flags" {
         }
         .Ok(_) => assert false,
     }
-    match parse(["install".clone(), "--help".clone()]) {
+    match parse(["install", "--help"]) {
         .Err(err) => {
             assert err.kind == .Help
             assert err.exit_code() == 0u8
@@ -1251,7 +1247,7 @@ test "DXC-10 installer root and subcommand help print Usage and real flags" {
         }
         .Ok(_) => assert false,
     }
-    match parse(["host".clone(), "--help".clone()]) {
+    match parse(["host", "--help"]) {
         .Err(err) => {
             assert err.kind == .Help
             assert err.exit_code() == 0u8
@@ -1265,53 +1261,53 @@ test "DXC-10 installer root and subcommand help print Usage and real flags" {
 
 test "DXB-20 --no-color is accepted by verify plan and host and listed in help" {
     let verify_args = Vec.new<str>()
-    verify_args.push("verify".clone())
-    verify_args.push("--manifest".clone())
-    verify_args.push("/m.json".clone())
-    verify_args.push("--signature".clone())
-    verify_args.push("/m.json.sig".clone())
-    verify_args.push("--keys".clone())
-    verify_args.push("/keys.json".clone())
-    verify_args.push("--no-color".clone())
+    verify_args.push("verify")
+    verify_args.push("--manifest")
+    verify_args.push("/m.json")
+    verify_args.push("--signature")
+    verify_args.push("/m.json.sig")
+    verify_args.push("--keys")
+    verify_args.push("/keys.json")
+    verify_args.push("--no-color")
     match parse(verify_args) {
         .Ok(.Verify(cli)) => assert cli.no_color,
         _ => assert false,
     }
     let plan_args = Vec.new<str>()
-    plan_args.push("plan".clone())
-    plan_args.push("--manifest".clone())
-    plan_args.push("/m.json".clone())
-    plan_args.push("--signature".clone())
-    plan_args.push("/m.json.sig".clone())
-    plan_args.push("--keys".clone())
-    plan_args.push("/keys.json".clone())
-    plan_args.push("--free-bytes".clone())
-    plan_args.push("1024".clone())
-    plan_args.push("--no-color".clone())
+    plan_args.push("plan")
+    plan_args.push("--manifest")
+    plan_args.push("/m.json")
+    plan_args.push("--signature")
+    plan_args.push("/m.json.sig")
+    plan_args.push("--keys")
+    plan_args.push("/keys.json")
+    plan_args.push("--free-bytes")
+    plan_args.push("1024")
+    plan_args.push("--no-color")
     match parse(plan_args) {
         .Ok(.Plan(cli)) => assert cli.no_color,
         _ => assert false,
     }
     let host_args = Vec.new<str>()
-    host_args.push("host".clone())
-    host_args.push("--package".clone())
-    host_args.push("/m.tar".clone())
-    host_args.push("--sha256".clone())
-    host_args.push("aaaa".clone())
-    host_args.push("--generation".clone())
-    host_args.push("/g.tar".clone())
-    host_args.push("--generation-sha256".clone())
-    host_args.push("bbbb".clone())
-    host_args.push("--no-color".clone())
+    host_args.push("host")
+    host_args.push("--package")
+    host_args.push("/m.tar")
+    host_args.push("--sha256")
+    host_args.push("aaaa")
+    host_args.push("--generation")
+    host_args.push("/g.tar")
+    host_args.push("--generation-sha256")
+    host_args.push("bbbb")
+    host_args.push("--no-color")
     match parse(host_args) {
         .Ok(.Host(cli)) => assert cli.no_color,
         _ => assert false,
     }
     let install_args = Vec.new<str>()
-    install_args.push("install".clone())
-    install_args.push("--keys".clone())
-    install_args.push("/keys.json".clone())
-    install_args.push("--no-color".clone())
+    install_args.push("install")
+    install_args.push("--keys")
+    install_args.push("/keys.json")
+    install_args.push("--no-color")
     match parse(install_args) {
         .Ok(.Install(cli)) => assert cli.no_color,
         _ => assert false,
@@ -1341,15 +1337,15 @@ test "DXB-19 --no-sudo authorization failure hint does not tell user to approve 
         let (managed, managed_sha) = build_managed_archive(td.path(), "managed.tar", "0.1.7", "build-nosudo")?
         let root = td.join("root")?
         let parsed = match parse([
-            "install".clone(),
-            "--keys".clone(), keys,
-            "--package".clone(), manual,
-            "--sha256".clone(), manual_sha,
-            "--generation".clone(), managed,
-            "--generation-sha256".clone(), managed_sha,
-            "--root".clone(), root,
-            "--no-sudo".clone(),
-            "--yes".clone(),
+            "install",
+            "--keys", keys,
+            "--package", manual,
+            "--sha256", manual_sha,
+            "--generation", managed,
+            "--generation-sha256", managed_sha,
+            "--root", root,
+            "--no-sudo",
+            "--yes",
         ]) {
             .Ok(p) => p,
             .Err(err) => {

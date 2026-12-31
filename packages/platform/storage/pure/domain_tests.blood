@@ -25,9 +25,9 @@ priv fn valid_generation() -> GenerationEntryStats {
 }
 
 test "relative components reject hostile paths and normalize safe ones" {
-    assert relative_components("a/b/c") == .Some(str_list(["a".clone(), "b".clone(), "c".clone()]))
-    assert relative_components("./a//./b/") == .Some(str_list(["a".clone(), "b".clone()]))
-    assert relative_components("caf\u{e9}/\u{65e5}\u{672c}") == .Some(str_list(["caf\u{e9}".clone(), "\u{65e5}\u{672c}".clone()]))
+    assert relative_components("a/b/c") == .Some(str_list(["a", "b", "c"]))
+    assert relative_components("./a//./b/") == .Some(str_list(["a", "b"]))
+    assert relative_components("caf\u{e9}/\u{65e5}\u{672c}") == .Some(str_list(["caf\u{e9}", "\u{65e5}\u{672c}"]))
 
     assert relative_components("") is .None
     assert relative_components("/abs") is .None
@@ -42,8 +42,8 @@ test "relative components reject hostile paths and normalize safe ones" {
 
 test "enclosed joins normalized components and has_win_prefix detects drive and UNC" {
     assert enclosed("a/./b/../c") is .None
-    assert enclosed("a//b/c") == .Some("a/b/c".clone())
-    assert enclosed("caf\u{e9}/file") == .Some("caf\u{e9}/file".clone())
+    assert enclosed("a//b/c") == .Some("a/b/c")
+    assert enclosed("caf\u{e9}/file") == .Some("caf\u{e9}/file")
     assert has_win_prefix("C:/x")
     assert has_win_prefix("z:")
     assert has_win_prefix("\\\\host\\share")
@@ -88,7 +88,7 @@ test "violation messages format stable ownership diagnostics" {
     assert violation_message(.NotRootOwned { uid: 42u32 }) == "owned by uid 42, not root"
     assert violation_message(.WritableByOthers { mode: 0o777u32 }) == "writable by group/others (mode 0o777)"
     assert violation_message(.Symlink) == "symlink"
-    assert violation_message(.Unreadable { detail: "permission denied".clone() }) == "unreadable: permission denied"
+    assert violation_message(.Unreadable { detail: "permission denied" }) == "unreadable: permission denied"
     assert ownership_violation_message("/opt/plugin", .Symlink)
         == "`/opt/plugin` is not safe to run as root: symlink"
     assert ownership_violation_message("/opt/plugin", .NotRootOwned { uid: 7u32 })
@@ -160,44 +160,44 @@ test "generation entries fail closed on missing, bad entry and bad mode" {
 }
 
 test "generation identity, current reference and quarantine list rules" {
-    let good = std.text.repeat("a".clone(), 64u64)
+    let good = std.text.repeat("a", 64u64)
     assert is_valid_generation_id(good.clone())
-    assert !is_valid_generation_id(std.text.repeat("A".clone(), 64u64))
-    assert !is_valid_generation_id(std.text.repeat("g".clone(), 64u64))
-    assert !is_valid_generation_id(std.text.repeat("a".clone(), 63u64))
+    assert !is_valid_generation_id(std.text.repeat("A", 64u64))
+    assert !is_valid_generation_id(std.text.repeat("g", 64u64))
+    assert !is_valid_generation_id(std.text.repeat("a", 63u64))
 
-    assert normalize_current_reference("  abc123\n".clone()) == "abc123"
-    let base = str_list(["a".clone(), "b".clone()])
-    assert quarantine_add(base, "b".clone()) == str_list(["a".clone(), "b".clone()])
-    assert quarantine_add(base, "c".clone()) == str_list(["a".clone(), "b".clone(), "c".clone()])
+    assert normalize_current_reference("  abc123\n") == "abc123"
+    let base = str_list(["a", "b"])
+    assert quarantine_add(base, "b") == str_list(["a", "b"])
+    assert quarantine_add(base, "c") == str_list(["a", "b", "c"])
 }
 
 test "path environment fallback chain honours empty values and defaults" {
-    assert lookup_env([("HOME".clone(), "/home/deck".clone())], "HOME") == .Some("/home/deck".clone())
-    assert lookup_env([("HOME".clone(), "/home/deck".clone())], "MISSING") is .None
+    assert lookup_env([("HOME", "/home/deck")], "HOME") == .Some("/home/deck")
+    assert lookup_env([("HOME", "/home/deck")], "MISSING") is .None
 
     let paths = resolve_paths([
-        ("DECKY_USER_HOME".clone(), "".clone()),
-        ("HOME".clone(), "/home/tester".clone()),
-        ("DECKY_HOME".clone(), "".clone()),
-        ("PRIVILEGED_PATH".clone(), "".clone()),
+        ("DECKY_USER_HOME", ""),
+        ("HOME", "/home/tester"),
+        ("DECKY_HOME", ""),
+        ("PRIVILEGED_PATH", ""),
     ])
-    assert paths == ("/home/tester".clone(), "/home/tester/homebrew".clone(), "/home/tester/homebrew".clone())
+    assert paths == ("/home/tester", "/home/tester/homebrew", "/home/tester/homebrew")
 
     let explicit = resolve_paths([
-        ("DECKY_USER_HOME".clone(), "/home/deck".clone()),
-        ("UNPRIVILEGED_PATH".clone(), "/home/deck/homebrew".clone()),
-        ("PRIVILEGED_PATH".clone(), "/home/.zerodeck".clone()),
+        ("DECKY_USER_HOME", "/home/deck"),
+        ("UNPRIVILEGED_PATH", "/home/deck/homebrew"),
+        ("PRIVILEGED_PATH", "/home/.zerodeck"),
     ])
-    assert explicit == ("/home/deck".clone(), "/home/deck/homebrew".clone(), "/home/.zerodeck".clone())
+    assert explicit == ("/home/deck", "/home/deck/homebrew", "/home/.zerodeck")
 
     let defaults = resolve_paths([])
-    assert defaults == ("/home/deck".clone(), "/home/deck/homebrew".clone(), "/home/deck/homebrew".clone())
+    assert defaults == ("/home/deck", "/home/deck/homebrew", "/home/deck/homebrew")
 
-    let roots = filepicker_roots("/home/deck".clone(), "/home/deck/homebrew".clone())
-    assert roots == str_list(["/home/deck".clone(), "/home/deck/homebrew".clone(), "/run/media".clone()])
-    let deduped = filepicker_roots("/home/deck".clone(), "/home/deck".clone())
-    assert deduped == str_list(["/home/deck".clone(), "/run/media".clone()])
+    let roots = filepicker_roots("/home/deck", "/home/deck/homebrew")
+    assert roots == str_list(["/home/deck", "/home/deck/homebrew", "/run/media"])
+    let deduped = filepicker_roots("/home/deck", "/home/deck")
+    assert deduped == str_list(["/home/deck", "/run/media"])
 }
 
 test "privilege target and host user resolution follow root and non-root rules" {
@@ -211,7 +211,7 @@ test "privilege target and host user resolution follow root and non-root rules" 
     assert parse_supplemental_groups(group.clone(), "deck", 1000u32).view_of() == [10u32, 29u32]
 
     let non_root = resolve_host_user_from(
-        "/home/tester".clone(),
+        "/home/tester",
         ProcessIdentity { uid: 1000u32, euid: 1000u32, gid: 1000u32, egid: 1000u32 },
         passwd.clone(),
         group.clone(),
@@ -224,11 +224,11 @@ test "privilege target and host user resolution follow root and non-root rules" 
     assert unpriv.home_dir == "/home/tester"
 
     let root_env = resolve_host_user_from(
-        "/home/deck".clone(),
+        "/home/deck",
         ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
         passwd.clone(),
         group.clone(),
-        .Some("guest".clone()),
+        .Some("guest"),
         .None,
     )
     let .Ok(guest) = root_env else { assert false; return }
@@ -237,7 +237,7 @@ test "privilege target and host user resolution follow root and non-root rules" 
     assert guest.supplemental_gids.is_empty()
 
     let root_owner = resolve_host_user_from(
-        "/home/deck".clone(),
+        "/home/deck",
         ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
         passwd.clone(),
         group.clone(),
@@ -250,7 +250,7 @@ test "privilege target and host user resolution follow root and non-root rules" 
     assert owner.supplemental_gids.view_of() == [10u32, 29u32]
 
     let root_default = resolve_host_user_from(
-        "/home/deck".clone(),
+        "/home/deck",
         ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
         passwd.clone(),
         group.clone(),
@@ -260,10 +260,10 @@ test "privilege target and host user resolution follow root and non-root rules" 
     assert root_default.is_ok()
 
     let no_user = resolve_host_user_from(
-        "/home/deck".clone(),
+        "/home/deck",
         ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
-        "root:x:0:0:root:/root:/bin/sh\n".clone(),
-        "".clone(),
+        "root:x:0:0:root:/root:/bin/sh\n",
+        "",
         .None,
         .None,
     )

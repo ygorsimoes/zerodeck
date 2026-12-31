@@ -4,13 +4,13 @@ namespace daemon
 /// Minimal test-harness skip primitive: emits a structured marker that
 /// `zerodeck-policy test-gate` counts and reports as `skipped=<test>: <reason>` while
 /// `blood test` still runs the file.
-fn test_skip(reason: str) {
+priv fn test_skip(reason: str) {
     let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
     let _ = dbg(msg)
 }
 
 /// Builds the common daemon configuration used by test fixtures.
-fn test_daemon_config(
+priv fn test_daemon_config(
     root: str,
     port: u16,
     build_id: str,
@@ -55,7 +55,7 @@ fn test_daemon_config(
 }
 
 /// Builds the common gateway configuration used by daemon tests.
-fn test_gateway_cfg(
+priv fn test_gateway_cfg(
     build_id: str,
     invocation_id: str,
     auth_token: str,
@@ -73,7 +73,7 @@ fn test_gateway_cfg(
 }
 
 /// Builds the common loopback gateway server configuration used by daemon tests.
-fn test_server_cfg(max_conns: u64, drain_ms: u64) -> gateway_http.GatewayServerConfig {
+priv fn test_server_cfg(max_conns: u64, drain_ms: u64) -> gateway_http.GatewayServerConfig {
     gateway_http.GatewayServerConfig {
         host: "127.0.0.1",
         port: 0u16,
@@ -84,7 +84,7 @@ fn test_server_cfg(max_conns: u64, drain_ms: u64) -> gateway_http.GatewayServerC
 }
 
 /// Builds the integration test daemon configuration shared across daemon suites.
-fn integration_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
+priv fn integration_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
     let cfg = test_daemon_config(root, 0u16, "integration-test", "it-invocation");
     cfg.cef_debugger_base_url = "http://127.0.0.1:8080";
     cfg.cef_frontend_base_url = "";
@@ -320,7 +320,7 @@ priv fn fixture_publish_port(port_file: str, port: u16) -> bool needs { std.sys.
 }
 
 /// Publishes a loopback static file server port file and serves `directory` until `stop` is set.
-fn serve_static_http(port_file: str, directory: str, stop: std.sync.WaitFlag)
+priv fn serve_static_http(port_file: str, directory: str, stop: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?)
@@ -485,7 +485,7 @@ priv fn fixture_cdp_ws_loop(conn: std.os.Fd) needs { std.sys.Net } {
         if opcode == 1u8 {
             let text = match (try std.bytes.to_str(payload.view_of())) {
                 .Ok(s) => s.clone(),
-                .Err(_) => "".clone(),
+                .Err(_) => "",
             }
             let id = fixture_json_id(text)
             let reply = "{\"id\":${id},\"result\":{\"result\":{\"type\":\"undefined\"}}}"
@@ -523,7 +523,7 @@ priv fn fixture_handle_cdp(conn: std.os.Fd, port: u16) needs { std.sys.Net } {
 }
 
 /// Publishes a loopback fake CDP HTTP/WebSocket server port file until `stop` is set.
-fn serve_fake_cdp(port_file: str, stop: std.sync.WaitFlag)
+priv fn serve_fake_cdp(port_file: str, stop: std.sync.WaitFlag)
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?)

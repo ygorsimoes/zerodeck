@@ -176,13 +176,13 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     let root_abs: str = try {
         std.sys.Fs.resolve(root.clone())?
     } catch {
-        _ => root.clone(),
+        std.sys.IoError { .. } => root.clone(),
     }
     let manifest_rels: Vec<str> = []
     match g_collect_files(
         root_abs.clone(),
-        "apps".clone(),
-        "package.blood".clone(),
+        "apps",
+        "package.blood",
         true,
         mut manifest_rels,
     ) {
@@ -191,24 +191,24 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     }
     match g_collect_files(
         root_abs.clone(),
-        "packages".clone(),
-        "package.blood".clone(),
+        "packages",
+        "package.blood",
         true,
         mut manifest_rels,
     ) {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto-gen/package.blood".clone())
+    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto-gen/package.blood")
     match g_is_regular_file(tools_manifest) {
         .Ok(v) => {
             if v {
-                manifest_rels.push("tools/dto-gen/package.blood".clone())
+                manifest_rels.push("tools/dto-gen/package.blood")
             }
         }
         .Err(e) => errors.push(e),
     }
-    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood".clone())
+    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood")
     let bench_exists: bool = false
     let bench_probe_error: bool = false
     match g_is_regular_file(bench_manifest) {
@@ -219,7 +219,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
         }
     }
     if bench_exists {
-        manifest_rels.push("bench/package.blood".clone())
+        manifest_rels.push("bench/package.blood")
     }
     let manifest_rels = g_sort_paths(manifest_rels)
     if manifest_rels.len() == 0u64 {
@@ -230,7 +230,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
         }
     }
     if !bench_exists && !bench_probe_error {
-        errors.push("bench/package.blood is missing".clone())
+        errors.push("bench/package.blood is missing")
     }
 
     let packages: Vec<GraphPackage> = []
@@ -261,7 +261,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     }
 
     let external: Vec<GraphExternal> = []
-    let lock_path: str = g_join(root_abs.clone(), "package.lock".clone())
+    let lock_path: str = g_join(root_abs.clone(), "package.lock")
     let lock_exists: bool = match g_is_regular_file(lock_path.clone()) {
         .Ok(v) => v,
         .Err(e) => {
@@ -335,7 +335,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
         }
     }
 
-    match g_find_pkg_by_name(packages.view_of(), "recover".clone()) {
+    match g_find_pkg_by_name(packages.view_of(), "recover") {
         .None => {}
         .Some(ri) => {
             let recover_deps_names: Vec<str> = []
@@ -395,7 +395,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
             if seen_crypto {
                 errors.push("apps/recover reaches unaudited crypto")
             }
-            if gp_contains(seen_recover.view_of(), "http".clone()) {
+            if gp_contains(seen_recover.view_of(), "http") {
                 errors.push("apps/recover reaches pkg/http")
             }
         }

@@ -135,7 +135,7 @@ test "refresh bumps generations and counters and rejects stale results" {
     assert m.message() is .Some(msg) && msg.contains("Reloading")
     let stale = m.apply_update(.Status { generation: 1u64, load: .Ready(StatusView.empty()) })
     assert !stale && m.status().is_loading()
-    let applied = m.apply_update(.Status { generation: 2u64, load: .Failed("permission denied".clone()) })
+    let applied = m.apply_update(.Status { generation: 2u64, load: .Failed("permission denied") })
     assert applied
     match m.status() {
         .Failed(detail) => assert detail == "permission denied",
@@ -152,8 +152,8 @@ test "empty data renders explicit empty placeholders" {
     empty_status.candidate.kind = .None
     m.set_status(.Ready(empty_status))
     m.set_doctor(.Ready(DoctorView.empty()))
-    m.set_qam(.Ready(QamView { mode: "off".clone(), source: "file".clone() }))
-    m.set_logs(.Ready("".clone()))
+    m.set_qam(.Ready(QamView { mode: "off", source: "file" }))
+    m.set_logs(.Ready(""))
     let text = render_plain(m.clone(), CommandContext.default())
     for expected in [
         "No active preview",
@@ -167,7 +167,7 @@ test "empty data renders explicit empty placeholders" {
     let _ = m.handle_event(.Key(.Tab))
     let _ = m.handle_event(.Key(.Tab))
     let gen = m.logs_generation()
-    let _ = m.apply_update(.Logs { generation: gen, load: .Ready("".clone()) })
+    let _ = m.apply_update(.Logs { generation: gen, load: .Ready("") })
     let text = render_plain(m, CommandContext.default())
     assert text.contains("(no lines)")
 }
@@ -183,7 +183,7 @@ test "qam requires explicit Enter and keeps failure details visible" {
     assert m.qam().is_loading()
     let again = m.handle_event(.Key(.Enter))
     assert !again.load_qam
-    let _ = m.apply_update(.Qam { load: .Failed("sudo denied".clone()) })
+    let _ = m.apply_update(.Qam { load: .Failed("sudo denied") })
     match m.qam() {
         .Failed(detail) => assert detail == "sudo denied",
         _ => assert false,

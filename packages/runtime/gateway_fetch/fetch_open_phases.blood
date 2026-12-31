@@ -7,7 +7,7 @@ priv fn upstream_open_pin_hop(
 ) -> () needs { FetchTls } fails { FetchError } {
     let policy = o.policy.clone()
     let pin = match network_policy.validate_and_pin(
-        policy.clone(),
+        policy,
         o.current.clone(),
         network_policy.HostResolved { name: o.current.host.clone(), addrs: resolved_addrs.clone() },
     ) {
@@ -36,7 +36,7 @@ priv fn upstream_open_pin_hop(
     o.rx.clear()
     o.interim_count = 0u64
     o.reply = .None
-    o.last_detail = "no approved addresses".clone()
+    o.last_detail = "no approved addresses"
     o.pin = .Some(pin)
     o.addr_index = 0u64
     o.phase = .Connect
@@ -44,7 +44,7 @@ priv fn upstream_open_pin_hop(
 
 priv fn upstream_open_prepare_hop(mut o: UpstreamOpen, now_ns: u64) -> () needs { HostResolver, FetchTls } fails { FetchError } {
     let policy = o.policy.clone()
-    if network_policy.validate_parsed_url(policy.clone(), o.current.clone()) is .Err(error) {
+    if network_policy.validate_parsed_url(policy, o.current.clone()) is .Err(error) {
         fail FetchError.Policy { error }
     }
     match HostResolver.resolve_start(o.current.host.clone()) {
@@ -85,7 +85,7 @@ priv fn upstream_open_after_connect(mut o: UpstreamOpen, now_ns: u64) -> () need
     if pin.scheme == .Https {
         let sni_name: str = match pin.sni_name {
             .Some(s) => s.clone(),
-            .None => "".clone(),
+            .None => "",
         }
         let fd = match std.mem.replace<Option<std.os.Fd>>(mut o.fd, .None) {
             .Some(f) => f,
@@ -145,7 +145,7 @@ priv fn upstream_open_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs { Fe
                 if err.kind is .TimedOut {
                     fail FetchError.Timeout { phase: "connect" }
                 }
-                o.last_detail = "connect to pinned address failed".clone()
+                o.last_detail = "connect to pinned address failed"
             }
         }
     }
@@ -176,7 +176,7 @@ priv fn upstream_open_wait_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs
         .Ok(_) => {
             let events = Vec.new<std.sys.PollEvent>()
             let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(0u64))
-            let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () }
+            let _ = std.sys.Poll.close(mut poller) ?? ()
             match wait_res {
                 .Ok(n) => n,
                 .Err(err) => {
@@ -187,7 +187,7 @@ priv fn upstream_open_wait_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs
             }
         }
         .Err(_) => {
-            let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () }
+            let _ = std.sys.Poll.close(mut poller) ?? ()
             fail FetchError.Upstream { detail: "failed to register upstream socket on poller" }
         }
     }
@@ -209,7 +209,7 @@ priv fn upstream_open_wait_connect(mut o: UpstreamOpen, now_ns: u64) -> () needs
                 .Some(sock) => std.sys.Net.close_quiet(move sock),
                 .None => {}
             }
-            o.last_detail = "connect to pinned address failed".clone()
+            o.last_detail = "connect to pinned address failed"
             o.phase = .Connect
         }
     }

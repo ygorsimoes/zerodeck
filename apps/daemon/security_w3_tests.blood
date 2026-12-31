@@ -326,7 +326,7 @@ test "W3-2.10 install_plugin_managed must not install swapped archive after sha2
                 let raw_opt: Option<str> = try {
                     .Some(std.sys.Fs.read_text(installed_main)?)
                 } catch {
-                    _ => .None,
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
                 }
                 let raw = raw_opt ?? ""
                 if std.text.contains(raw, "EVIL_PAYLOAD_SWAPPED") {

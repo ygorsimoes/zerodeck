@@ -16,7 +16,7 @@ priv fn run_package_command(
     std.sys.Random,
 } {
     if cmd == "package" {
-        let mode_raw: str = require_arg(args, "--mode".clone())
+        let mode_raw: str = require_arg(args, "--mode")
         let mode = match PackageMode.parse(mode_raw.clone()) {
             .Some(m) => m,
             .None => {
@@ -24,12 +24,12 @@ priv fn run_package_command(
                 PackageMode.Manual
             }
         }
-        let tag: str = require_arg(args, "--tag".clone())
-        let image: str = require_arg(args, "--image".clone())
-        let outdir: str = optional_arg(args, "--outdir".clone()).unwrap_or("dist".clone())
+        let tag: str = require_arg(args, "--tag")
+        let image: str = require_arg(args, "--image")
+        let outdir: str = optional_arg(args, "--outdir").unwrap_or("dist")
         let opts = default_image_package_options(mode, tag, image, outdir.clone(), globals.root.clone())
-        let docker_bin: str = env_first(["ZERODECK_DOCKER_BIN".clone()], "docker".clone())
-        let node_bin: str = env_first(["ZERODECK_NODE_BIN".clone()], "node".clone())
+        let docker_bin: str = env_first(["ZERODECK_DOCKER_BIN"], "docker")
+        let node_bin: str = env_first(["ZERODECK_NODE_BIN"], "node")
         let opts = ImagePackageOptions {
             mode: opts.mode,
             tag: opts.tag,
@@ -41,7 +41,7 @@ priv fn run_package_command(
             root: opts.root,
             docker_bin,
             node_bin,
-            workdir: "".clone(),
+            workdir: "",
         }
         match package_image(opts) {
             .Ok(names) => {
@@ -52,18 +52,18 @@ priv fn run_package_command(
             .Err(err) => fail_and_exit("package failed: ${err}"),
         }
     } else if cmd == "doctor" {
-        let dist: Option<str> = optional_arg(args, "--dist".clone())
-        let tag: Option<str> = optional_arg(args, "--tag".clone())
-        let descriptor: Option<str> = optional_arg(args, "--descriptor".clone())
-        let signature: Option<str> = optional_arg(args, "--signature".clone())
-        let trusted_root: Option<str> = match optional_arg(args, "--trusted-root".clone()) {
+        let dist: Option<str> = optional_arg(args, "--dist")
+        let tag: Option<str> = optional_arg(args, "--tag")
+        let descriptor: Option<str> = optional_arg(args, "--descriptor")
+        let signature: Option<str> = optional_arg(args, "--signature")
+        let trusted_root: Option<str> = match optional_arg(args, "--trusted-root") {
             .Some(p) => .Some(p),
-            .None => optional_arg(args, "--keys".clone()),
+            .None => optional_arg(args, "--keys"),
         }
         if dist is .None && descriptor is .None && signature is .None && trusted_root is .None {
             usage_and_exit("doctor requires --dist <DIR> --tag <TAG> or signature check arguments")
         }
-        let now_secs: u64 = match parse_optional_u64_flag(args, "--now".clone()) {
+        let now_secs: u64 = match parse_optional_u64_flag(args, "--now") {
             .Some(n) => n,
             .None => wall_secs(),
         }
@@ -71,21 +71,13 @@ priv fn run_package_command(
         let doctor_res: Result<DoctorReport, str> = try { .Ok(run_release_doctor(opts)?) } catch { e => .Err(DoctorError.message(e)) }
         match doctor_res {
             .Ok(report) => {
-                let json: bool = arg_present(args, "--json".clone())
+                let json: bool = arg_present(args, "--json")
                 if json {
                     let rendered: str = report.render_json()
-                    try {
-                        std.sys.Stdio.write_out(rendered)?
-                    } catch {
-                        std.sys.IoError { .. } => {}
-                    }
+                    let _ = std.sys.Stdio.write_out(rendered) ?? ()
                 } else {
                     let rendered: str = report.render()
-                    try {
-                        std.sys.Stdio.write_out(rendered)?
-                    } catch {
-                        std.sys.IoError { .. } => {}
-                    }
+                    let _ = std.sys.Stdio.write_out(rendered) ?? ()
                 }
                 if !report.is_healthy() {
                     std.sys.Process.exit(1u8)

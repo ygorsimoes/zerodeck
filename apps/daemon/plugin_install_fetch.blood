@@ -18,12 +18,12 @@ priv fn step_install_job_validate(
     gateway_fetch.FetchTls,
 } {
     if coord.safe_mode {
-        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
     }
     let plugins_dir = if coord.plugins_dir.len() > 0u64 {
         coord.plugins_dir.clone()
     } else {
-        return .Err(("BackendError", "plugin manager is not initialized".clone()))
+        return .Err(("BackendError", "plugin manager is not initialized"))
     }
     match storage.create_dir_mode(plugins_dir.clone(), 0o755u32) {
         .Ok(()) => {}
@@ -85,11 +85,11 @@ priv fn step_install_job_validate(
         }
         let safe_set = match storage.SafePathSet.from_existing(coord.filepicker_roots) {
             .Ok(s) => s,
-            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable".clone())),
+            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable")),
         }
         let canonical = match safe_set.resolve(decoded) {
             .Ok(p) => p,
-            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots".clone())),
+            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots")),
         }
         match plugins.validate_source_policy(.LocalZip, job.req.sha256.clone(), job.req.user_confirmed, allow_unverified) {
             .Ok(()) => {}
@@ -143,7 +143,7 @@ priv fn step_install_job_download(
     if job.upstream_open is .Some(_) {
         let open_opt = std.mem.replace<Option<gateway_fetch.UpstreamOpen>>(mut job.upstream_open, .None)
         let .Some(open) = open_opt else {
-            return .Err(("BackendError", "missing upstream open job".clone()))
+            return .Err(("BackendError", "missing upstream open job"))
         }
         match open.step(now_ns) {
             .Pending => {
@@ -196,14 +196,14 @@ priv fn step_install_job_download(
                 }
                 .Ok(stream) => {
                     stream.close()
-                    return .Err(("BackendError", "upstream open failed".clone()))
+                    return .Err(("BackendError", "upstream open failed"))
                 }
             },
         }
     } else {
         let stream_opt = std.mem.replace<Option<gateway_fetch.UpstreamStream>>(mut job.upstream, .None)
         let .Some(stream) = stream_opt else {
-            return .Err(("BackendError", "missing upstream stream".clone()))
+            return .Err(("BackendError", "missing upstream stream"))
         }
         let budget = 0u64
         loop {
@@ -221,7 +221,7 @@ priv fn step_install_job_download(
                     stream.close()
                     let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
                     let .Some(dfd) = dfd_opt else {
-                        return .Err(("BackendError", "missing download descriptor".clone()))
+                        return .Err(("BackendError", "missing download descriptor"))
                     }
                     match (try std.sys.Fs.sync(dfd, .Stable)) {
                         .Ok(()) => {}
@@ -244,7 +244,7 @@ priv fn step_install_job_download(
                     let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
                     let .Some(dfd) = dfd_opt else {
                         stream.close()
-                        return .Err(("BackendError", "missing download descriptor".clone()))
+                        return .Err(("BackendError", "missing download descriptor"))
                     }
                     let wr = write_full_at(dfd, job.copied_bytes, bytes.view_of())
                     put_job_download_fd(mut job, move dfd)
@@ -295,7 +295,7 @@ priv fn step_install_job_copy_local(
 } {
     let src_opt = std.mem.replace<Option<std.os.Fd>>(mut job.src_fd, .None)
     let .Some(src_fd) = src_opt else {
-        return .Err(("BackendError", "missing local archive descriptor".clone()))
+        return .Err(("BackendError", "missing local archive descriptor"))
     }
     let chunk = std.bytes.Bytes.with_capacity(INSTALL_COPY_CHUNK_BYTES)
     let read_res: Result<u64, std.sys.IoError> = try {
@@ -308,7 +308,7 @@ priv fn step_install_job_copy_local(
             std.sys.Fs.close_quiet(move src_fd)
             let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
             let .Some(dfd) = dfd_opt else {
-                return .Err(("BackendError", "missing local copy descriptor".clone()))
+                return .Err(("BackendError", "missing local copy descriptor"))
             }
             match (try std.sys.Fs.sync(dfd, .Stable)) {
                 .Ok(()) => {}
@@ -330,7 +330,7 @@ priv fn step_install_job_copy_local(
             let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
             let .Some(dfd) = dfd_opt else {
                 std.sys.Fs.close_quiet(move src_fd)
-                return .Err(("BackendError", "missing local copy descriptor".clone()))
+                return .Err(("BackendError", "missing local copy descriptor"))
             }
             let wr = write_full_at(dfd, job.copied_bytes, chunk.view_of())
             put_job_download_fd(mut job, move dfd)

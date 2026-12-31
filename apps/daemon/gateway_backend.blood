@@ -32,10 +32,10 @@ priv fn backend_build_rpc(
     if legacy_call {
         let kwargs = match args_json {
             .Some(raw) => raw,
-            .None => "{}".clone(),
+            .None => "{}",
         }
         let args = "[${std.json.encode(plugin_name)},${std.json.encode(method_name)},${kwargs}]"
-        return ("loader/call_legacy_plugin_method".clone(), args, true)
+        return ("loader/call_legacy_plugin_method", args, true)
     }
     let rest = match args_json {
         .Some(raw) => match (try std.json.Value.parse(raw)) {
@@ -51,7 +51,7 @@ priv fn backend_build_rpc(
                         b.push_str(std.json.encode(items[i].clone()))
                     }
                     b.push_byte(93u8)
-                    try { b.into_str()? } catch { _ => "[]".clone() }
+                    try { b.into_str()? } catch { std.Malformed { .. } => "[]" }
                 } else {
                     "[${std.json.encode(plugin_name.clone())},${std.json.encode(method_name.clone())},${std.json.encode(v)}]"
                 }
@@ -60,7 +60,7 @@ priv fn backend_build_rpc(
         },
         .None => "[${std.json.encode(plugin_name)},${std.json.encode(method_name)}]",
     }
-    ("loader/call_plugin_method".clone(), rest, false)
+    ("loader/call_plugin_method", rest, false)
 }
 
 /// Non-blocking legacy HTTP RPC admission used by `GatewayServer`: admits the request into
@@ -169,7 +169,7 @@ priv fn backend_call_plugin_locked(
                 finished = .Some(r)
                 break
             }
-            finished = .Some(backend_error_reply("CallTimeoutError".clone(), "plugin call timed out".clone()))
+            finished = .Some(backend_error_reply("CallTimeoutError", "plugin call timed out"))
             break
         }
         let n = workers.len_linear()
@@ -234,7 +234,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
 
     fn cef_bootstrap(body: str) -> Result<str, (u16, str)> {
         let .Some(st) = runtime.take() else {
-            return .Err((503u16, "CEF supervisor is not running".clone()))
+            return .Err((503u16, "CEF supervisor is not running"))
         }
         let now_ns = std.sys.Clock.now()
         let out = cef_bootstrap_route(mut st.coord, body, now_ns)
@@ -244,7 +244,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
 
     fn cef_reset() -> Result<str, (u16, str)> {
         let .Some(st) = runtime.take() else {
-            return .Err((503u16, "CEF supervisor is not running".clone()))
+            return .Err((503u16, "CEF supervisor is not running"))
         }
         let now_ns = std.sys.Clock.now()
         let out = cef_reset_route(mut st.coord, now_ns)

@@ -5,7 +5,7 @@ namespace controller
 test "controller defaults resolve XDG user paths and managed/dev fallbacks" {
     let user = ControllerDefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
+        home: "/home/deck",
         xdg_data_home: .None,
         update_root: .None,
         controller: .None,
@@ -20,7 +20,7 @@ test "controller defaults resolve XDG user paths and managed/dev fallbacks" {
 
     let managed = ControllerDefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
+        home: "/home/deck",
         xdg_data_home: .None,
         update_root: .None,
         controller: .None,
@@ -35,12 +35,12 @@ test "controller defaults resolve XDG user paths and managed/dev fallbacks" {
 
     let dev = ControllerDefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
+        home: "/home/deck",
         xdg_data_home: .None,
         update_root: .None,
         controller: .None,
         unprivileged_path: .None,
-        dev_home: .Some("/work/.dev-home".clone()),
+        dev_home: .Some("/work/.dev-home"),
         managed_root_exists: true,
     }
     let dd = resolve_controller_defaults(dev)
@@ -51,25 +51,25 @@ test "controller defaults resolve XDG user paths and managed/dev fallbacks" {
 
 test "controller rejects extra positionals and suggests near subcommands" {
     provide { TestControllerRuntime } {
-        let status_extra = run_cli(["status".clone(), "extra".clone()])
+        let status_extra = run_cli(["status", "extra"])
         assert status_extra.exit_code == 2u8
         assert std.text.contains(status_extra.stderr.clone(), "unexpected argument 'extra'")
-        let doctor_extra = run_cli(["doctor".clone(), "extra".clone()])
+        let doctor_extra = run_cli(["doctor", "extra"])
         assert doctor_extra.exit_code == 2u8
         assert std.text.contains(doctor_extra.stderr.clone(), "unexpected argument 'extra'")
-        let qam_extra = run_cli(["qam".clone(), "status".clone(), "on".clone()])
+        let qam_extra = run_cli(["qam", "status", "on"])
         assert qam_extra.exit_code == 2u8
         assert std.text.contains(qam_extra.stderr.clone(), "expected at most one action")
         assert !std.text.contains(qam_extra.stderr.clone(), "a qam action is required")
 
-        let typo = run_cli(["statu".clone()])
+        let typo = run_cli(["statu"])
         assert typo.exit_code == 2u8
         assert std.text.contains(typo.stderr.clone(), "did you mean 'status'")
         assert std.text.contains(typo.stderr.clone(), "--help")
-        let typo_help = run_cli(["statu".clone(), "--help".clone()])
+        let typo_help = run_cli(["statu", "--help"])
         assert typo_help.exit_code == 2u8
         assert std.text.contains(typo_help.stderr.clone(), "unrecognized subcommand 'statu'")
-        let unknown_help = run_cli(["frobnicate".clone(), "--help".clone()])
+        let unknown_help = run_cli(["frobnicate", "--help"])
         assert unknown_help.exit_code == 2u8
         assert std.text.contains(unknown_help.stderr.clone(), "unrecognized subcommand 'frobnicate'")
     }
@@ -78,11 +78,11 @@ test "controller rejects extra positionals and suggests near subcommands" {
 test "controller help lists exit codes url token and resolved default root" {
     provide { TestControllerRuntime } {
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_UPDATE_ROOT", "/devhome/update-root".clone()),
-            ("PATH", "/usr/bin:/bin".clone()),
+            ("ZERODECK_UPDATE_ROOT", "/devhome/update-root"),
+            ("PATH", "/usr/bin:/bin"),
         ])?
         let help = provide { std.sys.Env.Fixed(move env_map) } {
-            run_cli(["--help".clone()])
+            run_cli(["--help"])
         }
         assert help.exit_code == 0u8
         assert std.text.contains(help.stdout.clone(), "Exit codes:")
@@ -99,11 +99,11 @@ test "url and token use ZERODECK_DEV_PORT and fetch a live ephemeral token" {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let env_url = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_PORT".clone(), "${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_DEV_PORT", "${p1}".clone()),
+            ("PATH", ""),
         ])?
         let url_out: OpOutcome = provide { std.sys.Env.Fixed(move env_url) } {
-            run_cli(["url".clone()])
+            run_cli(["url"])
         }
         assert url_out.exit_code == 0u8
         assert std.text.contains(url_out.stdout.clone(), "http://127.0.0.1:${p1}")
@@ -113,24 +113,24 @@ test "url and token use ZERODECK_DEV_PORT and fetch a live ephemeral token" {
         assert std.text.contains(url_out.stdout.clone(), "X-Decky-Auth")
 
         let env_json = std.sys.EnvMap.from([
-            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_READY_URL", "http://127.0.0.1:${p1}".clone()),
+            ("PATH", ""),
         ])?
         let url_json: OpOutcome = provide { std.sys.Env.Fixed(move env_json) } {
-            run_cli(["url".clone(), "--json".clone()])
+            run_cli(["url", "--json"])
         }
         assert url_json.exit_code == 0u8
         assert std.text.contains(url_json.stdout.clone(), "\"url\":\"http://127.0.0.1:${p1}\"")
         assert std.text.contains(url_json.stdout.clone(), "\"auth_header\":\"X-Decky-Auth\"")
 
         let env_tok = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_PORT".clone(), "${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_DEV_PORT", "${p1}".clone()),
+            ("PATH", ""),
         ])?
         let token_out: OpOutcome = provide { std.sys.Env.Fixed(move env_tok) } {
             scope {
-                let srv = fork { ot_serve_reset(l1, "tok-live".clone(), "{\"reset\":true}".clone(), .None, 1u64) }
-                let out = run_cli(["token".clone()])
+                let srv = fork { ot_serve_reset(l1, "tok-live", "{\"reset\":true}", .None, 1u64) }
+                let out = run_cli(["token"])
                 let _ = std.tasks.Task.join_ok<()>(move srv)
                 out
             }
@@ -141,7 +141,7 @@ test "url and token use ZERODECK_DEV_PORT and fetch a live ephemeral token" {
         }
         assert token_out.stdout == "tok-live\n"
 
-        let hint = endpoint_next_hint("http://127.0.0.1:1337".clone(), true)
+        let hint = endpoint_next_hint("http://127.0.0.1:1337", true)
         assert std.text.contains(hint.clone(), "1338")
         assert std.text.contains(hint.clone(), "X-Decky-Auth")
         assert std.text.contains(hint.clone(), "logs -f")
@@ -153,8 +153,8 @@ test "token reports the endpoint and next step when the daemon is unreachable" {
         let (l1, p1) = nt_listen()?
         std.sys.Net.close_quiet(move l1)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_READY_URL", "http://127.0.0.1:${p1}".clone()),
+            ("PATH", ""),
         ])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             op_token(false)
@@ -172,12 +172,12 @@ test "reset-cef consumes ZERODECK_DEV_PORT without ZERODECK_READY_URL" {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_PORT".clone(), "${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_DEV_PORT", "${p1}".clone()),
+            ("PATH", ""),
         ])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             scope {
-                let srv = fork { ot_serve_reset(l1, "tok-dev".clone(), "{\"reset\":true}".clone(), .None, 2u64) }
+                let srv = fork { ot_serve_reset(l1, "tok-dev", "{\"reset\":true}", .None, 2u64) }
                 let o = op_reset_cef(false, false)
                 let _ = std.tasks.Task.join_ok<()>(move srv)
                 o
@@ -201,8 +201,8 @@ test "logs read the dev daemon log by path with bounded lines and JSON" {
         let path = host.path_join(logs, "daemon.log")
         ot_write(path.clone(), "line-1\nline-2\nline-3\nline-4\n", 0o644u32)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_HOME".clone(), base.clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_DEV_HOME", base.clone()),
+            ("PATH", ""),
         ])?
         let text_out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             op_logs(false, 2u16, false)
@@ -215,8 +215,8 @@ test "logs read the dev daemon log by path with bounded lines and JSON" {
         assert !std.text.contains(text_out.stderr.clone(), "<home>")
 
         let env_json = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_HOME".clone(), base.clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_DEV_HOME", base.clone()),
+            ("PATH", ""),
         ])?
         let js: OpOutcome = provide { std.sys.Env.Fixed(move env_json) } {
             op_logs(false, 2u16, true)
@@ -250,8 +250,8 @@ test "logs read the dev daemon log by path with bounded lines and JSON" {
 
         let missing_home = host.path_join(base.clone(), "missing-home")
         let env_missing = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_HOME".clone(), missing_home.clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_DEV_HOME", missing_home.clone()),
+            ("PATH", ""),
         ])?
         let missing: OpOutcome = provide { std.sys.Env.Fixed(move env_missing) } {
             op_logs(false, 10u16, false)
@@ -268,8 +268,8 @@ test "journalctl fallback prints an absolute dev log path and never a literal ho
         defer std.r#test.TempDir.close_quiet(move td)
         let home = std.r#test.TempDir.path(td).clone()
         let env_map = std.sys.EnvMap.from([
-            ("HOME".clone(), home.clone()),
-            ("PATH".clone(), "".clone()),
+            ("HOME", home.clone()),
+            ("PATH", ""),
         ])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             op_logs(false, 10u16, false)
@@ -286,13 +286,13 @@ test "token --json returns the live token with the auth header" {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_READY_URL", "http://127.0.0.1:${p1}".clone()),
+            ("PATH", ""),
         ])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             scope {
-                let srv = fork { ot_serve_reset(l1, "tok-json".clone(), "{\"reset\":true}".clone(), .None, 1u64) }
-                let o = run_cli(["token".clone(), "--json".clone()])
+                let srv = fork { ot_serve_reset(l1, "tok-json", "{\"reset\":true}", .None, 1u64) }
+                let o = run_cli(["token", "--json"])
                 let _ = std.tasks.Task.join_ok<()>(move srv)
                 o
             }
@@ -313,13 +313,13 @@ test "token --json escapes hostile token characters as valid JSON" {
         defer std.sys.Net.close_quiet(move l1)
         let hostile = "tok\"en\\bad"
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_READY_URL".clone(), "http://127.0.0.1:${p1}".clone()),
-            ("PATH".clone(), "".clone()),
+            ("ZERODECK_READY_URL", "http://127.0.0.1:${p1}".clone()),
+            ("PATH", ""),
         ])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             scope {
-                let srv = fork { ot_serve_reset(l1, hostile.clone(), "{\"reset\":true}".clone(), .None, 1u64) }
-                let o = run_cli(["token".clone(), "--json".clone()])
+                let srv = fork { ot_serve_reset(l1, hostile.clone(), "{\"reset\":true}", .None, 1u64) }
+                let o = run_cli(["token", "--json"])
                 let _ = std.tasks.Task.join_ok<()>(move srv)
                 o
             }
@@ -360,10 +360,10 @@ test "logs --follow streams dev daemon lines before tail exits" {
         ot_mkdir(bin.clone())
         let release = host.path_join(base.clone(), "release")
         let body = "printf 'first-line token=supersecret\\n'\nn=0\nwhile [ ! -f '${release}' ]; do\n  n=$$((n+1))\n  if [ \"$$n\" -ge 100 ]; then : > '${release}'; break; fi\n  sleep 0.02\ndone\nprintf 'second-line\\n'\nexit 0\n"
-        let _ = ot_script(bin.clone(), "tail".clone(), body)
+        let _ = ot_script(bin.clone(), "tail", body)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_HOME".clone(), base.clone()),
-            ("PATH".clone(), "${bin}:/usr/bin:/bin".clone()),
+            ("ZERODECK_DEV_HOME", base.clone()),
+            ("PATH", "${bin}:/usr/bin:/bin".clone()),
         ])?
         let saw_first: bool = provide { std.sys.Env.Fixed(move env_map) } {
             scope {
@@ -373,7 +373,7 @@ test "logs --follow streams dev daemon lines before tail exits" {
                 while polls < 300u64 {
                     let captured = match (try std.sys.Stdio.Capture.stdout_text()) {
                         .Ok(t) => t,
-                        .Err(_) => "".clone(),
+                        .Err(_) => "",
                     }
                     if std.text.contains(captured.clone(), "first-line") {
                         saw = true
@@ -414,10 +414,10 @@ test "logs --follow --json emits one complete NDJSON object per line" {
         let bin = host.path_join(base.clone(), "bin")
         ot_mkdir(bin.clone())
         let body = "printf 'json-one\\njson-\"two\\n'\nexit 0\n"
-        let _ = ot_script(bin.clone(), "tail".clone(), body)
+        let _ = ot_script(bin.clone(), "tail", body)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_HOME".clone(), base.clone()),
-            ("PATH".clone(), "${bin}:/usr/bin:/bin".clone()),
+            ("ZERODECK_DEV_HOME", base.clone()),
+            ("PATH", "${bin}:/usr/bin:/bin".clone()),
         ])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             op_logs(true, 5u16, true)
@@ -433,7 +433,7 @@ test "logs --follow --json emits one complete NDJSON object per line" {
             raw_count
         }
         assert count == 2u64
-        let expected: [str; 2] = ["json-one".clone(), "json-\"two".clone()]
+        let expected: [str; 2] = ["json-one", "json-\"two"]
         let idx: u64 = 0u64
         while idx < count {
             let parsed = match (try std.json.Value.parse(raw_lines[idx].clone())) {
@@ -468,10 +468,10 @@ test "logs --follow --json flushes a parseable line before an interrupted child 
         ot_mkdir(bin.clone())
         let pidfile = host.path_join(base.clone(), "tail.pid")
         let body = "printf 'json-one token=supersecret\\n'\nprintf 'json-\"two\\n'\nprintf '%s\\n' \"$$$$\" > '${pidfile}'\ntrap 'exit 130' INT TERM\nwhile true; do sleep 0.02; done\n"
-        let _ = ot_script(bin.clone(), "tail".clone(), body)
+        let _ = ot_script(bin.clone(), "tail", body)
         let env_map = std.sys.EnvMap.from([
-            ("ZERODECK_DEV_HOME".clone(), base.clone()),
-            ("PATH".clone(), "${bin}:/usr/bin:/bin".clone()),
+            ("ZERODECK_DEV_HOME", base.clone()),
+            ("PATH", "${bin}:/usr/bin:/bin".clone()),
         ])?
         provide { std.sys.Env.Fixed(move env_map) } {
             scope {
@@ -482,7 +482,7 @@ test "logs --follow --json flushes a parseable line before an interrupted child 
                 while polls < 400u64 {
                     let captured = match (try std.sys.Stdio.Capture.stdout_text()) {
                         .Ok(t) => t,
-                        .Err(_) => "".clone(),
+                        .Err(_) => "",
                     }
                     if captured.contains("{\"line\":\"json-one token=<redacted>\"}\n") {
                         saw_first = true
@@ -493,16 +493,12 @@ test "logs --follow --json flushes a parseable line before an interrupted child 
                             .Err(_) => false,
                         }
                         if exists {
-                            let text: str = try {
-                                std.sys.Fs.read_text(pidfile)?
-                            } catch {
-                                _ => "".clone(),
-                            }
+                            let text: str = std.sys.Fs.read_text(pidfile) ?? ""
                             let trimmed = text.trim().clone()
                             let parsed: i64 = try {
                                 std.num.parse_i64(trimmed)?
                             } catch {
-                                _ => -1i64,
+                                std.Overflow { .. } | std.Malformed { .. } => -1i64,
                             }
                             if parsed > 0i64 {
                                 pid = parsed.to_u64()
@@ -536,7 +532,7 @@ test "logs --follow --json flushes a parseable line before an interrupted child 
             raw_count
         }
         assert count == 2u64
-        let expected: [str; 2] = ["json-one token=<redacted>".clone(), "json-\"two".clone()]
+        let expected: [str; 2] = ["json-one token=<redacted>", "json-\"two"]
         let idx: u64 = 0u64
         while idx < count {
             let parsed = match (try std.json.Value.parse(raw_lines[idx].clone())) {
@@ -566,7 +562,7 @@ test "url --json via CLI reports the configured dev endpoint" {
             ("PATH", "/usr/bin:/bin"),
         ])?
         let out = provide { std.sys.Env.Fixed(move env_map) } {
-            run_cli(["url".clone(), "--json".clone()])
+            run_cli(["url", "--json"])
         }
         assert out.exit_code == 0u8
         assert std.text.contains(out.stdout.clone(), "\"url\":\"http://127.0.0.1:1400\"")
@@ -583,7 +579,7 @@ test "logs detect a dev home from the explicit --root parent dev.env marker" {
         ot_write(host.path_join(home.clone(), "dev.env"), "export ZERODECK_DEV_HOME=${home}\n", 0o644u32)
         ot_write(host.path_join(logs, "daemon.log"), "marker-line\n", 0o644u32)
         let root = host.path_join(home.clone(), "update-root")
-        let env_map = std.sys.EnvMap.from([("PATH".clone(), "".clone())])?
+        let env_map = std.sys.EnvMap.from([("PATH", "")])?
         let out: OpOutcome = provide { std.sys.Env.Fixed(move env_map) } {
             op_logs_at(root, false, 5u16, false)
         }

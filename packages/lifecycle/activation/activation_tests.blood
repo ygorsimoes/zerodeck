@@ -176,7 +176,7 @@ fn expected_reverted(
     }
 }
 
-fn expected_stopped(
+priv fn expected_stopped(
     stop: bool,
     quarantine: Option<state.GenerationId>,
     owned: bool,

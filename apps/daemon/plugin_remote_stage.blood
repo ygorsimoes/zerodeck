@@ -30,13 +30,13 @@ priv fn stage_remote_binaries(
         return .Ok(())
     }
     if !is_remote {
-        return .Err(("BackendError", "offline archives with remote_binary assets are not supported".clone()))
+        return .Err(("BackendError", "offline archives with remote_binary assets are not supported"))
     }
     let bin_dir = "${staged_dir}/bin"
     match lstat_optional(bin_dir.clone()) {
         .Ok(.Some(st)) => {
             if !(st.kind is .Dir) {
-                return .Err(("BackendError", "plugin bin path exists and is not a directory".clone()))
+                return .Err(("BackendError", "plugin bin path exists and is not a directory"))
             }
         }
         .Ok(.None) => {}

@@ -153,7 +153,7 @@ test "B28-E-01 refresh_update_status_at performs zero lstat syscalls within TTL"
         std.sys.Fs.write("/state/update-check.json", std.bytes.of_str("{\"schema\":1,\"outcome\":\"up_to_date\"}"))?
         let coord = CallCoordinator.new()
         let t0: u64 = 5_000_000_000u64
-        init_update_status(mut coord, .Some("/state/update-check.json".clone()), t0)
+        init_update_status(mut coord, .Some("/state/update-check.json"), t0)
         assert counter.count() == 1u64
         assert update_status_next_deadline_ns(coord) == .Some(t0 + UPDATE_STATUS_TTL_NS)
 
@@ -201,12 +201,12 @@ test "B28-E-16 loader/set_setting marks settings_dirty without synchronous durab
     } {
         std.sys.Fs.make_dir_all("/settings")?
         std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
-        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
 
         let coord = CallCoordinator.new()
         coord.plugin_manager_ready = true
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{}"
 
         let res = dispatch_route(
             mut coord,
@@ -235,7 +235,7 @@ test "B28-E-16 async settings writer coalesces mutations and flushes durably on 
 
         let coord = CallCoordinator.new()
         coord.settings_dir = settings_dir.clone()
-        coord.settings_json = "{\"a\":1}".clone()
+        coord.settings_json = "{\"a\":1}"
         coord.settings_dirty = true
 
         let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
@@ -252,10 +252,10 @@ test "B28-E-16 async settings writer coalesces mutations and flushes durably on 
             step_async_settings_persist(mut coord, settings_dir.clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
             assert st.in_flight
             // Mutate twice while write #1 is in flight; both must coalesce into follow-up flush.
-            coord.settings_json = "{\"a\":2,\"b\":3}".clone()
+            coord.settings_json = "{\"a\":2,\"b\":3}"
             coord.settings_dirty = true
             step_async_settings_persist(mut coord, settings_dir.clone(), mut st, cmd_sink, res_ch, 1_001_000_000u64)
-            coord.settings_json = "{\"a\":2,\"b\":4,\"c\":5}".clone()
+            coord.settings_json = "{\"a\":2,\"b\":4,\"c\":5}"
             coord.settings_dirty = true
 
             // Shutdown flush waits for write #1 and must flush the latest snapshot without losing updates.
@@ -285,7 +285,7 @@ test "B28-E-08 live /readyz reports python_host_ready and additive startup_phase
         gateway_http.NoGatewayBackend,
     } {
         let auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let gw_cfg = test_gateway_cfg("b2-readyz-test".clone(), "inv-b2".clone(), auth.clone(), false, false)
+        let gw_cfg = test_gateway_cfg("b2-readyz-test", "inv-b2", auth.clone(), false, false)
         gw_cfg.frontend_ready = true
         let srv_cfg = test_server_cfg(16u64, 1000u64)
         let queue = gateway_http.WsDetachQueue.new()
@@ -294,9 +294,9 @@ test "B28-E-08 live /readyz reports python_host_ready and additive startup_phase
         defer server.close()
         let port = server.port()
 
-        let h_resp = "".clone()
-        let r1_resp = "".clone()
-        let r2_resp = "".clone()
+        let h_resp = ""
+        let r1_resp = ""
+        let r2_resp = ""
         let phases = gateway_http.StartupPhases.new()
         phases.preflight_ms = 1u64
         phases.discovery_ms = 2u64

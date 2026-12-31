@@ -359,7 +359,7 @@ priv fn gv_run_daemon_case(
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?
     } else {
-        "".clone()
+        ""
     }
     (exit_code, result_text)
 }
@@ -415,7 +415,7 @@ test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" 
         gv_prepare_root(root.clone())?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .None)
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "cef".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "cef", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
@@ -445,7 +445,7 @@ test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does
         gv_write_plugin(root.clone(), "ci-echo", "ci-echo", "[]", GV_ECHO_SOURCE)?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .None)
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "legacy".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "legacy", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
@@ -471,7 +471,7 @@ test "update_status reflects a controller snapshot written after daemon startup"
         std.sys.Fs.write(status_path.clone(), std.bytes.of_str("{\"schema\":1,\"outcome\":\"never\"}"))?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .Some(status_path))
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "update".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "update", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
@@ -491,7 +491,7 @@ test "debug plugin hot reload is watched and emits reload events" {
         gv_write_plugin(root.clone(), "hot-reload", "HotReload", "[\"debug\"]", GV_DEBUG_V1)?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .None)
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "watch".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "watch", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())

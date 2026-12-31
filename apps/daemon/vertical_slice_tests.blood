@@ -67,11 +67,7 @@ priv fn TestClient.send_ws_text(mut c: TestClient, text: str) -> bool needs { st
 }
 
 priv fn bytes_to_str(data: [u8]) -> str {
-    try {
-        std.bytes.to_str(data)?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (std.bytes.to_str(data) ?? "")
 }
 
 priv fn find_header_end(buf: [u8]) -> Option<u64> {
@@ -976,13 +972,13 @@ priv fn http_once_test(
 
 priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
     fn cef_status() -> Option<str> {
-        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}".clone())
+        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}")
     }
     fn cef_bootstrap(_body: str) -> Result<str, (u16, str)> {
-        .Err((400u16, "invalid CEF bootstrap report".clone()))
+        .Err((400u16, "invalid CEF bootstrap report"))
     }
     fn cef_reset() -> Result<str, (u16, str)> {
-        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}".clone())
+        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}")
     }
     fn call_plugin_method(
         _plugin_name: str,
@@ -992,7 +988,7 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
     ) -> gateway_http.PluginCallHttpReply {
         gateway_http.PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
         }
     }
     fn start_plugin_method(
@@ -1004,7 +1000,7 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
         .Ready {
             reply: gateway_http.PluginCallHttpReply {
                 status: 503u16,
-                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
             },
         }
     }
@@ -1249,7 +1245,7 @@ test "HTTPS fetch pins approved IP with original SNI and fails closed on bad cer
 
         scope {
             let srv = fork {
-                let _ = tls_e2e_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py".clone(), cert.clone(), key.clone(), port_file.clone(), "4", "daemon".clone()])
+                let _ = tls_e2e_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py", cert.clone(), key.clone(), port_file.clone(), "4", "daemon"])
             }
             let port_opt = tls_e2e_wait_port(port_file, 150u64)
             let .Some(up_port) = port_opt else {
@@ -1318,7 +1314,7 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
 
         scope {
             let srv = fork {
-                let _ = tls_e2e_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py".clone(), cert.clone(), key.clone(), port_file.clone(), "2", "daemon".clone()])
+                let _ = tls_e2e_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py", cert.clone(), key.clone(), port_file.clone(), "2", "daemon"])
             }
             let port_opt = tls_e2e_wait_port(port_file, 150u64)
             let .Some(up_port) = port_opt else {
@@ -1329,7 +1325,7 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
 
             let fetch_cfg = gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])
             fetch_cfg.tls_ca_file = cert.clone()
-            let gw_cfg = test_gateway_cfg("test".clone(), "inv-sysdns".clone(), "tok-sysdns".clone(), true, false)
+            let gw_cfg = test_gateway_cfg("test", "inv-sysdns", "tok-sysdns", true, false)
             gw_cfg.fetch_config = .Some(fetch_cfg)
             assert gw_cfg.fetch_resolver_entries.len() == 0u64
 

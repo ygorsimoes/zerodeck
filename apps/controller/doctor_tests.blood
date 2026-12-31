@@ -68,7 +68,7 @@ fn dt_write_integrity(root: str, id: state.GenerationId, version: str, build_id:
         w.key("path")
         w.str(item.path.clone())
         w.key("kind")
-        w.str(if item.is_dir { "directory".clone() } else { "file".clone() })
+        w.str(if item.is_dir { "directory" } else { "file" })
         w.key("size")
         w.u64(item.size)
         w.key("mode")
@@ -114,11 +114,11 @@ fn dt_seed(base: str, write_integrity: bool) -> DtFixture needs { std.sys.Fs } {
             .Err(_) => assert false,
         }
     }
-    let gen = dt_sha("a".clone())
-    dt_write_generation(root.clone(), gen.clone(), "0.1.1".clone(), "b".clone())
+    let gen = dt_sha("a")
+    dt_write_generation(root.clone(), gen.clone(), "0.1.1", "b")
     dt_write_file(current_path(root.clone()), "${gen.as_str()}\n", 0o600u32)
     if write_integrity {
-        dt_write_integrity(root.clone(), gen.clone(), "0.1.1".clone(), "b".clone())
+        dt_write_integrity(root.clone(), gen.clone(), "0.1.1", "b")
     }
     let st = state.empty()
     st.confirmed = .Some(state.ConfirmedGeneration {
@@ -170,7 +170,7 @@ test "doctor healthy installation has no failures and reports every check" {
         let text = report.render()
         assert std.text.contains(text.clone(), "doctor:")
         assert std.text.contains(text.clone(), "ok   active generation: ${f.generation.as_str()}")
-        let active = match dt_status_of(report.clone(), "active generation".clone()) {
+        let active = match dt_status_of(report.clone(), "active generation") {
             .Some(c) => c,
             .None => {
                 assert false
@@ -178,7 +178,7 @@ test "doctor healthy installation has no failures and reports every check" {
             }
         }
         assert active.detail == f.generation.as_str()
-        let integrity = match dt_status_of(report.clone(), "generation integrity".clone()) {
+        let integrity = match dt_status_of(report.clone(), "generation integrity") {
             .Some(c) => c,
             .None => {
                 assert false
@@ -187,7 +187,7 @@ test "doctor healthy installation has no failures and reports every check" {
         }
         assert integrity.status is .Ok
         assert integrity.detail == "content matches authenticated inventory"
-        let files = match dt_status_of(report.clone(), "generation files".clone()) {
+        let files = match dt_status_of(report.clone(), "generation files") {
             .Some(c) => c,
             .None => {
                 assert false
@@ -210,7 +210,7 @@ test "doctor detects a tampered generation digest" {
         dt_write_file(host.path_join(generation_dir(f.root.clone(), f.generation.clone()), "frontend/index.js"), "tampered\n", 0o644u32)
         let report = run_doctor(dt_options(f.clone()))
         assert !report.is_healthy()
-        let integrity = match dt_status_of(report.clone(), "generation integrity".clone()) {
+        let integrity = match dt_status_of(report.clone(), "generation integrity") {
             .Some(c) => c,
             .None => {
                 assert false
@@ -218,7 +218,7 @@ test "doctor detects a tampered generation digest" {
             }
         }
         assert integrity.status is .Fail
-        assert integrity.code == .Some("integrity_mismatch".clone())
+        assert integrity.code == .Some("integrity_mismatch")
         let json = report.render_json()
         assert std.text.contains(json.clone(), "\"code\": \"integrity_mismatch\"")
     }
@@ -233,7 +233,7 @@ test "doctor detects a non-executable generation binary permission" {
         dt_write_file(host.path_join(generation_dir(f.root.clone(), f.generation.clone()), "bin/zerodeckd"), "#!/bin/sh\n", 0o644u32)
         let report = run_doctor(dt_options(f.clone()))
         assert !report.is_healthy()
-        let files = match dt_status_of(report.clone(), "generation files".clone()) {
+        let files = match dt_status_of(report.clone(), "generation files") {
             .Some(c) => c,
             .None => {
                 assert false
@@ -250,7 +250,7 @@ test "doctor flags a missing active generation reference and absent marker" {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-doc-missing")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let f = dt_seed(base.clone(), false)
+        let f = dt_seed(base, false)
         let cur_path = current_path(f.root.clone())
         let rm: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(cur_path)?) } catch { e => .Err(e) }
         assert rm is .Ok(())
@@ -259,7 +259,7 @@ test "doctor flags a missing active generation reference and absent marker" {
         assert rm2 is .Ok(())
         let report = run_doctor(dt_options(f.clone()))
         assert !report.is_healthy()
-        let active = match dt_status_of(report.clone(), "active generation".clone()) {
+        let active = match dt_status_of(report.clone(), "active generation") {
             .Some(c) => c,
             .None => {
                 assert false
@@ -268,14 +268,14 @@ test "doctor flags a missing active generation reference and absent marker" {
         }
         assert active.status is .Fail
         assert active.detail == "current reference is absent"
-        let env_check = match dt_status_of(report.clone(), "environment".clone()) {
+        let env_check = match dt_status_of(report.clone(), "environment") {
             .Some(c) => c,
             .None => {
                 assert false
                 return
             }
         }
-        assert env_check.code == .Some("marker_absent".clone())
+        assert env_check.code == .Some("marker_absent")
     }
 }
 

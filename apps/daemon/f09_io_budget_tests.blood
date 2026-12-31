@@ -263,7 +263,7 @@ priv fn filepicker_names(json: str, mut out: Vec<str>) {
     match files {
         .List(items) => {
             for i in 0u64..items.len() {
-                let name = json_field_str(items[i].clone(), "name".clone())
+                let name = json_field_str(items[i].clone(), "name")
                 if name.len() > 0u64 {
                     out.push(name)
                 }

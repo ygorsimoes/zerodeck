@@ -17,13 +17,13 @@ priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
         rest.push(args[i].clone())
         i += 1u64
     }
-    let repo_root: str = match optional_arg(rest.view_of(), "--repo-root".clone()) {
+    let repo_root: str = match optional_arg(rest.view_of(), "--repo-root") {
         .Some(v) => v,
         .None => globals.root.clone(),
     }
 
     if sub == "badge" {
-        let check: bool = arg_present(rest.view_of(), "--check".clone())
+        let check: bool = arg_present(rest.view_of(), "--check")
         match website_update_badge(repo_root.clone(), check) {
             .Ok(res) => {
                 let rel: str = "docs/assets/badge-blood.svg"
@@ -39,11 +39,11 @@ priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
             .Err(msg) => fail_and_exit("[website] badge failed: ${msg}"),
         }
     } else if sub == "sync-docs" {
-        let out_dir: Option<str> = optional_arg(rest.view_of(), "--out-dir".clone())
-        let manifest: Option<str> = optional_arg(rest.view_of(), "--manifest".clone())
-        let public_assets: Option<str> = optional_arg(rest.view_of(), "--public-assets".clone())
-        let assets_src: Option<str> = optional_arg(rest.view_of(), "--assets-src".clone())
-        let quiet: bool = arg_present(rest.view_of(), "--quiet".clone())
+        let out_dir: Option<str> = optional_arg(rest.view_of(), "--out-dir")
+        let manifest: Option<str> = optional_arg(rest.view_of(), "--manifest")
+        let public_assets: Option<str> = optional_arg(rest.view_of(), "--public-assets")
+        let assets_src: Option<str> = optional_arg(rest.view_of(), "--assets-src")
+        let quiet: bool = arg_present(rest.view_of(), "--quiet")
         match website_sync_docs(repo_root, out_dir, manifest, public_assets, assets_src) {
             .Ok(_) => {
                 if !quiet {
@@ -53,9 +53,9 @@ priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
             .Err(msg) => fail_and_exit("[website] sync-docs failed: ${msg}"),
         }
     } else if sub == "check-dist" {
-        let dist_dir: str = match optional_arg(rest.view_of(), "--dist".clone()) {
+        let dist_dir: str = match optional_arg(rest.view_of(), "--dist") {
             .Some(v) => v,
-            .None => ws_join_path(repo_root, "website/dist".clone()),
+            .None => ws_join_path(repo_root, "website/dist"),
         }
         match website_collect_dist_issues(dist_dir.clone()) {
             .Ok(issues) => {

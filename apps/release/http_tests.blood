@@ -61,22 +61,22 @@ priv fn r13h_read_request(fd: std.os.Fd) -> FakeReq needs { std.sys.Net } {
         }
     }
     if head_end == 0u64 {
-        return FakeReq { method: "".clone(), target: "".clone(), body: Vec.new<u8>() }
+        return FakeReq { method: "", target: "", body: Vec.new<u8>() }
     }
     let head_str: str = std.text.from_utf8_lossy(buf.view_range(0u64, head_end))
     let lines: Vec<str> = head_str.split("\r\n")
-    let first: str = if lines.len() > 0u64 { lines[0].clone() } else { "".clone() }
+    let first: str = if lines.len() > 0u64 { lines[0].clone() } else { "" }
     let request_parts: Vec<str> = first.split(" ")
-    let method: str = if request_parts.len() > 0u64 { request_parts[0].clone() } else { "".clone() }
-    let target: str = if request_parts.len() > 1u64 { request_parts[1].clone() } else { "".clone() }
+    let method: str = if request_parts.len() > 0u64 { request_parts[0].clone() } else { "" }
+    let target: str = if request_parts.len() > 1u64 { request_parts[1].clone() } else { "" }
     let content_len: u64 = 0u64
     for line in lines {
-        if r13h_ci_prefix(line.clone(), "content-length:".clone()) {
+        if r13h_ci_prefix(line.clone(), "content-length:") {
             let raw: str = line[15u64..line.len].trim().clone()
             let parsed: Option<u64> = try {
-                .Some(std.num.parse_u64(raw.clone())?)
+                .Some(std.num.parse_u64(raw)?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             match parsed {
                 .Some(n) => content_len = n,
@@ -107,9 +107,9 @@ priv fn r13h_respond(
     let reason: str = if status == 200u16 { "OK" } else if status == 201u16 { "Created" } else if status == 204u16 { "No Content" } else if status == 404u16 { "Not Found" } else if status == 422u16 { "Unprocessable Entity" } else { "Error" }
     let head: str = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n"
     let hb: [u8] = head
-    let _ = try { std.sys.Net.send(fd, hb)?; () } catch { _ => () }
+    let _ = std.sys.Net.send(fd, hb) ?? ()
     if body.len > 0u64 {
-        let _ = try { std.sys.Net.send(fd, body)?; () } catch { _ => () }
+        let _ = std.sys.Net.send(fd, body) ?? ()
     }
 }
 
@@ -129,7 +129,7 @@ priv fn r13h_serve_422(listener: std.os.Fd) needs { std.sys.Net } {
     if (try std.sys.Net.accept(listener)) is .Ok(conn) {
         let _req = r13h_read_request(conn)
         let body: [u8] = "{\"message\":\"Validation Failed\"}"
-        r13h_respond(conn, 422u16, "application/json".clone(), body)
+        r13h_respond(conn, 422u16, "application/json", body)
         std.sys.Net.close_quiet(move conn)
     }
 }
@@ -165,20 +165,20 @@ priv fn r13h_serve_pages(listener: std.os.Fd) needs { std.sys.Net } {
     while req_index < 2u64 {
         if (try std.sys.Net.accept(listener)) is .Ok(conn) {
             let req = r13h_read_request(conn)
-            let page_one: bool = !std.text.contains(req.target.clone(), "page=2".clone())
+            let page_one: bool = !std.text.contains(req.target.clone(), "page=2")
             let body_text: str = if page_one {
                 let s: str = "["
                 for i in 0u64..100u64 {
                     if i > 0u64 { s.push(",") }
-                    s.push(r13h_one_release_json(i + 1u64, "v1.0.0".clone()))
+                    s.push(r13h_one_release_json(i + 1u64, "v1.0.0"))
                 }
                 s.push("]")
                 s
             } else {
-                "[${r13h_one_release_json(101u64, "v1.0.1".clone())}]"
+                "[${r13h_one_release_json(101u64, "v1.0.1")}]"
             }
             let body_bytes: [u8] = body_text
-            r13h_respond(conn, 200u16, "application/json".clone(), body_bytes)
+            r13h_respond(conn, 200u16, "application/json", body_bytes)
             std.sys.Net.close_quiet(move conn)
             req_index = req_index + 1u64
         }
@@ -250,20 +250,20 @@ priv fn r13h_path_only(target: str) -> str {
 priv fn r13h_query_name(target: str) -> str {
     let marker: str = "name="
     let parts: Vec<str> = target.split("?")
-    if parts.len() < 2u64 { return "".clone() }
+    if parts.len() < 2u64 { return "" }
     let query: str = parts[1].clone()
     for pair in query.split("&") {
         if pair.starts_with(marker) {
             return pair[marker.len..pair.len].clone()
         }
     }
-    "".clone()
+    ""
 }
 
 priv fn r13h_json_str(v: std.json.Value, key: str) -> str {
     match v.get_view(key) {
         .Some(std.json.Value.Str { value }) => value.clone(),
-        _ => "".clone(),
+        _ => "",
     }
 }
 
@@ -287,7 +287,7 @@ priv fn r13h_asset_id_from_path(path: str) -> u64 {
         if path.byte(i) == 47u8 { last = i + 1u64 }
     }
     let raw: str = path[last..path.len].clone()
-    let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
     match parsed {
         .Some(n) => n,
         .None => 0u64,
@@ -309,7 +309,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
             let mut_resp_status: u16 = 200u16
-            let mut_resp_type: str = "application/json".clone()
+            let mut_resp_type: str = "application/json"
             let mut_resp_body: Vec<u8> = Vec.new<u8>()
             if req.method == "GET" && path == "/repos/o/r/releases/1" {
                 let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url, assets.view_of())
@@ -323,21 +323,21 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                     .Ok(v) => v,
                     .Err(_) => std.json.Value.Null,
                 }
-                if r13h_json_str(doc.clone(), "tag_name".clone()) != "v1.2.3" {
+                if r13h_json_str(doc.clone(), "tag_name") != "v1.2.3" {
                     mut_resp_status = 422u16
                     let text: str = "{\"message\":\"PATCH must resend tag_name\"}"
                     let bb = std.bytes.Bytes.with_capacity(text.len)
                     bb.push_str(text)
                     mut_resp_body = bb.into_vec()
                 } else {
-                    let new_body: str = r13h_json_str(doc.clone(), "body".clone())
+                    let new_body: str = r13h_json_str(doc.clone(), "body")
                     if new_body.len > 0u64 { body_text = new_body }
-                    match r13h_json_bool(doc.clone(), "draft".clone()) {
+                    match r13h_json_bool(doc.clone(), "draft") {
                         .Some(false) => { draft = false; immutable = true }
                         .Some(true) => { draft = true }
                         .None => {}
                     }
-                    match r13h_json_bool(doc.clone(), "prerelease".clone()) {
+                    match r13h_json_bool(doc.clone(), "prerelease") {
                         .Some(v) => prerelease = v,
                         .None => {}
                     }
@@ -346,7 +346,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                     bb.push_str(text)
                     mut_resp_body = bb.into_vec()
                 }
-            } else if req.method == "POST" && std.text.starts_with(path.clone(), "/uploads/repos/o/r/releases/1/assets".clone()) {
+            } else if req.method == "POST" && std.text.starts_with(path.clone(), "/uploads/repos/o/r/releases/1/assets") {
                 let name: str = r13h_query_name(req.target.clone())
                 let data = std.bytes.Bytes.new()
                 data.push_bytes(req.body.view_of())
@@ -364,14 +364,14 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                 bb.push_str(text)
                 mut_resp_body = bb.into_vec()
                 mut_resp_status = 201u16
-            } else if req.method == "GET" && std.text.starts_with(path.clone(), "/repos/o/r/releases/assets/".clone()) {
+            } else if req.method == "GET" && std.text.starts_with(path.clone(), "/repos/o/r/releases/assets/") {
                 let asset_id: u64 = r13h_asset_id_from_path(path.clone())
                 match r13h_asset_index(assets.view_of(), asset_id) {
                     .Some(idx) => {
                         let data = std.bytes.Bytes.with_capacity(assets[idx].data.len())
                         data.push_bytes(assets[idx].data.view_of())
                         mut_resp_body = data.into_vec()
-                        mut_resp_type = "application/octet-stream".clone()
+                        mut_resp_type = "application/octet-stream"
                     }
                     .None => {
                         mut_resp_status = 404u16
@@ -381,7 +381,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                         mut_resp_body = bb.into_vec()
                     }
                 }
-            } else if req.method == "DELETE" && std.text.starts_with(path.clone(), "/repos/o/r/releases/assets/".clone()) {
+            } else if req.method == "DELETE" && std.text.starts_with(path.clone(), "/repos/o/r/releases/assets/") {
                 let asset_id: u64 = r13h_asset_id_from_path(path.clone())
                 let kept: Vec<FakeAsset> = []
                 for a in assets {
@@ -389,7 +389,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                 }
                 assets = kept
                 mut_resp_status = 204u16
-                mut_resp_type = "application/json".clone()
+                mut_resp_type = "application/json"
             } else {
                 mut_resp_status = 404u16
                 let text: str = "{\"message\":\"unexpected route\"}"
@@ -406,7 +406,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
 
 priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { std.sys.Fs, std.test.Asserts } {
     try { std.sys.Fs.make_dir_all(dist.clone())? }
-    let names: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
+    let names: Vec<str> = release_assets(tag.clone(), "x86_64")
     for name in names.clone() {
         if name == CANDIDATE { continue }
         if name == SUMS { continue }
@@ -417,7 +417,7 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
     let install_line: str = "${install_digest}  ${INSTALL}\n"
     r13_write_text(path_join(dist.clone(), INSTALL_CHECKSUM.clone()), install_line)
     // SHA256SUMS over checksum_assets.
-    let checksum_names: Vec<str> = checksum_assets(tag.clone(), "x86_64".clone())
+    let checksum_names: Vec<str> = checksum_assets(tag.clone(), "x86_64")
     let digests: Vec<str> = []
     for name in checksum_names.clone() {
         let p: str = path_join(dist, name.clone())
@@ -425,7 +425,7 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
             .Ok(v) => v,
             .Err(err) => {
                 std.test.fail_msg(err)
-                "".clone()
+                ""
             },
         }
         digests.push(d)
@@ -442,14 +442,14 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
     let units: str = sha256_hex(std.bytes.of_str("units").view_of())
     let candidate: str = format_candidate_json(
         tag.clone(),
-        "1.2.3".clone(),
-        "stable".clone(),
+        "1.2.3",
+        "stable",
         release_id,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-        "v1.2.3-build".clone(),
-        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
-        "full".clone(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "v1.2.3-build",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "full",
         units,
         records.view_of(),
     )
@@ -460,16 +460,16 @@ test "release API surfaces HTTP 422 validation errors" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => {
                 std.test.fail_msg(err)
-                ApiConfig { repo: "o/r".clone(), api_base: "".clone(), upload_base: .None, token: "".clone(), allow_loopback: true, allowed_hosts: Vec.new<str>() }
+                ApiConfig { repo: "o/r", api_base: "", upload_base: .None, token: "", allow_loopback: true, allowed_hosts: Vec.new<str>() }
             },
         }
         let result: Result<GithubRelease, str> = scope {
             let server = fork { r13h_serve_422(listener) }
-            let res = tag_release(cfg.clone(), "v1.2.3".clone(), "".clone(), "v1.2.3".clone(), "body".clone(), true, false)
+            let res = tag_release(cfg.clone(), "v1.2.3", "", "v1.2.3", "body", true, false)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -487,11 +487,11 @@ test "release API follows release-list pagination" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => {
                 std.test.fail_msg(err)
-                ApiConfig { repo: "o/r".clone(), api_base: "".clone(), upload_base: .None, token: "".clone(), allow_loopback: true, allowed_hosts: Vec.new<str>() }
+                ApiConfig { repo: "o/r", api_base: "", upload_base: .None, token: "", allow_loopback: true, allowed_hosts: Vec.new<str>() }
             },
         }
         let result: Result<Vec<GithubRelease>, str> = scope {
@@ -516,28 +516,28 @@ test "publish uploads, verifies and publishes a release against a fake loopback 
         let td = std.r#test.TempDir.new_in("/tmp", "zd-rel-publish")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.path(td).clone()
-        let dist = path_join(dir.clone(), "dist".clone())
-        r13h_seed_complete_dist(dist.clone(), "v1.2.3".clone(), 1u64)
+        let dist = path_join(dir, "dist")
+        r13h_seed_complete_dist(dist.clone(), "v1.2.3", 1u64)
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => {
                 std.test.fail_msg(err)
-                ApiConfig { repo: "o/r".clone(), api_base: "".clone(), upload_base: .None, token: "".clone(), allow_loopback: true, allowed_hosts: Vec.new<str>() }
+                ApiConfig { repo: "o/r", api_base: "", upload_base: .None, token: "", allow_loopback: true, allowed_hosts: Vec.new<str>() }
             },
         }
         let opts = PublishOptions {
             release_id: 1u64,
-            tag: "v1.2.3".clone(),
+            tag: "v1.2.3",
             dist: dist.clone(),
             publish: true,
             prerelease: false,
             from_draft: false,
-            body_text: .Some("updated release body".clone()),
+            body_text: .Some("updated release body"),
             immutable_confirmed: true,
-            profile: .Some("full".clone()),
-            source_sha: .Some(std.text.repeat("a".clone(), 40u64)),
+            profile: .Some("full"),
+            source_sha: .Some(std.text.repeat("a", 40u64)),
         }
         // 10 canonical assets: 1 initial GET + 2 body PATCH/GET + 30 upload-loop
         // + 1 post-upload GET + 10 verification downloads + 2 publish PATCH/GET
@@ -556,16 +556,16 @@ test "publish uploads, verifies and publishes a release against a fake loopback 
             .Err(err) => std.test.fail_msg(err),
         }
         // Local dist remains untouched and valid.
-        assert validate_dist(dist.clone(), "v1.2.3".clone(), 1u64) is .Ok(_)
+        assert validate_dist(dist.clone(), "v1.2.3", 1u64) is .Ok(_)
     }
 }
 
 priv fn r13h_serve_created(listener: std.os.Fd) needs { std.sys.Net } {
     if (try std.sys.Net.accept(listener)) is .Ok(conn) {
         let _req = r13h_read_request(conn)
-        let text: str = r13h_one_release_json(7u64, "v1.2.3".clone())
+        let text: str = r13h_one_release_json(7u64, "v1.2.3")
         let body: [u8] = text
-        r13h_respond(conn, 201u16, "application/json".clone(), body)
+        r13h_respond(conn, 201u16, "application/json", body)
         std.sys.Net.close_quiet(move conn)
     }
 }
@@ -574,16 +574,16 @@ test "tag creates a GitHub release through the loopback API" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => {
                 std.test.fail_msg(err)
-                ApiConfig { repo: "o/r".clone(), api_base: "".clone(), upload_base: .None, token: "".clone(), allow_loopback: true, allowed_hosts: Vec.new<str>() }
+                ApiConfig { repo: "o/r", api_base: "", upload_base: .None, token: "", allow_loopback: true, allowed_hosts: Vec.new<str>() }
             },
         }
         let result: Result<GithubRelease, str> = scope {
             let server = fork { r13h_serve_created(listener) }
-            let res = tag_release(cfg.clone(), "v1.2.3".clone(), "".clone(), "v1.2.3".clone(), "notes".clone(), true, false)
+            let res = tag_release(cfg.clone(), "v1.2.3", "", "v1.2.3", "notes", true, false)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -599,14 +599,14 @@ test "tag creates a GitHub release through the loopback API" {
 
 test "production https API origin fails closed without a DNS resolver" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
-        let cfg = match ApiConfig.new("o/r", "token".clone(), DEFAULT_API_BASE.clone(), .None) {
+        let cfg = match ApiConfig.new("o/r", "token", DEFAULT_API_BASE.clone(), .None) {
             .Ok(c) => c,
             .Err(err) => {
                 std.test.fail_msg(err)
-                ApiConfig { repo: "o/r".clone(), api_base: "".clone(), upload_base: .None, token: "".clone(), allow_loopback: false, allowed_hosts: Vec.new<str>() }
+                ApiConfig { repo: "o/r", api_base: "", upload_base: .None, token: "", allow_loopback: false, allowed_hosts: Vec.new<str>() }
             },
         }
-        match tag_release(cfg, "v1.2.3".clone(), "".clone(), "v1.2.3".clone(), "notes".clone(), true, false) {
+        match tag_release(cfg, "v1.2.3", "", "v1.2.3", "notes", true, false) {
             .Err(msg) => assert msg.contains("api.github.com"),
             .Ok(_) => assert false,
         }
@@ -668,7 +668,7 @@ test "release client speaks HTTPS via SystemResolver and fails closed on wrong h
 
         scope {
             let srv = fork {
-                let _ = r13h_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py".clone(), cert.clone(), key.clone(), port_file.clone(), "3", "github".clone()])
+                let _ = r13h_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py", cert.clone(), key.clone(), port_file.clone(), "3", "github"])
             }
             let port_opt = r13h_wait_port(port_file, 150u64)
             let .Some(up_port) = port_opt else {
@@ -677,7 +677,7 @@ test "release client speaks HTTPS via SystemResolver and fails closed on wrong h
                 return
             }
 
-            let ok_cfg = match ApiConfig.new("o/r", "tok".clone(), "https://localhost:${up_port}", .None) {
+            let ok_cfg = match ApiConfig.new("o/r", "tok", "https://localhost:${up_port}", .None) {
                 .Ok(c) => c,
                 .Err(err) => { std.test.fail_msg(err); let _ = std.tasks.Task.join_ok<()>(move srv); return },
             }
@@ -693,12 +693,12 @@ test "release client speaks HTTPS via SystemResolver and fails closed on wrong h
 
             // Wrong hostname pinned to 127.0.0.1 fails closed on cert verification.
             let bad_cfg = ApiConfig {
-                repo: "o/r".clone(),
+                repo: "o/r",
                 api_base: "https://wrong.test:${up_port}".clone(),
                 upload_base: .None,
-                token: "tok".clone(),
+                token: "tok",
                 allow_loopback: true,
-                allowed_hosts: ["wrong.test".clone()],
+                allowed_hosts: ["wrong.test"],
                 tls_ca_file: cert.clone(),
             }
             let bad_res = provide { gateway_fetch.StaticResolver(wrong_entries) } {
@@ -711,7 +711,7 @@ test "release client speaks HTTPS via SystemResolver and fails closed on wrong h
                     header_timeout_ms: 30_000u64,
                     idle_timeout_ms: 30_000u64,
                     stream_chunk_bytes: 16_384u64,
-                    auth_token: "".clone(),
+                    auth_token: "",
                     enforce_auth: false,
                     tls_ca_file: bad_cfg.tls_ca_file.clone(),
                 }
@@ -726,7 +726,7 @@ test "release client speaks HTTPS via SystemResolver and fails closed on wrong h
             }
 
             // Untrusted self-signed cert without tls_ca_file fails closed.
-            let no_ca_cfg = match ApiConfig.new("o/r", "tok".clone(), "https://localhost:${up_port}", .None) {
+            let no_ca_cfg = match ApiConfig.new("o/r", "tok", "https://localhost:${up_port}", .None) {
                 .Ok(c) => c,
                 .Err(err) => { std.test.fail_msg(err); let _ = std.tasks.Task.join_ok<()>(move srv); return },
             }

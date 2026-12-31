@@ -63,7 +63,7 @@ priv fn v_send_raw_and_read(port: u16, req: str) -> (u64, str) needs { std.sys.N
             std.sys.Net.close_quiet(move fd)
             text
         }
-        .Err(_) => "".clone(),
+        .Err(_) => "",
     }
     let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
     (elapsed_ms, body)
@@ -122,7 +122,7 @@ test "W3-2.7: slow /fetch upstream headers block GatewayServer.step and starve /
         fetch_cfg.idle_timeout_ms = 800u64
 
         let auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let gw_cfg = test_gateway_cfg("w3-validation".clone(), "w3-2-7".clone(), auth.clone(), false, true)
+        let gw_cfg = test_gateway_cfg("w3-validation", "w3-2-7", auth.clone(), false, true)
         gw_cfg.fetch_config = .Some(fetch_cfg)
         let srv_cfg = test_server_cfg(32u64, 1000u64)
         let queue = gateway_http.WsDetachQueue.new()

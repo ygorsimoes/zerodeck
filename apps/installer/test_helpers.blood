@@ -4,7 +4,7 @@ namespace installer
 /// Minimal test-harness skip primitive: emits a structured marker that
 /// `zerodeck-policy test-gate` counts and reports as `skipped=<test>: <reason>` while
 /// `blood test` still runs the file.
-fn test_skip(reason: str) {
+priv fn test_skip(reason: str) {
     let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
     let _ = dbg(msg)
 }

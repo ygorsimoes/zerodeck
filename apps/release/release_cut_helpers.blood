@@ -34,7 +34,7 @@ priv fn dispatch_publish(
     if body.len() == 0u64 {
         return .Ok(std.json.Value.Null)
     }
-    match ops_parse_json_bytes(body.view_of(), "dispatch response".clone()) {
+    match ops_parse_json_bytes(body.view_of(), "dispatch response") {
         .Ok(v) => .Ok(v),
         .Err(_) => .Ok(std.json.Value.Null),
     }
@@ -124,7 +124,7 @@ priv fn find_published(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result
 priv fn today_utc() -> str needs { std.sys.Clock } {
     let ns: i64 = std.time.wall_ns()
     if ns <= 0i64 {
-        return "1970-01-01".clone()
+        return "1970-01-01"
     }
     let secs: i64 = ns / 1_000_000_000i64
     let days: i64 = secs / 86_400i64
@@ -146,7 +146,7 @@ priv fn today_utc() -> str needs { std.sys.Clock } {
 
 priv fn pad_number(value: i64, width: u64) -> str {
     let raw: str = "${value}".clone()
-    let out: str = raw.clone()
+    let out: str = raw
     while out.len < width {
         out = "0${out}"
     }
@@ -164,11 +164,7 @@ priv fn normalize_markdown(value: str) -> str {
         cleaned.push(trimmed)
     }
     while cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64].len == 0u64 {
-        try {
-            let _ = cleaned.pop()?
-        } catch {
-            std.NotFound { .. } => {}
-        }
+        let _ = cleaned.pop() ?? ""
     }
     let joined: str = std.text.join(cleaned, "\n")
     "${joined}\n".clone()
@@ -187,25 +183,25 @@ priv fn compose_body(
     let prev: str = match previous_tag.clone() { .Some(t) => t, .None => source.clone() }
     let compare: str = "https://github.com/${repo}/compare/${prev}...${tag}".clone()
     let date: str = today_utc()
-    let header: str = "".clone()
+    let header: str = ""
     if channel == "stable" {
         header = "# ZeroDeck ${tag}\n\n`Stable` · ${date} · [Changelog](https://github.com/${repo}/blob/${tag}/CHANGELOG.md) · [Compare](${compare})\n"
     } else {
         let base: str = version
         let dash: u64 = match ops_find_char(base.clone(), 45u8) { .Some(p) => p, .None => base.len }
         let base_short: str = base[0u64..dash].clone()
-        let prev_label: str = match previous_tag { .Some(t) => t, .None => "none".clone() }
+        let prev_label: str = match previous_tag { .Some(t) => t, .None => "none" }
         header = "# ZeroDeck ${tag}\n\n`Pre-release` · Beta · base ${base_short} · previous ${prev_label} · [Compare](${compare})\n"
     }
     let warning: str = if channel == "stable" {
-        "".clone()
+        ""
     } else {
-        "> This is a Beta. It is not a Stable release, never moves the Stable channel, and is not recommended for daily use.\n".clone()
+        "> This is a Beta. It is not a Stable release, never moves the Stable channel, and is not recommended for daily use.\n"
     }
     let update: str = if channel == "stable" {
-        "## Update\n\n```bash\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck update --check` reports the signed candidate without changing anything; `zerodeck upgrade` checks, downloads, verifies and activates it. Stable follows the signed `stable` channel; rollback stays offline.\n".clone()
+        "## Update\n\n```bash\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck update --check` reports the signed candidate without changing anything; `zerodeck upgrade` checks, downloads, verifies and activates it. Stable follows the signed `stable` channel; rollback stays offline.\n"
     } else {
-        "## Opt in\n\n```bash\nzerodeck switch beta\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck switch beta` opts into the prerelease channel; `zerodeck update --check` reports the candidate and `zerodeck upgrade` activates it.\n".clone()
+        "## Opt in\n\n```bash\nzerodeck switch beta\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck switch beta` opts into the prerelease channel; `zerodeck update --check` reports the candidate and `zerodeck upgrade` activates it.\n"
     }
     let parts: Vec<str> = []
     parts.push(header)
@@ -220,7 +216,7 @@ priv fn compose_body(
     }
     parts.push(update)
     parts.push("## Assets\n\n<!-- zerodeck-assets -->\n")
-    let profile: str = if channel == "stable" { "full".clone() } else { "pr".clone() }
+    let profile: str = if channel == "stable" { "full" } else { "pr" }
     parts.push("## Verification\n\n- Immutable GitHub Release with build provenance attestations.\n- Packaged-archive lifecycle tests on the exact draft bytes.\n- Qualification profile: `${profile}`.\n")
     normalize_markdown(std.text.join(parts, "\n"))
 }
@@ -230,7 +226,7 @@ priv fn prepend_changelog(base: str, entry: str) -> str {
     let header: str = if lines.len() > 0u64 && lines[0u64].starts_with("# Changelog") {
         lines[0u64].clone()
     } else {
-        "# Changelog".clone()
+        "# Changelog"
     }
     let rest_lines: Vec<str> = []
     if lines.len() > 1u64 {
@@ -247,7 +243,7 @@ priv fn prepend_changelog(base: str, entry: str) -> str {
 
 priv fn changelog_top(text: str) -> Option<str> {
     for line in ops_lines(text) {
-        let rest: str = match ops_strip_prefix(line.clone(), "## [".clone()) {
+        let rest: str = match ops_strip_prefix(line.clone(), "## [") {
             .Some(v) => v,
             .None => continue,
         }
@@ -277,16 +273,16 @@ priv fn read_highlights(root: str, source: str, version: str) -> str needs { std
             .Err(_) => {}
         }
     }
-    "".clone()
+    ""
 }
 
 priv fn allowed_release_file(name: str, channel: str) -> bool {
     let fixed: [str; 11] = [
-        "Cargo.toml".clone(), "Cargo.lock".clone(), "fuzz/Cargo.lock".clone(),
-        "Dockerfile".clone(), "frontend/package.json".clone(),
-        "hosts/python/pyproject.toml".clone(), "VERSION".clone(),
-        "packages/contracts/version.blood".clone(), "apps/recover/version.blood".clone(),
-        "CHANGELOG.md".clone(), "package.blood".clone(),
+        "Cargo.toml", "Cargo.lock", "fuzz/Cargo.lock",
+        "Dockerfile", "frontend/package.json",
+        "hosts/python/pyproject.toml", "VERSION",
+        "packages/contracts/version.blood", "apps/recover/version.blood",
+        "CHANGELOG.md", "package.blood",
     ]
     for item in fixed {
         if name == item {
@@ -316,7 +312,7 @@ priv fn push_git_auth(mut args: Vec<str>, remote: str) -> Vec<str> needs { std.s
                 let text: str = "x-access-token:${tok}"
                 let bytes: [u8] = text
                 let encoded: str = std.enc.base64_str(bytes, .Standard)
-                args.push("-c".clone())
+                args.push("-c")
                 args.push("http.extraheader=AUTHORIZATION: basic ${encoded}")
             }
             .None => {}

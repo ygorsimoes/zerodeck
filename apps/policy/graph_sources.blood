@@ -137,22 +137,22 @@ priv fn g_check_sources(
     mut errors: Vec<str>,
 ) needs { std.sys.Fs } {
     let source_rels: Vec<str> = []
-    let res_a = g_collect_files(root.clone(), "apps".clone(), ".blood".clone(), false, mut source_rels)
+    let res_a = g_collect_files(root.clone(), "apps", ".blood", false, mut source_rels)
     match res_a {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_p = g_collect_files(root.clone(), "packages".clone(), ".blood".clone(), false, mut source_rels)
+    let res_p = g_collect_files(root.clone(), "packages", ".blood", false, mut source_rels)
     match res_p {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_t = g_collect_files(root.clone(), "tools/dto-gen".clone(), ".blood".clone(), false, mut source_rels)
+    let res_t = g_collect_files(root.clone(), "tools/dto-gen", ".blood", false, mut source_rels)
     match res_t {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_b = g_collect_files(root.clone(), "bench".clone(), ".blood".clone(), false, mut source_rels)
+    let res_b = g_collect_files(root.clone(), "bench", ".blood", false, mut source_rels)
     match res_b {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
@@ -210,22 +210,22 @@ priv fn g_check_sources(
     }
 
     let c_rels: Vec<str> = []
-    let res_ca = g_collect_files(root.clone(), "apps".clone(), ".c".clone(), false, mut c_rels)
+    let res_ca = g_collect_files(root.clone(), "apps", ".c", false, mut c_rels)
     match res_ca {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_cp = g_collect_files(root.clone(), "packages".clone(), ".c".clone(), false, mut c_rels)
+    let res_cp = g_collect_files(root.clone(), "packages", ".c", false, mut c_rels)
     match res_cp {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_ct = g_collect_files(root.clone(), "tools/dto-gen".clone(), ".c".clone(), false, mut c_rels)
+    let res_ct = g_collect_files(root.clone(), "tools/dto-gen", ".c", false, mut c_rels)
     match res_ct {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_cb = g_collect_files(root.clone(), "bench".clone(), ".c".clone(), false, mut c_rels)
+    let res_cb = g_collect_files(root.clone(), "bench", ".c", false, mut c_rels)
     match res_cb {
         .Err(e) => errors.push(e),
         .Ok(_) => {}

@@ -36,7 +36,7 @@ priv fn dx_parse_err(args: [str]) -> CliError needs { std.test.Asserts } {
 test "defaults resolve XDG user paths and managed fallback" {
     let user = DefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
+        home: "/home/deck",
         xdg_data_home: .None,
         xdg_cache_home: .None,
         xdg_state_home: .None,
@@ -55,10 +55,10 @@ test "defaults resolve XDG user paths and managed fallback" {
 
     let xdg = DefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
-        xdg_data_home: .Some("/xdg/data".clone()),
-        xdg_cache_home: .Some("/xdg/cache".clone()),
-        xdg_state_home: .Some("/xdg/state".clone()),
+        home: "/home/deck",
+        xdg_data_home: .Some("/xdg/data"),
+        xdg_cache_home: .Some("/xdg/cache"),
+        xdg_state_home: .Some("/xdg/state"),
         update_root: .None,
         controller: .None,
         unprivileged_path: .None,
@@ -72,7 +72,7 @@ test "defaults resolve XDG user paths and managed fallback" {
 
     let managed = DefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
+        home: "/home/deck",
         xdg_data_home: .None,
         xdg_cache_home: .None,
         xdg_state_home: .None,
@@ -89,14 +89,14 @@ test "defaults resolve XDG user paths and managed fallback" {
 
     let dev = DefaultsInput {
         euid: 1000u32,
-        home: "/home/deck".clone(),
+        home: "/home/deck",
         xdg_data_home: .None,
         xdg_cache_home: .None,
         xdg_state_home: .None,
         update_root: .None,
         controller: .None,
         unprivileged_path: .None,
-        dev_home: .Some("/work/.dev-home".clone()),
+        dev_home: .Some("/work/.dev-home"),
         managed_root_exists: true,
     }
     let dd = resolve_defaults(dev)
@@ -107,9 +107,9 @@ test "defaults resolve XDG user paths and managed fallback" {
 
 test "help prints resolved defaults and lists bootstrap url token and privileges" {
     let env = EnvDefaults {
-        root: "/devhome/update-root".clone(),
-        controller: "/devhome/bin/zerodeckctl".clone(),
-        homebrew: "/devhome".clone(),
+        root: "/devhome/update-root",
+        controller: "/devhome/bin/zerodeckctl",
+        homebrew: "/devhome",
     }
     let status_help = help_text_with_defaults(.Status, env.clone())
     assert status_help.contains("[default: /devhome/update-root]")
@@ -125,9 +125,9 @@ test "help prints resolved defaults and lists bootstrap url token and privileges
     assert !root.contains("except `repair`")
     assert root.contains("X-Decky-Auth")
     let backup_env = EnvDefaults {
-        root: "/devhome/update-root".clone(),
-        controller: "/devhome/bin/zerodeckctl".clone(),
-        homebrew: "/devhome".clone(),
+        root: "/devhome/update-root",
+        controller: "/devhome/bin/zerodeckctl",
+        homebrew: "/devhome",
     }
     assert help_text_with_defaults(.Backup, backup_env).contains("[default: /devhome]")
     assert help_text(.Backup).contains("[default: /home/deck/homebrew]")
@@ -168,7 +168,7 @@ test "url renders the endpoint locally and token delegates to the controller" {
     let paths = TargetPaths { config_dir: "/etc/zerodeck", systemctl: "/usr/bin/systemctl", logs_dir: "" }
     let env = TargetEnv {
         euid: 1000u32,
-        ready_url: "http://127.0.0.1:1400".clone(),
+        ready_url: "http://127.0.0.1:1400",
         metadata_url: .None,
         targets_url: .None,
         stdin_tty: false,
@@ -235,7 +235,7 @@ test "no-sudo suppresses elevation and dev homes never invoke sudo" {
         targets_url: .None,
         stdin_tty: false,
         stdout_tty: false,
-        dev_home: .Some("/devhome".clone()),
+        dev_home: .Some("/devhome"),
     }
     let dev_update = dx_parse_ok(["update", "--channel", "stable"])
     let .External { invocation, .. } = resolve_target(dev_update, paths.clone(), env.clone()) else {
@@ -275,7 +275,7 @@ test "repair in a dev home explains managed-only repair" {
         targets_url: .None,
         stdin_tty: false,
         stdout_tty: false,
-        dev_home: .Some("/devhome".clone()),
+        dev_home: .Some("/devhome"),
     }
     let cmd = dx_parse_ok(["--check", "--controller", "/devhome/bin/zerodeckctl", "--root", "/devhome/update-root", "repair"])
     let outcome: ExecOutcome = provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
@@ -352,7 +352,7 @@ test "load_target_env consumes ZERODECK_DEV_PORT when READY_URL is unset" {
             let paths = load_target_paths()
             let env = load_target_env(paths)
             assert env.ready_url == "http://127.0.0.1:1400"
-            assert env.dev_home == .Some("/devhome".clone())
+            assert env.dev_home == .Some("/devhome")
             assert !env.stdin_tty && !env.stdout_tty
         }
     }

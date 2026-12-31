@@ -316,7 +316,7 @@ test "cef routes report CefUnavailableError and validate confirmations when enab
 
     let available = CallCoordinator.new()
     available.cef_available = true
-    available.cef_machine = .Some(steam.CefMachine.new("i".clone(), steam.CefTiming.default(), true, .Auto, 1000u64))
+    available.cef_machine = .Some(steam.CefMachine.new("i", steam.CefTiming.default(), true, .Auto, 1000u64))
     let missing = available.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 2u64, route: "zerodeck/cef/confirm", args_json: "[]" }, "[]", "[]")
     assert missing is .SendNow { frame: .Error { name: "ValueError", message: "missing confirmation object", .. } }

@@ -621,21 +621,21 @@ test "json renderers match controller schemas and escape strings" {
         }),
         .Some(PublicPreview {
             pr: 7u64,
-            version: "0.2.0".clone(),
-            build_id: "build-p".clone(),
-            digest: "digest-p".clone(),
-            tested_sha: .Some("sha-p".clone()),
-            scope: .Some("full".clone()),
-            anchor: .Some("anchor-p".clone()),
+            version: "0.2.0",
+            build_id: "build-p",
+            digest: "digest-p",
+            tested_sha: .Some("sha-p"),
+            scope: .Some("full"),
+            anchor: .Some("anchor-p"),
             previous_preview: .None,
             expires: 77u64,
         }),
         .Some(PublicUpdate {
             checked_at: 9u64,
-            channel: "stable".clone(),
+            channel: "stable",
             outcome: .Available,
-            available_version: .Some("0.2.0".clone()),
-            available_digest: .Some("digest-p".clone()),
+            available_version: .Some("0.2.0"),
+            available_digest: .Some("digest-p"),
             valid_until: .Some(99u64),
             failure: .None,
         }),
@@ -655,14 +655,14 @@ test "json renderers match controller schemas and escape strings" {
     assert update_check_error_json(.Some(.Stable), "boom") == "{\"kind\":\"error\",\"channel\":\"stable\",\"available\":null,\"error\":\"boom\"}"
     let preview = UpdateCheckPreview {
         pr: 7u64,
-        version: "0.2.0-preview.1".clone(),
-        build_id: "build-p".clone(),
-        digest: "digest-p".clone(),
-        scope: "managed".clone(),
+        version: "0.2.0-preview.1",
+        build_id: "build-p",
+        digest: "digest-p",
+        scope: "managed",
         expires: 77u64,
     }
     assert update_check_preview_json(preview.clone(), .None) == "{\"kind\":\"preview\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":null}"
-    assert update_check_preview_json(preview.clone(), .Some(ReleaseSummary { version: "0.1.8".clone(), digest: "dig".clone(), build_id: "bld".clone() })) == "{\"kind\":\"preview\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":{\"version\":\"0.1.8\",\"digest\":\"dig\",\"build_id\":\"bld\"}}"
+    assert update_check_preview_json(preview.clone(), .Some(ReleaseSummary { version: "0.1.8", digest: "dig", build_id: "bld" })) == "{\"kind\":\"preview\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":{\"version\":\"0.1.8\",\"digest\":\"dig\",\"build_id\":\"bld\"}}"
     assert update_check_preview_error_json(preview, "boom") == "{\"kind\":\"error\",\"preview\":{\"build_id\":\"build-p\",\"digest\":\"digest-p\",\"expires\":77,\"pr\":7,\"scope\":\"managed\",\"version\":\"0.2.0-preview.1\"},\"available\":null,\"error\":\"boom\"}"
 
     assert qam_status_json(

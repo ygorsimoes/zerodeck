@@ -191,14 +191,14 @@ priv fn pie_build_tar(name: str, data: Vec<u8>) -> Vec<u8> {
 
 priv fn pie_job(archive_path: str, raw_dir: str) -> PluginInstallJob {
     PluginInstallJob {
-        ipc_id: "pie-job".clone(),
+        ipc_id: "pie-job",
         req: InstallRequest {
             url_or_path: archive_path.clone(),
             is_remote: false,
             expected_name: .None,
             expected_version: .None,
             sha256: .None,
-            install_type: "local".clone(),
+            install_type: "local",
             user_confirmed: true,
             directory_hint: .None,
         },
@@ -231,7 +231,7 @@ priv fn pie_run_extract(mut job: PluginInstallJob) -> Result<u64, (str, str)> ne
         .Ok(.Continue) => {}
         .Ok(.Succeeded { outcome }) => {
             let _ = outcome
-            return .Err(("BackendError", "unexpected extract-prep success".clone()))
+            return .Err(("BackendError", "unexpected extract-prep success"))
         }
         .Err(err) => return .Err(err),
     }
@@ -242,13 +242,13 @@ priv fn pie_run_extract(mut job: PluginInstallJob) -> Result<u64, (str, str)> ne
             .Ok(.Continue) => {}
             .Ok(.Succeeded { outcome }) => {
                 let _ = outcome
-                return .Err(("BackendError", "unexpected extract success".clone()))
+                return .Err(("BackendError", "unexpected extract success"))
             }
             .Err(err) => return .Err(err),
         }
     }
     if job.phase != INSTALL_JOB_STAGE {
-        return .Err(("BackendError", "extraction did not reach the staging phase".clone()))
+        return .Err(("BackendError", "extraction did not reach the staging phase"))
     }
     .Ok(turns)
 }
@@ -272,8 +272,8 @@ priv fn pie_assert_zip_variant(root: str, deflated: bool) -> () needs {
     let big = pie_bytes(700_000u64, if deflated { 7u64 } else { 11u64 })
     let small = pie_bytes(257u64, 3u64)
     let entries = Vec.new<PieZipEntry>()
-    entries.push(pie_zip_entry("big.bin".clone(), big.clone(), deflated))
-    entries.push(pie_zip_entry("small.txt".clone(), small.clone(), deflated))
+    entries.push(pie_zip_entry("big.bin", big.clone(), deflated))
+    entries.push(pie_zip_entry("small.txt", small.clone(), deflated))
     let zip_bytes = pie_build_zip(entries)
     let archive = pie_write(root.clone(), "variant-${label}.zip", zip_bytes)?
     let job = pie_job(archive, raw_dir.clone())
@@ -283,12 +283,12 @@ priv fn pie_assert_zip_variant(root: str, deflated: bool) -> () needs {
         .Err(err) => fail .Failed { message: "ZIP extraction failed: ${err.0}: ${err.1}" },
     }
     if turns <= 1u64 {
-        fail .Failed { message: "ZIP extraction completed in a single turn".clone() }
+        fail .Failed { message: "ZIP extraction completed in a single turn" }
     }
     let got_big = std.sys.Fs.read("${raw_dir}/big.bin")?
     let got_small = std.sys.Fs.read("${raw_dir}/small.txt")?
     if got_big != big || got_small != small {
-        fail .Failed { message: "budgeted ZIP extraction changed output bytes".clone() }
+        fail .Failed { message: "budgeted ZIP extraction changed output bytes" }
     }
 }
 
@@ -309,7 +309,7 @@ priv fn pie_assert_tar_variant(root: str, gzipped: bool) -> () needs {
     let raw_dir = "${root}/tar-${label}"
     std.sys.Fs.make_dir_all(raw_dir.clone())?
     let big = pie_bytes(700_000u64, if gzipped { 19u64 } else { 23u64 })
-    let tar_bytes = pie_build_tar("big.bin".clone(), big.clone())
+    let tar_bytes = pie_build_tar("big.bin", big.clone())
     let archive_bytes: Vec<u8> = if gzipped {
         std.compress.gzip.compress(tar_bytes.view_of())
     } else {
@@ -323,11 +323,11 @@ priv fn pie_assert_tar_variant(root: str, gzipped: bool) -> () needs {
         .Err(err) => fail .Failed { message: "TAR extraction failed: ${err.0}: ${err.1}" },
     }
     if turns <= 1u64 {
-        fail .Failed { message: "TAR extraction completed in a single turn".clone() }
+        fail .Failed { message: "TAR extraction completed in a single turn" }
     }
     let got_big = std.sys.Fs.read("${raw_dir}/big.bin")?
     if got_big != big {
-        fail .Failed { message: "budgeted TAR extraction changed output bytes".clone() }
+        fail .Failed { message: "budgeted TAR extraction changed output bytes" }
     }
 }
 
@@ -363,9 +363,9 @@ test "large ZIP entry yields reactor turns and allows other install work between
         let big_payload = pie_bytes(900_000u64, 31u64)
         let small_payload = pie_bytes(777u64, 37u64)
         let big_entries = Vec.new<PieZipEntry>()
-        big_entries.push(pie_zip_entry("big.bin".clone(), big_payload.clone(), true))
+        big_entries.push(pie_zip_entry("big.bin", big_payload.clone(), true))
         let small_entries = Vec.new<PieZipEntry>()
-        small_entries.push(pie_zip_entry("small.txt".clone(), small_payload.clone(), true))
+        small_entries.push(pie_zip_entry("small.txt", small_payload.clone(), true))
         let big_archive = pie_write(root.clone(), "big.zip", pie_build_zip(big_entries))?
         let small_archive = pie_write(root.clone(), "small.zip", pie_build_zip(small_entries))?
 

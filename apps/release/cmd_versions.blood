@@ -66,7 +66,7 @@ priv fn run_versions_command(
                     let io_only: bool = problems.len() > 0u64
                     for p in problems {
                         std.sys.Stdio.eprintln("check-version: ${p}")
-                        if !std.text.starts_with(p.clone(), "cannot ".clone()) {
+                        if !std.text.starts_with(p.clone(), "cannot ") {
                             io_only = false
                         }
                     }
@@ -161,7 +161,7 @@ priv fn run_versions_command(
             }
             let dir: str = args[1]
             let dest: str = args[2]
-            let prefix: str = if args.len() >= 4u64 { args[3].clone() } else { "".clone() }
+            let prefix: str = if args.len() >= 4u64 { args[3].clone() } else { "" }
             match write_deterministic_archive_from_dir(dir, prefix, dest, DEFAULT_GZIP_LEVEL) {
                 .Ok(()) => write_stdout("packed: ${dest}"),
                 .Err(err) => fail_and_exit("archive pack failed: ${err}"),
@@ -171,55 +171,55 @@ priv fn run_versions_command(
         }
     } else if cmd == "assets" {
         require_assets_args(args)
-        let dist: str = require_arg(args, "--dist".clone())
-        let tag: str = require_arg(args, "--tag".clone())
-        let output: str = require_arg(args, "--output".clone())
+        let dist: str = require_arg(args, "--dist")
+        let tag: str = require_arg(args, "--tag")
+        let output: str = require_arg(args, "--output")
         match write_asset_table(dist, tag, output.clone()) {
             .Ok(records) => write_stdout("wrote ${output} (${records.len()} assets)"),
             .Err(err) => fail_and_exit("assets failed: ${err}"),
         }
     } else if cmd == "manifest" {
-        let dist: str = require_arg(args, "--dist".clone())
-        let output: str = require_arg(args, "--output".clone())
+        let dist: str = require_arg(args, "--dist")
+        let output: str = require_arg(args, "--output")
         let opts = CandidateManifestOptions {
             dist,
             output: output.clone(),
-            tag: require_arg(args, "--tag".clone()),
-            version: require_arg(args, "--version".clone()),
-            channel: require_arg(args, "--channel".clone()),
-            release_id: parse_u64_flag(args, "--release-id".clone()),
-            source_sha: require_arg(args, "--source-sha".clone()),
-            release_sha: require_arg(args, "--release-sha".clone()),
-            build_id: require_arg(args, "--build-id".clone()),
-            image_digest: require_arg(args, "--image-digest".clone()),
-            profile: require_arg(args, "--profile".clone()),
+            tag: require_arg(args, "--tag"),
+            version: require_arg(args, "--version"),
+            channel: require_arg(args, "--channel"),
+            release_id: parse_u64_flag(args, "--release-id"),
+            source_sha: require_arg(args, "--source-sha"),
+            release_sha: require_arg(args, "--release-sha"),
+            build_id: require_arg(args, "--build-id"),
+            image_digest: require_arg(args, "--image-digest"),
+            profile: require_arg(args, "--profile"),
         }
         match write_candidate_manifest_file(opts) {
             .Ok(_) => write_stdout("wrote ${output}"),
             .Err(err) => fail_and_exit("manifest failed: ${err}"),
         }
     } else if cmd == "candidate" {
-        if arg_present(args, "--verify".clone()) {
+        if arg_present(args, "--verify") {
             let cfg = make_api_config(globals, token)
-            let release_id: Option<u64> = parse_optional_u64_flag(args, "--release-id".clone())
-            let work_dir: str = optional_arg(args, "--work-dir".clone()).unwrap_or("dist/candidate-work".clone())
+            let release_id: Option<u64> = parse_optional_u64_flag(args, "--release-id")
+            let work_dir: str = optional_arg(args, "--work-dir").unwrap_or("dist/candidate-work")
             let opts = CandidateVerifyOptions {
-                tag: require_arg(args, "--tag".clone()),
-                channel: require_arg(args, "--channel".clone()),
-                operation: require_arg(args, "--operation".clone()),
-                source_sha: require_arg(args, "--source-sha".clone()),
+                tag: require_arg(args, "--tag"),
+                channel: require_arg(args, "--channel"),
+                operation: require_arg(args, "--operation"),
+                source_sha: require_arg(args, "--source-sha"),
                 release_id,
                 work_dir,
             }
             match verify_candidate_api(cfg, opts) {
                 .Ok(outcome) => {
                     let text: str = outcome.to_json()
-                    match optional_arg(args, "--output".clone()) {
+                    match optional_arg(args, "--output") {
                         .Some(path) => {
                             let bytes: [u8] = text
                             let parent: str = parent_dir(path.clone())
                             if parent != "." && parent != "/" {
-                                let _ = try { std.sys.Fs.make_dir_all(parent)?; () } catch { _ => () }
+                                let _ = std.sys.Fs.make_dir_all(parent) ?? ()
                             }
                             let res: Result<(), std.sys.IoError> = try {
                                 std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
@@ -241,20 +241,20 @@ priv fn run_versions_command(
                 .Err(err) => fail_and_exit("candidate failed: ${err}"),
             }
         } else {
-            let dist: str = require_arg(args, "--dist".clone())
-            let output: str = require_arg(args, "--output".clone())
+            let dist: str = require_arg(args, "--dist")
+            let output: str = require_arg(args, "--output")
             let opts = CandidateManifestOptions {
                 dist,
                 output: output.clone(),
-                tag: require_arg(args, "--tag".clone()),
-                version: require_arg(args, "--version".clone()),
-                channel: require_arg(args, "--channel".clone()),
-                release_id: parse_u64_flag(args, "--release-id".clone()),
-                source_sha: require_arg(args, "--source-sha".clone()),
-                release_sha: require_arg(args, "--release-sha".clone()),
-                build_id: require_arg(args, "--build-id".clone()),
-                image_digest: require_arg(args, "--image-digest".clone()),
-                profile: require_arg(args, "--profile".clone()),
+                tag: require_arg(args, "--tag"),
+                version: require_arg(args, "--version"),
+                channel: require_arg(args, "--channel"),
+                release_id: parse_u64_flag(args, "--release-id"),
+                source_sha: require_arg(args, "--source-sha"),
+                release_sha: require_arg(args, "--release-sha"),
+                build_id: require_arg(args, "--build-id"),
+                image_digest: require_arg(args, "--image-digest"),
+                profile: require_arg(args, "--profile"),
             }
             match write_candidate_manifest_file(opts) {
                 .Ok(_) => write_stdout("wrote ${output}"),
@@ -262,9 +262,9 @@ priv fn run_versions_command(
             }
         }
     } else if cmd == "body" {
-        let input: str = require_arg(args, "--input".clone())
-        let assets: Option<str> = optional_arg(args, "--assets".clone())
-        let output: str = require_arg(args, "--output".clone())
+        let input: str = require_arg(args, "--input")
+        let assets: Option<str> = optional_arg(args, "--assets")
+        let output: str = require_arg(args, "--output")
         match render_release_body(input, assets, output.clone()) {
             .Ok(()) => write_stdout("wrote ${output}"),
             .Err(err) => fail_and_exit("body failed: ${err}"),

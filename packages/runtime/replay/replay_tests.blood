@@ -739,7 +739,7 @@ test "large multi-MiB replies evict in O(1) order, expire lazily, and ACK via in
         buf.push_byte(97u8)
     }
     buf.push_byte(34u8) // '"'
-    let big_json = try { buf.into_str()? } catch { _ => "" }
+    let big_json = buf.into_str() ?? ""
     assert big_json.len() == one_mib
 
     // 256 completed × 1 MiB replies under a 64 MiB budget: at most 64 stay live at once.

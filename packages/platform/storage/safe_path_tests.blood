@@ -310,7 +310,7 @@ test "statvfs_free_bytes returns real available space and fails closed on missin
             .Err(err) => {
                 let msg = match err {
                     .Io { detail, .. } => detail,
-                    _ => "unexpected platform error".clone(),
+                    _ => "unexpected platform error",
                 }
                 std.test.fail_msg("statvfs_free_bytes failed: ${msg}")
                 return

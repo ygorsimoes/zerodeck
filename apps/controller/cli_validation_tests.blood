@@ -28,7 +28,7 @@ test "unquarantine CLI removes a reviewed digest from update state" {
         let root = td.path().clone()
         cv_mkdir(root.clone(), 0o755u32)
         cv_mkdir(host.path_join(root.clone(), "state"), 0o700u32)
-        let digest_text = std.text.repeat("b".clone(), 64u64)
+        let digest_text = std.text.repeat("b", 64u64)
         let .Some(digest) = state.parse_generation_id(digest_text.clone()) else {
             assert false
             return
@@ -41,8 +41,8 @@ test "unquarantine CLI removes a reviewed digest from update state" {
         }
 
         let out = run_cli([
-            "--root".clone(), root.clone(),
-            "unquarantine".clone(), digest_text.clone(),
+            "--root", root.clone(),
+            "unquarantine", digest_text.clone(),
         ])
         if out.exit_code != 0u8 || !out.stdout.contains("unquarantined") || !out.stdout.contains(digest_text) {
             std.test.fail_msg("unquarantine exited ${out.exit_code}: stdout=${out.stdout} stderr=${out.stderr}")
@@ -61,7 +61,7 @@ test "bootstrap CLI checks a verified generation and parses its documented flags
         let root = td.path().clone()
         cv_mkdir(root.clone(), 0o755u32)
         cv_mkdir(host.path_join(root.clone(), "state"), 0o700u32)
-        let digest_text = std.text.repeat("a".clone(), 64u64)
+        let digest_text = std.text.repeat("a", 64u64)
         let .Some(digest) = state.parse_generation_id(digest_text.clone()) else {
             assert false
             return
@@ -82,10 +82,10 @@ test "bootstrap CLI checks a verified generation and parses its documented flags
         )
 
         let out = run_cli([
-            "--root".clone(), root.clone(),
-            "bootstrap".clone(),
-            "--generation".clone(), digest_text.clone(),
-            "--check".clone(),
+            "--root", root.clone(),
+            "bootstrap",
+            "--generation", digest_text.clone(),
+            "--check",
         ])
         if out.exit_code != 0u8 || !out.stdout.contains("bootstrap check passed") || !out.stdout.contains(digest_text) {
             std.test.fail_msg("bootstrap exited ${out.exit_code}: stdout=${out.stdout} stderr=${out.stderr}")
@@ -94,14 +94,14 @@ test "bootstrap CLI checks a verified generation and parses its documented flags
         assert !std.sys.Fs.exists(state_path(root.clone()))?
 
         let parsed = parse_cli([
-            "bootstrap".clone(),
-            "--generation".clone(), digest_text.clone(),
-            "--convert-existing-zerodeck".clone(),
-            "--check".clone(),
+            "bootstrap",
+            "--generation", digest_text.clone(),
+            "--convert-existing-zerodeck",
+            "--check",
         ])
         assert parsed is .Ok(_)
-        assert parse_cli(["bootstrap".clone(), "--prepare".clone()]) is .Ok(_)
-        assert parse_cli(["bootstrap".clone(), "--confirm".clone()]) is .Ok(_)
+        assert parse_cli(["bootstrap", "--prepare"]) is .Ok(_)
+        assert parse_cli(["bootstrap", "--confirm"]) is .Ok(_)
     }
 }
 
@@ -138,17 +138,17 @@ test "adopt-plugin CLI publishes a verified local archive into the root plugin s
 
         let env_map = std.sys.EnvMap.from([
             ("ZERODECK_SYSTEMCTL", systemctl.clone()),
-            ("PATH", "/usr/bin:/bin".clone()),
+            ("PATH", "/usr/bin:/bin"),
         ])?
         let args = [
-            "--root".clone(), root.clone(),
-            "--systemctl".clone(), systemctl.clone(),
-            "adopt-plugin".clone(),
-            "--plugin-root".clone(), plugin_root.clone(),
-            "--archive".clone(), archive.clone(),
-            "--sha256".clone(), sha.clone(),
-            "--directory".clone(), "AdoptedPlug".clone(),
-            "--expected-name".clone(), "FixturePlug".clone(),
+            "--root", root.clone(),
+            "--systemctl", systemctl.clone(),
+            "adopt-plugin",
+            "--plugin-root", plugin_root.clone(),
+            "--archive", archive.clone(),
+            "--sha256", sha.clone(),
+            "--directory", "AdoptedPlug",
+            "--expected-name", "FixturePlug",
         ]
         let out = provide { std.sys.Env.Fixed(move env_map) } {
             run_cli(args)

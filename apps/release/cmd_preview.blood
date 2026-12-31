@@ -18,23 +18,23 @@ priv fn run_preview_command(
     trust_crypto.SodiumHost,
 } {
     if cmd == "preview-prepare" {
-        let pr: u64 = parse_u64_flag(args, "--pr".clone())
-        let head_sha: str = require_arg(args, "--head-sha".clone())
-        let tested_sha: str = require_arg(args, "--tested-sha".clone())
-        let base_sha: str = require_arg(args, "--base-sha".clone())
-        let run_id: u64 = parse_u64_flag(args, "--run-id".clone())
-        let run_attempt: u64 = match parse_optional_u64_flag(args, "--run-attempt".clone()) {
+        let pr: u64 = parse_u64_flag(args, "--pr")
+        let head_sha: str = require_arg(args, "--head-sha")
+        let tested_sha: str = require_arg(args, "--tested-sha")
+        let base_sha: str = require_arg(args, "--base-sha")
+        let run_id: u64 = parse_u64_flag(args, "--run-id")
+        let run_attempt: u64 = match parse_optional_u64_flag(args, "--run-attempt") {
             .Some(n) => n,
             .None => 1u64,
         }
-        let artifact_id: u64 = parse_u64_flag(args, "--artifact-id".clone())
-        let scope: str = require_arg(args, "--scope".clone())
-        let managed_path: str = require_arg(args, "--managed".clone())
+        let artifact_id: u64 = parse_u64_flag(args, "--artifact-id")
+        let scope: str = require_arg(args, "--scope")
+        let managed_path: str = require_arg(args, "--managed")
         let managed: PreviewAsset = match preview_asset_from_path(managed_path) {
             .Ok(a) => a,
-            .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); PreviewAsset { name: "".clone(), digest: "".clone(), size: 0u64 } },
+            .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); PreviewAsset { name: "", digest: "", size: 0u64 } },
         }
-        let manual_path: Option<str> = optional_arg(args, "--manual".clone())
+        let manual_path: Option<str> = optional_arg(args, "--manual")
         let manual: Option<PreviewAsset> = match manual_path.clone() {
             .Some(p) => match preview_asset_from_path(p.clone()) {
                 .Ok(a) => .Some(a),
@@ -49,34 +49,34 @@ priv fn run_preview_command(
             },
             .None => .None,
         }
-        let installer: Option<PreviewAsset> = match optional_arg(args, "--installer".clone()) {
+        let installer: Option<PreviewAsset> = match optional_arg(args, "--installer") {
             .Some(p) => match preview_asset_from_path(p) {
                 .Ok(a) => .Some(a),
                 .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
             },
             .None => .None,
         }
-        let recover: Option<PreviewAsset> = match optional_arg(args, "--recover".clone()) {
+        let recover: Option<PreviewAsset> = match optional_arg(args, "--recover") {
             .Some(p) => match preview_asset_from_path(p) {
                 .Ok(a) => .Some(a),
                 .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
             },
             .None => .None,
         }
-        let qualification: Option<PreviewAsset> = match optional_arg(args, "--qualification".clone()) {
+        let qualification: Option<PreviewAsset> = match optional_arg(args, "--qualification") {
             .Some(p) => match preview_asset_from_path(p) {
                 .Ok(a) => .Some(a),
                 .Err(err) => { fail_and_exit("preview-prepare failed: ${err}"); .None }
             },
             .None => .None,
         }
-        let expires_days: u64 = match parse_optional_u64_flag(args, "--expires-days".clone()) {
+        let expires_days: u64 = match parse_optional_u64_flag(args, "--expires-days") {
             .Some(n) => n,
             .None => 14u64,
         }
         let now: u64 = wall_secs()
-        let key: str = require_arg(args, "--key".clone())
-        let output: str = require_arg(args, "--output".clone())
+        let key: str = require_arg(args, "--key")
+        let output: str = require_arg(args, "--output")
         let input = DescriptorInput {
             pr,
             head_sha,
@@ -86,8 +86,8 @@ priv fn run_preview_command(
             run_attempt,
             artifact_id,
             scope,
-            version: require_arg(args, "--version".clone()),
-            build_id: require_arg(args, "--build-id".clone()),
+            version: require_arg(args, "--version"),
+            build_id: require_arg(args, "--build-id"),
             managed,
             manual,
             installer,
@@ -108,41 +108,41 @@ priv fn run_preview_command(
     } else if cmd == "preview-publish" {
         let cfg = make_api_config(globals.clone(), token)
         require_api_token(cfg.clone(), "preview publication")
-        let assets: Vec<str> = collect_arg_values(args, "--asset".clone())
+        let assets: Vec<str> = collect_arg_values(args, "--asset")
         if assets.len() == 0u64 {
             usage_and_exit("preview-publish requires at least one --asset <PATH>")
         }
         let opts = PreviewPublishOptions {
-            tag: require_arg(args, "--tag".clone()),
-            release_id: parse_optional_u64_flag(args, "--release-id".clone()),
-            descriptor: require_arg(args, "--descriptor".clone()),
-            signature: require_arg(args, "--signature".clone()),
+            tag: require_arg(args, "--tag"),
+            release_id: parse_optional_u64_flag(args, "--release-id"),
+            descriptor: require_arg(args, "--descriptor"),
+            signature: require_arg(args, "--signature"),
             assets,
-            index: optional_arg(args, "--index".clone()),
-            key: require_arg(args, "--key".clone()),
-            output_index: require_arg(args, "--output-index".clone()),
-            sequence: parse_u64_flag(args, "--sequence".clone()),
-            expires: parse_u64_flag(args, "--expires".clone()),
+            index: optional_arg(args, "--index"),
+            key: require_arg(args, "--key"),
+            output_index: require_arg(args, "--output-index"),
+            sequence: parse_u64_flag(args, "--sequence"),
+            expires: parse_u64_flag(args, "--expires"),
         }
         match publish_preview(cfg, opts) {
             .Ok(outcome) => write_stdout("zerodeck-release: published ${outcome.tag} (release ${outcome.release_id}, index changed ${outcome.index_changed})"),
             .Err(err) => fail_and_exit("preview-publish failed: ${err}"),
         }
     } else if cmd == "preview-revoke" {
-        let pr: u64 = parse_u64_flag(args, "--pr".clone())
-        let digest: str = require_arg(args, "--digest".clone())
-        let index: str = require_arg(args, "--index".clone())
-        let key: str = require_arg(args, "--key".clone())
-        let output_index: str = require_arg(args, "--output-index".clone())
-        let sequence: u64 = parse_u64_flag(args, "--sequence".clone())
+        let pr: u64 = parse_u64_flag(args, "--pr")
+        let digest: str = require_arg(args, "--digest")
+        let index: str = require_arg(args, "--index")
+        let key: str = require_arg(args, "--key")
+        let output_index: str = require_arg(args, "--output-index")
+        let sequence: u64 = parse_u64_flag(args, "--sequence")
         match revoke_preview(index, pr, digest, key, output_index, sequence) {
             .Ok(changed) => write_stdout("zerodeck-release: preview revocation changed=${changed}"),
             .Err(err) => fail_and_exit("preview-revoke failed: ${err}"),
         }
     } else if cmd == "sign-preview-index" {
-        let input: str = require_arg(args, "--input".clone())
-        let key: str = require_arg(args, "--key".clone())
-        let output: str = require_arg(args, "--output".clone())
+        let input: str = require_arg(args, "--input")
+        let key: str = require_arg(args, "--key")
+        let output: str = require_arg(args, "--output")
         let text: str = read_text_file_or_fail(input.clone())
         match parse_preview_index_text(text) {
             .Ok(index) => match write_signed_index(index, key, output.clone()) {
@@ -152,14 +152,14 @@ priv fn run_preview_command(
             .Err(err) => fail_and_exit("sign-preview-index failed: ${err}"),
         }
     } else if cmd == "verify-preview-index" {
-        let input: str = require_arg(args, "--input".clone())
-        let signature: str = require_arg(args, "--signature".clone())
-        let keys: str = require_arg(args, "--keys".clone())
-        let sequence_floor: u64 = match parse_optional_u64_flag(args, "--sequence-floor".clone()) {
+        let input: str = require_arg(args, "--input")
+        let signature: str = require_arg(args, "--signature")
+        let keys: str = require_arg(args, "--keys")
+        let sequence_floor: u64 = match parse_optional_u64_flag(args, "--sequence-floor") {
             .Some(n) => n,
             .None => 0u64,
         }
-        let now_secs: u64 = match parse_optional_u64_flag(args, "--now".clone()) {
+        let now_secs: u64 = match parse_optional_u64_flag(args, "--now") {
             .Some(n) => n,
             .None => wall_secs(),
         }

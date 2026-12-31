@@ -11,7 +11,7 @@ priv fn g_lookup_via(entries: [GraphViaGrant], via: [str]) -> Option<Vec<str>> {
 }
 
 priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) needs { std.sys.Fs } {
-    let ws_path: str = g_join(root.clone(), "workspace.blood".clone())
+    let ws_path: str = g_join(root.clone(), "workspace.blood")
     let is_file: bool = match g_is_regular_file(ws_path.clone()) {
         .Ok(v) => v,
         .Err(e) => {
@@ -31,7 +31,7 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
         }
     }
     let ws_raw: str = strip_comments(text)
-    let open_index: u64 = match gp_find_keyword_brace(ws_raw.clone(), "Workspace".clone()) {
+    let open_index: u64 = match gp_find_keyword_brace(ws_raw.clone(), "Workspace") {
         .Some(idx) => idx,
         .None => {
             errors.push("workspace.blood: missing Workspace block")
@@ -44,8 +44,8 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
         return
     }
     let body: str = ws_raw[open_index + 1u64..close_index].clone()
-    let fields: Vec<ParsedField> = gp_parse_fields(body, "workspace.blood".clone(), mut errors)
-    match gp_field_index(fields.view_of(), "members".clone()) {
+    let fields: Vec<ParsedField> = gp_parse_fields(body, "workspace.blood", mut errors)
+    match gp_field_index(fields.view_of(), "members") {
         .None => errors.push("workspace.blood: field 'members' is missing or not a list"),
         .Some(idx) => {
             if !(fields[idx].kind is .List) {
@@ -58,7 +58,7 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
             }
         }
     }
-    match gp_field_index(fields.view_of(), "grants".clone()) {
+    match gp_field_index(fields.view_of(), "grants") {
         .None => {}
         .Some(idx) => {
             if !(fields[idx].kind is .List) {
@@ -103,10 +103,10 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
                     let gbody: str = graw[gj + 1u64..gend].clone()
                     let gfields: Vec<ParsedField> = gp_parse_fields(
                         gbody,
-                        "workspace.blood.Grant".clone(),
+                        "workspace.blood.Grant",
                         mut errors,
                     )
-                    match gp_field_index(gfields.view_of(), "via".clone()) {
+                    match gp_field_index(gfields.view_of(), "via") {
                         .None => {
                             errors.push("workspace.blood.Grant: field 'via' is missing or not a list")
                             gi = gend + 1u64
@@ -129,7 +129,7 @@ priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) 
                             )
                             let gcaps: Vec<str> = gp_parse_caps_field(
                                 gfields.view_of(),
-                                "caps".clone(),
+                                "caps",
                                 "workspace.blood.Grant(${via_tuple})",
                                 mut errors,
                             )

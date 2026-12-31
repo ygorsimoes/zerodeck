@@ -5,7 +5,7 @@ priv fn fallback_commit_type(subject: str) -> (str, bool) {
     // Returns (type, breaking) for a conventional commit subject.
     let colon: u64 = match ops_find_char(subject.clone(), 58u8) {
         .Some(p) => p,
-        .None => return ("".clone(), false),
+        .None => return ("", false),
     }
     let head: str = subject[0u64..colon].clone()
     let breaking: bool = head.ends_with("!")
@@ -29,10 +29,10 @@ priv fn fallback_subject_message(subject: str) -> str {
 priv fn fallback_git_subjects(root: str, range_text: str) -> Vec<str> needs { std.sys.Process } {
     // `range_text` is `<base>..<source>`.
     let args: Vec<str> = [
-        "-C".clone(), root.clone(),
-        "log".clone(), "--no-merges".clone(), "--format=%s".clone(), range_text.clone(),
+        "-C", root.clone(),
+        "log", "--no-merges", "--format=%s", range_text.clone(),
     ]
-    match run_program("git".clone(), args) {
+    match run_program("git", args) {
         .Ok(out) => ops_lines(out.stdout),
         .Err(_) => Vec.new<str>(),
     }
@@ -97,7 +97,7 @@ priv fn fallback_bumped_version(
 
 priv fn fallback_cliff_output(root: str, source: str, base: str) -> Result<str, str> needs { std.sys.Process } {
     let subjects: Vec<str> = fallback_git_subjects(root, "${base}..${source}")
-    let groups: Vec<str> = ["Features".clone(), "Bug Fixes".clone(), "Performance Improvements".clone(), "Documentation".clone(), "Reverts".clone()]
+    let groups: Vec<str> = ["Features", "Bug Fixes", "Performance Improvements", "Documentation", "Reverts"]
     let lines_by_group: Vec<Vec<str>> = []
     for _ in 0u64..groups.len() {
         lines_by_group.push(Vec.new<str>())
@@ -128,7 +128,7 @@ priv fn fallback_cliff_output(root: str, source: str, base: str) -> Result<str, 
         existing.push(bullet)
         lines_by_group[group_idx] = existing
     }
-    let out: str = "".clone()
+    let out: str = ""
     let gi: u64 = 0u64
     while gi < groups.len() {
         let entries: Vec<str> = lines_by_group[gi].clone()
@@ -147,7 +147,7 @@ priv fn fallback_cliff_output(root: str, source: str, base: str) -> Result<str, 
 
 priv fn compact_lists(value: str) -> str {
     let lines: Vec<str> = ops_lines(value)
-    let out: str = "".clone()
+    let out: str = ""
     let index: u64 = 0u64
     while index < lines.len() {
         let line: str = lines[index].clone()
@@ -176,35 +176,35 @@ priv fn cliff_output(
     repo: str,
 ) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
     let args: Vec<str> = []
-    args.push("--config".clone())
-    args.push(ops_root_join(root.clone(), "cliff.toml".clone()))
-    args.push("--workdir".clone())
+    args.push("--config")
+    args.push(ops_root_join(root.clone(), "cliff.toml"))
+    args.push("--workdir")
     args.push(clone.clone())
     args.push("${base}..${source}".clone())
-    args.push("--tag".clone())
+    args.push("--tag")
     args.push(tag.clone())
     match body_file {
         .Some(path) => {
-            args.push("--body-file".clone())
+            args.push("--body-file")
             args.push(path.clone())
-            args.push("--strip".clone())
-            args.push("all".clone())
+            args.push("--strip")
+            args.push("all")
         }
         .None => {}
     }
     if offline {
-        args.push("--offline".clone())
+        args.push("--offline")
     } else {
-        args.push("--github-repo".clone())
+        args.push("--github-repo")
         args.push(repo.clone())
         match std.sys.Env.var("GH_TOKEN") {
             .Some(v) => if v.len > 0u64 {
-                args.push("--github-token".clone())
+                args.push("--github-token")
                 args.push(v)
             },
             .None => match std.sys.Env.var("GITHUB_TOKEN") {
                 .Some(v) => if v.len > 0u64 {
-                    args.push("--github-token".clone())
+                    args.push("--github-token")
                     args.push(v)
                 },
                 .None => {}
@@ -234,27 +234,27 @@ priv fn bumped_version(
     base_version: str,
     cliff: str,
 ) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let work: str = ops_temp_dir("zerodeck-bump".clone())?
+    let work: str = ops_temp_dir("zerodeck-bump")?
     defer ops_delete_tree_quiet(work.clone())
-    let clone: str = path_join(work.clone(), "clone".clone())
+    let clone: str = path_join(work.clone(), "clone")
     let clone_args: Vec<str> = [
-        "clone".clone(), "--quiet".clone(), "--no-tags".clone(), "--no-hardlinks".clone(),
+        "clone", "--quiet", "--no-tags", "--no-hardlinks",
         root.clone(), clone.clone(),
     ]
     let _ = git_run(root.clone(), clone_args)?
-    let _ = git_run(clone.clone(), ["checkout".clone(), "--quiet".clone(), source.clone()])?
+    let _ = git_run(clone.clone(), ["checkout", "--quiet", source.clone()])?
     let tag_args: Vec<str> = [
-        "tag".clone(), "zerodeck-baseline/v${base_version}".clone(), base_sha.clone(),
+        "tag", "zerodeck-baseline/v${base_version}".clone(), base_sha.clone(),
     ]
     let _ = git_run(clone.clone(), tag_args)?
     let cliff_args: Vec<str> = [
-        "--config".clone(),
-        ops_root_join(root.clone(), "cliff.toml".clone()),
-        "--workdir".clone(),
+        "--config",
+        ops_root_join(root.clone(), "cliff.toml"),
+        "--workdir",
         clone.clone(),
-        "--bumped-version".clone(),
-        "--tag-pattern".clone(),
-        "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+$".clone(),
+        "--bumped-version",
+        "--tag-pattern",
+        "^(?:zerodeck-baseline/)?v[0-9]+\\.[0-9]+\\.[0-9]+$",
     ]
     let fallback_used: bool = false
     let out_stdout: str = ""
@@ -273,11 +273,11 @@ priv fn bumped_version(
         return fallback_bumped_version(root, source, base_sha, base_version)
     }
     let raw: str = out_stdout.trim().clone()
-    let without_prefix: str = match ops_strip_prefix(raw.clone(), "zerodeck-baseline/".clone()) {
+    let without_prefix: str = match ops_strip_prefix(raw.clone(), "zerodeck-baseline/") {
         .Some(v) => v,
         .None => raw.clone(),
     }
-    let value: str = match ops_strip_prefix(without_prefix.clone(), "v".clone()) {
+    let value: str = match ops_strip_prefix(without_prefix.clone(), "v") {
         .Some(v) => v,
         .None => without_prefix.clone(),
     }

@@ -16,9 +16,9 @@ priv fn ops_parse_channel(raw: str) -> Option<state.Channel> {
 
 priv fn ops_channel_name(channel: state.Channel) -> str {
     match channel {
-        .Stable => "stable".clone(),
-        .Beta => "beta".clone(),
-        .Testing => "testing".clone(),
+        .Stable => "stable",
+        .Beta => "beta",
+        .Testing => "testing",
     }
 }
 
@@ -27,18 +27,14 @@ priv fn ops_compact_json_line(move w: std.json.Writer) -> str {
     let out = std.bytes.Bytes.with_capacity(compact.len() + 1u64)
     out.push_str(compact)
     out.push_byte(10u8)
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 priv fn ops_update_report_available(channel: str, rel: PublicRelease) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
-    w.str("available".clone())
+    w.str("available")
     w.key("channel")
     w.str(channel.clone())
     w.key("available")
@@ -58,7 +54,7 @@ priv fn ops_update_report_unavailable(channel: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
-    w.str("unavailable".clone())
+    w.str("unavailable")
     w.key("channel")
     w.str(channel.clone())
     w.key("available")
@@ -71,7 +67,7 @@ priv fn ops_update_report_pinned(version: str, build_id: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
-    w.str("pinned".clone())
+    w.str("pinned")
     w.key("pinned")
     w.str(version.clone())
     w.key("build_id")
@@ -86,7 +82,7 @@ priv fn ops_update_report_error(channel: Option<str>, message: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
-    w.str("error".clone())
+    w.str("error")
     match channel {
         .Some(ch) => {
             w.key("channel")
@@ -114,8 +110,8 @@ priv fn ops_write_preview_fields(mut w: std.json.Writer, session: state.PreviewS
     w.str(session.digest.as_str())
     w.key("scope")
     w.str(match session.scope {
-        .Managed => "managed".clone(),
-        .Full => "full".clone(),
+        .Managed => "managed",
+        .Full => "full",
     })
     w.key("expires")
     w.u64(session.expires)
@@ -126,7 +122,7 @@ priv fn ops_update_report_preview(session: state.PreviewSession, available: Opti
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
-    w.str("preview".clone())
+    w.str("preview")
     w.key("preview")
     ops_write_preview_fields(mut w, session)
     w.key("available")
@@ -187,11 +183,11 @@ priv fn ops_update_url_opt(
 }
 
 priv fn ops_update_trusted_root_path(config_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    match ops_env_nonempty("ZERODECK_UPDATE_TRUSTED_ROOT".clone()) {
+    match ops_env_nonempty("ZERODECK_UPDATE_TRUSTED_ROOT") {
         .Some(v) => return v,
         .None => {}
     }
-    match ops_read_update_env(config_dir.clone(), "ZERODECK_UPDATE_TRUSTED_ROOT".clone()) {
+    match ops_read_update_env(config_dir.clone(), "ZERODECK_UPDATE_TRUSTED_ROOT") {
         .Some(v) => return v,
         .None => {}
     }
@@ -225,7 +221,7 @@ priv fn ops_online_select(
 } {
     let trusted_root_path = ops_update_trusted_root_path(config_dir)
     let keys = net_load_trusted_keys(trusted_root_path)?;
-    let doc = net_fetch_channel(metadata_url, channel.clone(), keys, deadline_ns)?;
+    let doc = net_fetch_channel(metadata_url, channel, keys, deadline_ns)?;
     let trust_state = match read_trust(root.clone()) {
         .Ok(t) => t,
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
@@ -240,7 +236,7 @@ priv fn ops_online_select(
         .None => .None,
     }
     let cand = trust.TrustCandidate.ChannelUpdate {
-        channel: to_trust_channel(channel.clone()),
+        channel: to_trust_channel(channel),
         sequence: doc.sequence,
         expires_ns: doc.expires * 1_000_000_000u64,
         version: doc.version.clone(),
@@ -281,13 +277,13 @@ priv fn ops_check_failure_code(message: str) -> str {
         || std.text.contains(lower.clone(), "http status")
         || std.text.contains(lower.clone(), "failed")
     {
-        return "unreachable".clone()
+        return "unreachable"
     }
     if std.text.contains(lower.clone(), "expired")
         || std.text.contains(lower.clone(), "clock_rollback")
         || std.text.contains(lower.clone(), "sequence_not_advancing")
     {
-        return "expired".clone()
+        return "expired"
     }
     if std.text.contains(lower.clone(), "signature")
         || std.text.contains(lower.clone(), "digest")
@@ -296,9 +292,9 @@ priv fn ops_check_failure_code(message: str) -> str {
         || std.text.contains(lower.clone(), "quarantined")
         || std.text.contains(lower.clone(), "root_changed")
     {
-        return "rejected".clone()
+        return "rejected"
     }
-    "invalid".clone()
+    "invalid"
 }
 
 priv fn ops_public_release_of(candidate: NetCandidate) -> PublicRelease {
@@ -315,7 +311,7 @@ priv fn ops_update_report_available_public(channel: str, rel: PublicRelease) -> 
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("kind")
-    w.str("available".clone())
+    w.str("available")
     w.key("channel")
     w.str(channel.clone())
     w.key("available")

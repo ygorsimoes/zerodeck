@@ -279,18 +279,18 @@ layer CountingBodyRouteAssets(counter: RouteAssetLoadCount): PluginAssetLoader {
 
 layer ActiveRouteBackend: GatewayBackend {
     fn cef_status() -> Option<str> {
-        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}".clone())
+        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}")
     }
 
     fn cef_bootstrap(body: str) -> Result<str, (u16, str)> {
         if body == "{}" {
-            return .Err((400u16, "invalid CEF bootstrap report".clone()))
+            return .Err((400u16, "invalid CEF bootstrap report"))
         }
-        .Ok("{\"accepted\":true}".clone())
+        .Ok("{\"accepted\":true}")
     }
 
     fn cef_reset() -> Result<str, (u16, str)> {
-        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}".clone())
+        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}")
     }
 
     fn call_plugin_method(
@@ -304,10 +304,10 @@ layer ActiveRouteBackend: GatewayBackend {
         if plugin_name == "ci-echo" && method_name == "echo" {
             return PluginCallHttpReply {
                 status: 200u16,
-                body: "{\"success\":true,\"result\":{\"plugin\":\"CI Echo\",\"value\":\"hello\"}}".clone(),
+                body: "{\"success\":true,\"result\":{\"plugin\":\"CI Echo\",\"value\":\"hello\"}}",
             }
         }
-        PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}".clone() }
+        PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}" }
     }
 
     fn start_plugin_method(
@@ -322,12 +322,12 @@ layer ActiveRouteBackend: GatewayBackend {
             return .Ready {
                 reply: PluginCallHttpReply {
                     status: 200u16,
-                    body: "{\"success\":true,\"result\":{\"plugin\":\"CI Echo\",\"value\":\"hello\"}}".clone(),
+                    body: "{\"success\":true,\"result\":{\"plugin\":\"CI Echo\",\"value\":\"hello\"}}",
                 },
             }
         }
         .Ready {
-            reply: PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}".clone() },
+            reply: PluginCallHttpReply { status: 404u16, body: "{\"success\":false,\"result\":\"not found\"}" },
         }
     }
 

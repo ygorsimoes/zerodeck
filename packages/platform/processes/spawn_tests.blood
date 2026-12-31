@@ -73,7 +73,7 @@ priv fn pdeath_aux_parent(pidfile: str) needs { SpawnSys, std.os.Libc, std.sys.F
         std.os.Errno { .. } => 2i32,
     };
     if outcome != 0i32 {
-        let _ = try { std.sys.Fs.write(pidfile, std.bytes.of_str("ERR"))? } catch { std.sys.IoError { .. } => () };
+        let _ = std.sys.Fs.write(pidfile, std.bytes.of_str("ERR")) ?? ();
         std.sys.Process.exit(outcome.to_u8())
     };
     std.sys.Process.exit(3u8)

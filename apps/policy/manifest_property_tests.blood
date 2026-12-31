@@ -4,7 +4,7 @@ namespace policy
 priv fn manifest_fuzz_case(mut t: std.Tape) -> bool {
     let raw = if t.bool() { t.ascii(200u64) } else { t.utf8(140u64) }
     let errors = Vec.new<str>()
-    match gp_parse_manifest("packages/fuzz/package.blood".clone(), raw, mut errors) {
+    match gp_parse_manifest("packages/fuzz/package.blood", raw, mut errors) {
         .Some(pkg) => {
             pkg.name.len() > 0u64
                 && pkg.rel_manifest == "packages/fuzz/package.blood"

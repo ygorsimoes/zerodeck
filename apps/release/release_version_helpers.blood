@@ -30,8 +30,8 @@ priv fn semver_cmp(a: SemVer, b: SemVer) -> i32 {
         let ap: str = a_parts[i].clone()
         let bp: str = b_parts[i].clone()
         if ap != bp {
-            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { _ => .None }
-            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { _ => .None }
+            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
             match (an, bn) {
                 (.Some(x), .Some(y)) => return if x < y { -1i32 } else { 1i32 },
                 (.Some(_), .None) => return -1i32,
@@ -117,10 +117,10 @@ priv fn tag_is_release(tag_text: str) -> bool {
 }
 
 priv fn declared_version_at(root: str, source: str) -> Result<str, str> needs { std.sys.Process } {
-    match git_show(root.clone(), source.clone(), "VERSION".clone()) {
+    match git_show(root.clone(), source.clone(), "VERSION") {
         .Ok(text) => try { .Ok(parse_version_file(text)?) } catch { e => .Err(VersionError.message(e)) },
         .Err(_) => {
-            let text: str = git_show(root, source.clone(), "Cargo.toml".clone())?
+            let text: str = git_show(root, source.clone(), "Cargo.toml")?
             for line in ops_lines(text) {
                 if line.starts_with("version = \"") && line.contains("# x-zerodeck-version") {
                     let rest: str = line[11u64..line.len].clone()
@@ -142,7 +142,7 @@ priv fn reachable_baseline(root: str, reference: str, source: str) -> Result<str
     if git_is_ancestor(root.clone(), commit.clone(), source.clone()) {
         return .Ok(commit)
     }
-    let parent: str = git_run(root.clone(), ["rev-parse".clone(), "${commit}^".clone()])?
+    let parent: str = git_run(root.clone(), ["rev-parse", "${commit}^".clone()])?
     let trimmed: str = parent.trim().clone()
     if !git_is_ancestor(root, trimmed.clone(), source) {
         return .Err("baseline ${reference} is not reachable from main")
@@ -164,7 +164,7 @@ priv fn draft_source(cfg: ApiConfig, draft: GithubRelease, root: str) -> Result<
         let endpoint: str = "repos/${cfg.repo}/commits/${reference}"
         match api_json_optional(cfg, .Get, endpoint)? {
             .Some(body) => {
-                let doc: std.json.Value = match ops_parse_json_bytes(body.view_of(), "commit".clone()) {
+                let doc: std.json.Value = match ops_parse_json_bytes(body.view_of(), "commit") {
                     .Ok(v) => v,
                     .Err(_) => std.json.Value.Null,
                 }
@@ -175,7 +175,7 @@ priv fn draft_source(cfg: ApiConfig, draft: GithubRelease, root: str) -> Result<
                                 .Some(v) => v.to_owned(),
                                 .None => std.json.Value.Null,
                             }
-                            match ops_json_str(parent_val, "sha".clone()) {
+                            match ops_json_str(parent_val, "sha") {
                                 .Some(sha) => return .Ok(.Some(sha)),
                                 .None => {}
                             }

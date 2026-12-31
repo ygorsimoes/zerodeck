@@ -132,7 +132,7 @@ test "load_config accepts loopback binds without opt-in" {
 
 test "preflight_bind rejects invalid hosts and non-address-in-use failures accurately" {
     provide { std.sys.Host } {
-        match preflight_bind("not-a-host".clone(), 1337u16) {
+        match preflight_bind("not-a-host", 1337u16) {
             .Err(msg) => {
                 assert std.text.contains(msg, "invalid bind host 'not-a-host'")
                 assert std.text.contains(msg, "cannot bind not-a-host:1337")
@@ -142,7 +142,7 @@ test "preflight_bind rejects invalid hosts and non-address-in-use failures accur
         }
         // 192.0.2.1 is TEST-NET-1 and not assigned locally, so bind fails with EADDRNOTAVAIL
         // rather than EADDRINUSE.
-        match preflight_bind("192.0.2.1".clone(), 0u16) {
+        match preflight_bind("192.0.2.1", 0u16) {
             .Err(msg) => {
                 assert std.text.contains(msg, "cannot bind 192.0.2.1:0")
                 assert !std.text.contains(msg, "already in use")
@@ -164,7 +164,7 @@ test "preflight_bind rejects a busy loopback port with a clear hint" {
                 fail err
             }
         }
-        let busy = preflight_bind("127.0.0.1".clone(), port)
+        let busy = preflight_bind("127.0.0.1", port)
         assert busy is .Err(_)
         if busy is .Err(msg) {
             assert std.text.contains(msg, "already in use")
@@ -172,34 +172,34 @@ test "preflight_bind rejects a busy loopback port with a clear hint" {
             assert std.text.contains(msg, "--port")
         }
         std.sys.Net.close_quiet(move listener)
-        assert preflight_bind("127.0.0.1".clone(), port) is .Ok(_)
+        assert preflight_bind("127.0.0.1", port) is .Ok(_)
     }
 }
 
 test "startup_log_line includes frontend, python host and update root fields" {
     let line = startup_log_line(
-        "0.1.7".clone(),
-        "/tmp/plugins".clone(),
+        "0.1.7",
+        "/tmp/plugins",
         2u64,
         true,
-        .Some("/tmp/frontend".clone()),
+        .Some("/tmp/frontend"),
         true,
-        "/tmp/hosts/python".clone(),
-        "/tmp/update-root".clone(),
+        "/tmp/hosts/python",
+        "/tmp/update-root",
     )
     assert std.text.contains(line, "frontend_dir=/tmp/frontend")
     assert std.text.contains(line, "frontend_ready=true")
     assert std.text.contains(line, "python_host_dir=/tmp/hosts/python")
     assert std.text.contains(line, "update_root=/tmp/update-root")
     let no_frontend = startup_log_line(
-        "0.1.7".clone(),
-        "/tmp/plugins".clone(),
+        "0.1.7",
+        "/tmp/plugins",
         0u64,
         false,
         .None,
         false,
-        "/tmp/hosts/python".clone(),
-        "/tmp/update-root".clone(),
+        "/tmp/hosts/python",
+        "/tmp/update-root",
     )
     assert std.text.contains(no_frontend, "frontend_dir=none")
     assert std.text.contains(no_frontend, "frontend_ready=false")
@@ -656,7 +656,7 @@ priv fn serializer_test_worker(name: str, state: plugins.PluginState, pid: i32, 
             name: name.clone(),
             dir: "/var/tmp/${name}",
             entrypoint: "/var/tmp/${name}/main.py",
-            version: .Some("1.0.0".clone()),
+            version: .Some("1.0.0"),
             api_version: 1i64,
             passive: false,
             root_flag: false,
@@ -764,13 +764,13 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
             })
         }
         coord.plugins = move catalog
-        coord.disabled_plugins.push("Plug1".clone())
-        coord.disabled_plugins.push("Plug3".clone())
-        coord.plugin_order.push("Plug19".clone())
-        coord.plugin_order.push("Plug0".clone())
-        coord.plugin_failures.push(("Plug5".clone(), "blocked".clone()))
+        coord.disabled_plugins.push("Plug1")
+        coord.disabled_plugins.push("Plug3")
+        coord.plugin_order.push("Plug19")
+        coord.plugin_order.push("Plug0")
+        coord.plugin_failures.push(("Plug5", "blocked"))
         coord.plugin_restarts.push(PluginRestartState {
-            plugin_name: "Plug7".clone(),
+            plugin_name: "Plug7",
             recent_crashes_ns: Vec.new<u64>(),
             startup_failures: 1u64,
             backoff_ns: 1_000_000_000u64,
@@ -779,7 +779,7 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
             last_spawned_at_ns: 0u64,
         })
         coord.plugin_restarts.push(PluginRestartState {
-            plugin_name: "Plug9".clone(),
+            plugin_name: "Plug9",
             recent_crashes_ns: Vec.new<u64>(),
             startup_failures: 5u64,
             backoff_ns: 30_000_000_000u64,
@@ -788,9 +788,9 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
             last_spawned_at_ns: 0u64,
         })
         let workers = Vec.new_linear<PluginWorker>()
-        workers.push_linear(serializer_test_worker("Plug2".clone(), plugins.PluginState.Running, 0i32, false))
-        workers.push_linear(serializer_test_worker("Plug4".clone(), plugins.PluginState.Running, 0i32, true))
-        workers.push_linear(serializer_test_worker("Plug6".clone(), plugins.PluginState.Starting, 0i32, false))
+        workers.push_linear(serializer_test_worker("Plug2", plugins.PluginState.Running, 0i32, false))
+        workers.push_linear(serializer_test_worker("Plug4", plugins.PluginState.Running, 0i32, true))
+        workers.push_linear(serializer_test_worker("Plug6", plugins.PluginState.Starting, 0i32, false))
 
         let order = Vec.with_capacity<u64>(20u64)
         order.push(19u64)
@@ -830,7 +830,7 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
                 loadable: !disabled,
                 passive: idx == 4u64,
                 state: state.clone(),
-                failure_reason: if idx == 5u64 { .Some("blocked".clone()) } else { .None },
+                failure_reason: if idx == 5u64 { .Some("blocked") } else { .None },
                 revision: if idx % 5u64 == 0u64 { .Some("r${idx}") } else { .None },
             }
             expected_plugins.push_str(std.json.encode(summary))
@@ -868,18 +868,18 @@ test "health RSS cache reuses a sample within TTL and refreshes after it" {
         coord.plugin_manager_ready = true
         coord.last_reactor_now_ns = 5_000_000_000u64
         coord.plugins.push(DiscoveredPlugin {
-            name: "Live".clone(),
+            name: "Live",
             dir: "/var/tmp/Live",
             entrypoint: "/var/tmp/Live/main.py",
-            version: .Some("1.0.0".clone()),
+            version: .Some("1.0.0"),
             api_version: 1i64,
             passive: false,
             root_flag: false,
-            directory: "Live".clone(),
+            directory: "Live",
         })
         let workers = Vec.new_linear<PluginWorker>()
         let pid = std.os.current_pid().to_i32()
-        workers.push_linear(serializer_test_worker("Live".clone(), plugins.PluginState.Running, pid, false))
+        workers.push_linear(serializer_test_worker("Live", plugins.PluginState.Running, pid, false))
         let first = build_live_health_json(coord.clone(), workers)
         assert first.contains("\"rss_bytes\":")
         assert workers.items[0u64].rss_sample_pid.get() == pid.to_i64()
@@ -918,9 +918,9 @@ test "R1-07 cached SafePath jails recover after the plugin root inode is replace
         let first = fetch_plugin_scope_file_cached(
             cache,
             data_dir.clone(),
-            "Alpha".clone(),
+            "Alpha",
             .Dist,
-            "index.js".clone(),
+            "index.js",
             cond.clone(),
         )
         match first {
@@ -945,9 +945,9 @@ test "R1-07 cached SafePath jails recover after the plugin root inode is replace
         let second = fetch_plugin_scope_file_cached(
             cache,
             data_dir,
-            "Alpha".clone(),
+            "Alpha",
             .Dist,
-            "index.js".clone(),
+            "index.js",
             cond,
         )
         match second {

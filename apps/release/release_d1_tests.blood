@@ -77,7 +77,7 @@ priv fn d1_read(path: str) -> str needs { std.sys.Fs, std.test.Asserts } {
         .Ok(v) => v,
         .Err(msg) => {
             std.test.fail_msg(msg)
-            "".clone()
+            ""
         }
     }
 }
@@ -109,7 +109,7 @@ priv fn d1_run(program: str, args: [str]) -> ProcOutput needs { std.sys.Process,
         .Ok(out) => out,
         .Err(err) => {
             std.test.fail_msg("run ${program}: ${err}")
-            ProcOutput { code: 1i32, stdout: "".clone(), stderr: err }
+            ProcOutput { code: 1i32, stdout: "", stderr: err }
         }
     }
 }
@@ -119,7 +119,7 @@ priv fn d1_git(root: str, args: [str]) -> str needs { std.sys.Process, std.test.
         .Ok(out) => out,
         .Err(err) => {
             std.test.fail_msg("git: ${err}")
-            "".clone()
+            ""
         }
     }
 }
@@ -198,7 +198,7 @@ test "D1 docs-links valid fixture ignores code comments caches and absolute URLs
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()
         d1_seed_docs(root.clone())
-        let required: Vec<str> = ["README.md".clone(), "docs/guide.md".clone()]
+        let required: Vec<str> = ["README.md", "docs/guide.md"]
         match check_docs_links(root.clone(), required.view_of()) {
             .Ok(report) => assert report.failures.len() == 0u64,
             .Err(err) => std.test.fail_msg("docs-links valid: ${err}"),
@@ -243,7 +243,7 @@ test "D1 docs-links valid fixture ignores code comments caches and absolute URLs
         }
         // Required file missing.
         d1_write_text("${root}/README.md", "# Fixture\n")
-        let req: Vec<str> = ["README.md".clone(), "docs/steamdeck.md".clone()]
+        let req: Vec<str> = ["README.md", "docs/steamdeck.md"]
         match check_docs_links(root.clone(), req.view_of()) {
             .Ok(report) => {
                 assert report.failures.len() == 1u64
@@ -263,8 +263,8 @@ test "D1 body renders sorted asset table, fallback and trims trailing whitespace
         let root = std.r#test.TempDir.path(td).clone()
         let input: str = "${root}/in.md"
         d1_write_text(input.clone(), "# Notes\n\n<!-- zerodeck-assets -->\n\n\n")
-        let sha_a: str = std.text.repeat("a".clone(), 64u64)
-        let sha_z: str = std.text.repeat("b".clone(), 64u64)
+        let sha_a: str = std.text.repeat("a", 64u64)
+        let sha_z: str = std.text.repeat("b", 64u64)
         let assets: str = "${root}/assets.json"
         d1_write_text(assets.clone(), "{\"zeta.tar.gz\":{\"sha256\":\"${sha_z}\",\"size\":9},\"alpha.tar.gz\":{\"sha256\":\"${sha_a}\",\"size\":3}}\n")
         let output: str = "${root}/out.md"
@@ -277,8 +277,8 @@ test "D1 body renders sorted asset table, fallback and trims trailing whitespace
         assert rendered.contains("| `alpha.tar.gz` | 3 | `${sha_a}` |\n| `zeta.tar.gz` | 9 | `${sha_z}` |")
         assert !rendered.contains("zerodeck-assets")
         assert !rendered.ends_with("\n")
-        let alpha_pos: u64 = try { std.text.find_from(rendered.clone(), "alpha.tar.gz".clone(), 0u64)? } catch { std.NotFound { .. } => 0u64 }
-        let zeta_pos: u64 = try { std.text.find_from(rendered.clone(), "zeta.tar.gz".clone(), 0u64)? } catch { std.NotFound { .. } => 0u64 }
+        let alpha_pos: u64 = try { std.text.find_from(rendered.clone(), "alpha.tar.gz", 0u64)? } catch { std.NotFound { .. } => 0u64 }
+        let zeta_pos: u64 = try { std.text.find_from(rendered.clone(), "zeta.tar.gz", 0u64)? } catch { std.NotFound { .. } => 0u64 }
         assert alpha_pos < zeta_pos
 
         // Mutation: missing placeholder keeps content (trimmed), no assets uses the CI fallback.
@@ -314,14 +314,14 @@ test "D1 assets table structure and mutation detection" {
         defer std.r#test.TempDir.close_quiet(move td)
         let dist = std.r#test.TempDir.path(td).clone()
         let tag: str = "v1.2.3"
-        let names: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
+        let names: Vec<str> = release_assets(tag.clone(), "x86_64")
         for name in names.clone() {
             if name == CANDIDATE || name == SUMS {
                 continue
             }
             d1_write_text(path_join(dist, name.clone()), "fixture-${name}")
         }
-        let install_digest: str = sha256_hex(std.bytes.of_str("fixture-install.sh".clone()).view_of())
+        let install_digest: str = sha256_hex(std.bytes.of_str("fixture-install.sh").view_of())
         d1_write_text(path_join(dist.clone(), INSTALL.clone()), "fixture-install.sh")
         d1_write_text(path_join(dist.clone(), INSTALL_CHECKSUM.clone()), "${install_digest}  install.sh\n")
         let out: str = path_join(dist.clone(), "assets.json")
@@ -334,9 +334,9 @@ test "D1 assets table structure and mutation detection" {
         }
         assert records.len() == 8u64
         let json: std.json.Value = d1_parse_json(d1_read(out))
-        let manual_asset: str = manual_asset_name("v1.2.3".clone(), "x86_64".clone())
+        let manual_asset: str = manual_asset_name("v1.2.3", "x86_64")
         assert json.get_view(manual_asset).is_some()
-        let expected_sha: str = sha256_hex(std.bytes.of_str("fixture-install.sh".clone()).view_of())
+        let expected_sha: str = sha256_hex(std.bytes.of_str("fixture-install.sh").view_of())
         // Mutate one asset: the rebuilt table digest changes.
         d1_write_text(path_join(dist.clone(), INSTALL.clone()), "mutated-install.sh")
         let records2: Vec<AssetRecord> = match build_asset_table(dist.clone(), tag.clone()) {
@@ -353,7 +353,7 @@ test "D1 assets table structure and mutation detection" {
             }
         }
         // Removing a required asset fails closed.
-        try { std.sys.Fs.remove(path_join(dist.clone(), INSTALL.clone()))? } catch { _ => {} }
+        let _ = std.sys.Fs.remove(path_join(dist.clone(), INSTALL.clone())) ?? ()
         assert build_asset_table(dist, tag) is .Err(_)
     }
 }
@@ -403,7 +403,7 @@ priv fn d1_fake_docker_script(tar_path: str) -> str {
 
 priv fn d1_seed_package_root(root: str) -> str needs { std.sys.Fs, std.test.Asserts, std.sys.Process } {
     d1_write_text("${root}/VERSION", "0.1.7\n")
-    let key: str = std.text.repeat("1".clone(), 64u64)
+    let key: str = std.text.repeat("1", 64u64)
     d1_write_text("${root}/deploy/update/trusted-root.json", "{\"keys\":[\"${key}\"]}\n")
     d1_write_text("${root}/deploy/update/install.sh", "#!/bin/sh\n# tag=__ZERODECK_TAG__ helper=__ZERODECK_INSTALLER_SHA256__ keys=__ZERODECK_TRUSTED_KEYS__\nexit 0\n")
     d1_write_text("${root}/deploy/update/uninstall.sh", "#!/bin/sh\nexit 0\n")
@@ -435,7 +435,7 @@ priv fn d1_seed_package_root(root: str) -> str needs { std.sys.Fs, std.test.Asse
     let entries: Vec<TarWriteEntry> = []
     let exec_mode: u32 = 0o755u32
     let file_mode: u32 = 0o644u32
-    let bins: [str; 5] = ["usr/local/bin/zerodeckd".clone(), "usr/local/lib/zerodeck/bin/zerodeckctl".clone(), "usr/local/lib/zerodeck/bin/zerodeck-install".clone(), "usr/local/lib/zerodeck/bin/zerodeck-recover".clone(), "usr/local/bin/zerodeck".clone()]
+    let bins: [str; 5] = ["usr/local/bin/zerodeckd", "usr/local/lib/zerodeck/bin/zerodeckctl", "usr/local/lib/zerodeck/bin/zerodeck-install", "usr/local/lib/zerodeck/bin/zerodeck-recover", "usr/local/bin/zerodeck"]
     for b in bins {
         let content: [u8] = "#!/bin/sh\nexit 0\n"
         entries.push(TarWriteEntry { name: b.clone(), is_dir: false, mode: exec_mode, data: vec_u8(content) })
@@ -443,10 +443,10 @@ priv fn d1_seed_package_root(root: str) -> str needs { std.sys.Fs, std.test.Asse
     let py: [u8] = "# fixture\n"
     let js: [u8] = "export default {};\n"
     let files: [[str; 3]; 4] = [
-        ["opt/zerodeck/python/zerodeck_py_host/__init__.py".clone(), "644".clone(), "".clone()],
-        ["opt/zerodeck/frontend/index.js".clone(), "644".clone(), "".clone()],
-        ["opt/zerodeck/frontend/bootstrap.js".clone(), "644".clone(), "".clone()],
-        ["opt/zerodeck/frontend/fallback.js".clone(), "644".clone(), "".clone()],
+        ["opt/zerodeck/python/zerodeck_py_host/__init__.py", "644", ""],
+        ["opt/zerodeck/frontend/index.js", "644", ""],
+        ["opt/zerodeck/frontend/bootstrap.js", "644", ""],
+        ["opt/zerodeck/frontend/fallback.js", "644", ""],
     ]
     for i in 0u64..files.len() {
         let name: str = files[i][0u64].clone()
@@ -481,16 +481,16 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
         let docker_script: str = "${base}/fake-docker"
         d1_script(docker_script.clone(), d1_fake_docker_script(tar_path))
         let node_script: str = "${base}/fake-node"
-        d1_script(node_script.clone(), "#!/bin/sh\nexit 0\n".clone())
+        d1_script(node_script.clone(), "#!/bin/sh\nexit 0\n")
         let outdir: str = "${base}/dist"
         let workdir: str = "${base}/work"
         let opts = ImagePackageOptions {
             mode: .All,
-            tag: "v0.1.7".clone(),
-            version: "0.1.7".clone(),
-            build_id: "v0.1.7-abc".clone(),
-            arch: "x86_64".clone(),
-            image: "fixture:image".clone(),
+            tag: "v0.1.7",
+            version: "0.1.7",
+            build_id: "v0.1.7-abc",
+            arch: "x86_64",
+            image: "fixture:image",
             outdir: outdir.clone(),
             root: root.clone(),
             docker_bin: docker_script.clone(),
@@ -505,10 +505,10 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
             }
         }
         assert produced.len() == 8u64
-        let manual: str = path_join(outdir.clone(), manual_asset_name("v0.1.7".clone(), "x86_64".clone()))
-        let managed: str = path_join(outdir.clone(), managed_asset_name("v0.1.7".clone(), "x86_64".clone()))
-        assert validate_archive_with(manual.clone(), .Manual, true, .Some("0.1.7".clone()), .Some("v0.1.7-abc".clone()), false) is .Ok(_)
-        assert validate_archive_with(managed.clone(), .Managed, false, .Some("0.1.7".clone()), .Some("v0.1.7-abc".clone()), false) is .Ok(_)
+        let manual: str = path_join(outdir.clone(), manual_asset_name("v0.1.7", "x86_64"))
+        let managed: str = path_join(outdir.clone(), managed_asset_name("v0.1.7", "x86_64"))
+        assert validate_archive_with(manual.clone(), .Manual, true, .Some("0.1.7"), .Some("v0.1.7-abc"), false) is .Ok(_)
+        assert validate_archive_with(managed.clone(), .Managed, false, .Some("0.1.7"), .Some("v0.1.7-abc"), false) is .Ok(_)
         // The unpacked archive must pass the same documentation-link check as the repository.
         let extract: str = "${base}/extract"
         d1_extract_archive(manual.clone(), extract.clone())
@@ -530,7 +530,7 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
         let sums_st: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.lstat(path_join(outdir.clone(), SUMS.clone()))?)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
         assert sums_st is .Some(_)
         let members: Vec<ArchiveMember> = match open_and_read_archive(manual.clone()) {
@@ -547,9 +547,9 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
                 mut_found = true
                 let text: str = std.text.from_utf8_lossy(m.data.view_of())
                 assert text.contains("tag=v0.1.7")
-                let expected_key: str = std.text.repeat("1".clone(), 64u64)
+                let expected_key: str = std.text.repeat("1", 64u64)
                 assert text.contains("keys=${expected_key}")
-                let install_digest: str = sha256_hex(std.bytes.of_str("#!/bin/sh\nexit 0\n".clone()).view_of())
+                let install_digest: str = sha256_hex(std.bytes.of_str("#!/bin/sh\nexit 0\n").view_of())
                 assert text.contains("helper=${install_digest}")
             }
         }
@@ -558,7 +558,7 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
         let st_install_opt: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.lstat(path_join(outdir.clone(), INSTALL.clone()))?)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
         match st_install_opt {
             .Some(st) => assert (st.mode.to_u32() & 0o777u32) == 0o755u32,
@@ -566,14 +566,14 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
         }
         // A failing node --check fails packaging closed.
         let failing_node: str = "${base}/failing-node"
-        d1_script(failing_node.clone(), "#!/bin/sh\necho bad syntax >&2\nexit 1\n".clone())
+        d1_script(failing_node.clone(), "#!/bin/sh\necho bad syntax >&2\nexit 1\n")
         let opts2 = ImagePackageOptions {
             mode: .Managed,
-            tag: "v0.1.7".clone(),
-            version: "0.1.7".clone(),
-            build_id: "v0.1.7-abc".clone(),
-            arch: "x86_64".clone(),
-            image: "fixture:image".clone(),
+            tag: "v0.1.7",
+            version: "0.1.7",
+            build_id: "v0.1.7-abc",
+            arch: "x86_64",
+            image: "fixture:image",
             outdir: "${base}/dist2",
             root: root.clone(),
             docker_bin: docker_script,
@@ -607,26 +607,26 @@ test "D1 promote-image-aliases builds exact docker buildx imagetools argv" {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-d1-promote")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let hex64: str = std.text.repeat("a".clone(), 64u64)
+        let hex64: str = std.text.repeat("a", 64u64)
         let digest: str = "sha256:${hex64}"
-        let rel1: str = d1_release_json(1u64, "v1.2.2".clone(), false, false, true, "".clone(), "[]".clone())
-        let rel2: str = d1_release_json(2u64, "v1.2.3".clone(), false, false, true, "".clone(), "[]".clone())
+        let rel1: str = d1_release_json(1u64, "v1.2.2", false, false, true, "", "[]")
+        let rel2: str = d1_release_json(2u64, "v1.2.3", false, false, true, "", "[]")
         let releases_json: str = "[${rel1},${rel2}]"
         let log_path: str = "${base}/args.log"
         let docker_script: str = "${base}/fake-docker"
         d1_script(docker_script.clone(), d1_fake_docker_argv_script(log_path.clone()))
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("O/R", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("O/R", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => {
                 std.test.fail_msg(err)
-                ApiConfig { repo: "O/R".clone(), api_base: "".clone(), upload_base: .None, token: "".clone(), allow_loopback: true, allowed_hosts: Vec.new<str>() }
+                ApiConfig { repo: "O/R", api_base: "", upload_base: .None, token: "", allow_loopback: true, allowed_hosts: Vec.new<str>() }
             },
         }
         let result: Result<(), str> = scope {
-            let server = fork { d1_serve_raw_once(listener, releases_json.clone(), "application/json".clone()) }
-            let res = promote_image_aliases_with(cfg.clone(), docker_script.clone(), "v1.2.3".clone(), digest.clone(), "1.2.3".clone())
+            let server = fork { d1_serve_raw_once(listener, releases_json.clone(), "application/json") }
+            let res = promote_image_aliases_with(cfg.clone(), docker_script.clone(), "v1.2.3", digest.clone(), "1.2.3")
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -636,10 +636,10 @@ test "D1 promote-image-aliases builds exact docker buildx imagetools argv" {
         }
         let lines: Vec<str> = d1_read(log_path.clone()).split("\n")
         let expected: Vec<str> = [
-            "buildx".clone(), "imagetools".clone(), "create".clone(), "--prefer-index=false".clone(),
-            "--tag".clone(), "ghcr.io/o/r:1.2.3".clone(),
-            "--tag".clone(), "ghcr.io/o/r:1.2".clone(),
-            "--tag".clone(), "ghcr.io/o/r:latest".clone(),
+            "buildx", "imagetools", "create", "--prefer-index=false",
+            "--tag", "ghcr.io/o/r:1.2.3",
+            "--tag", "ghcr.io/o/r:1.2",
+            "--tag", "ghcr.io/o/r:latest",
             "ghcr.io/o/r@${digest}".clone(),
         ]
         let count: u64 = if lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 { lines.len() - 1u64 } else { lines.len() }
@@ -649,23 +649,23 @@ test "D1 promote-image-aliases builds exact docker buildx imagetools argv" {
         }
 
         // Beta alias only adds :beta, never series/latest.
-        let beta_rel1: str = d1_release_json(2u64, "v1.2.3".clone(), false, false, true, "".clone(), "[]".clone())
-        let beta_rel2: str = d1_release_json(3u64, "v1.3.0-beta.2".clone(), false, true, true, "".clone(), "[]".clone())
+        let beta_rel1: str = d1_release_json(2u64, "v1.2.3", false, false, true, "", "[]")
+        let beta_rel2: str = d1_release_json(3u64, "v1.3.0-beta.2", false, true, true, "", "[]")
         let beta_releases: str = "[${beta_rel1},${beta_rel2}]"
         let log_beta: str = "${base}/args-beta.log"
         let docker_beta: str = "${base}/fake-docker-beta"
         d1_script(docker_beta.clone(), d1_fake_docker_argv_script(log_beta.clone()))
         let (listener2, port2) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener2) }
-        let cfg2 = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port2}", .None) {
+        let cfg2 = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port2}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
-        let hex_b: str = std.text.repeat("b".clone(), 64u64)
+        let hex_b: str = std.text.repeat("b", 64u64)
         let beta_digest: str = "sha256:${hex_b}"
         let beta_result: Result<(), str> = scope {
-            let server = fork { d1_serve_raw_once(listener2, beta_releases.clone(), "application/json".clone()) }
-            let res = promote_image_aliases_with(cfg2, docker_beta, "v1.3.0-beta.2".clone(), beta_digest.clone(), "1.3.0-beta.2".clone())
+            let server = fork { d1_serve_raw_once(listener2, beta_releases.clone(), "application/json") }
+            let res = promote_image_aliases_with(cfg2, docker_beta, "v1.3.0-beta.2", beta_digest.clone(), "1.3.0-beta.2")
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -676,8 +676,8 @@ test "D1 promote-image-aliases builds exact docker buildx imagetools argv" {
         assert !beta_args.contains(":1.3\n")
 
         // Invalid digest is rejected before invoking docker.
-        assert validate_image_digest("sha256:short".clone()) is .Err(_)
-        assert alias_promotion_args("o/r".clone(), "v1.2.3".clone(), "sha256:short".clone(), "1.2.3".clone(), Vec.new<GithubRelease>()) is .Err(_)
+        assert validate_image_digest("sha256:short") is .Err(_)
+        assert alias_promotion_args("o/r", "v1.2.3", "sha256:short", "1.2.3", Vec.new<GithubRelease>()) is .Err(_)
     }
 }
 
@@ -687,12 +687,12 @@ test "D1 immutable-releases client parses enabled flag" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls, trust_crypto.SodiumHost } {
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "admin-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "admin-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let result: Result<bool, str> = scope {
-            let server = fork { d1_serve_raw_once(listener, "{\"enabled\":true}".clone(), "application/json".clone()) }
+            let server = fork { d1_serve_raw_once(listener, "{\"enabled\":true}", "application/json") }
             let res = immutable_releases_enabled(cfg)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
@@ -706,12 +706,12 @@ test "D1 immutable-releases client parses enabled flag" {
 priv fn d1_seed_release_repo(base: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts, std.sys.Env } {
     let origin: str = "${base}/origin.git"
     let root: str = "${base}/repo"
-    let origin_init: ProcOutput = d1_run("git".clone(), ["init".clone(), "--quiet".clone(), "--bare".clone(), origin.clone()])
+    let origin_init: ProcOutput = d1_run("git", ["init", "--quiet", "--bare", origin.clone()])
     assert origin_init.success()
-    let init: ProcOutput = d1_run("git".clone(), ["init".clone(), "--quiet".clone(), "--initial-branch=main".clone(), root.clone()])
+    let init: ProcOutput = d1_run("git", ["init", "--quiet", "--initial-branch=main", root.clone()])
     assert init.success()
-    let _ = d1_git(root.clone(), ["config".clone(), "user.name".clone(), "test".clone()])
-    let _ = d1_git(root.clone(), ["config".clone(), "user.email".clone(), "test@example.com".clone()])
+    let _ = d1_git(root.clone(), ["config", "user.name", "test"])
+    let _ = d1_git(root.clone(), ["config", "user.email", "test@example.com"])
     let key_version: str = "0.1.7"
     let contract: str = "// x-zerodeck-version-start\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${key_version}\"\n/// PEP 440 translation of `DECLARED_VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_PYTHON_VERSION: str = \"${key_version}\"\n// x-zerodeck-version-end\n"
     let recover: str = "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${key_version}\"\n"
@@ -725,23 +725,23 @@ priv fn d1_seed_release_repo(base: str) -> (str, str, str) needs { std.sys.Fs, s
     d1_write_text("${root}/cliff.toml", "# fixture cliff config\n")
     d1_write_text("${root}/deploy/update/release-notes/body.md.tera", "{{ changes }}\n")
     d1_write_text("${root}/CHANGELOG.md", "# Changelog\n\n## [0.1.7](https://example.invalid/compare/v0.1.6...v0.1.7) (2026-01-01)\n\n### Features\n\n* old\n")
-    let _ = d1_git(root.clone(), ["add".clone(), "-A".clone()])
-    let _ = d1_git(root.clone(), ["commit".clone(), "--quiet".clone(), "-m".clone(), "chore: baseline".clone()])
-    let base_sha: str = d1_git(root.clone(), ["rev-parse".clone(), "HEAD".clone()]).trim().clone()
-    let _ = d1_git(root.clone(), ["tag".clone(), "v0.1.7".clone()])
-    let _ = d1_git(root.clone(), ["remote".clone(), "add".clone(), "origin".clone(), origin.clone()])
-    let push_res: ProcOutput = d1_run("git".clone(), ["-C".clone(), root.clone(), "push".clone(), "--quiet".clone(), "origin".clone(), "main".clone()])
+    let _ = d1_git(root.clone(), ["add", "-A"])
+    let _ = d1_git(root.clone(), ["commit", "--quiet", "-m", "chore: baseline"])
+    let base_sha: str = d1_git(root.clone(), ["rev-parse", "HEAD"]).trim().clone()
+    let _ = d1_git(root.clone(), ["tag", "v0.1.7"])
+    let _ = d1_git(root.clone(), ["remote", "add", "origin", origin.clone()])
+    let push_res: ProcOutput = d1_run("git", ["-C", root.clone(), "push", "--quiet", "origin", "main"])
     assert push_res.success()
-    let push_tag: ProcOutput = d1_run("git".clone(), ["-C".clone(), root.clone(), "push".clone(), "--quiet".clone(), "origin".clone(), "v0.1.7".clone()])
+    let push_tag: ProcOutput = d1_run("git", ["-C", root.clone(), "push", "--quiet", "origin", "v0.1.7"])
     assert push_tag.success()
     // A releasable commit on main.
     d1_write_text("${root}/README.md", "# Release fixture\n")
-    let _ = d1_git(root.clone(), ["add".clone(), "-A".clone()])
-    let _ = d1_git(root.clone(), ["commit".clone(), "--quiet".clone(), "-m".clone(), "feat: new release feature".clone()])
-    let source_sha: str = d1_git(root.clone(), ["rev-parse".clone(), "HEAD".clone()]).trim().clone()
-    let push_src: ProcOutput = d1_run("git".clone(), ["-C".clone(), root.clone(), "push".clone(), "--quiet".clone(), "origin".clone(), "main".clone()])
+    let _ = d1_git(root.clone(), ["add", "-A"])
+    let _ = d1_git(root.clone(), ["commit", "--quiet", "-m", "feat: new release feature"])
+    let source_sha: str = d1_git(root.clone(), ["rev-parse", "HEAD"]).trim().clone()
+    let push_src: ProcOutput = d1_run("git", ["-C", root.clone(), "push", "--quiet", "origin", "main"])
     assert push_src.success()
-    let _ = d1_git(root.clone(), ["update-ref".clone(), "refs/remotes/origin/main".clone(), source_sha.clone()])
+    let _ = d1_git(root.clone(), ["update-ref", "refs/remotes/origin/main", source_sha.clone()])
     (root, source_sha, base_sha)
 }
 
@@ -762,12 +762,12 @@ priv fn d1_fake_cliff_version(base: str, version: str) -> str needs { std.sys.Fs
 priv fn d1_seed_first_release_repo(base: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts, std.sys.Env } {
     let origin: str = "${base}/origin.git"
     let root: str = "${base}/repo"
-    let origin_init: ProcOutput = d1_run("git".clone(), ["init".clone(), "--quiet".clone(), "--bare".clone(), origin.clone()])
+    let origin_init: ProcOutput = d1_run("git", ["init", "--quiet", "--bare", origin.clone()])
     assert origin_init.success()
-    let init: ProcOutput = d1_run("git".clone(), ["init".clone(), "--quiet".clone(), "--initial-branch=main".clone(), root.clone()])
+    let init: ProcOutput = d1_run("git", ["init", "--quiet", "--initial-branch=main", root.clone()])
     assert init.success()
-    let _ = d1_git(root.clone(), ["config".clone(), "user.name".clone(), "test".clone()])
-    let _ = d1_git(root.clone(), ["config".clone(), "user.email".clone(), "test@example.com".clone()])
+    let _ = d1_git(root.clone(), ["config", "user.name", "test"])
+    let _ = d1_git(root.clone(), ["config", "user.email", "test@example.com"])
     let key_version: str = "0.1.0"
     let contract: str = "// x-zerodeck-version-start\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${key_version}\"\n/// PEP 440 translation of `DECLARED_VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_PYTHON_VERSION: str = \"${key_version}\"\n// x-zerodeck-version-end\n"
     let recover: str = "/// Generated by `zerodeck-release versions sync` from the root `VERSION` file. Do not edit.\nnamespace recover\n\n/// Root release version declared by `VERSION`; generated by `zerodeck-release versions sync`.\npub const DECLARED_VERSION: str = \"${key_version}\"\n"
@@ -781,18 +781,18 @@ priv fn d1_seed_first_release_repo(base: str) -> (str, str, str) needs { std.sys
     d1_write_text("${root}/cliff.toml", "# fixture cliff config\n")
     d1_write_text("${root}/deploy/update/release-notes/body.md.tera", "{{ changes }}\n")
     d1_write_text("${root}/CHANGELOG.md", "# Changelog\n\n## [0.1.0](https://example.invalid/compare/v0.0.0...v0.1.0) (2026-01-01)\n")
-    let _ = d1_git(root.clone(), ["add".clone(), "-A".clone()])
-    let _ = d1_git(root.clone(), ["commit".clone(), "--quiet".clone(), "-m".clone(), "chore: declare 0.1.0".clone()])
-    let base_sha: str = d1_git(root.clone(), ["rev-parse".clone(), "HEAD".clone()]).trim().clone()
+    let _ = d1_git(root.clone(), ["add", "-A"])
+    let _ = d1_git(root.clone(), ["commit", "--quiet", "-m", "chore: declare 0.1.0"])
+    let base_sha: str = d1_git(root.clone(), ["rev-parse", "HEAD"]).trim().clone()
     // The migration baseline points at the declaration commit; this commit only records it.
     d1_write_text("${root}/deploy/update/release-migration.json", "{\n  \"version\": \"${key_version}\",\n  \"sha\": \"${base_sha}\",\n  \"reason\": \"first release fixture\"\n}\n")
-    let _ = d1_git(root.clone(), ["add".clone(), "-A".clone()])
-    let _ = d1_git(root.clone(), ["commit".clone(), "--quiet".clone(), "-m".clone(), "chore: record the release migration baseline".clone()])
-    let source_sha: str = d1_git(root.clone(), ["rev-parse".clone(), "HEAD".clone()]).trim().clone()
-    let _ = d1_git(root.clone(), ["remote".clone(), "add".clone(), "origin".clone(), origin.clone()])
-    let push_res: ProcOutput = d1_run("git".clone(), ["-C".clone(), root.clone(), "push".clone(), "--quiet".clone(), "origin".clone(), "main".clone()])
+    let _ = d1_git(root.clone(), ["add", "-A"])
+    let _ = d1_git(root.clone(), ["commit", "--quiet", "-m", "chore: record the release migration baseline"])
+    let source_sha: str = d1_git(root.clone(), ["rev-parse", "HEAD"]).trim().clone()
+    let _ = d1_git(root.clone(), ["remote", "add", "origin", origin.clone()])
+    let push_res: ProcOutput = d1_run("git", ["-C", root.clone(), "push", "--quiet", "origin", "main"])
     assert push_res.success()
-    let _ = d1_git(root.clone(), ["update-ref".clone(), "refs/remotes/origin/main".clone(), source_sha.clone()])
+    let _ = d1_git(root.clone(), ["update-ref", "refs/remotes/origin/main", source_sha.clone()])
     (root, source_sha, base_sha)
 }
 
@@ -802,17 +802,17 @@ priv fn d1_serve_plan_n(listener: std.os.Fd, releases_json: str, content_status:
         if (try std.sys.Net.accept(listener)) is .Ok(conn) {
             let req = r13h_read_request(conn)
             let path: str = r13h_path_only(req.target.clone())
-            if path.contains("/contents/".clone()) {
+            if path.contains("/contents/") {
                 if content_status == 404u16 {
                     let body: [u8] = "{\"message\":\"Not Found\"}"
-                    r13h_respond(conn, 404u16, "application/json".clone(), body)
+                    r13h_respond(conn, 404u16, "application/json", body)
                 } else {
                     let body: [u8] = "{}"
-                    r13h_respond(conn, 200u16, "application/json".clone(), body)
+                    r13h_respond(conn, 200u16, "application/json", body)
                 }
             } else {
                 let body: [u8] = releases_json
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
+                r13h_respond(conn, 200u16, "application/json", body)
             }
             std.sys.Net.close_quiet(move conn)
             reqs += 1u64
@@ -831,16 +831,16 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, base_sha) = d1_seed_release_repo(base.clone())
         let cliff: str = d1_fake_cliff_script(base.clone())
-        let releases_json: str = d1_releases_json_one(100u64, "v0.1.7".clone(), false, false, true, "[]".clone())
+        let releases_json: str = d1_releases_json_one(100u64, "v0.1.7", false, false, true, "[]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener, releases_json.clone(), 404u16) }
-            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable".clone(), source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -849,11 +849,11 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
             .Err(err) => {
                 std.test.fail_msg("stable plan: ${err}")
                 ReleasePlan {
-                    schema: 0u32, channel: "".clone(), source_sha: "".clone(), version_floor: "".clone(),
-                    stable_floor: "".clone(), version_base_sha: "".clone(), version: "".clone(),
-                    tag: "".clone(), next_stable: "".clone(), previous_stable_tag: .None,
-                    previous_stable_source_sha: .None, notes_base_sha: "".clone(), notes_base_tag: .None,
-                    changelog_base_ref: "".clone(), reserved_beta: 0u64, active_draft: .None,
+                    schema: 0u32, channel: "", source_sha: "", version_floor: "",
+                    stable_floor: "", version_base_sha: "", version: "",
+                    tag: "", next_stable: "", previous_stable_tag: .None,
+                    previous_stable_source_sha: .None, notes_base_sha: "", notes_base_tag: .None,
+                    changelog_base_ref: "", reserved_beta: 0u64, active_draft: .None,
                     blocked_reason: .None,
                 }
             },
@@ -866,10 +866,10 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
         assert plan.next_stable == "0.1.8"
         assert plan.version_base_sha == base_sha
         assert plan.changelog_base_ref == base_sha
-        assert plan.previous_stable_tag == .Some("v0.1.7".clone())
+        assert plan.previous_stable_tag == .Some("v0.1.7")
         assert plan.previous_stable_source_sha == .Some(base_sha.clone())
         assert plan.notes_base_sha == base_sha
-        assert plan.notes_base_tag == .Some("v0.1.7".clone())
+        assert plan.notes_base_tag == .Some("v0.1.7")
         assert plan.blocked_reason is .None
         let plan_json: str = write_plan_json(plan)
         assert plan_json.contains("\"tag\": \"v0.1.8\"")
@@ -878,13 +878,13 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
         // Beta plan derives the next beta number from the derived stable version.
         let (listener2, port2) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener2) }
-        let cfg2 = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port2}", .None) {
+        let cfg2 = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port2}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let beta_result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener2, releases_json.clone(), 404u16) }
-            let res = compute_plan_remote(cfg2, root.clone(), "beta".clone(), source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg2, root.clone(), "beta", source_sha.clone(), cliff.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -893,12 +893,12 @@ test "D1 plan computes stable and beta releases over the loopback GitHub API" {
                 assert p.version == "0.1.8-beta.1"
                 assert p.tag == "v0.1.8-beta.1"
                 assert p.reserved_beta == 0u64
-                assert p.previous_stable_tag == .Some("v0.1.7".clone())
+                assert p.previous_stable_tag == .Some("v0.1.7")
             }
             .Err(err) => std.test.fail_msg("beta plan: ${err}"),
         }
         // Invalid inputs fail before any network call.
-        assert compute_plan_remote(cfg.clone(), root, "nightly".clone(), source_sha, cliff, .None) is .Err(_)
+        assert compute_plan_remote(cfg.clone(), root, "nightly", source_sha, cliff, .None) is .Err(_)
     }
 }
 
@@ -908,17 +908,17 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, base_sha) = d1_seed_first_release_repo(base.clone())
-        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0".clone())
+        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0")
 
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let stable_result: Result<ReleasePlan, str> = scope {
-            let server = fork { d1_serve_plan(listener, "[]".clone(), 404u16) }
-            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable".clone(), source_sha.clone(), cliff.clone(), .None)
+            let server = fork { d1_serve_plan(listener, "[]", 404u16) }
+            let res = compute_plan_remote(cfg.clone(), root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -927,11 +927,11 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
             .Err(err) => {
                 std.test.fail_msg("stable first plan: ${err}")
                 ReleasePlan {
-                    schema: 0u32, channel: "".clone(), source_sha: "".clone(), version_floor: "".clone(),
-                    stable_floor: "".clone(), version_base_sha: "".clone(), version: "".clone(),
-                    tag: "".clone(), next_stable: "".clone(), previous_stable_tag: .None,
-                    previous_stable_source_sha: .None, notes_base_sha: "".clone(), notes_base_tag: .None,
-                    changelog_base_ref: "".clone(), reserved_beta: 0u64, active_draft: .None,
+                    schema: 0u32, channel: "", source_sha: "", version_floor: "",
+                    stable_floor: "", version_base_sha: "", version: "",
+                    tag: "", next_stable: "", previous_stable_tag: .None,
+                    previous_stable_source_sha: .None, notes_base_sha: "", notes_base_tag: .None,
+                    changelog_base_ref: "", reserved_beta: 0u64, active_draft: .None,
                     blocked_reason: .None,
                 }
             },
@@ -949,13 +949,13 @@ test "D1 plan allows stable and beta first releases with the 0.1.0 migration bas
 
         let (listener2, port2) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener2) }
-        let cfg2 = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port2}", .None) {
+        let cfg2 = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port2}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let beta_result: Result<ReleasePlan, str> = scope {
-            let server = fork { d1_serve_plan(listener2, "[]".clone(), 404u16) }
-            let res = compute_plan_remote(cfg2, root.clone(), "beta".clone(), source_sha.clone(), cliff.clone(), .None)
+            let server = fork { d1_serve_plan(listener2, "[]", 404u16) }
+            let res = compute_plan_remote(cfg2, root.clone(), "beta", source_sha.clone(), cliff.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -978,18 +978,18 @@ test "D1 plan returns a blocked plan for an empty repeat once stable v0.1.0 is p
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, _) = d1_seed_first_release_repo(base.clone())
-        let _ = d1_git(root.clone(), ["tag".clone(), "v0.1.0".clone(), source_sha.clone()])
-        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0".clone())
-        let releases_json: str = d1_releases_json_one(100u64, "v0.1.0".clone(), false, false, true, "[]".clone())
+        let _ = d1_git(root.clone(), ["tag", "v0.1.0", source_sha.clone()])
+        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0")
+        let releases_json: str = d1_releases_json_one(100u64, "v0.1.0", false, false, true, "[]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan_n(listener, releases_json.clone(), 404u16, 1u64) }
-            let res = compute_plan_remote(cfg, root.clone(), "stable".clone(), source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg, root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -1013,17 +1013,17 @@ test "D1 plan allows stable v0.1.0 promotion after only a beta release exists" {
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, _) = d1_seed_first_release_repo(base.clone())
-        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0".clone())
-        let releases_json: str = d1_releases_json_one(101u64, "v0.1.0-beta.1".clone(), false, true, true, "[]".clone())
+        let cliff: str = d1_fake_cliff_version(base.clone(), "0.1.0")
+        let releases_json: str = d1_releases_json_one(101u64, "v0.1.0-beta.1", false, true, true, "[]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let result: Result<ReleasePlan, str> = scope {
             let server = fork { d1_serve_plan(listener, releases_json.clone(), 404u16) }
-            let res = compute_plan_remote(cfg, root.clone(), "stable".clone(), source_sha.clone(), cliff.clone(), .None)
+            let res = compute_plan_remote(cfg, root.clone(), "stable", source_sha.clone(), cliff.clone(), .None)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -1072,25 +1072,25 @@ priv fn d1_serve_cut(
             let body_info: str = std.text.from_utf8_lossy(req.body.view_of())
             if req.method == "GET" && path == "/repos/o/r/releases" {
                 let body: [u8] = releases_json
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
-            } else if req.method == "GET" && path.contains("/contents/".clone()) {
+                r13h_respond(conn, 200u16, "application/json", body)
+            } else if req.method == "GET" && path.contains("/contents/") {
                 let body: [u8] = "{\"message\":\"Not Found\"}"
-                r13h_respond(conn, 404u16, "application/json".clone(), body)
-            } else if req.method == "GET" && path.contains("/git/ref/tags/".clone()) {
+                r13h_respond(conn, 404u16, "application/json", body)
+            } else if req.method == "GET" && path.contains("/git/ref/tags/") {
                 let body: [u8] = "{\"ref\":\"refs/tags/v0.1.8\"}"
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
+                r13h_respond(conn, 200u16, "application/json", body)
             } else if req.method == "POST" && path == "/repos/o/r/releases" {
                 d1_write_text(create_capture, body_info)
-                let release: str = d1_release_json(42u64, "v0.1.8".clone(), true, false, false, "".clone(), "[]".clone())
+                let release: str = d1_release_json(42u64, "v0.1.8", true, false, false, "", "[]")
                 let body: [u8] = release
-                r13h_respond(conn, 201u16, "application/json".clone(), body)
-            } else if req.method == "POST" && path.contains("/actions/workflows/release-pipeline.yml/dispatches".clone()) {
+                r13h_respond(conn, 201u16, "application/json", body)
+            } else if req.method == "POST" && path.contains("/actions/workflows/release-pipeline.yml/dispatches") {
                 d1_write_text(dispatch_capture, body_info)
                 let body: [u8] = "{\"workflow_run_id\":99,\"html_url\":\"https://example.invalid/run/99\"}"
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
+                r13h_respond(conn, 200u16, "application/json", body)
             } else {
                 let body: [u8] = "{\"message\":\"unexpected route\"}"
-                r13h_respond(conn, 404u16, "application/json".clone(), body)
+                r13h_respond(conn, 404u16, "application/json", body)
             }
             std.sys.Net.close_quiet(move conn)
             reqs += 1u64
@@ -1105,19 +1105,19 @@ test "D1 cut creates tag-only commit, draft and pipeline dispatch over loopback 
         let base = std.r#test.TempDir.path(td).clone()
         let (root, source_sha, baseline_sha) = d1_seed_release_repo(base.clone())
         let cliff: str = d1_fake_cliff_script(base.clone())
-        let releases_json: str = d1_releases_json_one(100u64, "v0.1.7".clone(), false, false, true, "[]".clone())
+        let releases_json: str = d1_releases_json_one(100u64, "v0.1.7", false, false, true, "[]")
         let create_capture: str = "${base}/create.json"
         let dispatch_capture: str = "${base}/dispatch.json"
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let opts = CutOptions {
             root: root.clone(),
-            channel: "stable".clone(),
-            operation: "release".clone(),
+            channel: "stable",
+            operation: "release",
             sha: .Some(source_sha.clone()),
             version: .None,
             tag: .None,
@@ -1134,11 +1134,11 @@ test "D1 cut creates tag-only commit, draft and pipeline dispatch over loopback 
             .Ok(o) => o,
             .Err(err) => {
                 std.test.fail_msg("cut release: ${err}")
-                CutOutcome { tag: "".clone(), version: .None, release_id: 0u64, source_sha: .None, resumed: .None, dispatch: std.json.Value.Null }
+                CutOutcome { tag: "", version: .None, release_id: 0u64, source_sha: .None, resumed: .None, dispatch: std.json.Value.Null }
             },
         }
         assert outcome.tag == "v0.1.8"
-        assert outcome.version == .Some("0.1.8".clone())
+        assert outcome.version == .Some("0.1.8")
         assert outcome.release_id == 42u64
         assert outcome.source_sha == .Some(source_sha.clone())
         assert outcome.resumed == .Some(false)
@@ -1148,36 +1148,36 @@ test "D1 cut creates tag-only commit, draft and pipeline dispatch over loopback 
         assert outcome_json.contains("\"html_url\":\"https://example.invalid/run/99\"")
 
         // The tag was pushed only to the remote; main was not advanced.
-        let tags_origin: str = d1_git(root.clone(), ["ls-remote".clone(), "--tags".clone(), "origin".clone()])
+        let tags_origin: str = d1_git(root.clone(), ["ls-remote", "--tags", "origin"])
         assert tags_origin.contains("refs/tags/v0.1.8")
-        let origin_main: str = d1_git("${base}/origin.git".clone(), ["rev-parse".clone(), "main".clone()]).trim().clone()
+        let origin_main: str = d1_git("${base}/origin.git".clone(), ["rev-parse", "main"]).trim().clone()
         assert origin_main == source_sha
         assert baseline_sha != source_sha
-        let local_tags: str = d1_git(root.clone(), ["tag".clone(), "--list".clone()])
+        let local_tags: str = d1_git(root.clone(), ["tag", "--list"])
         assert local_tags.contains("v0.1.7")
         assert !local_tags.contains("v0.1.8")
 
         let created_body: str = d1_read(create_capture)
         let created_doc: std.json.Value = d1_parse_json(created_body)
-        assert ops_json_str(created_doc.clone(), "tag_name".clone()) == .Some("v0.1.8".clone())
-        assert ops_json_bool_local(created_doc.clone(), "draft".clone()) == .Some(true)
-        assert ops_json_bool_local(created_doc.clone(), "prerelease".clone()) == .Some(false)
+        assert ops_json_str(created_doc.clone(), "tag_name") == .Some("v0.1.8")
+        assert ops_json_bool_local(created_doc.clone(), "draft") == .Some(true)
+        assert ops_json_bool_local(created_doc.clone(), "prerelease") == .Some(false)
         let created_text: str = d1_read(create_capture)
         assert created_text.contains("\"body\":\"# ZeroDeck v0.1.8")
         assert created_text.contains("<!-- zerodeck-assets -->")
         assert created_text.contains("compare/v0.1.7...v0.1.8")
-        let target_commit: str = match ops_json_str(created_doc.clone(), "target_commitish".clone()) { .Some(v) => v, .None => "".clone() }
+        let target_commit: str = match ops_json_str(created_doc.clone(), "target_commitish") { .Some(v) => v, .None => "" }
         assert target_commit.len == 40u64
 
         let dispatch_body: str = d1_read(dispatch_capture)
         let dispatch_doc: std.json.Value = d1_parse_json(dispatch_body)
-        assert ops_json_str(dispatch_doc.clone(), "ref".clone()) == .Some("v0.1.8".clone())
+        assert ops_json_str(dispatch_doc.clone(), "ref") == .Some("v0.1.8")
         let inputs = match dispatch_doc.get_view("inputs") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
-        assert ops_json_str(inputs.clone(), "tag".clone()) == .Some("v0.1.8".clone())
-        assert ops_json_str(inputs.clone(), "release_id".clone()) == .Some("42".clone())
-        assert ops_json_str(inputs.clone(), "channel".clone()) == .Some("stable".clone())
-        assert ops_json_str(inputs, "operation".clone()) == .Some("release".clone())
-        assert ops_json_bool_local(dispatch_doc, "return_run_details".clone()) == .Some(true)
+        assert ops_json_str(inputs.clone(), "tag") == .Some("v0.1.8")
+        assert ops_json_str(inputs.clone(), "release_id") == .Some("42")
+        assert ops_json_str(inputs.clone(), "channel") == .Some("stable")
+        assert ops_json_str(inputs, "operation") == .Some("release")
+        assert ops_json_bool_local(dispatch_doc, "return_run_details") == .Some(true)
     }
 }
 
@@ -1194,7 +1194,7 @@ priv fn d1_serve_verify_prepare(listener: std.os.Fd, release_json: str) needs { 
     if (try std.sys.Net.accept(listener)) is .Ok(conn) {
         let _req = r13h_read_request(conn)
         let body: [u8] = release_json
-        r13h_respond(conn, 200u16, "application/json".clone(), body)
+        r13h_respond(conn, 200u16, "application/json", body)
         std.sys.Net.close_quiet(move conn)
     }
 }
@@ -1212,14 +1212,14 @@ test "D1 verify postconditions prepare and release with signed remote channel" {
         }
         d1_write_text("${root}/deploy/update/trusted-root.json", "{\"keys\":[\"${std.enc.hex_str(pk)}\"]}\n")
         let tag: str = "v1.2.3"
-        let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
-        let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
-        let digest: str = std.text.repeat("c".clone(), 64u64)
+        let managed_name: str = managed_asset_name(tag.clone(), "x86_64")
+        let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
+        let digest: str = std.text.repeat("c", 64u64)
         let doc: str = "{\"schema\":1,\"channel\":\"stable\",\"sequence\":7,\"expires\":4000000000,\"version\":\"1.2.3\",\"digest\":\"${digest}\",\"size\":30,\"build_id\":\"v1.2.3-build\",\"min_updater\":\"0.1.0\",\"target\":\"${tag}/${managed_name}\"}"
-        let digest_b: str = std.text.repeat("b".clone(), 64u64)
+        let digest_b: str = std.text.repeat("b", 64u64)
         let install: str = "{\"schema\":1,\"channel\":\"stable\",\"sequence\":7,\"expires\":4000000000,\"version\":\"1.2.3\",\"build_id\":\"v1.2.3-build\",\"tag\":\"${tag}\",\"manual\":{\"name\":\"${manual_name}\",\"digest\":\"${digest_b}\",\"size\":20},\"managed\":{\"name\":\"${managed_name}\",\"digest\":\"${digest}\",\"size\":30}}"
-        let doc_sig: str = match sign_bytes_hex(seed, doc) { .Ok(s) => "${s}\n", .Err(_) => "".clone() }
-        let install_sig: str = match sign_bytes_hex(seed, install) { .Ok(s) => "${s}\n", .Err(_) => "".clone() }
+        let doc_sig: str = match sign_bytes_hex(seed, doc) { .Ok(s) => "${s}\n", .Err(_) => "" }
+        let install_sig: str = match sign_bytes_hex(seed, install) { .Ok(s) => "${s}\n", .Err(_) => "" }
         let doc_path: str = "${base}/stable.json"
         let sig_path: str = "${base}/stable.json.sig"
         let install_path: str = "${base}/stable-install.json"
@@ -1230,32 +1230,32 @@ test "D1 verify postconditions prepare and release with signed remote channel" {
         d1_write_text(install_sig_path.clone(), install_sig)
 
         // prepare: draft with candidate.json passes; without candidate.json fails.
-        let draft_ok: str = d1_release_json(1u64, tag.clone(), true, false, false, "".clone(), "[{\"id\":2,\"name\":\"candidate.json\"}]".clone())
+        let draft_ok: str = d1_release_json(1u64, tag.clone(), true, false, false, "", "[{\"id\":2,\"name\":\"candidate.json\"}]")
         let (listener, port) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener) }
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port}", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let prep_res: Result<GithubRelease, str> = scope {
             let server = fork { d1_serve_verify_prepare(listener, draft_ok.clone()) }
-            let res = verify_postconditions(cfg.clone(), "prepare".clone(), tag.clone(), 1u64, "stable".clone(), root.clone())
+            let res = verify_postconditions(cfg.clone(), "prepare", tag.clone(), 1u64, "stable", root.clone())
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
         assert prep_res is .Ok(_)
 
         // release: published immutable + signed channel selecting the tag.
-        let published: str = d1_release_json(1u64, tag.clone(), false, false, true, "".clone(), "[]".clone())
+        let published: str = d1_release_json(1u64, tag.clone(), false, false, true, "", "[]")
         let (listener2, port2) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener2) }
-        let cfg2 = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port2}", .None) {
+        let cfg2 = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port2}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let rel_res: Result<GithubRelease, str> = scope {
             let server = fork { d1_serve_verify_release(listener2, published.clone(), doc_path.clone(), sig_path.clone(), install_path.clone(), install_sig_path.clone()) }
-            let res = verify_postconditions(cfg2.clone(), "release".clone(), tag.clone(), 1u64, "stable".clone(), root.clone())
+            let res = verify_postconditions(cfg2.clone(), "release", tag.clone(), 1u64, "stable", root.clone())
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -1268,16 +1268,16 @@ test "D1 verify postconditions prepare and release with signed remote channel" {
         }
 
         // A non-immutable published release fails before touching the channel.
-        let mutable: str = d1_release_json(1u64, tag.clone(), false, false, false, "".clone(), "[]".clone())
+        let mutable: str = d1_release_json(1u64, tag.clone(), false, false, false, "", "[]")
         let (listener3, port3) = r13h_listen_local()?
         defer { std.sys.Net.close_quiet(move listener3) }
-        let cfg3 = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:${port3}", .None) {
+        let cfg3 = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:${port3}", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let mut_res: Result<GithubRelease, str> = scope {
             let server = fork { d1_serve_verify_prepare(listener3, mutable.clone()) }
-            let res = verify_postconditions(cfg3, "release".clone(), tag.clone(), 1u64, "stable".clone(), root)
+            let res = verify_postconditions(cfg3, "release", tag.clone(), 1u64, "stable", root)
             let _ = std.tasks.Task.join_ok<()>(move server)
             res
         }
@@ -1301,21 +1301,21 @@ priv fn d1_serve_verify_release(
         if (try std.sys.Net.accept(listener)) is .Ok(conn) {
             let req = r13h_read_request(conn)
             let path: str = d1_path_only(req.target.clone())
-            if path.contains("/contents/stable.json.sig".clone()) {
+            if path.contains("/contents/stable.json.sig") {
                 let body: [u8] = d1_read(sig_path)
-                r13h_respond(conn, 200u16, "application/octet-stream".clone(), body)
-            } else if path.contains("/contents/stable-install.json.sig".clone()) {
+                r13h_respond(conn, 200u16, "application/octet-stream", body)
+            } else if path.contains("/contents/stable-install.json.sig") {
                 let body: [u8] = d1_read(install_sig_path)
-                r13h_respond(conn, 200u16, "application/octet-stream".clone(), body)
-            } else if path.contains("/contents/stable-install.json".clone()) {
+                r13h_respond(conn, 200u16, "application/octet-stream", body)
+            } else if path.contains("/contents/stable-install.json") {
                 let body: [u8] = d1_read(install_path)
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
-            } else if path.contains("/contents/".clone()) {
+                r13h_respond(conn, 200u16, "application/json", body)
+            } else if path.contains("/contents/") {
                 let body: [u8] = d1_read(doc_path)
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
+                r13h_respond(conn, 200u16, "application/json", body)
             } else {
                 let body: [u8] = release_json
-                r13h_respond(conn, 200u16, "application/json".clone(), body)
+                r13h_respond(conn, 200u16, "application/json", body)
             }
             std.sys.Net.close_quiet(move conn)
             reqs += 1u64
@@ -1327,21 +1327,21 @@ priv fn d1_serve_verify_release(
 
 test "D1 publish validates profile and source-sha before network" {
     provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls, trust_crypto.SodiumHost } {
-        let cfg = match ApiConfig.new("o/r", "test-token".clone(), "http://127.0.0.1:1", .None) {
+        let cfg = match ApiConfig.new("o/r", "test-token", "http://127.0.0.1:1", .None) {
             .Ok(c) => c,
             .Err(err) => { std.test.fail_msg(err); return },
         }
         let base_opts = PublishOptions {
             release_id: 1u64,
-            tag: "v1.2.3".clone(),
-            dist: ".".clone(),
+            tag: "v1.2.3",
+            dist: ".",
             publish: false,
             prerelease: false,
             from_draft: false,
             body_text: .None,
             immutable_confirmed: false,
-            profile: .Some("nightly".clone()),
-            source_sha: .Some(std.text.repeat("a".clone(), 40u64)),
+            profile: .Some("nightly"),
+            source_sha: .Some(std.text.repeat("a", 40u64)),
         }
         match publish_release(cfg.clone(), base_opts) {
             .Err(msg) => assert msg.contains("--profile must be pr or full"),
@@ -1349,14 +1349,14 @@ test "D1 publish validates profile and source-sha before network" {
         }
         let needs_sha = PublishOptions {
             release_id: 1u64,
-            tag: "v1.2.3".clone(),
-            dist: ".".clone(),
+            tag: "v1.2.3",
+            dist: ".",
             publish: false,
             prerelease: false,
             from_draft: false,
             body_text: .None,
             immutable_confirmed: false,
-            profile: .Some("full".clone()),
+            profile: .Some("full"),
             source_sha: .None,
         }
         match publish_release(cfg.clone(), needs_sha) {
@@ -1365,15 +1365,15 @@ test "D1 publish validates profile and source-sha before network" {
         }
         let bad_source = PublishOptions {
             release_id: 1u64,
-            tag: "v1.2.3".clone(),
-            dist: ".".clone(),
+            tag: "v1.2.3",
+            dist: ".",
             publish: false,
             prerelease: false,
             from_draft: false,
             body_text: .None,
             immutable_confirmed: false,
-            profile: .Some("pr".clone()),
-            source_sha: .Some("short".clone()),
+            profile: .Some("pr"),
+            source_sha: .Some("short"),
         }
         match publish_release(cfg, bad_source) {
             .Err(msg) => assert msg.contains("--source-sha must be a 40-character lowercase commit"),

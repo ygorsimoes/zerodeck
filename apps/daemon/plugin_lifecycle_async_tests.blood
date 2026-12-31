@@ -28,10 +28,10 @@ priv fn lca_chmod(path: str, mode: u32) needs { std.sys.Fs } {
 
 priv fn lca_coord(root: str, python_ready: bool) -> CallCoordinator needs { std.sys.Fs } {
     let coord = CallCoordinator.new()
-    coord.version = "0.1.7".clone()
-    coord.build_id = "lca".clone()
-    coord.invocation_id = "lca".clone()
-    coord.settings_json = "{}".clone()
+    coord.version = "0.1.7"
+    coord.build_id = "lca"
+    coord.invocation_id = "lca"
+    coord.settings_json = "{}"
     coord.filepicker_home = root.clone()
     coord.filepicker_roots = [root.clone()]
     coord.plugins = Vec.new<DiscoveredPlugin>()
@@ -80,15 +80,15 @@ priv fn lca_run_install(
     let workers = Vec.new_linear<PluginWorker>()
     let deadline_ns = now_ns + 8_000_000_000u64
     let ok = false
-    let reply = "".clone()
+    let reply = ""
     let jobs_run = move jobs
     let workers_run = move workers
     // Schedule directly through the same public job entry point the WS path uses.
     let key = replay.DedupKey {
-        scope: replay.SyncScope.Session("lca-install".clone()),
+        scope: replay.SyncScope.Session("lca-install"),
         id: 1u64,
-        route: "loader/install_plugin".clone(),
-        args_key: "[]".clone(),
+        route: "loader/install_plugin",
+        args_key: "[]",
     }
     start_plugin_install_job(mut jobs_run, mut coord, req, 1u64, key, 1u64, now_ns)
     let outs = Vec.new<OutboundWs>()
@@ -127,10 +127,10 @@ test "async local plugin install job completes without blocking the reactor" {
         let req = InstallRequest {
             url_or_path: zip.clone(),
             is_remote: false,
-            expected_name: .Some("FixturePlug".clone()),
-            expected_version: .Some("1.0.0".clone()),
+            expected_name: .Some("FixturePlug"),
+            expected_version: .Some("1.0.0"),
             sha256: .Some(sha.clone()),
-            install_type: "local".clone(),
+            install_type: "local",
             user_confirmed: true,
             directory_hint: .None,
         }
@@ -181,7 +181,7 @@ test "async remote install job streams and stages remote_binary asynchronously" 
                 let text_opt: Option<str> = try {
                     .Some(std.sys.Fs.read_text(port_file)?.trim().clone())
                 } catch {
-                    _ => .None,
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
                 }
                 if text_opt is .Some(text) {
                     if text.len() > 0u64 {
@@ -217,10 +217,10 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         let req = InstallRequest {
             url_or_path: "http://127.0.0.1:${http_port}/plugin.zip".clone(),
             is_remote: true,
-            expected_name: .Some("AsyncRemoteBin".clone()),
-            expected_version: .Some("1.0.0".clone()),
+            expected_name: .Some("AsyncRemoteBin"),
+            expected_version: .Some("1.0.0"),
             sha256: .Some(zip_sha),
-            install_type: "remote".clone(),
+            install_type: "remote",
             user_confirmed: false,
             directory_hint: .None,
         }

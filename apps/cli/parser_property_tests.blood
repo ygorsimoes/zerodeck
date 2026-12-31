@@ -113,9 +113,6 @@ priv fn cli_flag_fuzz_case(mut t: std.Tape) -> bool {
     for _ in 0u64..flag_count {
         let flag = flags[t.pick(flags.len())]
         args.push(flag.clone())
-        if flag == "--lines" || flag == "--follow" {
-            continue
-        }
     }
     match parse(args.view_of()) {
         .Ok(cmd) => known_command_name(cmd.name()),

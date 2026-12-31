@@ -10,10 +10,15 @@ if [[ ! -x "${helper_bin}" ]]; then
     echo "error: zerodeck-install binary not found at ${helper_bin}; build apps/installer first" >&2
     exit 1
 fi
+signer_bin="${ZERODECK_SIGNER_BIN:-$(dirname "${helper_bin}")/zerodeck-signer}"
+if [[ ! -x "${signer_bin}" ]]; then
+    echo "error: zerodeck-signer binary not found at ${signer_bin}; build apps/signer or set ZERODECK_SIGNER_BIN" >&2
+    exit 1
+fi
 
 # Compiled-binary presentation contracts: JSON purity, quiet summary semantics, --no-color on
 # every subcommand and CI/--no-color disabling ANSI on a color TTY.
-ZERODECK_INSTALL_BIN="${helper_bin}" python3 "${repo_root}/apps/installer/tests/cli_e2e.py"
+ZERODECK_INSTALL_BIN="${helper_bin}" ZERODECK_SIGNER_BIN="${signer_bin}" python3 "${repo_root}/apps/installer/tests/cli_e2e.py"
 
 tmp="$(mktemp -d "${TMPDIR:-/var/tmp}/zerodeck-w4-p112.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT

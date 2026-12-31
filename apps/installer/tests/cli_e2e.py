@@ -71,13 +71,17 @@ def run_pty(cmd, env, cwd):
 class InstallerCliE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.bin = Path(os.environ.get("ZERODECK_INSTALL_BIN", str(DEFAULT_BIN)))
+        install_env = os.environ.get("ZERODECK_INSTALL_BIN")
+        signer_env = os.environ.get("ZERODECK_SIGNER_BIN")
+        cls.bin = Path(install_env) if install_env is not None else DEFAULT_BIN
         if not cls.bin.is_file() or not os.access(cls.bin, os.X_OK):
+            if install_env is not None:
+                raise RuntimeError(f"configured ZERODECK_INSTALL_BIN not found or not executable: {cls.bin}")
             raise unittest.SkipTest(f"compiled installer not found at {cls.bin}")
-        cls.signer = Path(
-            os.environ.get("ZERODECK_SIGNER_BIN", str(cls.bin.parent / "zerodeck-signer"))
-        )
+        cls.signer = Path(signer_env) if signer_env is not None else (cls.bin.parent / "zerodeck-signer")
         if not cls.signer.is_file() or not os.access(cls.signer, os.X_OK):
+            if install_env is not None or signer_env is not None:
+                raise RuntimeError(f"compiled signer not found or not executable: {cls.signer}")
             raise unittest.SkipTest(f"compiled signer not found at {cls.signer}")
         cls.tmp = Path(tempfile.mkdtemp(prefix="zd-installer-cli-e2e."))
         cls.keys = cls.tmp / "keys.json"

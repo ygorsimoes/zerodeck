@@ -671,6 +671,8 @@ _bench-baseline profile label: _bench-build
     just _bench "{{ profile }}" "zerodeck" "all" "${out}"
     sizes="${out}/binary-sizes.txt"
     : > "${sizes}"
+    mkdir -p .blood/bin
+    {{ blood }} blood build --release "dev.main" -o ".blood/bin/zerodeck-dev" >/dev/null
     for pair in \
         "daemon.main:zerodeckd" \
         "controller.main:zerodeckctl" \
@@ -681,10 +683,9 @@ _bench-baseline profile label: _bench-build
         "signer.main:zerodeck-signer"; do
         entry="${pair%%:*}"
         name="${pair##*:}"
-        mkdir -p .blood/bin
         {{ blood }} blood build --release "${entry}" -o ".blood/bin/${name}" >/dev/null
         bytes="$(wc -c < ".blood/bin/${name}" | tr -d ' ')"
-        digest="$(sha256sum ".blood/bin/${name}" | awk '{print $1}')"
+        digest="$(".blood/bin/zerodeck-dev" sha256 ".blood/bin/${name}")"
         printf '%s\t%s\t%s\n' "${name}" "${bytes}" "${digest}" >> "${sizes}"
     done
     cat "${sizes}"

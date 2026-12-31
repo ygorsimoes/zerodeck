@@ -22,7 +22,7 @@ priv const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
 
 /// Exact page-side bootstrap script injected via `Runtime.evaluate`; kept inline because
 /// `steam_bundle` has `caps: []` (no `Fs`).
-priv const BOOTSTRAP_PAGE_JS: str = r#"function zerodeckBootstrap(page) {
+pub const BOOTSTRAP_PAGE_JS: str = r#"function zerodeckBootstrap(page) {
   const info = page.__zerodeckCef || {};
   const state = page.__zerodeckBootstrap;
   const mode = typeof page.__zerodeckQamMode === 'string' ? page.__zerodeckQamMode : '';

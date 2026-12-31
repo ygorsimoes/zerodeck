@@ -577,3 +577,91 @@ test "seeded tar chunk-boundary archive fuzz" (seed: u64, word: u64) {
         assert ok
     }
 }
+
+test "tar mapped errors preserve offending entry path and typeflag" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-tar-diag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let cases: [[u8; 2]; 2] = [[51u8, 0u8], [54u8, 0u8]]
+        let idx: u64 = 0u64
+        while idx < 2u64 {
+            let flag = cases[idx][0u64]
+            let expected_name: str = if flag == 51u8 { "dev" } else { "fifo" }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+            let header = make_header(expected_name.clone(), 0u64, flag, 0o644u32, "")
+            out.push_bytes(header.view_of())
+            let path = write_archive(td, "diag-${idx}.tar", finish_bytes(move out))?
+            let r = TarReader.open(path)?
+            defer TarReader.close(move r)
+            let saw = try {
+                let _ = r.next_entry()?
+                false
+            } catch {
+                TarError.UnsupportedType { name, flag: got } => {
+                    assert name == expected_name
+                    assert got == flag
+                    true
+                }
+                _ => false,
+            }
+            assert saw
+            idx += 1u64
+        }
+
+        let sparse_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        let sparse_header = make_header("sparse.bin", 0u64, 83u8, 0o644u32, "")
+        sparse_out.push_bytes(sparse_header.view_of())
+        let sparse_path = write_archive(td, "diag-sparse.tar", finish_bytes(move sparse_out))?
+        let rs = TarReader.open(sparse_path)?
+        defer TarReader.close(move rs)
+        let saw_sparse = try {
+            let _ = rs.next_entry()?
+            false
+        } catch {
+            TarError.SparseRejected { name } => {
+                assert name == "sparse.bin"
+                true
+            }
+            _ => false,
+        }
+        assert saw_sparse
+
+        let dup: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        append_entry(mut dup, "same.txt", 48u8, 0o644u32, std.bytes.of_str("a"))
+        append_entry(mut dup, "same.txt", 48u8, 0o644u32, std.bytes.of_str("b"))
+        let dup_path = write_archive(td, "diag-dup.tar", finish_bytes(move dup))?
+        let rd = TarReader.open(dup_path)?
+        defer TarReader.close(move rd)
+        let _ = rd.next_entry()?
+        let saw_dup = try {
+            let _ = rd.next_entry()?
+            false
+        } catch {
+            TarError.DuplicateEntry { path } => {
+                assert path == "same.txt"
+                true
+            }
+            _ => false,
+        }
+        assert saw_dup
+
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        append_entry(mut big, "big.bin", 48u8, 0o644u32, std.bytes.of_str("0123456789"))
+        let big_path = write_archive(td, "diag-big.tar", finish_bytes(move big))?
+        let limits = TarLimits { max_entry_bytes: 4u64, ..TarLimits.default() }
+        let rb = TarReader.open_with(big_path, limits)?
+        defer TarReader.close(move rb)
+        let saw_big = try {
+            let _ = rb.next_entry()?
+            false
+        } catch {
+            TarError.EntryTooLarge { path, .. } => {
+                assert path == "big.bin"
+                true
+            }
+            _ => false,
+        }
+        assert saw_big
+    }
+}

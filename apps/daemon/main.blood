@@ -1615,7 +1615,7 @@ pub fn main() needs {
         std.sys.Process.exit(code.to_u8())
         return
     }
-    let exit_code = provide { std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    let exit_code = provide { std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, storage.SafeFsHost, gateway_fetch.NativeTransport, tls.Disabled } {
         run_daemon(cfg)
     }
     if exit_code != 0i32 {

@@ -452,7 +452,7 @@ logs:
     docker compose logs -f zerodeckd
 # Start the runtime image, wait until healthy, probe /healthz and stop it
 [group('release')]
-smoke *flags="--build":
+smoke *flags="--build": _blood-build-dev
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .dev-homebrew
@@ -461,9 +461,28 @@ smoke *flags="--build":
         docker compose logs zerodeckd
         exit 1
     fi
-    curl -fsS --retry 5 --retry-connrefused --retry-delay 1 \
-        "http://127.0.0.1:${ZERODECK_PORT:-1337}/healthz"
-    echo
+    body=""
+    ok=0
+    for _ in 1 2 3 4 5; do
+        if [[ "{{ native }}" == "true" ]]; then
+            if body="$(./.blood/bin/zerodeck-dev http-get "http://127.0.0.1:${ZERODECK_PORT:-1337}/healthz")"; then
+                ok=1
+                break
+            fi
+        else
+            network="container:$(docker compose ps -q zerodeckd)"
+            if body="$(docker run --rm --network "${network}" \
+                --mount "type=bind,source=${PWD}/.blood/bin/zerodeck-dev,target=/zerodeck-dev,readonly" \
+                --entrypoint /zerodeck-dev "{{ blood_image }}" \
+                http-get "http://127.0.0.1:1337/healthz")"; then
+                ok=1
+                break
+            fi
+        fi
+        sleep 1
+    done
+    [[ "${ok}" -eq 1 ]] || { echo "smoke: /healthz probe failed" >&2; exit 1; }
+    printf '%s\n' "${body}"
     echo "smoke: zerodeckd is healthy"
 
 # Package manual/managed archives and SHA256SUMS into dist/ from a runtime image (host-native)
@@ -716,9 +735,11 @@ _check-runtime tag image:
         docker run --rm --user 0 --volume "${work}:/bootstrap" --entrypoint rm \
             "{{ image }}" -rf "$1" >/dev/null 2>&1 || true
     }
+    extract_layer=""
     cleanup() {
         local status=$?
         set +e
+        [[ -n "${extract_layer}" ]] && docker rm -f "${extract_layer}" >/dev/null 2>&1
         docker compose logs --no-color zerodeckd >"${work}/daemon.log" 2>&1
         if [[ "${status}" -ne 0 ]]; then
             echo "error: the packaged runtime check failed; container log follows" >&2
@@ -814,10 +835,18 @@ _check-runtime tag image:
 
     # Verify the ELF symbol-version ABI floor of the packaged binaries against the runtime base.
     # (`Dockerfile` also runs this gate on all 7 binaries inside `blood-builder`.)
-    mkdir -p "${work}/symbol-bins"
-    docker run --rm --entrypoint bash "{{ image }}" -c \
-        'tar -C / -cf - usr/local/bin/zerodeckd usr/local/bin/zerodeck usr/local/lib/zerodeck/bin/zerodeckctl usr/local/lib/zerodeck/bin/zerodeck-install usr/local/lib/zerodeck/bin/zerodeck-recover' \
-        | tar -C "${work}/symbol-bins" -xf -
+    mkdir -p "${work}/symbol-bins/usr/local/bin" "${work}/symbol-bins/usr/local/lib/zerodeck/bin"
+    extract_layer="$(docker create "{{ image }}")"
+    for bin_rel in \
+        usr/local/bin/zerodeckd \
+        usr/local/bin/zerodeck \
+        usr/local/lib/zerodeck/bin/zerodeckctl \
+        usr/local/lib/zerodeck/bin/zerodeck-install \
+        usr/local/lib/zerodeck/bin/zerodeck-recover; do
+        docker cp "${extract_layer}:/${bin_rel}" "${work}/symbol-bins/${bin_rel}"
+    done
+    docker rm "${extract_layer}" >/dev/null
+    extract_layer=""
     if [[ "{{ native }}" == "true" ]]; then
         just _check-symbol-floor \
             "${work}/symbol-bins/usr/local/bin/zerodeckd" \
@@ -896,6 +925,12 @@ _blood-build-bench:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
     {{ blood }} blood build --release bench.main -o .blood/bin/zerodeck-bench
+
+[private]
+_blood-build-dev:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build dev.main -o .blood/bin/zerodeck-dev
 
 [private]
 _blood-build:

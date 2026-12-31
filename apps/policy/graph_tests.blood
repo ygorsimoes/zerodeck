@@ -648,3 +648,43 @@ test "real repository package graph passes" {
         assert format_graph_human_ok(report.packages) == "check-graph: ok (45 packages)"
     }
 }
+
+test "policy matrix hygiene flags unused allowed_deps and cap ceilings" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-matrix-hygiene")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_write_file(root.clone(), "apps/cli/package.blood".clone(), gt_app_manifest("cli".clone()))
+        gt_write_file(
+            root.clone(),
+            "packages/terminal/package.blood".clone(),
+            "Package {\n    name: \"terminal\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n".clone(),
+        )
+        let errors: Vec<str> = check_matrix_hygiene(root)
+        assert gt_errors_contain(
+            errors.view_of(),
+            "apps/cli allowed_deps entry 'contracts' is unused by any package.blood dep/test_dep".clone(),
+        )
+        assert gt_errors_contain(
+            errors.view_of(),
+            "apps/cli cap_ceiling entry 'Env' is unused by its package.blood caps".clone(),
+        )
+        assert gt_errors_contain(
+            errors.view_of(),
+            "packages/terminal test_cap_ceiling entry 'Fs' is unused by its package.blood test_caps".clone(),
+        )
+        assert gt_errors_contain(
+            errors.view_of(),
+            "allowed_deps row 'apps/controller' has no matching package.blood".clone(),
+        )
+    }
+}
+
+test "real repository policy matrix has no unused allowed_deps or cap ceilings" {
+    provide { std.sys.SystemFs } {
+        let errors: Vec<str> = check_matrix_hygiene(".".clone())
+        if errors.len() > 0u64 {
+            std.test.fail_msg("stale policy matrix entries: ${std.text.join(errors.clone(), "; ")}")
+        }
+    }
+}

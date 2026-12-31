@@ -20,7 +20,6 @@ This directory contains templates and pinned inputs for the Blood release train 
 | `ZeroDeck-Install.desktop.in` | Launcher template; packaging pins the release tag. |
 | `ARCHIVE-README.md.in` | README template placed at the root of every manual archive. |
 | `ARCHIVE-DOCS-README.md.in` | Documentation index placed at `docs/README.md` inside every manual archive. |
-| `release-notes/body.md.tera` | Release-note body template rendered by `git-cliff`. |
 | `RELEASE.md` | The full release, signing, qualification and recovery runbook. |
 | `tests/` | Fixture and archive tests for the Blood release tooling. |
 
@@ -29,8 +28,9 @@ This directory contains templates and pinned inputs for the Blood release train 
 ```bash
 just dist v0.1.0                 # package both release archives into dist/
 just test-release-package dist/<archive>
-just check-release               # release entrypoint scripts, git-cliff baseline and apps/release tests
-just check-release-scripts       # release entrypoint, local-install, git-cliff and archive self-tests
+just check-release               # release entrypoint scripts and apps/release tests
+just check-release-scripts       # release entrypoint, local-install and archive self-tests
+just changelog <BASE> <HEAD>     # native conventional-commit changelog section (-- --release-notes for notes body)
 just check-release-versions      # declared version markers (zerodeck-release versions check)
 just docs-links                  # relative links, local anchors and required documentation
 just check-policy                # package graph, lock license policy, version markers and badge
@@ -40,7 +40,7 @@ just test-qualification          # packaged qualification harness on exact archi
 ```
 
 `just release -- …` dispatches the Blood `apps/release` subcommands (`versions`, `archive`,
-`assets`, `body`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`, `attest`,
+`assets`, `body`, `changelog`, `package`, `manifest`, `plan`, `cut`, `candidate`, `tag`, `publish`, `attest`,
 `verify`, `verify-descriptor`, `verify-channel`, `sign-channel`, `update-channels`, `provenance`,
 `qualify`, `verify-predicate`, `preview-prepare`, `preview-publish`, `preview-revoke`,
 `sign-preview-index`, `verify-preview-index`, `promote-image-aliases`, `docs-links`, `doctor`).

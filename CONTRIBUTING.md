@@ -56,7 +56,7 @@ guides. The [documentation map](docs/README.md) lists the canonical page for eve
 
 Docker is the default way to develop ZeroDeck. The `dev` stage of the root
 [`Dockerfile`](Dockerfile) (`zerodeck-dev:local`) provides Blood 0.0.28 with Clang/lld 21.1.8,
-Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, `git-cliff`, Playwright and `just`.
+Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, Playwright and `just`.
 The Blood-only image built from [`tools/blood/Dockerfile`](tools/blood/Dockerfile)
 (`zerodeck-blood-dev:0.0.28`) carries Blood 0.0.28, Clang/lld 21.1.8, Python 3.14, `git` and the
 glibc 2.36 link sysroot (the `release` stage adds `gh`); the `blood` CI job and the Blood release
@@ -250,7 +250,7 @@ that disagrees with the lock.
 
 - **Dependabot** opens weekly PRs (after a 7-day cooldown) for npm, pip, GitHub Actions and Docker
   base images. It does not bump the Blood toolchain, `just` or the pinned tools.
-- **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.28, just, git-cliff,
+- **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.28, just,
   ruff, pyright, pnpm, Playwright and gh) are bumped by hand: change the `ARG …_VERSION` and, for
   downloaded binaries, the matching `ARG …_SHA256_*` digest. The build fails closed on a mismatch.
   The duplicated `glibc-sysroot` stage and sysroot copy/rewrite block must stay in sync;

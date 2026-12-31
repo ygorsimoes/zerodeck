@@ -32,7 +32,7 @@ frontend bundle, or a managed build on anything other than `linux-x86_64`.
 from a reviewed `main` commit:
 
 1. `plan` derives the stable floor from tags, the migration baseline and published releases, then
-   uses `git-cliff` for the next version and changelog ranges.
+   uses the native Blood `pkg/git` changelog engine for the next version and changelog ranges.
 2. `cut` clones the source, bumps every version marker, synchronizes both lockfiles, prepends the
    changelog, commits and pushes **only the tag**, creates a draft with the same tag, and dispatches
    the pipeline at that tag. Any later draft PATCH resends `tag_name`; a body-only PATCH would make
@@ -275,10 +275,10 @@ just test-qualification   # requires linux/x86_64 and expected digests
 just ci
 ```
 
-`just check-release` runs the release entrypoint script checks, the git-cliff baseline and the
-`apps/release` suite (archive identity, qualification, channel signing, install manifest, preview
-publishing and release tooling). `just check-release-scripts` runs only the installation entrypoint
-and git-cliff shell checks, while `just check-release-versions` verifies declared version markers
+`just check-release` runs the release entrypoint script checks and the `apps/release` suite
+(archive identity, qualification, channel signing, install manifest, preview publishing, native
+changelog rendering and release tooling). `just check-release-scripts` runs only the installation
+entrypoint and archive self-test checks, while `just check-release-versions` verifies declared version markers
 with `zerodeck-release versions check`. `just docs-links` checks the repository documentation links,
 `just check-policy` enforces the package graph, license and version-marker policy through the Blood
 `zerodeck-policy` and `zerodeck-release` tools, and `just check` aggregates the Blood, Python,

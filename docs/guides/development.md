@@ -206,7 +206,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just lint` | `_blood-lint`, `_py-lint`, `_deps`, `_fe-lint` |
 | `just fmt` | `pnpm exec biome format --write frontend website` |
 | `just check-release` | `check-release-scripts` + `blood test --engine native apps/release` |
-| `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `git_cliff_baseline.sh`, `release.sh --self-test` |
+| `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `release.sh --self-test` |
 | `just check-release-versions` | `zerodeck-release versions check` |
 | `just lint-infra` | Blood pin check, toolchain pin sync, `zerodeck-policy sysroot-sync`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
 | `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and all `packages/lifecycle/*` packages (discovered from `package.blood`; does not consume `ci-package`) |

@@ -251,12 +251,12 @@ py-test-on version:
 py-matrix:
     for v in {{ python_versions }}; do just py-test-on "$v"; done
 
-# Release tooling: install/uninstall entrypoints, git-cliff baseline and Blood apps/release tests
+# Release tooling: install/uninstall entrypoints and Blood apps/release tests
 [group('ci')]
 check-release:
     {{ dev }} just _release-scripts
 
-# Release entrypoint, local-install, git-cliff baseline and archive-doc self-test checks
+# Release entrypoint, local-install and archive-doc self-test checks
 [group('ci')]
 check-release-scripts:
     {{ dev }} just _release-script-checks
@@ -280,6 +280,11 @@ check-release-versions:
 [group('release')]
 sync-release-locks:
     just _sync-release-locks
+
+# Render a native conventional-commit changelog section (pass `-- --release-notes` for the notes body)
+[group('release')]
+changelog from to *args:
+    just _changelog "{{ from }}" "{{ to }}" {{ args }}
 
 # Run the Blood release tool (`zerodeck-release --help` lists commands) in the pinned Blood dev image
 [group('release')]
@@ -1044,7 +1049,6 @@ _release-security-check:
 _release-script-checks:
     bash deploy/update/tests/entrypoints.sh
     bash deploy/update/tests/install-local-e2e.sh
-    bash deploy/update/tests/git_cliff_baseline.sh
     bash deploy/update/tests/release.sh --self-test
 
 [private]
@@ -1054,6 +1058,10 @@ _docs-links: _blood-build-release
 [private]
 _sync-release-locks: _blood-build-release
     {{ blood }} ./.blood/bin/zerodeck-release versions sync
+
+[private]
+_changelog from to *args: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release changelog --from "{{ from }}" --to "{{ to }}" {{ args }}
 
 [private]
 _check-release-versions: _blood-build-release
@@ -1138,8 +1146,6 @@ _toolchain-sync: _blood-build-release
     playwright="$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile)"
     expect "website @playwright/test catalog vs Dockerfile PLAYWRIGHT_VERSION" "${playwright}" \
         "$(sed -n 's/^  "@playwright\/test": \^//p' pnpm-workspace.yaml)"
-    expect "git-cliff in workflows vs Dockerfile GIT_CLIFF_VERSION" "$(sed -n 's/^ARG GIT_CLIFF_VERSION=//p' Dockerfile)" \
-        $(grep -rhoE 'git-cliff@[0-9][0-9.]*' .github | cut -d@ -f2)
     # Node.js tarball pin: tools/node-toolchain.env is the source for `scripts/dev` user-space
     # downloads and must match the ARGs checked by the frontend-build stage.
     node_env="tools/node-toolchain.env"

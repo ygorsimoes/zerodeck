@@ -189,7 +189,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` |
 | `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |
 | `just dev-smoke` | Runs `scripts/tests/dev-smoke.sh` (verifies build-only outputs, `/healthz`, `/readyz`, `/frontend/index.js`, `zd status`/`doctor`, graceful `SIGTERM`) |
-| `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-release versions check`, `tools/test-check-symbol-floor.py`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` harness), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
+| `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-policy symbol-floor`, `zerodeck-release versions check`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` `zerodeck-policy test-gate`), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
 | `just check-policy` | `_policy-check` + `zerodeck-release website badge --check` |
 | `just check-python` | `ruff`, strict `pyright`, and `unittest` for `hosts/python` |
 | `just py-test-on 3.10` | Python host unit tests in `python:3.10-slim-bookworm` |
@@ -206,12 +206,12 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just check-release` | `check-release-scripts` + `blood test --engine native apps/release` |
 | `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `git_cliff_baseline.sh`, `release.sh --self-test` |
 | `just check-release-versions` | `zerodeck-release versions check` |
-| `just lint-infra` | Blood pin check, stdlib tool unit tests, toolchain pin sync, `tools/check-sysroot-sync.sh`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
+| `just lint-infra` | Blood pin check, toolchain pin sync, `zerodeck-policy sysroot-sync`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
 | `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and all `packages/lifecycle/*` packages (discovered from `package.blood`; does not consume `ci-package`) |
 | `just test-recovery` | Native Blood suites for `apps/recover`, `recover_reader`, `journal` |
 | `just test-privileged` | Root-only Docker tests (privilege drop, `security_w4_p0_02_cwd_probe.sh`, full native suite) |
 | `just test-qualification` | Packaged archive qualification (requires root + archive env vars; `linux/x86_64`) |
-| `just fuzz [target] [sec]` | Run a Blood VM `--fuzz` campaign on one target (default `packages/runtime/ws_session` `60`) via `tools/fuzz-check.py` (fails on `executed=0`, `failed>0`, or `refused>0`) |
+| `just fuzz [target] [sec]` | Run a Blood VM `--fuzz` campaign on one target (default `packages/runtime/ws_session` `60`) via `zerodeck-policy fuzz-gate` (fails on `executed=0`, `failed>0`, or `refused>0`) |
 | `just fuzz-all [sec]` | Independently run `packages/platform/archives` (`--seeds 1:8` and `--fuzz <sec>s`) and `packages/runtime/ws_session` (`--fuzz <sec>s`), failing if any lane executes 0 tests, refuses, or fails |
 | `just perf` / `perf-workload` | Compatibility aliases that run the native `zerodeck-bench` smoke profile (`all` / `rpc`); `just bench-baseline` captures commit, binary digest and host metadata under `bench/results/` |
 | `just docs-links` | Check Markdown relative links, local fragments, and required pages |
@@ -230,7 +230,7 @@ In Blood `0.0.28`, `--seeds START:COUNT` and `--fuzz <sec>s` cannot be combined 
 `just fuzz-all` therefore runs both lanes for `packages/platform/archives` (which includes both
 seed-only and `(seed: u64, word: u64)` tape-fuzzed zip tests) and the `--fuzz` lane for
 `packages/runtime/ws_session` (including its `(seed: u64, word: u64)` frame split round-trip test)
-independently, using `tools/fuzz-check.py` to fail closed if any lane exits non-zero or reports
+independently, using `zerodeck-policy fuzz-gate` to fail closed if any lane exits non-zero or reports
 `executed=0`, `failed>0`, or `refused>0`.
 
 For benchmarks, the `blood` CI job runs `just bench-smoke`, appends the latest `report.md` (when
@@ -247,19 +247,16 @@ removed.
 |---|---|---|
 | `zerodeck-policy` (`apps/policy`) | `zerodeck-policy graph [--root <DIR>] [--json]` | Verifies the acyclic Blood package graph, `caps`, FFI/C-shim allowlist, `std.crypto` ban, and workspace policy |
 | `zerodeck-policy` (`apps/policy`) | `zerodeck-policy license [--root <DIR>] [--lock <PATH>] [--licenses <PATH>] [--json]` | Verifies `package.lock` and `package-licenses.json` against the SPDX license and pinned-origin policy (fail closed) |
+| `zerodeck-policy` (`apps/policy`) | `zerodeck-policy symbol-floor [--max-glibc X.Y] [--max-openssl X.Y.Z] [--max-glibcxx X.Y.Z\|none] <binary>...` | Enforces the ELF64 `GLIBC`/`OPENSSL`/`GLIBCXX` symbol-version ABI floor |
+| `zerodeck-policy` (`apps/policy`) | `zerodeck-policy sysroot-sync [--root <DIR>]` | Ensures the `glibc-sysroot` stage in `Dockerfile` and `tools/blood/Dockerfile` stay identical (run by `just lint-infra`) |
+| `zerodeck-policy` (`apps/policy`) | `zerodeck-policy test-gate ...` / `fuzz-gate ...` | Runs `blood test` lanes (reporting `BLOOD_TEST_SKIP_V1` skips) and fuzz/seed campaigns fail-closed |
 | `zerodeck-release` (`apps/release`) | `zerodeck-release versions check [root]` | Verifies declared version markers across `VERSION`, Blood manifests, Python, and frontend |
 | `zerodeck-release` (`apps/release`) | `zerodeck-release versions sync [root]` | Rewrites declared version markers from `VERSION` (`just sync-release-locks`) |
 | `zerodeck-release` (`apps/release`) | `zerodeck-release versions bump <root> <version>` | Bumps declared version markers (used by release automation) |
 
 Run them via `just check-policy`, `just check-release-versions`, `just sync-release-locks`, or
 `./scripts/dev check` (which builds `zerodeck-policy` and `zerodeck-release` into
-`<home>/bin` and runs all three checks). Two shell gates remain for infrastructure
-and ABI checks:
-
-- `tools/check-symbol-floor.sh` — ELF `GLIBC`/`OPENSSL`/`GLIBCXX` symbol-floor check (unit-tested
-  by `tools/test-check-symbol-floor.py`).
-- `tools/check-sysroot-sync.sh` — ensures the `glibc-sysroot` stage in `Dockerfile` and
-  `tools/blood/Dockerfile` stay identical (run by `just lint-infra`).
+`<home>/bin` and runs the graph, license, and version checks).
 
 ## Protocol DTO regeneration
 

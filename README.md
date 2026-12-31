@@ -78,7 +78,7 @@ More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/devel
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Current release binary (Blood `0.0.28`, Linux x86_64): **2.77 MiB** `zerodeckd`; startup latency and idle RSS re-measurements are pending ([performance budgets](docs/architecture/performance-budget.md)).
+- Current release binary (Blood `0.0.28`, Linux x86_64, unstripped): **3.04 MiB** `zerodeckd` (`3,192,112` bytes); smoke benchmark and full baseline methodology are documented in [performance budgets](docs/architecture/performance-budget.md).
 
 ## 🎮 Commands
 

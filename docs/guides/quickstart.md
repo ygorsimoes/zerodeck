@@ -26,9 +26,9 @@ Be realistic about what `./scripts/dev` can do on a freshly formatted Deck with 
   `libssl-dev`, and `git`. Installing only the Blood tarball in user space is not enough to link
   ZeroDeck.
 - **Prebuilt bundle path:** if your Deck has neither a native compiler toolchain nor Docker, build
-  on another Linux `x86_64` host (with Docker or native Blood `0.0.28`) and copy the `~7.4 MB`
-  runtime payload (`zerodeckd`, `zerodeck`, `zerodeckctl`, `hosts/python`, `frontend/dist`, and a
-  plugin fixture) to `~/.local/share/zerodeck/`. `./scripts/dev bootstrap` installs the pinned,
+  on another Linux `x86_64` host (with Docker or native Blood `0.0.28`) and copy the runtime payload
+  (`~7.74 MB` for the three binaries `zerodeckd`, `zerodeckctl`, `zerodeck`, plus `hosts/python`,
+  `frontend/dist`, and a plugin fixture) to `~/.local/share/zerodeck/`. `./scripts/dev bootstrap` installs the pinned,
   SHA-256-verified Blood tarball under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck` only after
   confirming the host compiler prerequisites (Clang >= 16, `lld`, `libssl-dev`, `libsodium-dev`).
   No prebuilt ZeroDeck release archive is published yet.
@@ -102,7 +102,7 @@ No root privileges are needed.
 | `zerodeck-frontend-build:local` | `~456 MB` displayed (`~115 MB` content) | Lightweight Node/pnpm image used by `./scripts/dev` for Docker frontend builds |
 | `zerodeck-blood-dev:0.0.28` | `~1.51 GB` displayed (`~388 MiB` content) | Blood-only `linux/amd64` image used by `./scripts/dev --docker` and `just check-blood` |
 | `zerodeck-dev:local` | `~4.03 GB` displayed (`~1.13 GB` content) | Full dev image for `just setup` / `just check` (`~5.5 GB` combined with Blood image before cache/volumes) |
-| Prebuilt runtime payload | `~7.4 MB` | `zerodeckd` (`2.77 MiB`), `zerodeckctl` (`2.59 MiB`), `zerodeck` (`1020 KiB`), Python host, `frontend/dist`; decimal MB, binaries measured on `0.0.28` |
+| Prebuilt runtime binaries | `~7.74 MB` (`7.38 MiB`) | Unstripped Blood `0.0.28` `--release` builds (`7d9749e`): `zerodeckd` (`3.04 MiB`), `zerodeckctl` (`3.04 MiB`), `zerodeck` (`1.30 MiB`); add `hosts/python` and built `frontend/dist` |
 
 ### What `./scripts/dev` does
 

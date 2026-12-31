@@ -127,7 +127,7 @@ blood test --engine native packages/runtime/ws_session
 blood lint                                    # advisory style checks only (not part of the gate)
 blood build daemon.main -o .blood/bin/zerodeckd  # build the daemon binary
 blood pkg fetch                               # populate the package cache when missing
-just check-policy                             # zerodeck-policy graph/license, versions check, symbol-floor tests, badge check
+just check-policy                             # zerodeck-policy graph/license/symbol-floor, versions check, badge check
 just check-release-versions                   # declared version markers (zerodeck-release versions check)
 just check-protocol                           # regenerate TS DTO files and diff against committed goldens
 just test-lifecycle                           # native suites: apps/installer, apps/recover, all packages/lifecycle/*
@@ -181,7 +181,7 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
   (`tools/blood/Dockerfile`) and `Dockerfile`'s `blood` stage are `linux/amd64` only. The Steam Deck
   is `x86_64`; use `DOCKER_DEFAULT_PLATFORM=linux/amd64 just check` on Apple Silicon.
 - Blood builds use Ubuntu 26.04 (Clang/lld 21.1.8, glibc 2.43, OpenSSL 3.5.5) and are gated by
-  `tools/check-symbol-floor.sh` (`readelf -V`) against the `debian:bookworm-slim` runtime floor
+  `zerodeck-policy symbol-floor` (ELF64 `pkg/binfmt` reader) against the `debian:bookworm-slim` runtime floor
   (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`).
 
 ### CI
@@ -197,7 +197,7 @@ for branch protection, with the `blood` job running the Blood verification.
 | Job | Recipe | Required on `main` |
 |---|---|:---:|
 | `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check` | ✅ |
-| `infra` | `just lint-infra` — toolchain pins, tool unit tests, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
+| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires `python-tests` matrix `3.10–3.13`) | ✅ |
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | runtime image build, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
@@ -229,11 +229,11 @@ suites on `apps/installer`, `apps/recover`, and all `packages/lifecycle/*`),
 candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
 signed metadata and bounded downloads before the host transaction.
 
-The `infra` job runs `just lint-infra` (Blood pin check, tool unit tests, glibc-sysroot sync,
+The `infra` job runs `just lint-infra` (Blood pin check, glibc-sysroot sync,
 compose config, actionlint, zizmor and hadolint) without building a dev image. The `blood` job runs
 `just check-blood`: `_blood-lint` (`_policy-check` = `zerodeck-policy graph`,
-`zerodeck-policy license`, `zerodeck-release versions check` and `tools/test-check-symbol-floor.py`,
-plus `blood check`), `_blood-test` (native **and** VM lanes via `tools/test-harness.py`),
+`zerodeck-policy license`, `zerodeck-policy symbol-floor` and `zerodeck-release versions check`,
+plus `blood check`), `_blood-test` (native **and** VM lanes via `zerodeck-policy test-gate`),
 `_dto-check` (44-file TS parity), `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check`
 (`deploy/update/tests/security_w4_install_manifest_binding.sh`). The local `just check-policy` recipe
 runs the same `_policy-check` plus the website badge check. `blood lint` is advisory only
@@ -254,7 +254,7 @@ that disagrees with the lock.
   ruff, pyright, pnpm, Playwright and gh) are bumped by hand: change the `ARG …_VERSION` and, for
   downloaded binaries, the matching `ARG …_SHA256_*` digest. The build fails closed on a mismatch.
   The duplicated `glibc-sysroot` stage and sysroot copy/rewrite block must stay in sync;
-  `tools/check-sysroot-sync.sh` (run by `just lint-infra`) fails if they diverge.
+  `zerodeck-policy sysroot-sync` (run by `just lint-infra`) fails if they diverge.
 - **Blood:** bump the single pin in [`tools/blood/toolchain.env`](tools/blood/toolchain.env) with
   `just blood-upgrade <version>` (see
   [Upgrading the pinned Blood toolchain](#upgrading-the-pinned-blood-toolchain)); never edit the
@@ -280,7 +280,7 @@ just blood-upgrade 0.0.28         # rewrite the pin, workspace.blood and the pro
 Then follow the printed next steps: rebuild both images (`just setup` or the two `docker build`
 commands), run `blood pkg update` in the new image, run
 `just release pin sync-licenses --force-hashes`, run `just check-blood`, `just check-policy` and
-`just lint-infra`, and regenerate the badge (`node website/scripts/generate-badge.mjs`). See
+`just lint-infra`, and regenerate the badge (`zerodeck-release website badge`). See
 [`tools/blood/README.md`](tools/blood/README.md#re-pinning-the-toolchain) for what the tool rewrites,
 skips and reports as leftovers.
 

@@ -11,7 +11,7 @@ the gate.
   `Dockerfile`'s `blood` stage by `just lint-infra`)
   - **Clang 21.1.8** (`>= 16` required by Blood for native codegen) and **lld 21.1.8**
   - **glibc 2.43** and **OpenSSL 3.5.5** at build time; emitted release binaries are gated by
-    `tools/check-symbol-floor.sh` (`readelf -V`) against the `debian:bookworm-slim` runtime floor
+    `zerodeck-policy symbol-floor` (ELF64 `pkg/binfmt` reader) against the `debian:bookworm-slim` runtime floor
     (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`)
   - **Python 3.14** (`>= 3.10` for Python host integration tests)
   - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
@@ -197,7 +197,10 @@ The package graph, license/source and version policy now live in Blood tools:
   and pinned source/hash metadata.
 - `zerodeck-release versions check` (`apps/release`) checks the declared version markers;
   `just sync-release-locks` runs `zerodeck-release versions sync` after a manual `VERSION` change.
-- `python3 tools/test-check-symbol-floor.py` runs the ELF symbol-floor fixtures.
+- `zerodeck-policy symbol-floor` (`apps/policy`) enforces the ELF64 `GLIBC`/`OPENSSL`/`GLIBCXX`
+  symbol-version ABI floor; its fixtures run with `blood test --engine native apps/policy`.
+- `zerodeck-policy sysroot-sync` (`apps/policy`) verifies the duplicated `glibc-sysroot` stage
+  and sysroot block stay in sync (run by `just lint-infra`).
 - `zerodeck-release pin check` verifies every Blood toolchain pin consumer matches
   `tools/blood/toolchain.env`; its unit tests live in `apps/release` and run with
   `blood test --engine native apps/release` (`just check-blood`). `just blood-pin-check` runs the
@@ -205,8 +208,7 @@ The package graph, license/source and version policy now live in Blood tools:
 
 Run them through `just check-policy` (also included in `just check` and `just check-blood`, with
 the required `blood` CI job running `just check-blood`). The tools build to `.blood/bin/zerodeck-policy`
-and `.blood/bin/zerodeck-release`; `tools/check-symbol-floor.sh` and
-`tools/check-sysroot-sync.sh` remain shell CI gates.
+and `.blood/bin/zerodeck-release`.
 
 ## Pre-1.0 Upgrade Discipline & Empirical Notes
 
@@ -220,24 +222,24 @@ Empirical Blood `0.0.28` behavior observed in this repository:
   `--seeds START:COUNT` and `--fuzz <sec>s` in one invocation. Seed-only `(seed: u64)` tests run
   with `--seeds` (and are skipped with `no matching tests` / exit `2` under `--fuzz`). Tests with
   `(seed: u64, word: u64)` or `(seed: u64, mut t: std.Tape)` run in the VM `--fuzz` lane.
-  `just fuzz-all` runs the lanes independently through `tools/fuzz-check.py`, failing closed on
+  `just fuzz-all` runs the lanes independently through `zerodeck-policy fuzz-gate`, failing closed on
   `executed=0`, `failed>0`, or `refused>0`.
 - **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.28` style advisories and is
   not part of CI gates.
 - **`BLOOD_OFFLINE=1` requires a warm cache:** run `blood pkg fetch` online once before offline
   `blood pkg fetch`, `blood check`, or `blood test`.
 - **Recursive test discovery:** `blood test` discovers `test` blocks in any subdirectory of the
-  target package. Plain `blood test` has no runtime skip state, so use `tools/test-harness.py` to
+  target package. Plain `blood test` has no runtime skip state, so use `zerodeck-policy test-gate` to
   surface and classify `BLOOD_TEST_SKIP_V1` runtime skips.
 
 ### Workaround Register
 
 | Workaround | Reason (Blood `0.0.28`) | Removal criterion |
 |---|---|---|
-| `tools/test-harness.py` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
-| Split `--seeds` / `--fuzz` lanes + `tools/fuzz-check.py` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
+| `zerodeck-policy test-gate` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
+| Split `--seeds` / `--fuzz` lanes + `zerodeck-policy fuzz-gate` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
 | `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.28` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
-| `BLOOD_TEST_VM=1` filtering in `tools/test-harness.py` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
+| `BLOOD_TEST_VM=1` filtering in `zerodeck-policy test-gate` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
 | Minimal ANSI canvas in `packages/terminal` | `pkg/tui` is not available offline in the pinned package cache | `pkg/tui` is pinned, license-reviewed, and available offline |
 | Bookworm glibc sysroot (`BLOOD_CC`, `BLOOD_DIRECT_LD=0`) | Host Ubuntu 26.04 glibc/OpenSSL exceeds the `debian:bookworm-slim` runtime ABI floor | Runtime base image meets or exceeds builder ABI floor, or Blood ships portable target linking |
 | Separate cache directories / `flock` serialization | Concurrent `blood` runs sharing one cache hit `source was superseded by a newer owner` or missing `k2/journal` | Blood adds safe concurrent cache locking |
@@ -310,4 +312,4 @@ After the upgrade, follow the printed next steps in this verified order:
    and any versioned size/timing numbers in docs. Re-run DTO parity if package APIs changed
    (currently 43 DTO files plus `index.ts`, 44 generated TS files).
 8. Update CI/smoke fixtures that hard-code the old Blood version, then regenerate the badge with
-   `node website/scripts/generate-badge.mjs`.
+   `zerodeck-release website badge`.

@@ -18,24 +18,26 @@ never gate a merge or a channel.
 | Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
 | Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
 
-## Current release binary sizes (Blood 0.0.26, Linux x86_64)
+## Current release binary sizes (Blood 0.0.28, Linux x86_64)
 
-All seven release binaries from the container build, measured on Linux x86_64 with Blood 0.0.26:
+All seven release binaries built inside `zerodeck-blood-dev:0.0.28` with
+`blood build --release <entry> -o <out>` (unstripped, matching `Dockerfile`) at commit
+`7d9749e0f362e85aaae315f41aa2c8997e887351` (previous Blood 0.0.26 measurements shown for reference):
 
-| Binary | Size |
-|---|---:|
-| `zerodeckd` | **3.02 MiB** |
-| `zerodeckctl` | **2.62 MiB** |
-| `zerodeck-release` | **2.39 MiB** |
-| `zerodeck-install` | **1.63 MiB** |
-| `zerodeck` | **991 KiB** |
-| `zerodeck-recover` | **426 KiB** |
-| `zerodeck-signer` | **337 KiB** |
+| Binary | Blood 0.0.28 | Bytes | Blood 0.0.26 (prior) |
+|---|---:|---:|---:|
+| `zerodeckd` | **3.04 MiB** | `3,192,112` | 3.02 MiB |
+| `zerodeckctl` | **3.04 MiB** | `3,185,168` | 2.62 MiB |
+| `zerodeck-release` | **3.70 MiB** | `3,876,128` | 2.39 MiB |
+| `zerodeck-install` | **2.12 MiB** | `2,223,832` | 1.63 MiB |
+| `zerodeck` | **1.30 MiB** | `1,359,672` | 991 KiB |
+| `zerodeck-recover` | **827 KiB** | `846,880` | 426 KiB |
+| `zerodeck-signer` | **747 KiB** | `765,040` | 337 KiB |
 
-Startup latency and idle PSS for the Blood 0.0.26 Linux x86_64 build were not captured with the
-current benchmark suite; do not invent replacement numbers. Capture the 0.0.26 and 0.0.28 baselines
-with `just bench-baseline` on the same host/cgroup (see Method) and commit only measured values with
-their recorded commit, binary digest and host fields.
+Stripping `zerodeckd` changes its size only from `3,192,112` to `3,192,104` bytes. Smoke-profile
+benchmark numbers (`startup`, `idle` with 1 echo plugin, `rpc`) run via `just bench-smoke`;
+capture matched multi-run baselines on the same host/cgroup with `just bench-baseline` (see Method)
+and commit only measured values with their recorded commit, binary digest and host fields.
 
 ## Budgets
 

@@ -39,6 +39,24 @@ test "test-gate classifies skip categories" {
     assert classify_skip("missing optional frobnitz daemon".clone()) == "other"
 }
 
+test "test-gate handles non-ASCII output around literal matches" {
+    assert gg_lit_at("caf€".clone(), 0u64, "caf".clone())
+    assert gg_lit_at("caf€".clone(), 3u64, "€".clone())
+    assert !gg_lit_at("caf€".clone(), 4u64, "€".clone())
+    assert !gg_lit_at("caf€".clone(), 0u64, "caf€!".clone())
+    assert classify_skip("requires caf€ §5.4 root privileges".clone()) == "root"
+    assert classify_skip("requires caf€ §5.4 linux".clone()) == "platform"
+
+    let sample: str = "demo.unicode §5.4 caf€ (depth 0, Direct) native\n  pass cases=1\ndemo_tests.blood:10: BLOOD_TEST_SKIP_V1 requires caf€ §5.4 non-root privileges\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    let allowed: std.Vec<str> = ["requires caf€ §5.4 non-root privileges".clone()]
+    let res: ProcessResult = tg_run_sample(sample, 0i32, false, allowed.view_of(), true)
+    assert res.exit_code == 0i32
+    assert res.unexpected.len() == 0u64
+    assert res.category_counts.root == 1u64
+    assert res.skipped[0u64].test_name == "demo.unicode §5.4 caf€"
+    assert res.skipped[0u64].reason == "requires caf€ §5.4 non-root privileges"
+}
+
 test "test-gate parses real qualification sample and rewrites counters" {
     let allowed: std.Vec<str> = tg_defaults()
     let res: ProcessResult = tg_run_sample(TG_QUALIFICATION_SAMPLE.clone(), 0i32, false, allowed.view_of(), true)

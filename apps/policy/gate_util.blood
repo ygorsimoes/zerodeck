@@ -97,11 +97,21 @@ pub fn gg_is_ws_byte(b: u8) -> bool {
 }
 
 /// True when `lit` occurs in `s` starting at byte index `at`.
+///
+/// Compares raw bytes so scanning output containing non-ASCII text never slices inside a
+/// multi-byte UTF-8 sequence.
 pub fn gg_lit_at(s: str, at: u64, lit: str) -> bool {
     if at > s.len || lit.len > s.len - at {
         return false
     }
-    s[at..at + lit.len] == lit
+    let i: u64 = 0u64
+    while i < lit.len {
+        if s.byte(at + i) != lit.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Parses an integer option value, returning the old CLI diagnostic on failure.

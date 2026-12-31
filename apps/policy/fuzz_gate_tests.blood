@@ -40,6 +40,13 @@ test "fuzz-gate parses real archives and ws_session summaries plus ANSI output" 
     }
 }
 
+test "fuzz-gate finds seed-only skips in non-ASCII output" {
+    let text: str = "skipped s€ance §5.4 caf€ reader: seed only; use --seeds START:COUNT\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=19 refused=0\n"
+    let names: Vec<str> = find_seed_only_skips(text)
+    assert names.len() == 1u64
+    assert names[0u64] == "s€ance §5.4 caf€ reader"
+}
+
 test "fuzz-gate accepts passing runs and rejects seed-only refusals and empty selections" {
     let ok: FuzzEval = evaluate_fuzz_output(FG_ARCHIVES_FUZZ_OK.clone(), 0i32, "packages/platform/archives (fuzz)".clone())
     assert ok.ok

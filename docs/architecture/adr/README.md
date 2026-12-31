@@ -34,6 +34,7 @@ and what it costs, so a later change can either follow it or supersede it explic
 | [0023](0023-tls-and-crypto-boundary.md) | Keep OpenSSL 3 and libsodium instead of `pkg/tls/awslc` and `pkg/crypto/awslc` | Security and TLS | Accepted |
 | [0024](0024-native-dns-resolver.md) | Keep the native async DNS resolver shim (`dns_native`) | Networking | Accepted |
 | [0025](0025-kept-custom-codecs-and-boundaries.md) | Kept-custom codecs and low-level OS boundaries | Platform and runtime | Accepted |
+| [0026](0026-website-web-stack.md) | Keep the modern web stack for `website/` (`EXT-16` / `EXT-19`) | Documentation website | Accepted |
 
 ## Related references
 

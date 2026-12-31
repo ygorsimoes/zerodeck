@@ -53,7 +53,8 @@ cd zerodeck
 ./scripts/dev
 ```
 
-`./scripts/dev` builds `zerodeckd`, `zerodeck`, `zerodeckctl` and `frontend/dist`, installs the
+`./scripts/dev` (backed by the native Blood dev CLI in `apps/dev`) builds `zerodeckd`, `zerodeck`,
+`zerodeckctl` and `frontend/dist`, installs the
 `ci-echo` demo plugin, runs a Steam/CEF preflight line, writes `./.dev-home/dev.env` and
 `./.dev-home/bin/zd`, and launches `zerodeckd` on `127.0.0.1:1337`. It requires no root, keeps dev
 state in gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common commands and flags:

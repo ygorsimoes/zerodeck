@@ -573,33 +573,57 @@ test "live daemon WS plugin install/list/disable/enable/uninstall with fixture z
     }
 }
 
-priv fn w_copy_script(src: str, dest: str, replacement: Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let raw = std.sys.Fs.read(src)?
-    let text = std.bytes.to_str(raw.view_of())?
-    let script = match replacement {
-        .Some(value) => text.replace("__ROOT__", value),
-        .None => text,
+priv fn w_build_fixture(pkg_dir: str, entry: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let abs_dest: str = dest.clone()
+    let cmd = std.sys.command("blood".clone())
+    std.sys.in_dir(mut cmd, pkg_dir.clone())
+    std.sys.arg(mut cmd, "build".clone())
+    std.sys.arg(mut cmd, "--offline".clone())
+    std.sys.arg(mut cmd, entry.clone())
+    std.sys.arg(mut cmd, "-o".clone())
+    std.sys.arg(mut cmd, abs_dest)
+    let out = std.sys.Process.run_status(cmd)?
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
     }
-    let bytes = std.bytes.of_str(script)
-    std.sys.Fs.write(dest.clone(), bytes.clone())?
+    assert ok
     w_chmod(dest, 0o755u32)
-    bytes
 }
 
-priv fn w_python_ok(python_bin: str, script: str, arg: str) -> bool needs { std.sys.Process } {
-    let argv = Vec.with_capacity<str>(4u64)
-    argv.push(python_bin.clone())
-    argv.push("-c".clone())
-    argv.push(script.clone())
-    argv.push(arg.clone())
-    let cmd = std.sys.argv_command(argv)
-    cmd.stdout = std.sys.Stream.Null
-    cmd.stderr = std.sys.Stream.Null
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => match out.status {
-            .Code { code } => code == 0u8,
-            _ => false,
-        },
+priv fn w_json_field_raw(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.to_owned().encode(),
+        .None => "null".clone(),
+    }
+}
+
+priv fn w_expire_admin_plan(plan_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(plan_path.clone())
+    let text = match text_opt {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let d = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let now = admin_now_secs().to_i64()
+    let created = now - 400i64
+    let expires = now - 100i64
+    let updated = "{\"schema\":1,\"id\":${w_json_field_raw(d.clone(), "id")},\"operation_id\":${w_json_field_raw(d.clone(), "operation_id")},\"action\":${w_json_field_raw(d.clone(), "action")},\"from\":${w_json_field_raw(d.clone(), "from")},\"target\":${w_json_field_raw(d.clone(), "target")},\"source_generation\":${w_json_field_raw(d.clone(), "source_generation")},\"source_anchor\":${w_json_field_raw(d.clone(), "source_anchor")},\"authorization\":${w_json_field_raw(d.clone(), "authorization")},\"created_at\":${created},\"expires_at\":${expires},\"authorized_at\":${w_json_field_raw(d.clone(), "authorized_at")},\"consumed\":${w_json_field_raw(d, "consumed")}}"
+    match (try std.sys.Fs.write(plan_path, std.bytes.of_str(updated))) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn w_write_stale_operation(op_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = admin_now_secs().to_i64()
+    let started = now - 901i64
+    let op = "{\"schema\":1,\"id\":\"33333333-3333-4333-8333-333333333333\",\"plan_id\":\"11111111-1111-4111-8111-111111111111\",\"action\":{\"kind\":\"switch\",\"target\":{\"kind\":\"stable\"}},\"phase\":\"applying\",\"progress\":null,\"message\":null,\"started_at\":${started},\"finished_at\":null,\"error\":null}"
+    match (try std.sys.Fs.write(op_path, std.bytes.of_str(op))) {
+        .Ok(()) => true,
         .Err(_) => false,
     }
 }
@@ -612,9 +636,10 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
         let cfg = w_make_config(root.clone(), "http://127.0.0.1:8080".clone(), true)
         w_prepare_dirs(root.clone(), cfg.clone())
         let controller = "${root}/bin/zerodeckctl"
-        let _ = w_copy_script("tests/fixtures/plugins/fake_admin_controller.py", controller.clone(), .None)?
+        w_build_fixture("tests/fixtures/plugins/fake_admin_controller", "fake_admin_controller.main", controller.clone())?
         let systemctl = "${root}/bin/fake-systemctl"
-        let _ = w_copy_script("tests/fixtures/plugins/fake_systemctl.py", systemctl.clone(), .Some(root.clone()))?
+        w_build_fixture("tests/fixtures/plugins/fake_systemctl", "fake_systemctl.main", systemctl.clone())?
+        std.sys.Fs.write("${systemctl}.root", std.bytes.of_str(root.clone()))?
 
         provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
@@ -691,8 +716,7 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
             assert !(std.sys.Fs.exists("${root}/state/admin-apply.env")? is true)
 
             // an expired plan is rejected by the admin window before apply
-            let expired_script = "import json,sys,time; p=sys.argv[1]; d=json.load(open(p)); d['created_at']=int(time.time())-400; d['expires_at']=int(time.time())-100; open(p,'w').write(json.dumps(d))"
-            assert w_python_ok(cfg.python_bin.clone(), expired_script.clone(), plan_path.clone())
+            assert w_expire_admin_plan(plan_path.clone())
             let apply_expired = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 7u64, "zerodeck/system/apply", "[\"11111111-1111-4111-8111-111111111111\"]")
             assert w_json_error_name(apply_expired) == "AdminRejected"
             assert apply_expired.contains("expired")
@@ -746,8 +770,7 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
             assert st4.contains("\"pending_plan\":null")
 
             // a 900 s old uncommitted operation projects as Failed by the pure admin window
-            let lease_script = "import json,sys,time; p=sys.argv[1]; now=int(time.time()); op={'schema':1,'id':'33333333-3333-4333-8333-333333333333','plan_id':'11111111-1111-4111-8111-111111111111','action':{'kind':'switch','target':{'kind':'stable'}},'phase':'applying','progress':None,'message':None,'started_at':now-901,'finished_at':None,'error':None}; open(p,'w').write(json.dumps(op))"
-            assert w_python_ok(cfg.python_bin.clone(), lease_script.clone(), "${root}/state/admin-operation.json")
+            assert w_write_stale_operation("${root}/state/admin-operation.json")
             let st5 = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 15u64, "zerodeck/system/status", "[]")
             assert st5.contains("\"phase\":\"failed\"")
             assert st5.contains("lease expired")

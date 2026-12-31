@@ -44,17 +44,59 @@ priv fn json_flags_empty(v: std.json.Value) -> bool {
     }
 }
 
+priv fn resolve_or_build_bench_bin(root: str) -> Result<str, BenchError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("ZERODECK_BENCH_BIN") is .Some(override_bin) {
+        if override_bin.len() > 0u64 {
+            match (try std.sys.Fs.exists(override_bin.clone())) {
+                .Ok(true) => return match (try std.sys.Fs.resolve(override_bin.clone())) {
+                    .Ok(p) => .Ok(p),
+                    .Err(_) => .Ok(override_bin),
+                },
+                _ => {}
+            }
+        }
+    }
+    match (try std.sys.Fs.exists(".blood/bin/zerodeck-bench")) {
+        .Ok(true) => match (try std.sys.Fs.resolve(".blood/bin/zerodeck-bench")) {
+            .Ok(p) => return .Ok(p),
+            .Err(_) => return .Ok(".blood/bin/zerodeck-bench".clone()),
+        },
+        _ => {}
+    }
+    let local_bin: str = "${root}/zerodeck-bench"
+    match (try std.sys.Fs.exists(local_bin.clone())) {
+        .Ok(true) => return .Ok(local_bin),
+        _ => {}
+    }
+    let cmd = std.sys.command("blood".clone())
+    std.sys.arg(mut cmd, "build".clone())
+    std.sys.arg(mut cmd, "--offline".clone())
+    std.sys.arg(mut cmd, "bench.main".clone())
+    std.sys.arg(mut cmd, "-o".clone())
+    std.sys.arg(mut cmd, local_bin.clone())
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => {
+                if code == 0u8 {
+                    return .Ok(local_bin)
+                }
+                .Err(BenchError.new(.Lifecycle, "blood build bench.main failed (exit ${code}): ${out.stderr}"))
+            }
+            _ => .Err(BenchError.new(.Lifecycle, "blood build bench.main terminated abnormally")),
+        },
+        .Err(err) => .Err(BenchError.new(.Lifecycle, "cannot run blood build bench.main: ${err.kind}")),
+    }
+}
+
 priv fn fake_daemon_wrapper(
     root: str,
     label: str,
     mode: str,
-) -> Result<str, BenchError> needs { std.sys.Fs } {
+) -> Result<str, BenchError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let script_path: str = "${root}/fake-${label}"
-    let fake_py: str = match (try std.sys.Fs.resolve("bench/tests/fake_daemon.py")) {
-        .Ok(p) => p,
-        .Err(err) => return .Err(BenchError.new(.Lifecycle, "cannot resolve fake_daemon.py: ${err.kind}")),
-    }
-    let script: str = "#!/bin/sh\nexec python3 '${fake_py}' --mode ${mode} \"$@\"\n"
+    let bench_bin: str = resolve_or_build_bench_bin(root)?
+    let script: str = "#!/bin/sh\nexec '${bench_bin}' fake-daemon --mode ${mode} \"$@\"\n"
     let bytes: [u8] = script
     match (try std.sys.Fs.write_durable(script_path.clone(), bytes, .Stable)) {
         .Ok(()) => {}

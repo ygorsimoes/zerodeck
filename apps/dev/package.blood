@@ -1,0 +1,21 @@
+/// `dev`: Blood developer CLI (`zerodeck-dev`).
+///
+/// Replaces the former Bash developer workflow (`scripts/dev.sh` and
+/// `scripts/lib/dev-{terminal,runtime,build,doctor}.sh`) with a native Blood binary.
+/// `scripts/dev` and `scripts/dev.sh` remain thin POSIX bootstrap shims that fetch/verify the
+/// pinned Blood toolchain on bare hosts and then build/exec `zerodeck-dev`.
+///
+/// Uses `packages/platform/hash` for SHA-256 cache fingerprints, workspace state IDs and the
+/// `sha256` utility subcommand; `std.sys.Net` for loopback HTTP/1.1 readiness probes and the
+/// `http-get` utility subcommand; and `std.sys.Fs` for direct frontend source staging (no `tar`).
+Package {
+    name: "dev"
+    version: "0.1.0"
+    entry: "dev.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Tty]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "hash", caps: [] }
+    ]
+}

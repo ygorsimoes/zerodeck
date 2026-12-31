@@ -31,9 +31,14 @@ and what it costs, so a later change can either follow it or supersede it explic
 | [0019](0019-preview-publication.md) | Manual preview publication and signed index | Previews | Accepted |
 | [0021](0021-native-qam-adapter.md) | The native QAM adapter is a reversible contract over Steam's UI | Steam UI | Accepted |
 | [0022](0022-qam-admin-authorization.md) | QAM administration requires authorization outside the Steam page | Security and QAM | Accepted |
+| [0023](0023-tls-and-crypto-boundary.md) | Keep OpenSSL 3 and libsodium instead of `pkg/tls/awslc` and `pkg/crypto/awslc` | Security and TLS | Accepted |
+| [0024](0024-native-dns-resolver.md) | Keep the native async DNS resolver shim (`dns_native`) | Networking | Accepted |
+| [0025](0025-kept-custom-codecs-and-boundaries.md) | Kept-custom codecs and low-level OS boundaries | Platform and runtime | Accepted |
+| [0026](0026-website-web-stack.md) | Keep the modern web stack for `website/` (`EXT-16` / `EXT-19`) | Documentation website | Accepted |
 
 ## Related references
 
+- [Blood catalog and language survey](../blood-catalog.md) — snapshot of `std`/`pkg` utilization and language constructs.
 - [Compatibility matrix](../compatibility-matrix.md) — current tested behavior.
 - [Threat model](../threat-model.md) — assets, trust boundaries and residual risks.
 - [Release runbook](../../../deploy/update/RELEASE.md) — operational contract for the release train.

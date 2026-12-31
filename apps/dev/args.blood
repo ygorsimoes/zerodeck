@@ -1,0 +1,495 @@
+/// CLI argument parsing, subcommand validation and usage text for `zerodeck-dev`.
+namespace dev
+
+/// Exit status constants shared by all `zerodeck-dev` commands.
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERROR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Runtime backend selection for dev builds and diagnostics.
+@derive(Eq)
+pub enum RuntimeMode {
+    Auto,
+    Docker,
+    Native,
+}
+
+/// Color policy requested on the command line.
+@derive(Eq)
+pub enum ColorFlag {
+    Auto,
+    Never,
+    Force,
+}
+
+/// Top-level `zerodeck-dev` subcommands.
+@derive(Eq)
+pub enum Subcommand {
+    Run,
+    Setup,
+    Bootstrap,
+    Doctor,
+    Logs,
+    Clean,
+    Check,
+    /// Computes the lowercase SHA-256 hex digest of a file (EXT-15).
+    Sha256,
+    /// Performs a loopback HTTP/1.1 GET probe (EXT-15).
+    HttpGet,
+    Help,
+}
+
+/// Parsed command-line options for `zerodeck-dev`.
+pub struct DevOptions {
+    pub subcmd: Subcommand,
+    pub root: str,
+    pub home_dir: str,
+    pub home_set: bool,
+    pub port: u16,
+    pub port_set: bool,
+    pub mode: RuntimeMode,
+    pub mode_set: bool,
+    pub docker_set: bool,
+    pub native_set: bool,
+    pub build_frontend: bool,
+    pub demo_plugin: bool,
+    pub cef_check: bool,
+    pub build_only: bool,
+    pub force_rebuild: bool,
+    pub check_only: bool,
+    pub follow: bool,
+    pub yes: bool,
+    pub color_flag: ColorFlag,
+    pub no_color_flag: bool,
+    /// Positional arguments for utility subcommands (`sha256`, `http-get`).
+    pub extra_args: Vec<str>,
+    /// Optional HTTP request headers (`Name: Value`) for `http-get`.
+    pub headers: Vec<str>,
+    /// Print HTTP status code instead of body for `http-get`.
+    pub status_only: bool,
+}
+
+/// Structured usage error returned by `parse_args`.
+pub struct UsageError {
+    pub message: str,
+}
+
+/// Converts a `RuntimeMode` to its CLI label (`auto`, `docker`, `native`).
+pub fn RuntimeMode.as_str(mode: RuntimeMode) -> str {
+    match mode {
+        .Auto => "auto",
+        .Docker => "docker",
+        .Native => "native",
+    }
+}
+
+/// Converts a `Subcommand` to its canonical name.
+pub fn Subcommand.as_str(subcmd: Subcommand) -> str {
+    match subcmd {
+        .Run => "run",
+        .Setup => "setup",
+        .Bootstrap => "bootstrap",
+        .Doctor => "doctor",
+        .Logs => "logs",
+        .Clean => "clean",
+        .Check => "check",
+        .Sha256 => "sha256",
+        .HttpGet => "http-get",
+        .Help => "help",
+    }
+}
+
+/// Full usage text matching the canonical `./scripts/dev --help` reference.
+pub fn usage_text() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Usage:\n")
+    b.push_str("  ./scripts/dev [GLOBAL OPTIONS] [run|setup|bootstrap|doctor|logs|clean|check] [OPTIONS]\n")
+    b.push_str("  ./scripts/dev [run] [options]      build, prepare and run ZeroDeck locally\n")
+    b.push_str("  ./scripts/dev setup [options]      prepare toolchain, cache, binaries, frontend and dev home\n")
+    b.push_str("  ./scripts/dev bootstrap [options]  resolve or install a runtime without root, then build and run\n")
+    b.push_str("  ./scripts/dev doctor [options]     show a grouped environment diagnostics report\n")
+    b.push_str("  ./scripts/dev logs [-f]            show (or follow) the dev daemon log\n")
+    b.push_str("  ./scripts/dev clean [--yes]        stop the dev daemon and remove the dev home\n")
+    b.push_str("  ./scripts/dev check                run blood check and available policy gates\n")
+    b.push_str("  ./scripts/dev --help               show this help\n\n")
+    b.push_str("Entry point:\n")
+    b.push_str("  ./scripts/dev is the canonical command backed by the Blood dev CLI (apps/dev, zerodeck-dev).\n")
+    b.push_str("  ./scripts/dev.sh is an equivalent bootstrap alias; both accept the same arguments.\n\n")
+    b.push_str("Global options (accepted before or after the subcommand, by every subcommand):\n")
+    b.push_str("  --root DIR          Repository root containing workspace.blood (default: script parent)\n")
+    b.push_str("  --home DIR          Dev home directory (default: <repo>/.dev-home when writable,\n")
+    b.push_str("                      otherwise $${XDG_STATE_HOME:-$$HOME/.local/state}/zerodeck/workspaces/<id>/dev-home)\n")
+    b.push_str("  --no-color          Disable developer terminal styling (also: NO_COLOR=1)\n")
+    b.push_str("  --color             Force developer terminal styling even when stdout is not a terminal\n")
+    b.push_str("  -h, --help          Show this help\n\n")
+    b.push_str("Run/setup/bootstrap options:\n")
+    b.push_str("  --port N            Loopback port for zerodeckd (default: 1337 or $$SERVER_PORT)\n")
+    b.push_str("  --no-frontend       Skip building frontend/dist (run, setup, bootstrap)\n")
+    b.push_str("  --no-demo-plugin    Do not install the ci-echo fixture into <home>/plugins\n")
+    b.push_str("  --no-cef-check      Skip the Steam/CEF preflight line before launch\n")
+    b.push_str("  --force-rebuild     Rebuild binaries and frontend even when up to date\n")
+    b.push_str("  --rebuild           Alias for --force-rebuild\n")
+    b.push_str("  --docker            Use the pinned Blood Docker image even if host Blood exists\n")
+    b.push_str("  --native            Use host Blood matching tools/blood/toolchain.env and never invoke Docker\n\n")
+    b.push_str("Run/bootstrap options:\n")
+    b.push_str("  --build-only        Prepare everything and exit without launching zerodeckd\n")
+    b.push_str("  --yes, -y           Non-interactive (bootstrap downloads, clean removal)\n\n")
+    b.push_str("Run options:\n")
+    b.push_str("  --check             Run `check` instead of launching\n\n")
+    b.push_str("Doctor options:\n")
+    b.push_str("  --port N            Port to probe (default: 1337 or $$SERVER_PORT)\n")
+    b.push_str("  --docker/--native   Evaluate only the selected runtime mode\n\n")
+    b.push_str("Logs options:\n")
+    b.push_str("  -f, --follow        Follow the daemon log\n\n")
+    b.push_str("Clean options:\n")
+    b.push_str("  -y, --yes           Do not prompt before removing the dev home\n\n")
+    b.push_str("Utility subcommands (internal/CI helpers):\n")
+    b.push_str("  sha256 FILE         Print the lowercase SHA-256 hex digest of FILE\n")
+    b.push_str("  http-get URL        Loopback HTTP/1.1 GET probe (--header K:V, --status)\n\n")
+    b.push_str("Bootstrap downloads the pinned Blood tarball only after checking the compiler prerequisites\n")
+    b.push_str("(Clang >= 16, lld, libssl-dev and libsodium-dev headers); it verifies the SHA-256 from\n")
+    b.push_str("tools/blood/toolchain.env fail-closed and installs under\n")
+    b.push_str("$${XDG_DATA_HOME:-$$HOME/.local/share}/zerodeck (bin/, std-store/). With --native, a missing\n")
+    b.push_str("frontend toolchain installs the pinned Node.js tarball and the pinned pnpm tarball from\n")
+    b.push_str("tools/node-toolchain.env (both SHA-256 verified fail-closed) into the same user-space tree.\n")
+    b.push_str("Docker frontend builds use the lightweight `frontend-build` image (~456 MB) with a\n")
+    b.push_str("persistent pnpm store under $${XDG_CACHE_HOME:-$$HOME/.cache}/pnpm.\n\n")
+    b.push_str("Options are validated against the selected subcommand; incompatible flags exit 2.")
+    b.into_str_lossy()
+}
+
+/// Parses a TCP port string strictly in the inclusive range `1..=65535`.
+pub fn parse_port_str(raw: str) -> Option<u16> {
+    if raw.len == 0u64 {
+        return .None
+    }
+    if raw.byte(0u64) == 48u8 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > 65535u64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if val >= 1u64 && val <= 65535u64 {
+        .Some(val.to_u16())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_mode_env(raw: str) -> Option<RuntimeMode> {
+    if raw == "auto" {
+        .Some(.Auto)
+    } else if raw == "docker" {
+        .Some(.Docker)
+    } else if raw == "native" {
+        .Some(.Native)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_subcommand_name(tok: str) -> Option<Subcommand> {
+    if tok == "run" {
+        .Some(.Run)
+    } else if tok == "setup" {
+        .Some(.Setup)
+    } else if tok == "bootstrap" {
+        .Some(.Bootstrap)
+    } else if tok == "doctor" {
+        .Some(.Doctor)
+    } else if tok == "logs" {
+        .Some(.Logs)
+    } else if tok == "clean" {
+        .Some(.Clean)
+    } else if tok == "check" {
+        .Some(.Check)
+    } else if tok == "sha256" {
+        .Some(.Sha256)
+    } else if tok == "http-get" {
+        .Some(.HttpGet)
+    } else {
+        .None
+    }
+}
+
+priv fn validate_options(opts: DevOptions, port_raw: str) -> Result<DevOptions, UsageError> {
+    if opts.subcmd is .Help {
+        return .Ok(opts.clone())
+    }
+    if opts.docker_set && opts.native_set {
+        return .Err(UsageError {
+            message: "the argument '--docker' cannot be used with '--native'",
+        })
+    }
+    let port: u16 = match parse_port_str(port_raw.clone()) {
+        .Some(p) => p,
+        .None => {
+            return .Err(UsageError {
+                message: "invalid port: ${port_raw} (expected 1-65535)",
+            })
+        }
+    }
+    let s = opts.subcmd
+    if opts.port_set && !(s is .Run || s is .Setup || s is .Bootstrap || s is .Doctor) {
+        return .Err(UsageError {
+            message: "--port is only valid for run, setup or doctor (and bootstrap)",
+        })
+    }
+    if !opts.build_frontend && !(s is .Run || s is .Setup || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--no-frontend is only valid for run or setup (and bootstrap)",
+        })
+    }
+    if !opts.demo_plugin && !(s is .Run || s is .Setup || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--no-demo-plugin is only valid for run or setup (and bootstrap)",
+        })
+    }
+    if !opts.cef_check && !(s is .Run || s is .Setup || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--no-cef-check is only valid for run or setup (and bootstrap)",
+        })
+    }
+    if opts.force_rebuild && !(s is .Run || s is .Setup || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--force-rebuild/--rebuild is only valid for run or setup (and bootstrap)",
+        })
+    }
+    if opts.build_only && !(s is .Run || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--build-only is only valid for run (and bootstrap)",
+        })
+    }
+    if opts.check_only && !(s is .Run) {
+        return .Err(UsageError {
+            message: "--check is only valid for run",
+        })
+    }
+    if opts.follow && !(s is .Logs) {
+        return .Err(UsageError {
+            message: "-f/--follow is only valid for logs",
+        })
+    }
+    if opts.yes && !(s is .Clean || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--yes is only valid for clean (and bootstrap)",
+        })
+    }
+    if opts.mode_set && !(s is .Run || s is .Setup || s is .Check || s is .Doctor || s is .Bootstrap) {
+        return .Err(UsageError {
+            message: "--docker/--native is only valid for run, setup, check or doctor (and bootstrap)",
+        })
+    }
+    if opts.headers.len() > 0u64 && !(s is .HttpGet) {
+        return .Err(UsageError {
+            message: "--header is only valid for http-get",
+        })
+    }
+    if opts.status_only && !(s is .HttpGet) {
+        return .Err(UsageError {
+            message: "--status is only valid for http-get",
+        })
+    }
+    if s is .Sha256 && opts.extra_args.len() != 1u64 {
+        return .Err(UsageError {
+            message: "sha256 requires exactly one file path",
+        })
+    }
+    if s is .HttpGet && opts.extra_args.len() != 1u64 {
+        return .Err(UsageError {
+            message: "http-get requires exactly one loopback URL",
+        })
+    }
+    let out = opts.clone()
+    out.port = port
+    .Ok(out)
+}
+
+/// Parses argv (excluding `argv[0]`) with explicit defaults for `SERVER_PORT`,
+/// `ZERODECK_DEV_RUNTIME` and `default_root`.
+pub fn parse_args(
+    args: [str],
+    default_root: str,
+    env_port: Option<str>,
+    env_mode: Option<str>,
+) -> Result<DevOptions, UsageError> {
+    let port_raw: str = match env_port {
+        .Some(p) => if p.len > 0u64 { p.clone() } else { "1337" },
+        .None => "1337",
+    }
+    let initial_mode: RuntimeMode = match env_mode {
+        .Some(m) => {
+            if m.len == 0u64 {
+                .Auto
+            } else {
+                match parse_mode_env(m.clone()) {
+                    .Some(parsed) => parsed,
+                    .None => {
+                        return .Err(UsageError {
+                            message: "invalid runtime mode: ${m}",
+                        })
+                    }
+                }
+            }
+        }
+        .None => .Auto,
+    }
+    let opts = DevOptions {
+        subcmd: .Run,
+        root: default_root.clone(),
+        home_dir: "",
+        home_set: false,
+        port: 1337u16,
+        port_set: false,
+        mode: initial_mode,
+        mode_set: false,
+        docker_set: false,
+        native_set: false,
+        build_frontend: true,
+        demo_plugin: true,
+        cef_check: true,
+        build_only: false,
+        force_rebuild: false,
+        check_only: false,
+        follow: false,
+        yes: false,
+        color_flag: .Auto,
+        no_color_flag: false,
+        extra_args: [],
+        headers: [],
+        status_only: false,
+    }
+    let subcmd_set: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let tok: str = args[i].clone()
+        if !subcmd_set && !(tok.len > 0u64 && tok.byte(0u64) == 45u8) {
+            match parse_subcommand_name(tok.clone()) {
+                .Some(sc) => {
+                    opts.subcmd = sc
+                    subcmd_set = true
+                    i = i + 1u64
+                    continue
+                }
+                .None => {
+                    return .Err(UsageError {
+                        message: "unknown subcommand: ${tok}",
+                    })
+                }
+            }
+        }
+        if tok == "--home" {
+            if i + 1u64 >= n || args[i + 1u64].len == 0u64 {
+                return .Err(UsageError { message: "--home requires a value" })
+            }
+            opts.home_dir = args[i + 1u64].clone()
+            opts.home_set = true
+            i = i + 2u64
+        } else if tok == "--root" {
+            if i + 1u64 >= n || args[i + 1u64].len == 0u64 {
+                return .Err(UsageError { message: "--root requires a value" })
+            }
+            opts.root = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if tok == "--port" {
+            if i + 1u64 >= n || args[i + 1u64].len == 0u64 {
+                return .Err(UsageError { message: "--port requires a value" })
+            }
+            port_raw = args[i + 1u64].clone()
+            opts.port_set = true
+            i = i + 2u64
+        } else if tok == "--header" || tok == "-H" {
+            if i + 1u64 >= n || args[i + 1u64].len == 0u64 {
+                return .Err(UsageError { message: "${tok} requires a value" })
+            }
+            opts.headers.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if tok == "--status" {
+            opts.status_only = true
+            i = i + 1u64
+        } else if tok == "--no-frontend" {
+            opts.build_frontend = false
+            i = i + 1u64
+        } else if tok == "--no-demo-plugin" {
+            opts.demo_plugin = false
+            i = i + 1u64
+        } else if tok == "--no-cef-check" {
+            opts.cef_check = false
+            i = i + 1u64
+        } else if tok == "--build-only" {
+            opts.build_only = true
+            i = i + 1u64
+        } else if tok == "--force-rebuild" || tok == "--rebuild" {
+            opts.force_rebuild = true
+            i = i + 1u64
+        } else if tok == "--check" {
+            opts.check_only = true
+            i = i + 1u64
+        } else if tok == "--docker" {
+            opts.mode = .Docker
+            opts.mode_set = true
+            opts.docker_set = true
+            i = i + 1u64
+        } else if tok == "--native" {
+            opts.mode = .Native
+            opts.mode_set = true
+            opts.native_set = true
+            i = i + 1u64
+        } else if tok == "--no-color" {
+            opts.no_color_flag = true
+            opts.color_flag = .Never
+            i = i + 1u64
+        } else if tok == "--color" {
+            opts.color_flag = .Force
+            i = i + 1u64
+        } else if tok == "-f" || tok == "--follow" {
+            opts.follow = true
+            i = i + 1u64
+        } else if tok == "-y" || tok == "--yes" {
+            opts.yes = true
+            i = i + 1u64
+        } else if tok == "-h" || tok == "--help" {
+            opts.subcmd = .Help
+            return .Ok(opts)
+        } else if tok == "--" {
+            i = i + 1u64
+            if opts.subcmd is .Sha256 || opts.subcmd is .HttpGet {
+                while i < n {
+                    opts.extra_args.push(args[i].clone())
+                    i = i + 1u64
+                }
+            } else if i < n {
+                return .Err(UsageError {
+                    message: "unexpected argument: ${args[i]}",
+                })
+            }
+        } else if tok.len > 0u64 && tok.byte(0u64) == 45u8 {
+            return .Err(UsageError {
+                message: "unknown option: ${tok}",
+            })
+        } else if opts.subcmd is .Sha256 || opts.subcmd is .HttpGet {
+            opts.extra_args.push(tok)
+            i = i + 1u64
+        } else if subcmd_set {
+            return .Err(UsageError {
+                message: "unexpected argument: ${tok}",
+            })
+        } else {
+            return .Err(UsageError {
+                message: "unknown subcommand: ${tok}",
+            })
+        }
+    }
+    validate_options(opts, port_raw)
+}

@@ -55,6 +55,7 @@ priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
     gt_write_file(root, "apps/cli/package.blood", gt_app_manifest("cli"))
     gt_write_file(root, "apps/controller/package.blood", gt_app_manifest("controller"))
     gt_write_file(root, "apps/daemon/package.blood", gt_app_manifest("daemon"))
+    gt_write_file(root, "apps/dev/package.blood", gt_app_manifest("dev"))
     gt_write_file(root, "apps/installer/package.blood", gt_app_manifest("installer"))
     gt_write_file(root, "apps/policy/package.blood", gt_app_manifest("policy"))
     gt_write_file(root, "apps/recover/package.blood", gt_app_manifest("recover"))
@@ -92,11 +93,11 @@ test "graph clean synthetic workspace passes with exact success line and json" {
         gt_setup(root.clone())
         let report: GraphReport = check_graph_files(root)
         assert report.is_ok()
-        assert report.packages == 13u64
-        assert format_graph_human_ok(report.packages) == "check-graph: ok (13 packages)"
+        assert report.packages == 14u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (14 packages)"
         let js: str = format_graph_json(report)
         assert std.text.contains(js, "\"ok\":true")
-        assert std.text.contains(js, "\"packages\":13")
+        assert std.text.contains(js, "\"packages\":14")
         assert std.text.contains(js, "\"errors\":[]")
     }
 }
@@ -313,7 +314,7 @@ test "graph permits pkg/http for non-shipped bench and rejects sibling deps" {
         )
         let ok_report: GraphReport = check_graph_files(ok_root)
         assert ok_report.is_ok()
-        assert ok_report.packages == 13u64
+        assert ok_report.packages == 14u64
 
         let td_dep: str = "/zd-policy-graph-bench-dep"
         let dep_root: str = td_dep
@@ -472,7 +473,7 @@ test "graph does not admit unlisted sibling directories of bench" {
         )
         let report: GraphReport = check_graph_files(root)
         assert report.is_ok()
-        assert report.packages == 13u64
+        assert report.packages == 14u64
     }
 }
 
@@ -616,8 +617,8 @@ test "real repository package graph passes" {
     provide { std.sys.SystemFs } {
         let report: GraphReport = check_graph_files(".")
         assert report.is_ok()
-        assert report.packages == 44u64
-        assert format_graph_human_ok(report.packages) == "check-graph: ok (44 packages)"
+        assert report.packages == 45u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (45 packages)"
     }
 }
 

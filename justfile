@@ -671,6 +671,8 @@ _bench-baseline profile label: _bench-build
     just _bench "{{ profile }}" "zerodeck" "all" "${out}"
     sizes="${out}/binary-sizes.txt"
     : > "${sizes}"
+    mkdir -p .blood/bin
+    {{ blood }} blood build --release "dev.main" -o ".blood/bin/zerodeck-dev" >/dev/null
     for pair in \
         "daemon.main:zerodeckd" \
         "controller.main:zerodeckctl" \
@@ -681,10 +683,9 @@ _bench-baseline profile label: _bench-build
         "signer.main:zerodeck-signer"; do
         entry="${pair%%:*}"
         name="${pair##*:}"
-        mkdir -p .blood/bin
         {{ blood }} blood build --release "${entry}" -o ".blood/bin/${name}" >/dev/null
         bytes="$(wc -c < ".blood/bin/${name}" | tr -d ' ')"
-        digest="$(sha256sum ".blood/bin/${name}" | awk '{print $1}')"
+        digest="$(".blood/bin/zerodeck-dev" sha256 ".blood/bin/${name}")"
         printf '%s\t%s\t%s\n' "${name}" "${bytes}" "${digest}" >> "${sizes}"
     done
     cat "${sizes}"
@@ -784,7 +785,7 @@ _check-runtime tag image:
     }
     # A missing Chrome fails the required gate instead of skipping.
     browser_gate() {
-        ZERODECK_BROWSER_REQUIRED=1 node deploy/update/tests/browser-smoke.mjs "${base}"
+        ZERODECK_BROWSER_REQUIRED=1 ./.blood/bin/zerodeck-bench browser-smoke "${base}"
     }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
     prepare_browser
@@ -1203,9 +1204,9 @@ _fe-build-e2e:
     pnpm --dir frontend build:e2e
 
 [private]
-_browser-smoke base:
+_browser-smoke base: _bench-build
     if [[ -z "${CHROME_PATH:-}" && -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then chrome="$(find "${PLAYWRIGHT_BROWSERS_PATH}" -type f \( -name chrome -o -name headless_shell \) -print -quit 2>/dev/null || true)"; [[ -z "${chrome}" ]] || export CHROME_PATH="${chrome}"; fi
-    node deploy/update/tests/browser-smoke.mjs "{{ base }}"
+    ./.blood/bin/zerodeck-bench browser-smoke "{{ base }}"
 
 [private]
 _fe-test:

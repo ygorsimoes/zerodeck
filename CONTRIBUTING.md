@@ -10,7 +10,7 @@ git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
 just setup      # once: build the pinned dev and Blood images and install workspace dependencies
 just check      # Blood, policy, Python, frontend, website and release checks
-just dev        # build and run zerodeckd via ./scripts/dev run on 127.0.0.1:1337
+just dev        # build and run zerodeckd via ./scripts/dev run (apps/dev) on 127.0.0.1:1337
 ```
 
 Read [`AGENTS.md`](AGENTS.md) before working as an AI coding agent. For step-by-step local setup,

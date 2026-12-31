@@ -1,0 +1,69 @@
+/// Pure contract tests for `bench/browser_smoke.blood` argument parsing, Chrome candidate
+/// ordering, DevTools port extraction and `/json/list` target matching (EXT-18).
+namespace bench
+
+test "parse_browser_smoke_args validates base url and optional chrome path" {
+    match parse_browser_smoke_args(["http://127.0.0.1:1337/"]) {
+        .Ok(args) => {
+            assert args.base_url == "http://127.0.0.1:1337"
+            assert args.chrome_override is .None
+        }
+        .Err(_) => assert false,
+    }
+    match parse_browser_smoke_args(["http://127.0.0.1:1337", "/opt/chrome/chrome"]) {
+        .Ok(args) => {
+            assert args.base_url == "http://127.0.0.1:1337"
+            assert args.chrome_override == .Some("/opt/chrome/chrome".clone())
+        }
+        .Err(_) => assert false,
+    }
+    assert parse_browser_smoke_args([]) is .Err { .. }
+    assert parse_browser_smoke_args([""]) is .Err { .. }
+    assert parse_browser_smoke_args(["http://127.0.0.1:1337", "a", "b"]) is .Err { .. }
+}
+
+test "parse_args dispatches browser-smoke and maps invalid usage to exit 2" {
+    assert parse_args(["browser-smoke", "http://127.0.0.1:1337"]) is .Ok(.BrowserSmoke(_))
+    match parse_args(["browser-smoke"]) {
+        .Err(err) => {
+            assert BenchError.exit_code(err) == 2u8
+            assert err.message.contains("usage: browser-smoke")
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "chrome_candidates prioritizes explicit override then CHROME_PATH then system paths" {
+    let list = chrome_candidates(.Some("/custom/chrome".clone()), .Some("/env/chrome".clone()))
+    assert list[0u64] == "/custom/chrome"
+    assert list[1u64] == "/env/chrome"
+    assert list[2u64] == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    assert list.len() == 7u64
+}
+
+test "parse_devtools_port extracts loopback port from Chrome stderr" {
+    assert parse_devtools_port("noise\nDevTools listening on ws://127.0.0.1:41234/devtools/browser/abc\n") == .Some(41234u16)
+    assert parse_devtools_port("DevTools listening on ws://127.0.0.1:0/") is .None
+    assert parse_devtools_port("DevTools listening on ws://127.0.0.1:99999/") is .None
+    assert parse_devtools_port("no port yet") is .None
+}
+
+test "parse_cdp_ws_url and find_cdp_page_ws match only the target page" {
+    match parse_cdp_ws_url("ws://127.0.0.1:9222/devtools/page/42") {
+        .Some(ep) => {
+            assert ep.port == 9222u16
+            assert ep.path == "/devtools/page/42"
+        }
+        .None => assert false,
+    }
+    assert parse_cdp_ws_url("wss://127.0.0.1:9222/devtools/page/42") is .None
+    let targets = "[{\"type\":\"worker\",\"url\":\"http://127.0.0.1:1337/frontend/e2e.html\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/worker/1\"},{\"type\":\"page\",\"url\":\"http://127.0.0.1:1337/frontend/e2e.html?x=1\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/page/99\"}]"
+    match find_cdp_page_ws(targets, "http://127.0.0.1:1337/frontend/e2e.html") {
+        .Some(ep) => {
+            assert ep.port == 9222u16
+            assert ep.path == "/devtools/page/99"
+        }
+        .None => assert false,
+    }
+    assert find_cdp_page_ws(targets, "http://127.0.0.1:9999/frontend/e2e.html") is .None
+}

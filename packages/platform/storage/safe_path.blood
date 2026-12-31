@@ -1,9 +1,10 @@
 /// Canonical path-jail abstractions (`SafePath`, `SafePathSet`, `OpenedPath`) and `enclosed`.
 ///
-/// Built on `std.sys.Fs` (`caps: [.Fs, .Clock, .Env]`) plus the narrow descriptor-relative
-/// `openat` helper in `safe_open.c` for native layers; delegates pure component validation to
-/// `storage_pure`. All path decisions are fail-closed: traversal, absolute or Windows prefixes,
-/// NUL bytes and symlinks escaping the jail are rejected before any filesystem access.
+/// Built on `std.sys.Fs` (`caps: [.Fs, .Clock, .Env]`) plus the narrow descriptor-relative opens
+/// in `safe_open.blood` (`std.os.open`/`std.os.openat`) for native layers; delegates pure
+/// component validation to `storage_pure`. All path decisions are fail-closed: traversal, absolute
+/// or Windows prefixes, NUL bytes and symlinks escaping the jail are rejected before any
+/// filesystem access.
 namespace storage
 
 // ---------------------------------------------------------------------------

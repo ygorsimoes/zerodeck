@@ -6,7 +6,7 @@ Package {
     caps: [.Fs, .Clock, .Env]
     test_caps: [.Fs, .Clock, .Env]
     deps: [
-        Dep { name: "storage_pure", source: .Path { path: "pure" } }
+        Dep { name: "storage_pure", source: .Path { path: "../storage_pure" } }
     ]
     ffi: Ffi {
         symbols: ["open", "openat", "lstat", "zc_storage_statvfs", "zc_storage_umask"]

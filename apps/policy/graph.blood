@@ -179,7 +179,7 @@ priv fn g_rules() -> GraphRuleSet {
             "md", "network_policy", "semver", "tar", "tls_native", "toml", "trust_crypto",
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
-        g_set("tools/dto-gen", []),
+        g_set("tools/dto_gen", []),
         g_set("bench", gp_str_list(["contracts", "http"])),
         g_set("packages/contracts", []),
         g_set("packages/lifecycle/activation", gp_str_list(["state"])),
@@ -202,11 +202,11 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("packages/platform/archives", gp_str_list(["hash", "storage_pure", "tar"])),
         g_set("packages/platform/dns_native", gp_str_list(["network_policy"])),
         g_set("packages/platform/hash", []),
-        g_set("packages/platform/network/policy", []),
+        g_set("packages/platform/network_policy", []),
         g_set("packages/platform/notify", []),
         g_set("packages/platform/processes", []),
         g_set("packages/platform/storage", gp_str_list(["storage_pure"])),
-        g_set("packages/platform/storage/pure", []),
+        g_set("packages/platform/storage_pure", []),
         g_set("packages/platform/tls_native", []),
         g_set("packages/runtime/cef_cdp", gp_str_list([
             "steam", "steam_bundle", "ws_session", "hash",
@@ -246,7 +246,7 @@ priv fn g_rules() -> GraphRuleSet {
             "Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random", "Scheduler",
         ])),
         g_set("apps/signer", gp_str_list(["Stdio", "Fs", "Env", "Process", "Random"])),
-        g_set("tools/dto-gen", gp_str_list(["Fs"])),
+        g_set("tools/dto_gen", gp_str_list(["Fs"])),
         g_set("bench", gp_str_list(["Stdio", "Process", "Env", "Fs", "Clock", "Net", "Random", "Scheduler"])),
         g_set("packages/lifecycle/boot_fs", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/host_fs", gp_str_list(["Fs", "Process", "Clock", "Env"])),
@@ -339,7 +339,7 @@ priv fn g_rules() -> GraphRuleSet {
             "apps/cli", "apps/controller", "apps/daemon", "apps/dev", "apps/installer",
             "apps/policy", "apps/recover", "apps/release", "apps/signer",
         ]),
-        workspace_members: gp_str_list(["apps/*", "packages/**", "tools/dto-gen", "bench"]),
+        workspace_members: gp_str_list(["apps/*", "packages/**", "tools/dto_gen", "bench"]),
     }
 }
 

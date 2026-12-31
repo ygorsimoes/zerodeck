@@ -1,4 +1,4 @@
-/// Golden byte-for-byte parity tests for `tools/dto-gen/`.
+/// Golden byte-for-byte parity tests for `tools/dto_gen/`.
 ///
 /// Compares the generator output from `contracts/dto/*.json` against every file in
 /// `frontend/src/protocol/generated/` (43 DTOs + `index.ts` = 44 files).

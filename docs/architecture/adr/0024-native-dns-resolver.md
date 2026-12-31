@@ -4,7 +4,7 @@
 
 `packages/runtime/gateway_fetch` opens outbound HTTP/HTTPS connections inside the daemon's
 non-blocking reactor loop. Before connecting, it resolves hostnames and passes every returned IP
-address through `packages/platform/network/policy` (`validate_and_pin`) to prevent SSRF and DNS
+address through `packages/platform/network_policy` (`validate_and_pin`) to prevent SSRF and DNS
 rebinding. Because libc `getaddrinfo(3)` can block for seconds on unresponsive resolvers, DNS
 lookups must run off the reactor thread and support cancellation when a request times out or is
 aborted.

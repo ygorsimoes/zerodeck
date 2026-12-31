@@ -17,7 +17,7 @@ Package {
     test_caps: [.Fs]
     deps: [
         Dep { name: "hash", caps: [] }
-        Dep { name: "storage_pure", source: .Path { path: "../storage/pure" }, caps: [] }
+        Dep { name: "storage_pure", source: .Path { path: "../storage_pure" }, caps: [] }
         Dep { name: "tar", source: .Blood, caps: [] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]

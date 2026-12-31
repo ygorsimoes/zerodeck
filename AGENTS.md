@@ -10,7 +10,7 @@ This file defines mandatory rules, architectural invariants, and verification wo
 
 ## 2. Repository Architecture & Package Boundaries
 
-Maintain the acyclic Blood workspace graph in `workspace.blood` (members: `apps/*`, `packages/**`, `tools/dto-gen`, `bench`):
+Maintain the acyclic Blood workspace graph in `workspace.blood` (members: `apps/*`, `packages/**`, `tools/dto_gen`, `bench`):
 
 ```text
 apps/daemon (zerodeckd) ── packages/contracts, packages/lifecycle/*, packages/platform/*, packages/runtime/*
@@ -23,13 +23,13 @@ packages/contracts ── no dependencies, caps: [] (wire DTOs, routes, limits, 
 packages/lifecycle/* ── pure decisions (caps: []); host_fs/boot_fs are adapters
 packages/platform/* ── storage, archives, network policy, notify, processes, hash, native TLS/DNS
 packages/runtime/* ── replay, ws_session, steam, steam_bundle, cef_cdp, plugins, inventory, gateway_*, http_policy
-tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.ts
+tools/dto_gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.ts
 bench ── non-shipped benchmark suite (contracts version dep only; never linked into daemon/release)
 ```
 
 - `bench` is a non-shipped root workspace package for development benchmarking; it depends only on `contracts`, is admitted by `zerodeck-policy graph` with minimal `caps`/`test_caps` ceilings, and must never enter the runtime image or release archives.
 - `packages/contracts` MUST have **zero** internal dependencies and `caps: []`.
-- Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages including `lifecycle/state`, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `http_policy`, `packages/platform/storage/pure`, `platform/network/policy`, `platform/hash`, and `packages/terminal`) declare `caps: []` and no service `needs`.
+- Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages including `lifecycle/state`, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `http_policy`, `packages/platform/storage_pure`, `platform/network_policy`, `platform/hash`, and `packages/terminal`) declare `caps: []` and no service `needs`.
 - `apps/recover` MUST depend only on `packages/lifecycle/recover_reader` (never the controller, `journal`, or `contracts`) so controller regressions cannot break recovery.
 - `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary are the only packages with `ffi`; `ffi.symbols` lists every imported symbol and `spawn.c`/`safe_open.c`/`tls_native.c`/`dns_native.c`/`sodium_ed25519.c` are the only C shims. `pkg/tls`, `pkg/jwt`, `pkg/bls`, `pkg/secp256k1` and `std.crypto` are blocked across the entire graph (no exceptions); `zerodeck-policy graph` enforces this.
 - The terminal dashboard is a UI leaf and never linked into the daemon.

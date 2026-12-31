@@ -147,7 +147,7 @@ priv fn g_check_sources(
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_t = g_collect_files(root.clone(), "tools/dto-gen", ".blood", false, mut source_rels)
+    let res_t = g_collect_files(root.clone(), "tools/dto_gen", ".blood", false, mut source_rels)
     match res_t {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
@@ -220,7 +220,7 @@ priv fn g_check_sources(
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let res_ct = g_collect_files(root.clone(), "tools/dto-gen", ".c", false, mut c_rels)
+    let res_ct = g_collect_files(root.clone(), "tools/dto_gen", ".c", false, mut c_rels)
     match res_ct {
         .Err(e) => errors.push(e),
         .Ok(_) => {}

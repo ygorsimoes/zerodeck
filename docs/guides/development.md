@@ -263,7 +263,7 @@ Run them via `just check-policy`, `just check-release-versions`, `just sync-rele
 ## Protocol DTO regeneration
 
 `frontend/src/protocol/generated/` holds 44 generated TypeScript files (43 DTO modules plus
-`index.ts`) emitted by `tools/dto-gen` from `contracts/dto/*.json`:
+`index.ts`) emitted by `tools/dto_gen` from `contracts/dto/*.json`:
 
 ```bash
 just check-protocol    # regenerate into .blood/dto-gen-out and diff byte-for-byte against goldens

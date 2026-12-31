@@ -339,7 +339,7 @@ Run inside the pinned Blood 0.0.28 dev image (or a native 0.0.28 checkout):
 ```sh
 blood pkg fetch
 blood check
-blood test --engine native bench tools/dto-gen
+blood test --engine native bench tools/dto_gen
 bash -n bench/run.sh
 blood build --release bench.main -o .blood/bin/zerodeck-bench
 ```

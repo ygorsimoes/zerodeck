@@ -1,8 +1,8 @@
 # Frontend protocol bindings
 
 `frontend/src/protocol/generated/` is generated from the neutral DTO descriptions in
-`contracts/dto/*.json` by the Blood `tools/dto-gen` package (43 DTO files plus `index.ts`). The
-golden files are committed; `blood test --engine native tools/dto-gen` fails if any generated file
+`contracts/dto/*.json` by the Blood `tools/dto_gen` package (43 DTO files plus `index.ts`). The
+golden files are committed; `blood test --engine native tools/dto_gen` fails if any generated file
 differs byte-for-byte.
 
 ## Check and regenerate TypeScript types
@@ -15,7 +15,7 @@ just check-protocol
 just update-protocol
 ```
 
-`just check-protocol` builds `tools/dto-gen`, regenerates all 44 files into `.blood/dto-gen-out`,
+`just check-protocol` builds `tools/dto_gen`, regenerates all 44 files into `.blood/dto-gen-out`,
 asserts that both `.blood/dto-gen-out` and `frontend/src/protocol/generated` contain exactly 44
 `.ts` files (43 DTO files plus `index.ts`), and diffs them byte-for-byte against the committed
 goldens; it fails on any drift and is also part of `just check` and `just check-blood`.

@@ -654,7 +654,7 @@ priv fn check_versions_all(root: str) -> str needs { std.sys.Fs } fails { SyncEr
     // Blood declarations: every package.blood, generated contracts constants, recover constant,
     // and app source rules must agree with VERSION.
     let manifests: Vec<str> = []
-    for base in ["apps", "packages", "tools/dto-gen", "bench"] {
+    for base in ["apps", "packages", "tools/dto_gen", "bench"] {
         let _ = try { collect_package_manifests_rel(root, base, mut manifests)?; () } catch { e => problems.push(SyncError.message(e)) }
     }
     let manifests = sorted_strings(mut manifests)
@@ -766,7 +766,7 @@ priv fn sync_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError }
     let py_version: str = python_version(version)
 
     let manifests: Vec<str> = []
-    for base in ["apps", "packages", "tools/dto-gen", "bench"] {
+    for base in ["apps", "packages", "tools/dto_gen", "bench"] {
         collect_package_manifests_rel(root, base, mut manifests)?
     }
     let manifests = sorted_strings(mut manifests)

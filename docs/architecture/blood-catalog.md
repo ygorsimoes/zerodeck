@@ -37,7 +37,7 @@ Every `pkg/*` addition requires a `package.lock` entry (pinned via `blood pkg lo
 | SemVer & TOML | `apps/release` | `pkg/semver`, `pkg/toml` (pure, `caps: []`) | In `package.lock`, allowed for `apps/release` | **Adopted** (`20efde1`) |
 | Markdown scanning | `apps/release/docs_links.blood` | `pkg/md` (pure, `caps: []`, transitive `pkg/ansi` + `pkg/html`) | In `package.lock`, allowed for `apps/release` | **Adopted** (`7599d6f`) |
 | ELF symbol floor | `apps/policy/symbol_floor.blood` | `pkg/binfmt` (pure, `caps: []`) | In `package.lock`, allowed for `apps/policy` | **Adopted** (`be8783c`) |
-| URL parsing / SSRF policy | `packages/platform/network/policy/url.blood` | `std.url.{parse, parse_view, resolve, origin}` | Allowed (`std`) | **Keep custom** (strict SSRF rejection of credentials, zone IDs, non-canonical IPv4, control bytes) |
+| URL parsing / SSRF policy | `packages/platform/network_policy/url.blood` | `std.url.{parse, parse_view, resolve, origin}` | Allowed (`std`) | **Keep custom** (strict SSRF rejection of credentials, zone IDs, non-canonical IPv4, control bytes) |
 
 ### Locked `pkg/*` packages at `e8506a0`
 
@@ -54,7 +54,7 @@ commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` (`v0.0.28`):
 ## 2. Language-construct survey (`B28-C-18`)
 
 Comparison between the original audit baseline (`8906fe0`, `2026-12-30`) and the refreshed line-based
-scan at `e8506a0` (`2026-12-31`, 516 `.blood` files across `apps/`, `packages/`, `tools/dto-gen/`,
+scan at `e8506a0` (`2026-12-31`, 516 `.blood` files across `apps/`, `packages/`, `tools/dto_gen/`,
 and `bench/`):
 
 | Construct | Audit `8906fe0` | Refreshed `e8506a0` | Notes |

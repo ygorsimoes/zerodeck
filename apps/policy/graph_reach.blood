@@ -199,11 +199,11 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto-gen/package.blood")
+    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto_gen/package.blood")
     match g_is_regular_file(tools_manifest) {
         .Ok(v) => {
             if v {
-                manifest_rels.push("tools/dto-gen/package.blood")
+                manifest_rels.push("tools/dto_gen/package.blood")
             }
         }
         .Err(e) => errors.push(e),

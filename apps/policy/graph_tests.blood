@@ -50,7 +50,7 @@ priv fn gt_notify_source(extra_fn: str) -> str {
 }
 
 priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
-    gt_write_file(root, "workspace.blood", gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]", ""))
+    gt_write_file(root, "workspace.blood", gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto_gen\", \"bench\"]", ""))
     gt_write_file(root, "package.lock", "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      test_only: true\n    }\n    LockedDep {\n      name: \"tls\"\n      caps: [.Fs]\n    }\n  ]\n}\n")
     gt_write_file(root, "apps/cli/package.blood", gt_app_manifest("cli"))
     gt_write_file(root, "apps/controller/package.blood", gt_app_manifest("controller"))
@@ -61,7 +61,7 @@ priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
     gt_write_file(root, "apps/recover/package.blood", gt_app_manifest("recover"))
     gt_write_file(root, "apps/release/package.blood", gt_app_manifest("release"))
     gt_write_file(root, "apps/signer/package.blood", gt_app_manifest("signer"))
-    gt_write_file(root, "tools/dto-gen/package.blood", gt_app_manifest("dto_gen"))
+    gt_write_file(root, "tools/dto_gen/package.blood", gt_app_manifest("dto_gen"))
     gt_write_file(
         root,
         "bench/package.blood",
@@ -186,7 +186,7 @@ test "graph rejects unauthorized workspace grant" {
         gt_write_file(
             root.clone(),
             "workspace.blood",
-            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]", "        Grant { source: .Blood, via: [\"evil\", \"pkg\"], caps: [.Process] }\n"),
+            gt_workspace("[\"apps/*\", \"packages/**\", \"tools/dto_gen\", \"bench\"]", "        Grant { source: .Blood, via: [\"evil\", \"pkg\"], caps: [.Process] }\n"),
         )
         let report: GraphReport = check_graph_files(root)
         assert !report.is_ok()
@@ -444,7 +444,7 @@ test "graph requires bench manifest and exact workspace membership" {
             member_root.clone(),
             "workspace.blood",
             gt_workspace(
-                "[\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\", \"bench-extra\"]",
+                "[\"apps/*\", \"packages/**\", \"tools/dto_gen\", \"bench\", \"bench-extra\"]",
                 "",
             ),
         )
@@ -529,7 +529,7 @@ test "graph validates Grant and Dep source grammar" {
         gt_write_file(
             missing_root.clone(),
             "workspace.blood",
-            "Workspace {\n    toolchain: \"0.0.24\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]\n}\n",
+            "Workspace {\n    toolchain: \"0.0.24\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto_gen\", \"bench\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]\n}\n",
         )
         let missing_report: GraphReport = check_graph_files(missing_root)
         assert !missing_report.is_ok()
@@ -575,7 +575,7 @@ test "graph validates Grant and Dep source grammar" {
         gt_write_file(
             git_ok_root.clone(),
             "workspace.blood",
-            "Workspace {\n    toolchain: \"0.0.24\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]\n    grants: [\n        Grant { source: .Git { url: \"https://example.invalid/blood.git\" }, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n    ]\n}\n".clone(),
+            "Workspace {\n    toolchain: \"0.0.24\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto_gen\", \"bench\"]\n    grants: [\n        Grant { source: .Git { url: \"https://example.invalid/blood.git\" }, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n    ]\n}\n".clone(),
         )
         let git_ok_report: GraphReport = check_graph_files(git_ok_root)
         assert git_ok_report.is_ok()
@@ -669,7 +669,7 @@ test "policy matrix hygiene flags unused exception, capability, http and grant e
         gt_write_file(
             root.clone(),
             "workspace.blood",
-            "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]\n    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]\n}\n",
+            "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto_gen\", \"bench\"]\n    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]\n}\n",
         )
         let errors: Vec<str> = check_matrix_hygiene(root)
         assert gt_errors_contain(

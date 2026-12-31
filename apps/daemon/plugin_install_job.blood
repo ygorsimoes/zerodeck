@@ -6,29 +6,29 @@ namespace daemon
 // ---------------------------------------------------------------------------
 
 /// Synthetic plugin name used to track asynchronous install calls in the pending-call coordinator.
-pub const PLUGIN_INSTALL_PLUGIN_NAME: str = "__install__";
+priv const PLUGIN_INSTALL_PLUGIN_NAME: str = "__install__";
 /// Install job phase: validate the install request, settings and source policy.
-pub const INSTALL_JOB_VALIDATE: u8 = 0u8;
+priv const INSTALL_JOB_VALIDATE: u8 = 0u8;
 /// Install job phase: stream the remote archive into a private temp file.
-pub const INSTALL_JOB_DOWNLOAD: u8 = 1u8;
+priv const INSTALL_JOB_DOWNLOAD: u8 = 1u8;
 /// Install job phase: copy a local archive into a private temp file.
-pub const INSTALL_JOB_COPY_LOCAL: u8 = 2u8;
+priv const INSTALL_JOB_COPY_LOCAL: u8 = 2u8;
 /// Install job phase: verify archive size and expected SHA-256, then create staging dirs.
-pub const INSTALL_JOB_VERIFY: u8 = 3u8;
+priv const INSTALL_JOB_VERIFY: u8 = 3u8;
 /// Install job phase: open the archive as bounded ZIP/TAR and prepare extraction.
-pub const INSTALL_JOB_EXTRACT_PREP: u8 = 4u8;
+priv const INSTALL_JOB_EXTRACT_PREP: u8 = 4u8;
 /// Install job phase: extract archive entries into the staging tree under size limits.
-pub const INSTALL_JOB_EXTRACT: u8 = 5u8;
+priv const INSTALL_JOB_EXTRACT: u8 = 5u8;
 /// Install job phase: locate the extracted plugin tree and validate its manifest.
-pub const INSTALL_JOB_STAGE: u8 = 6u8;
+priv const INSTALL_JOB_STAGE: u8 = 6u8;
 /// Install job phase: fetch and SHA-256 verify declared remote binaries.
-pub const INSTALL_JOB_REMOTE_BINARIES: u8 = 7u8;
+priv const INSTALL_JOB_REMOTE_BINARIES: u8 = 7u8;
 /// Install job phase: swap the candidate tree into place and write the `published` journal.
-pub const INSTALL_JOB_ACTIVATE: u8 = 8u8;
+priv const INSTALL_JOB_ACTIVATE: u8 = 8u8;
 /// Install job phase: wait for the candidate worker startup readiness probe.
-pub const INSTALL_JOB_WAIT_WORKER: u8 = 9u8;
+priv const INSTALL_JOB_WAIT_WORKER: u8 = 9u8;
 /// Install job phase: durably write `confirmed` and remove the parked backup tree.
-pub const INSTALL_JOB_CONFIRM: u8 = 10u8;
+priv const INSTALL_JOB_CONFIRM: u8 = 10u8;
 
 priv const INSTALL_COPY_CHUNK_BYTES: u64 = 262_144u64;
 priv const INSTALL_DOWNLOAD_BUDGET_BYTES: u64 = 262_144u64;
@@ -100,7 +100,7 @@ priv fn install_job_deadline(now_ns: u64) -> u64 {
 }
 
 /// Admits an install call as a pending WS call and schedules its asynchronous job.
-pub fn start_plugin_install_job(
+priv fn start_plugin_install_job(
     mut jobs: Vec<PluginInstallJob>,
     mut coord: CallCoordinator,
     req: InstallRequest,
@@ -119,8 +119,8 @@ pub fn start_plugin_install_job(
     coord.pending.push(PendingCall {
         ipc_id: ipc_id.clone(),
         plugin_name: PLUGIN_INSTALL_PLUGIN_NAME.clone(),
-        method_name: "loader/install_plugin".clone(),
-        args_json: "[]".clone(),
+        method_name: "loader/install_plugin",
+        args_json: "[]",
         key: key.clone(),
         subscribers: subs,
         legacy: false,
@@ -387,7 +387,7 @@ priv fn step_install_job(
 } {
     if now_ns >= job.deadline_ns {
         rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
-        return .Err(("CallTimeoutError", "plugin install timed out".clone()))
+        return .Err(("CallTimeoutError", "plugin install timed out"))
     }
     if job.phase == INSTALL_JOB_VALIDATE {
         return step_install_job_validate(mut job, mut coord)
@@ -412,13 +412,13 @@ priv fn step_install_job(
     } else if job.phase == INSTALL_JOB_CONFIRM {
         return step_install_job_confirm(mut job, mut coord, mut workers, now_ns)
     } else {
-        return .Err(("BackendError", "unknown plugin install job phase".clone()))
+        return .Err(("BackendError", "unknown plugin install job phase"))
     }
 }
 
 /// Advances all scheduled plugin install jobs by one bounded reactor turn and completes any
 /// finished WS pending call (or fails/cleans it on timeout/errors).
-pub fn step_plugin_install_jobs(
+priv fn step_plugin_install_jobs(
     mut jobs: Vec<PluginInstallJob>,
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
@@ -456,8 +456,8 @@ pub fn step_plugin_install_jobs(
                         ipc_id,
                         success: true,
                         res_json: outcome,
-                        error_name: "".clone(),
-                        error_message: "".clone(),
+                        error_name: "",
+                        error_message: "",
                     },
                 )
                 for item in outs {
@@ -473,7 +473,7 @@ pub fn step_plugin_install_jobs(
                     IpcReply {
                         ipc_id,
                         success: false,
-                        res_json: "null".clone(),
+                        res_json: "null",
                         error_name: ename,
                         error_message: emsg,
                     },
@@ -488,7 +488,7 @@ pub fn step_plugin_install_jobs(
 }
 
 /// Closes any in-flight install job sockets/readers and removes staging state during shutdown.
-pub fn dispose_plugin_install_jobs(move jobs: Vec<PluginInstallJob>) needs {
+priv fn dispose_plugin_install_jobs(move jobs: Vec<PluginInstallJob>) needs {
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,

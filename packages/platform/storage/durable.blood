@@ -60,7 +60,7 @@ priv fn parent_dir(path: str) -> str {
         let p = std.path.parent_in(.Posix, path)?
         if p.len() == 0u64 { "." } else { p }
     } catch {
-        _ => ".",
+        std.NotFound { .. } => ".",
     }
 }
 
@@ -69,7 +69,7 @@ priv fn leaf_name(path: str) -> str {
         let n = std.path.file_name_in(.Posix, path)?
         if n.len() == 0u64 { "zerodeck" } else { n }
     } catch {
-        _ => "zerodeck",
+        std.NotFound { .. } => "zerodeck",
     }
 }
 
@@ -129,7 +129,7 @@ priv fn existing_file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
 
 /// Flushes directory metadata at `dir` so newly created or renamed directory entries survive a
 /// power loss.
-pub fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
+priv fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
     let target = if dir.len() == 0u64 { "." } else { dir }
     try {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
@@ -145,7 +145,7 @@ pub fn sync_dir(dir: str) -> Result<(), PlatformError> needs { std.sys.Fs } {
 /// exclusive sibling temp (`O_EXCL`) -> `write_all` -> `sync(sync_mode)` -> close before rename
 /// -> atomic `rename` -> `sync_dir_os(parent)`. If the target already exists as a regular file,
 /// its mode is preserved via `write_durable_mode`.
-pub fn write_durable(
+priv fn write_durable(
     path: str,
     bytes: [u8],
     sync_mode: std.os.SyncMode,
@@ -297,7 +297,7 @@ pub fn write_durable_mode(
 }
 
 /// Convenience helper for secrets: mode `0o600` (`rw-------`) and `SyncMode.Stable`.
-pub fn write_secret_durable(path: str, bytes: [u8]) -> Result<(), PlatformError> needs { std.sys.Fs } {
+priv fn write_secret_durable(path: str, bytes: [u8]) -> Result<(), PlatformError> needs { std.sys.Fs } {
     write_durable_mode(path, bytes, 0o600u32, .Stable)
 }
 
@@ -307,7 +307,7 @@ pub fn write_secret_durable(path: str, bytes: [u8]) -> Result<(), PlatformError>
 ///
 /// Fails with `PlatformError.Io` (`already exists`) if anything — including a dangling symlink —
 /// already exists at `path`. Unlike `write_durable_mode`, this never overwrites an existing file.
-pub fn write_new_exclusive(
+priv fn write_new_exclusive(
     path: str,
     bytes: [u8],
     file_mode: u32,
@@ -345,7 +345,7 @@ pub fn write_new_exclusive(
 
 /// Non-durable atomic replacement via `std.sys.Fs.write_atomic` (no `fsync`, no parent dir sync).
 /// Prefer `write_durable` or `write_durable_mode` for any state, config, or secret file.
-pub fn write_atomic_no_sync(path: str, bytes: [u8]) -> Result<(), PlatformError> needs { std.sys.Fs } {
+priv fn write_atomic_no_sync(path: str, bytes: [u8]) -> Result<(), PlatformError> needs { std.sys.Fs } {
     let parent = parent_dir(path)
     match ensure_parent_dir(parent) {
         .Ok(()) => {}
@@ -423,11 +423,7 @@ pub fn create_dir_mode(path: str, mode: u32) -> Result<(), PlatformError> needs 
             break
         }
         missing.push(cur.clone())
-        let ps = try {
-            std.path.parent_in(.Posix, cur)?
-        } catch {
-            _ => "",
-        }
+        let ps = (std.path.parent_in(.Posix, cur) ?? "")
         if ps.len() == 0u64 || ps == cur {
             break
         }

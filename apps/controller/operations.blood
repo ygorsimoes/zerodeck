@@ -24,39 +24,39 @@ pub struct OpError {
 }
 
 /// Builds a generic failure with exit code `1` and no stdout.
-pub fn op_fail(message: str) -> OpError {
-    OpError { message: message.clone(), exit_code: 1u8, stdout: "".clone() }
+priv fn op_fail(message: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 1u8, stdout: "" }
 }
 
 /// Builds a failure with exit code `1` that also prints `stdout` before the error message.
-pub fn op_fail_with_stdout(message: str, stdout: str) -> OpError {
+priv fn op_fail_with_stdout(message: str, stdout: str) -> OpError {
     OpError { message: message.clone(), exit_code: 1u8, stdout: stdout.clone() }
 }
 
 /// Builds a command-line usage failure with exit code `2`.
-pub fn op_usage(message: str) -> OpError {
-    OpError { message: message.clone(), exit_code: 2u8, stdout: "".clone() }
+priv fn op_usage(message: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 2u8, stdout: "" }
 }
 
 /// Builds an `EX_TEMPFAIL`-style failure (exit code `75`) when the managed service must be running.
-pub fn op_start_required(message: str) -> OpError {
-    OpError { message: message.clone(), exit_code: 75u8, stdout: "".clone() }
+priv fn op_start_required(message: str) -> OpError {
+    OpError { message: message.clone(), exit_code: 75u8, stdout: "" }
 }
 
 /// Builds a successful outcome with the given stdout and empty stderr.
-pub fn op_ok(stdout: str) -> OpOutcome {
-    OpOutcome { exit_code: 0u8, stdout: stdout.clone(), stderr: "".clone() }
+priv fn op_ok(stdout: str) -> OpOutcome {
+    OpOutcome { exit_code: 0u8, stdout: stdout.clone(), stderr: "" }
 }
 
 /// Converts an operation result into an `OpOutcome`, prefixing non-empty error messages with
 /// `zerodeckctl: ` and a trailing newline.
-pub fn op_from_result(result: Result<str, OpError>) -> OpOutcome {
+priv fn op_from_result(result: Result<str, OpError>) -> OpOutcome {
     match result {
         .Ok(stdout) => op_ok(stdout),
         .Err(err) => OpOutcome {
             exit_code: err.exit_code,
             stdout: err.stdout.clone(),
-            stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "".clone() },
+            stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "" },
         },
     }
 }
@@ -75,11 +75,7 @@ priv fn ops_json_writer_text(move w: std.json.Writer) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     out.push_str(text)
     out.push_byte(10u8)
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 priv fn ops_json_writer_compact_text(move w: std.json.Writer) -> str {
@@ -87,11 +83,7 @@ priv fn ops_json_writer_compact_text(move w: std.json.Writer) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     out.push_str(text)
     out.push_byte(10u8)
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 priv fn ops_json_escape(mut w: std.json.Writer, s: str) {
@@ -207,7 +199,7 @@ priv fn ops_run_status(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.I
 }
 
 /// Allocates a canonical random v4 UUID, failing closed when OS entropy is unavailable.
-pub fn ops_new_uuid() -> Result<std.Uuid, OpError> needs { std.sys.Random } {
+priv fn ops_new_uuid() -> Result<std.Uuid, OpError> needs { std.sys.Random } {
     try {
         .Ok(std.Uuid.v4()?)
     } catch {
@@ -224,5 +216,5 @@ priv fn ops_write_outcome_stdout(text: str) -> str {
 }
 
 priv fn ops_bool_str(value: bool) -> str {
-    if value { "true".clone() } else { "false".clone() }
+    if value { "true" } else { "false" }
 }

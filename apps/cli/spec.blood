@@ -41,7 +41,7 @@ priv fn spec_opt(
 }
 
 /// Builds the complete `cli.Spec` for `zerodeck` using the resolved path defaults.
-pub fn zerodeck_spec(env: EnvDefaults) -> cli.Spec {
+priv fn zerodeck_spec(env: EnvDefaults) -> cli.Spec {
     let s = cli.root("zerodeck", "ZeroDeck plugin loader")
     s = cli.with_version(move s, contracts.version.DECLARED_VERSION)
 

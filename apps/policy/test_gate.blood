@@ -9,7 +9,7 @@ priv const MARKER: str = "BLOOD_TEST_SKIP_V1 "
 
 /// One runtime-skipped test with its raw reason and derived category.
 @derive(Eq)
-pub struct SkipRecord {
+priv struct SkipRecord {
     pub test_name: str,
     pub category: str,
     pub reason: str,
@@ -17,7 +17,7 @@ pub struct SkipRecord {
 
 /// Per-category counts of unique skipped tests.
 @derive(Eq)
-pub struct SkipCounts {
+priv struct SkipCounts {
     pub feature: u64,
     pub other: u64,
     pub platform: u64,
@@ -25,7 +25,7 @@ pub struct SkipCounts {
 }
 
 /// Parsed test-gate CLI options and the `blood test` arguments to forward.
-pub struct HarnessOptions {
+priv struct HarnessOptions {
     pub blood_args: Vec<str>,
     pub allowed_reasons: Vec<str>,
     pub fail_on_unexpected: bool,
@@ -66,12 +66,12 @@ priv struct BlockState {
 }
 
 /// Exact approved skip reasons present in this repository.
-pub fn default_allowed_skip_reasons() -> Vec<str> {
+priv fn default_allowed_skip_reasons() -> Vec<str> {
     let reasons: Vec<str> = []
-    reasons.push("requires root privileges".clone())
-    reasons.push("requires non-root privileges".clone())
-    reasons.push("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED".clone())
-    reasons.push("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id".clone())
+    reasons.push("requires root privileges")
+    reasons.push("requires non-root privileges")
+    reasons.push("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
+    reasons.push("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id")
     reasons
 }
 
@@ -106,9 +106,9 @@ priv fn matches_at_word(lower: str, at: u64, word: str) -> bool {
 
 priv fn has_root_privileges(reason_lower: str) -> bool {
     let candidates: Vec<str> = []
-    candidates.push("non-root".clone())
-    candidates.push("nonroot".clone())
-    candidates.push("root".clone())
+    candidates.push("non-root")
+    candidates.push("nonroot")
+    candidates.push("root")
     for word in candidates {
         let from: u64 = 0u64
         let searching: bool = true
@@ -122,7 +122,7 @@ priv fn has_root_privileges(reason_lower: str) -> bool {
                         while j < reason_lower.len() && gg_is_ws_byte(reason_lower.byte(j)) {
                             j = j + 1u64
                         }
-                        if gg_lit_at(reason_lower, j, "privilege".clone()) {
+                        if gg_lit_at(reason_lower, j, "privilege") {
                             let end: u64 = j + 9u64
                             if end < reason_lower.len() && reason_lower.byte(end) == 115u8 {
                                 let after_s: u64 = end + 1u64
@@ -144,18 +144,18 @@ priv fn has_root_privileges(reason_lower: str) -> bool {
 }
 
 priv fn has_platform_token(reason_lower: str) -> bool {
-    if std.text.contains(reason_lower.clone(), "/proc/".clone()) {
+    if std.text.contains(reason_lower.clone(), "/proc/") {
         return true
     }
     let words: Vec<str> = []
-    words.push("linux".clone())
-    words.push("kernel".clone())
-    words.push("macos".clone())
-    words.push("darwin".clone())
-    words.push("windows".clone())
-    words.push("freebsd".clone())
-    words.push("procfs".clone())
-    words.push("boot_id".clone())
+    words.push("linux")
+    words.push("kernel")
+    words.push("macos")
+    words.push("darwin")
+    words.push("windows")
+    words.push("freebsd")
+    words.push("procfs")
+    words.push("boot_id")
     for word in words {
         let from: u64 = 0u64
         let searching: bool = true
@@ -182,7 +182,7 @@ priv fn token_has_feature_shape(token: str) -> bool {
     if first < 65u8 || first > 90u8 {
         return false
     }
-    let us: u64 = match find_sub(token.clone(), "_".clone(), 0u64) {
+    let us: u64 = match find_sub(token.clone(), "_", 0u64) {
         .Some(v) => v,
         .None => return false,
     }
@@ -228,23 +228,23 @@ priv fn has_feature_token(reason: str) -> bool {
 }
 
 /// Classifies a `BLOOD_TEST_SKIP_V1` reason into root/platform/feature/other.
-pub fn classify_skip(reason: str) -> str {
+priv fn classify_skip(reason: str) -> str {
     let normalized: str = std.text.trim(reason.clone())
     let lower: str = std.text.ascii_lower_str(normalized.clone())
     if has_root_privileges(lower.clone()) {
-        return "root".clone()
+        return "root"
     }
     if has_platform_token(lower) {
-        return "platform".clone()
+        return "platform"
     }
     if has_feature_token(normalized) {
-        return "feature".clone()
+        return "feature"
     }
-    "other".clone()
+    "other"
 }
 
 /// Splits harness-specific flags from arguments forwarded to `blood test`.
-pub fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
+priv fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
     let blood_args: Vec<str> = []
     let extra_allowed: Vec<str> = []
     let use_default_allowlist: bool = true
@@ -264,7 +264,7 @@ pub fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
         }
         if arg == "--allow-skip-reason" {
             if idx + 1u64 >= argv.len() {
-                return .Err("--allow-skip-reason requires a value".clone())
+                return .Err("--allow-skip-reason requires a value")
             }
             extra_allowed.push(std.text.trim(argv[idx + 1u64].clone()))
             idx = idx + 2u64
@@ -298,9 +298,9 @@ pub fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
         }
         if arg == "--rc" {
             if idx + 1u64 >= argv.len() {
-                return .Err("--rc requires an integer value".clone())
+                return .Err("--rc requires an integer value")
             }
-            match gg_parse_int_arg(argv[idx + 1u64].clone(), "--rc".clone()) {
+            match gg_parse_int_arg(argv[idx + 1u64].clone(), "--rc") {
                 .Ok(v) => {
                     stdin_rc = v
                     idx = idx + 2u64
@@ -311,7 +311,7 @@ pub fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
         }
         if arg.starts_with("--rc=") {
             let raw: str = arg[5..arg.len()].clone()
-            match gg_parse_int_arg(raw, "--rc".clone()) {
+            match gg_parse_int_arg(raw, "--rc") {
                 .Ok(v) => {
                     stdin_rc = v
                     idx = idx + 1u64
@@ -351,7 +351,7 @@ pub fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
 }
 
 /// Counts unique skipped tests per category, ignoring duplicate markers in the same test.
-pub fn count_skip_categories(skipped: [SkipRecord]) -> SkipCounts {
+priv fn count_skip_categories(skipped: [SkipRecord]) -> SkipCounts {
     let counts: SkipCounts = SkipCounts { feature: 0u64, other: 0u64, platform: 0u64, root: 0u64 }
     let seen: Vec<str> = []
     for record in skipped {
@@ -412,7 +412,7 @@ priv fn match_header(clean: str) -> Option<str> {
                             break
                         }
                     }
-                    if !gg_lit_at(clean, mut_i, ", ".clone()) {
+                    if !gg_lit_at(clean, mut_i, ", ") {
                         mut_ok = false
                     } else {
                         mut_i = mut_i + 2u64
@@ -431,11 +431,11 @@ priv fn match_header(clean: str) -> Option<str> {
                         } else {
                             let mode_at: u64 = close + 2u64
                             let modes: Vec<str> = []
-                            modes.push("native".clone())
-                            modes.push("vm".clone())
-                            modes.push("release".clone())
-                            modes.push("guarded".clone())
-                            modes.push("auto".clone())
+                            modes.push("native")
+                            modes.push("vm")
+                            modes.push("release")
+                            modes.push("guarded")
+                            modes.push("auto")
                             let matched_mode: bool = false
                             for mode in modes {
                                 if gg_lit_at(clean, mode_at, mode.clone()) {
@@ -503,26 +503,26 @@ priv fn match_summary(clean: str) -> Option<HarnessSummary> {
     let status: str = ""
     let at: u64 = 0u64
     if clean.starts_with("ok ") {
-        status = "ok".clone()
+        status = "ok"
         at = 3u64
     } else if clean.starts_with("fail ") {
-        status = "fail".clone()
+        status = "fail"
         at = 5u64
     }
     let body_start: u64 = at
-    if !gg_lit_at(clean.clone(), at, "listed=".clone()) { return .None }
+    if !gg_lit_at(clean.clone(), at, "listed=") { return .None }
     at = at + 7u64
     match parse_digits_at(clean.clone(), at) {
         .Some(pair) => at = pair.1,
         .None => return .None,
     }
-    if !gg_lit_at(clean.clone(), at, " picked=".clone()) { return .None }
+    if !gg_lit_at(clean.clone(), at, " picked=") { return .None }
     at = at + 8u64
     match parse_digits_at(clean.clone(), at) {
         .Some(pair) => at = pair.1,
         .None => return .None,
     }
-    if !gg_lit_at(clean.clone(), at, " executed=".clone()) { return .None }
+    if !gg_lit_at(clean.clone(), at, " executed=") { return .None }
     at = at + 10u64
     let g2_end: u64 = at
     let g2: str = clean[body_start..g2_end].clone()
@@ -534,8 +534,8 @@ priv fn match_summary(clean: str) -> Option<HarnessSummary> {
         }
         .None => return .None,
     }
-    if !gg_lit_at(clean.clone(), at, " passed=".clone()) { return .None }
-    let g4: str = " passed=".clone()
+    if !gg_lit_at(clean.clone(), at, " passed=") { return .None }
+    let g4: str = " passed="
     at = at + 8u64
     let passed: u64 = 0u64
     match parse_digits_at(clean.clone(), at) {
@@ -546,13 +546,13 @@ priv fn match_summary(clean: str) -> Option<HarnessSummary> {
         .None => return .None,
     }
     let g6_start: u64 = at
-    if !gg_lit_at(clean.clone(), at, " failed=".clone()) { return .None }
+    if !gg_lit_at(clean.clone(), at, " failed=") { return .None }
     at = at + 8u64
     match parse_digits_at(clean.clone(), at) {
         .Some(pair) => at = pair.1,
         .None => return .None,
     }
-    if !gg_lit_at(clean.clone(), at, " skipped=".clone()) { return .None }
+    if !gg_lit_at(clean.clone(), at, " skipped=") { return .None }
     at = at + 9u64
     let g6_end: u64 = at
     let g6: str = clean[g6_start..g6_end].clone()
@@ -565,7 +565,7 @@ priv fn match_summary(clean: str) -> Option<HarnessSummary> {
         .None => return .None,
     }
     let g8_start: u64 = at
-    if !gg_lit_at(clean.clone(), at, " refused=".clone()) { return .None }
+    if !gg_lit_at(clean.clone(), at, " refused=") { return .None }
     at = at + 9u64
     match parse_digits_at(clean.clone(), at) {
         .Some(pair) => at = pair.1,
@@ -590,7 +590,7 @@ priv fn matches_pass_row(clean: str) -> bool {
         lead = true
         i = i + 1u64
     }
-    if !lead || !gg_lit_at(clean.clone(), i, "pass cases=".clone()) {
+    if !lead || !gg_lit_at(clean.clone(), i, "pass cases=") {
         return false
     }
     i = i + 11u64
@@ -630,14 +630,14 @@ priv fn flush_block(mut st: BlockState, user_show: bool, mut outputs: Vec<str>) 
         }
     }
     st.active = false
-    st.name = "".clone()
+    st.name = ""
     st.lines.clear()
     st.skips.clear()
     st.pass = false
 }
 
 /// Parses `blood test` output, classifies skips, rewrites counters and enforces the allowlist.
-pub fn process_output(
+priv fn process_output(
     raw_lines: [str],
     rc: i32,
     user_show: bool,
@@ -647,7 +647,7 @@ pub fn process_output(
     let outputs: Vec<str> = []
     let st: BlockState = BlockState {
         active: false,
-        name: "".clone(),
+        name: "",
         lines: [],
         skips: [],
         pass: false,
@@ -706,7 +706,7 @@ pub fn process_output(
         if marker_at is .Some(pos) {
             let reason: str = std.text.trim(clean[pos + MARKER.len()..clean.len()].clone())
             st.skipped.push(SkipRecord {
-                test_name: "<unknown>".clone(),
+                test_name: "<unknown>",
                 category: classify_skip(reason.clone()),
                 reason,
             })
@@ -767,7 +767,7 @@ priv fn child_env_default_no_color() -> Vec<str> needs { std.sys.Env } {
         entries.push("${key}=${value}")
     }
     if !found {
-        entries.push("NO_COLOR=1".clone())
+        entries.push("NO_COLOR=1")
     }
     entries
 }
@@ -782,7 +782,7 @@ priv fn exact_contains(items: [str], needle: str) -> bool {
 }
 
 /// Runs the test-gate with already parsed options, using `stdin_text` only in `--stdin` mode.
-pub fn run_test_gate_options(
+priv fn run_test_gate_options(
     opts: HarnessOptions,
     stdin_text: str,
 ) -> GateRun needs { std.sys.Process, std.sys.Env } {
@@ -801,13 +801,13 @@ pub fn run_test_gate_options(
             run_args.push(a.clone())
         }
         if !opts.user_show {
-            run_args.push("--show-output".clone())
+            run_args.push("--show-output")
         }
-        if !exact_contains(run_args.view_of(), "--no-color".clone()) {
-            run_args.push("--no-color".clone())
+        if !exact_contains(run_args.view_of(), "--no-color") {
+            run_args.push("--no-color")
         }
-        let cmd = std.sys.command("blood".clone())
-        std.sys.arg(mut cmd, "test".clone())
+        let cmd = std.sys.command("blood")
+        std.sys.arg(mut cmd, "test")
         for a in run_args {
             std.sys.arg(mut cmd, a.clone())
         }
@@ -848,7 +848,7 @@ pub fn run_test_gate_options(
 }
 
 /// Parses CLI args and runs the test-gate using an explicit stdin payload.
-pub fn execute_test_gate_with_input(
+priv fn execute_test_gate_with_input(
     args: [str],
     stdin_text: str,
 ) -> GateRun needs { std.sys.Process, std.sys.Env } {
@@ -865,7 +865,7 @@ pub fn execute_test_gate_with_input(
 }
 
 /// Parses CLI args and runs the test-gate, reading stdin only in `--stdin` mode.
-pub fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+priv fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let opts: HarnessOptions = match parse_harness_args(args) {
         .Ok(v) => v,
         .Err(message) => {
@@ -875,6 +875,6 @@ pub fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sy
             return finish_run(2u8, out, err)
         }
     }
-    let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "".clone() }
+    let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "" }
     run_test_gate_options(opts, stdin_text)
 }

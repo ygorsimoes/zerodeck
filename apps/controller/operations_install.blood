@@ -26,7 +26,7 @@ priv fn ops_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
             entries.push("${key}=${value}")
         }
     }
-    entries.push("NO_COLOR=1".clone())
+    entries.push("NO_COLOR=1")
     entries
 }
 
@@ -34,7 +34,7 @@ priv fn ops_env_with_no_color() -> Vec<str> needs { std.sys.Env } {
 /// `<root>/bin`, requiring local `--check` or `--yes` confirmation and forwarding the archive
 /// paths plus `--check` or `--start --convert-existing-zerodeck`.
 /// Fails closed when the installer is missing or required archive digests/paths are absent.
-pub fn op_repair(
+priv fn op_repair(
     root: str,
     controller_path: str,
     check: bool,
@@ -95,48 +95,48 @@ pub fn op_repair(
             )))
         }
         let args = Vec.with_capacity<str>(28u64)
-        args.push("host".clone())
-        args.push("--package".clone())
+        args.push("host")
+        args.push("--package")
         args.push(manual_path.clone())
-        args.push("--sha256".clone())
+        args.push("--sha256")
         args.push(manual_digest.clone())
-        args.push("--generation".clone())
+        args.push("--generation")
         args.push(generation_path.clone())
-        args.push("--generation-sha256".clone())
+        args.push("--generation-sha256")
         args.push(generation_digest.clone())
-        args.push("--root".clone())
+        args.push("--root")
         args.push(root.clone())
-        args.push("--controller-root".clone())
+        args.push("--controller-root")
         args.push(root.clone())
-        args.push("--systemd-dir".clone())
+        args.push("--systemd-dir")
         args.push(systemd_dir.clone())
-        args.push("--config-dir".clone())
+        args.push("--config-dir")
         args.push(config_dir.clone())
-        args.push("--keep-list-dir".clone())
+        args.push("--keep-list-dir")
         args.push(keep_list.clone())
-        args.push("--data-dir".clone())
+        args.push("--data-dir")
         args.push(data_dir.clone())
-        args.push("--systemctl".clone())
+        args.push("--systemctl")
         args.push(systemctl.clone())
         match ready_url {
             .Some(url) => {
-                args.push("--ready-url".clone())
+                args.push("--ready-url")
                 args.push(url.clone())
             }
             .None => {}
         }
         if check {
-            args.push("--check".clone())
+            args.push("--check")
         } else {
-            args.push("--start".clone())
-            args.push("--convert-existing-zerodeck".clone())
+            args.push("--start")
+            args.push("--convert-existing-zerodeck")
         }
         let euid = ops_euid()
         let use_sudo = euid != 0u32
-        let cmd = std.sys.command(if use_sudo { "sudo".clone() } else { installer.clone() })
+        let cmd = std.sys.command(if use_sudo { "sudo" } else { installer.clone() })
         if use_sudo {
             if no_color {
-                std.sys.arg(mut cmd, "--preserve-env=NO_COLOR".clone())
+                std.sys.arg(mut cmd, "--preserve-env=NO_COLOR")
             }
             std.sys.arg(mut cmd, installer.clone())
         }
@@ -179,7 +179,7 @@ pub fn op_repair(
                         .Ok(stdout)
                     } else {
                         .Err(OpError {
-                            message: if stderr_text.len() > 0u64 { stderr_text.trim().clone() } else { "installer failed".clone() },
+                            message: if stderr_text.len() > 0u64 { stderr_text.trim().clone() } else { "installer failed" },
                             exit_code: code,
                             stdout: stdout.clone(),
                         })

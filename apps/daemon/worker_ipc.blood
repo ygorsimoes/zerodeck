@@ -44,7 +44,7 @@ priv fn find_newline(bytes: [u8]) -> Option<u64> {
 }
 
 /// Result of inspecting the first buffered worker IPC line.
-pub enum LinePeek {
+priv enum LinePeek {
     Line(str)
     NeedMore
     TooLarge

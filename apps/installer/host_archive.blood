@@ -33,7 +33,7 @@ priv fn path_depth(path: str) -> u64 {
 
 /// Extracts a TAR (optionally gzip-compressed) archive into `destination` with safe relative
 /// paths and returns the scan facts used by the pure host machine.
-pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, host_fs.HostFsError> needs { std.sys.Fs } {
+priv fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, host_fs.HostFsError> needs { std.sys.Fs } {
     let fd = match (try std.sys.Fs.open(archive.clone(), .ReadNonBlockNoFollow)) {
         .Ok(f) => move f,
         .Err(err) => {
@@ -167,7 +167,7 @@ pub fn extract_archive(archive: str, destination: str) -> Result<ArchiveScan, ho
     .Ok(scan)
 }
 
-pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     let observed = host_fs.lstat_optional(path)
     match move observed {
         .Ok(.Some(st)) => st.kind is .Dir,
@@ -320,7 +320,7 @@ priv fn copy_verified(source: str, destination: str) -> Result<VerifiedCopy, hos
         match write_res {
             .Ok(written) => {
                 if written != n {
-                    failure = .Some(.Io { path: destination.clone(), detail: "short copy write".clone() })
+                    failure = .Some(.Io { path: destination.clone(), detail: "short copy write" })
                     break
                 }
             }

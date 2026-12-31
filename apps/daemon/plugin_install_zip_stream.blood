@@ -11,7 +11,7 @@ priv const ZIP_STREAM_GZIP_HEADER: [u8; 10] = [
 ]
 
 /// Failure of one resumable ZIP stream step; callers map it to the archive error class.
-pub enum ZipStreamFailure {
+priv enum ZipStreamFailure {
     Corrupt,
 }
 

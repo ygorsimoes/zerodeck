@@ -5,11 +5,7 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")
-    try {
-        std.sys.Stdio.write_out(b.view_of())?
-    } catch {
-        std.sys.IoError { .. } => {}
-    }
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
 }
 
 priv fn usage_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -85,11 +81,11 @@ priv fn require_arg(args: [str], name: str) -> str needs { std.sys.Stdio, std.sy
         .Ok(.Some(v)) => v,
         .Ok(.None) => {
             usage_and_exit("missing required argument ${name}")
-            "".clone()
+            ""
         }
         .Err(err) => {
             usage_and_exit(err)
-            "".clone()
+            ""
         }
     }
 }
@@ -134,7 +130,7 @@ priv fn collect_arg_values(args: [str], name: str) -> Vec<str> {
 priv fn format_option(value: Option<str>) -> str {
     match value {
         .Some(v) => "Some(\"${v}\")",
-        .None => "None".clone(),
+        .None => "None",
     }
 }
 
@@ -149,7 +145,7 @@ priv fn read_text_file_or_fail(path: str) -> str needs { std.sys.Fs, std.sys.Std
         .Ok(t) => t,
         .Err(msg) => {
             fail_and_exit(msg)
-            "".clone()
+            ""
         }
     }
 }
@@ -159,7 +155,7 @@ priv fn parse_u64_flag(args: [str], name: str) -> u64 needs { std.sys.Stdio, std
     let parsed: Option<u64> = try {
         .Some(std.num.parse_u64(raw.clone())?)
     } catch {
-        _ => .None,
+        std.Overflow { .. } | std.Malformed { .. } => .None,
     }
     match parsed {
         .Some(n) => n,
@@ -177,7 +173,7 @@ priv fn parse_optional_u64_flag(args: [str], name: str) -> Option<u64> needs { s
             let parsed: Option<u64> = try {
                 .Some(std.num.parse_u64(raw.clone())?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             match parsed {
                 .Some(n) => .Some(n),
@@ -199,7 +195,7 @@ priv fn make_api_config(globals: GlobalOpts, token: str) -> ApiConfig needs { st
                 repo: globals.repo.clone(),
                 api_base: globals.api_base.clone(),
                 upload_base: globals.upload_base.clone(),
-                token: "".clone(),
+                token: "",
                 allow_loopback: false,
                 allowed_hosts: Vec.new<str>(),
             }
@@ -224,7 +220,7 @@ priv fn read_body_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.
         .Ok(t) => t,
         .Err(msg) => {
             fail_and_exit(msg)
-            "".clone()
+            ""
         }
     }
 }
@@ -313,7 +309,7 @@ priv fn release_flag_takes_value(name: str) -> bool {
 /// Splits a long flag token into its name and whether it used an inline `=value` form.
 priv fn release_flag_name(a: str) -> (str, bool) {
     let find_res: Result<u64, std.NotFound> = try {
-        .Ok(std.text.find(a.clone(), "=".clone())?)
+        .Ok(std.text.find(a.clone(), "=")?)
     } catch {
         err => .Err(err)
     }
@@ -337,7 +333,7 @@ priv fn strip_release_separator(cmd: str, args: [str]) -> Vec<str> {
             continue
         }
         out.push(a.clone())
-        if !saw_sep && std.text.starts_with(a.clone(), "--".clone()) {
+        if !saw_sep && std.text.starts_with(a.clone(), "--") {
             let (name, has_eq) = release_flag_name(a)
             if !has_eq && release_command_allows_flag(cmd, name)
                 && release_flag_takes_value(name) && i + 1u64 < args.len()
@@ -353,7 +349,7 @@ priv fn strip_release_separator(cmd: str, args: [str]) -> Vec<str> {
 }
 
 /// Returns the first unknown flag in `args` for a known release subcommand.
-pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
+priv fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
     if !is_known_release_command(cmd) {
         return .None
     }
@@ -363,7 +359,7 @@ pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
         if a == "--" {
             break
         }
-        if std.text.starts_with(a.clone(), "--".clone()) {
+        if std.text.starts_with(a.clone(), "--") {
             let (name, has_eq) = release_flag_name(a)
             if !release_command_allows_flag(cmd, name) {
                 return .Some(name)
@@ -374,7 +370,7 @@ pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
                     continue
                 }
             }
-        } else if std.text.starts_with(a.clone(), "-".clone()) && a.len > 1u64 {
+        } else if std.text.starts_with(a.clone(), "-") && a.len > 1u64 {
             return .Some(a.clone())
         }
         i = i + 1u64
@@ -383,7 +379,7 @@ pub fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
 }
 
 /// Lists missing required `assets` flags in a stable order.
-pub fn assets_missing_args(args: [str]) -> Vec<str> {
+priv fn assets_missing_args(args: [str]) -> Vec<str> {
     let missing = Vec.new<str>()
     for name in ["--dist", "--tag", "--output"] {
         match arg_value(args, name.clone()) {

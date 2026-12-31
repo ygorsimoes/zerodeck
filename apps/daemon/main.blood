@@ -5,7 +5,7 @@ namespace daemon
 ///
 /// The server's `Host` guard only accepts loopback names, so a runtime that binds `0.0.0.0`
 /// must still be probed through `127.0.0.1` (and `::` through `::1`).
-pub fn healthcheck_probe_host(host: str) -> str {
+priv fn healthcheck_probe_host(host: str) -> str {
     if host == "0.0.0.0" {
         return "127.0.0.1"
     }
@@ -19,7 +19,7 @@ pub fn healthcheck_probe_host(host: str) -> str {
 }
 
 /// Formats the loopback-safe HTTP `Host` header for the healthcheck probe.
-pub fn healthcheck_host_header(host: str, port: u16) -> str {
+priv fn healthcheck_host_header(host: str, port: u16) -> str {
     let probe_host = healthcheck_probe_host(host)
     if probe_host.contains(":") {
         return "[${probe_host}]:${port}"
@@ -31,16 +31,12 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")
-    try {
-        std.sys.Stdio.write_out(b.view_of())?
-    } catch {
-        std.sys.IoError { .. } => {}
-    }
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
 }
 
 /// Probes the configured bind address before plugin discovery/worker startup so a busy port
 /// fails fast instead of leaving orphaned workers behind.
-pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.Net } {
+priv fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.Net } {
     let addr: std.sys.SocketAddr = if host == "localhost" {
         std.sys.SocketAddr.localhost(port)
     } else {
@@ -68,8 +64,8 @@ pub fn preflight_bind(host: str, port: u16) -> Result<(), str> needs { std.sys.N
 }
 
 /// Formats an actionable healthcheck failure with the endpoint URL and next step.
-pub fn healthcheck_failure_text(kind: str, addr: str, host_header: str) -> str {
-    let port_hint: str = if std.text.ends_with(addr.clone(), ":1337".clone()) {
+priv fn healthcheck_failure_text(kind: str, addr: str, host_header: str) -> str {
+    let port_hint: str = if std.text.ends_with(addr.clone(), ":1337") {
         "port 1337 is also used by Decky Loader; try --port 1338 or SERVER_PORT=1338"
     } else {
         "check --host/--port (SERVER_HOST/SERVER_PORT) or ZERODECK_READY_URL"
@@ -80,7 +76,7 @@ pub fn healthcheck_failure_text(kind: str, addr: str, host_header: str) -> str {
 /// Probes `GET /healthz` on the configured host/port and returns `0` when the response text
 /// contains `200` and `ok`, else `1` (invalid address, connect failure, or unexpected/empty
 /// response). `send_from`/`recv_upto` errors are ignored; there is no HTTP status parsing.
-pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
+priv fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Stdio } {
     let probe_host = healthcheck_probe_host(host)
     let host_header = healthcheck_host_header(host, port)
     let addr = "${probe_host}:${port}"
@@ -90,7 +86,7 @@ pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys
         match (try std.sys.SocketAddr.parse_ip(probe_host, port)) {
             .Ok(a) => a,
             .Err(_) => {
-                std.sys.Stdio.eprintln(healthcheck_failure_text("invalid address".clone(), addr.clone(), host_header.clone()))
+                std.sys.Stdio.eprintln(healthcheck_failure_text("invalid address", addr.clone(), host_header.clone()))
                 return 1i32
             }
         }
@@ -98,7 +94,7 @@ pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys
     let fd = match (try std.sys.Net.connect(target, .None)) {
         .Ok(f) => f,
         .Err(_) => {
-            std.sys.Stdio.eprintln(healthcheck_failure_text("connect".clone(), addr.clone(), host_header.clone()))
+            std.sys.Stdio.eprintln(healthcheck_failure_text("connect", addr.clone(), host_header.clone()))
             return 1i32
         }
     }
@@ -109,15 +105,11 @@ pub fn run_healthcheck(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys
     let _ = try std.sys.Net.send_from(fd, buf, 0u64)
     let rx = std.bytes.Bytes.new()
     let _ = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
-    let text = try {
-        rx.to_str()?
-    } catch {
-        std.Malformed { .. } => ""
-    }
+    let text = (rx.to_str() ?? "")
     if text.contains("200") && text.contains("ok") {
         return 0i32
     }
-    std.sys.Stdio.eprintln(healthcheck_failure_text("unexpected response from".clone(), addr.clone(), host_header.clone()))
+    std.sys.Stdio.eprintln(healthcheck_failure_text("unexpected response from", addr.clone(), host_header.clone()))
     1i32
 }
 

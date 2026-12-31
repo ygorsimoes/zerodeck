@@ -3,7 +3,7 @@ namespace release
 
 /// Cuts a release, resumes a resumable draft, or dispatches publish; creates a tag-only release
 /// commit (version markers, lockfiles and stable changelog only) and pushes the tag atomically.
-pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
+priv fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
     needs {
         gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random,
@@ -33,7 +33,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
             .None => find_published(cfg.clone(), tag_opt, opts.channel.clone())?,
         }
         let dispatch: std.json.Value = dispatch_publish(
-            cfg, candidate.tag_name.clone(), candidate.id, opts.channel.clone(), "publish".clone(),
+            cfg, candidate.tag_name.clone(), candidate.id, opts.channel.clone(), "publish",
         )?
         return .Ok(CutOutcome {
             tag: candidate.tag_name,
@@ -47,7 +47,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
     let source: str = match opts.sha.clone() {
         .Some(s) => s,
         .None => {
-            let out: str = git_run(opts.root.clone(), ["rev-parse".clone(), "origin/main".clone()])?
+            let out: str = git_run(opts.root.clone(), ["rev-parse", "origin/main"])?
             out.trim().clone()
         }
     }
@@ -77,17 +77,17 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         }
         .None => {}
     }
-    let work: str = ops_temp_dir("zerodeck-cut".clone())?
+    let work: str = ops_temp_dir("zerodeck-cut")?
     defer ops_delete_tree_quiet(work.clone())
-    let clone: str = path_join(work.clone(), "clone".clone())
+    let clone: str = path_join(work.clone(), "clone")
     let clone_args: Vec<str> = [
-        "clone".clone(), "--quiet".clone(), opts.root.clone(), clone.clone(),
+        "clone", "--quiet", opts.root.clone(), clone.clone(),
     ]
     let _ = git_run(opts.root.clone(), clone_args)?
-    let _ = git_run(clone.clone(), ["checkout".clone(), "--quiet".clone(), source.clone()])?
+    let _ = git_run(clone.clone(), ["checkout", "--quiet", source.clone()])?
     try { bump_version(clone.clone(), plan.version.clone())? } catch { e => return .Err(SyncError.message(e)) }
     if opts.channel == "stable" {
-        let base_changelog: str = git_show(opts.root.clone(), plan.changelog_base_ref.clone(), "CHANGELOG.md".clone())?
+        let base_changelog: str = git_show(opts.root.clone(), plan.changelog_base_ref.clone(), "CHANGELOG.md")?
         let previous_ref: str = match changelog_top(base_changelog.clone()) {
             .Some(top) => {
                 if git_tag_exists(opts.root.clone(), "v${top}".clone()) {
@@ -105,9 +105,9 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         let day: str = today_utc()
         let entry: str = "## [${plan.version}](https://github.com/${cfg.repo}/compare/${previous_ref}...v${plan.version}) (${day})\n\n${sections}\n"
         let new_changelog: str = prepend_changelog(base_changelog, entry)
-        ops_write_text_file(path_join(clone.clone(), "CHANGELOG.md".clone()), new_changelog)?
+        ops_write_text_file(path_join(clone.clone(), "CHANGELOG.md"), new_changelog)?
     }
-    let body_template: str = ops_root_join(opts.root.clone(), "deploy/update/release-notes/body.md.tera".clone())
+    let body_template: str = ops_root_join(opts.root.clone(), "deploy/update/release-notes/body.md.tera")
     let changes: str = cliff_output(
         opts.root.clone(), clone.clone(), source.clone(), plan.notes_base_sha.clone(),
         plan.tag.clone(), opts.cliff.clone(), .Some(body_template), opts.offline, cfg.repo.clone(),
@@ -118,7 +118,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         source.clone(), plan.notes_base_tag.clone(), changes, highlights,
     )
     // Guard the release commit: only version markers, lockfiles and (on stable) the changelog.
-    let changed_out: str = git_run(clone.clone(), ["diff".clone(), "--name-only".clone()])?
+    let changed_out: str = git_run(clone.clone(), ["diff", "--name-only"])?
     let changed_files: Vec<str> = []
     for line in ops_lines(changed_out) {
         let name: str = line.trim().clone()
@@ -134,32 +134,32 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         return .Err("the release commit changed no version markers")
     }
     let add_args: Vec<str> = []
-    add_args.push("add".clone())
+    add_args.push("add")
     for f in changed_files.clone() {
         add_args.push(f.clone())
     }
     let _ = git_run(clone.clone(), add_args)?
     let commit_args: Vec<str> = [
-        "-c".clone(), "user.name=github-actions[bot]".clone(),
-        "-c".clone(), "user.email=41898282+github-actions[bot]@users.noreply.github.com".clone(),
-        "commit".clone(), "--quiet".clone(), "-m".clone(), "chore(release): cut ${plan.tag}".clone(),
-        "-m".clone(), "Generated by zerodeck-release: version markers, lockfiles and changelog only.".clone(),
+        "-c", "user.name=github-actions[bot]",
+        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit", "--quiet", "-m", "chore(release): cut ${plan.tag}".clone(),
+        "-m", "Generated by zerodeck-release: version markers, lockfiles and changelog only.",
     ]
     let _ = git_run(clone.clone(), commit_args)?
-    let commit_out: str = git_run(clone.clone(), ["rev-parse".clone(), "HEAD".clone()])?
+    let commit_out: str = git_run(clone.clone(), ["rev-parse", "HEAD"])?
     let commit: str = commit_out.trim().clone()
-    let _ = git_run(clone.clone(), ["tag".clone(), plan.tag.clone()])?
-    let remote_out: str = git_run(opts.root.clone(), ["remote".clone(), "get-url".clone(), "origin".clone()])?
+    let _ = git_run(clone.clone(), ["tag", plan.tag.clone()])?
+    let remote_out: str = git_run(opts.root.clone(), ["remote", "get-url", "origin"])?
     let remote: str = remote_out.trim().clone()
     // Build git arguments for an atomic tag-only push.
-    let git_args: Vec<str> = ["-C".clone(), clone.clone()]
+    let git_args: Vec<str> = ["-C", clone.clone()]
     git_args = push_git_auth(mut git_args, remote.clone())
-    git_args.push("push".clone())
-    git_args.push("--quiet".clone())
-    git_args.push("--atomic".clone())
+    git_args.push("push")
+    git_args.push("--quiet")
+    git_args.push("--atomic")
     git_args.push(remote)
     git_args.push("refs/tags/${plan.tag}".clone())
-    let push_out: ProcOutput = run_program("git".clone(), git_args)?
+    let push_out: ProcOutput = run_program("git", git_args)?
     if !push_out.success() {
         return .Err("cannot push the release tag ${plan.tag}: ${push_out.stderr.trim()}")
     }
@@ -177,7 +177,7 @@ pub fn cut_release(cfg: ApiConfig, opts: CutOptions) -> Result<CutOutcome, str>
         return .Err("tag ${plan.tag} was pushed but is not visible through the GitHub API")
     }
     let created_res: Result<GithubRelease, str> = create_release(
-        cfg.clone(), plan.tag.clone(), commit.clone(), plan.tag.clone(), body.clone(), true,
+        cfg.clone(), plan.tag.clone(), commit, plan.tag.clone(), body.clone(), true,
         opts.channel == "beta",
     )
     let created: GithubRelease = match created_res {
@@ -210,7 +210,7 @@ priv fn write_merged_value(mut w: std.json.Writer, value: std.json.Value) {
         std.json.Value.Null => w.null(),
         std.json.Value.Bool { value: flag } => w.bool(flag),
         std.json.Value.Number { value: num } => {
-            let parsed: Option<u64> = try { .Some(std.num.parse_u64(num.text.clone())?) } catch { _ => .None }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(num.text.clone())?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
             match parsed {
                 .Some(n) => w.u64(n),
                 .None => w.str(num.text.clone()),
@@ -232,7 +232,7 @@ priv fn write_merged_value(mut w: std.json.Writer, value: std.json.Value) {
 }
 
 /// Serializes a cut outcome (merging dispatch details) as JSON with a trailing newline.
-pub fn cut_outcome_json(outcome: CutOutcome) -> str {
+priv fn cut_outcome_json(outcome: CutOutcome) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("tag")

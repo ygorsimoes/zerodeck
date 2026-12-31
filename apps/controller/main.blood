@@ -7,23 +7,23 @@
 namespace controller
 
 /// Default root-owned update root when `ZERODECK_UPDATE_ROOT` is unset.
-pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+priv const DEFAULT_ROOT: str = "/home/.zerodeck"
 /// Default controller binary path used as the sibling anchor for `zerodeck-install`.
-pub const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
+priv const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
 /// Default unprivileged plugin homebrew root when `UNPRIVILEGED_PATH` is unset.
-pub const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
+priv const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
 /// Default systemd unit directory.
-pub const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
+priv const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
 /// Default configuration directory when `ZERODECK_CONFIG_DIR` is unset.
-pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+priv const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
 /// Default atomic-update keep-list path.
-pub const DEFAULT_KEEP_LIST: str = "/etc/atomic-update.conf.d/zerodeck.conf"
+priv const DEFAULT_KEEP_LIST: str = "/etc/atomic-update.conf.d/zerodeck.conf"
 /// Default desktop user home used for Steam lookups.
-pub const DEFAULT_USER_HOME: str = "/home/deck"
+priv const DEFAULT_USER_HOME: str = "/home/deck"
 /// Default `systemctl` executable name.
-pub const DEFAULT_SYSTEMCTL: str = "systemctl"
+priv const DEFAULT_SYSTEMCTL: str = "systemctl"
 /// Default log line count for `logs` (bounded to `1..=1000`).
-pub const DEFAULT_LINES: u16 = 100u16
+priv const DEFAULT_LINES: u16 = 100u16
 
 /// Parsed command-line invocation with environment-derived defaults and every flag/subcommand
 /// value the controller accepts; constructed only by `parse_cli`.
@@ -161,7 +161,7 @@ priv fn main_defaults() -> Cli needs { std.sys.Env, std.sys.Fs } {
         controller: defaults.controller.clone(),
         help: false,
         version: false,
-        subcommand: "".clone(),
+        subcommand: "",
         positionals: Vec.new<str>(),
         channel: .None,
         metadata_url: .None,
@@ -231,7 +231,7 @@ priv fn main_add_flag(mut s: cli.Spec, move field: str, move long: str) {
 }
 
 /// Declarative `std.cli` specification for `zerodeckctl` flags and positionals.
-pub fn controller_spec() -> cli.Spec {
+priv fn controller_spec() -> cli.Spec {
     let s = cli.root("zerodeckctl", "ZeroDeck managed loader controller")
     main_add_opt(mut s, "root", "root", "ROOT", [])
     main_add_flag(mut s, "json", "json")
@@ -429,7 +429,7 @@ priv fn main_parse_lines(raw: str) -> Result<u16, OpError> {
 /// Parses argv excluding argv[0] into a `Cli` using environment defaults. Supports
 /// `--flag value`, `--flag=value`, `--` terminator, and help/version flags; rejects unknown flags
 /// and invalid enumerated values with usage errors (exit code `2`).
-pub fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env, std.sys.Fs } {
+priv fn parse_cli(args: [str]) -> Result<Cli, OpError> needs { std.sys.Env, std.sys.Fs } {
     let parsed = main_defaults()
     let spec = controller_spec()
     let scan = main_scan_args(spec, args)
@@ -912,7 +912,7 @@ priv fn main_doctor(cli: Cli) -> OpOutcome needs { std.sys.Fs, std.sys.Process, 
 
 /// Dispatches a validated `Cli` subcommand to its controller operation, mapping parsed flags and
 /// positionals to typed arguments; unknown subcommands return a usage error.
-pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
+priv fn main_dispatch(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net,
     std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost, trust_crypto.SodiumHost
 } {
@@ -954,13 +954,13 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
         "switch" => {
             let target = match cli.pr {
                 .Some(pr) => "pr ${pr}".clone(),
-                .None => vec_join(cli.positionals, " ".clone()),
+                .None => vec_join(cli.positionals, " "),
             }
             op_switch(cli.root.clone(), target, cli.start, cli.full, cli.json)
         }
         "preview" => {
             let action = match cli.positionals.len() {
-                0u64 => if cli.pr is .Some(_) { "install".clone() } else { "leave".clone() },
+                0u64 => if cli.pr is .Some(_) { "install" } else { "leave" },
                 _ => cli.positionals[0u64].clone(),
             }
             match action {
@@ -968,7 +968,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
                     .Some(pr) => op_switch_preview_online(cli.root.clone(), pr, cli.full, cli.json, cli.start),
                     .None => op_from_result(.Err(op_fail("preview install requires --pr <N>"))),
                 },
-                "leave" => op_switch(cli.root.clone(), "back".clone(), cli.start, false, cli.json),
+                "leave" => op_switch(cli.root.clone(), "back", cli.start, false, cli.json),
                 _ => op_from_result(.Err(op_fail("unsupported preview action `${action}`; expected install or leave"))),
             }
         }
@@ -1033,7 +1033,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
         "qam" => {
             let action = match cli.positionals.len() == 1u64 {
                 true => cli.positionals[0u64].clone(),
-                false => "".clone(),
+                false => "",
             }
             op_qam(cli.root.clone(), action, cli.json)
         }
@@ -1070,7 +1070,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
             cli.confirm,
         ),
         "unquarantine" => {
-            let digest = if cli.positionals.len() > 0u64 { cli.positionals[0u64].clone() } else { "".clone() }
+            let digest = if cli.positionals.len() > 0u64 { cli.positionals[0u64].clone() } else { "" }
             op_unquarantine(cli.root.clone(), digest)
         }
         "adopt-plugin" => op_adopt_plugin(
@@ -1087,7 +1087,7 @@ pub fn main_dispatch(cli: Cli) -> OpOutcome needs {
 }
 
 /// Runs one CLI invocation without calling `exit`; returns the exact streams and exit code.
-pub fn run_cli(args: [str]) -> OpOutcome needs {
+priv fn run_cli(args: [str]) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net,
     std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost, trust_crypto.SodiumHost
 } {
@@ -1095,7 +1095,7 @@ pub fn run_cli(args: [str]) -> OpOutcome needs {
         .Err(err) => OpOutcome {
             exit_code: err.exit_code,
             stdout: err.stdout.clone(),
-            stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "".clone() },
+            stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "" },
         },
         .Ok(cli) => {
             if cli.help {
@@ -1119,7 +1119,7 @@ pub fn run_cli(args: [str]) -> OpOutcome needs {
                 .Err(err) => OpOutcome {
                     exit_code: err.exit_code,
                     stdout: err.stdout.clone(),
-                    stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "".clone() },
+                    stderr: if err.message.len() > 0u64 { "zerodeckctl: ${err.message}\n".clone() } else { "" },
                 },
                 .Ok(()) => main_dispatch(cli),
             }

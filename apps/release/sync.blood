@@ -293,11 +293,7 @@ priv fn package_manifest_version_checked(text: str) -> str fails { SyncError } {
 priv fn rewrite_package_manifest_text(text: str, version: str) -> (str, bool) fails { SyncError } {
     let lines: Vec<str> = split_lines(text)
     if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
-        try {
-            let _ = lines.pop()?
-        } catch {
-            std.NotFound { .. } => {}
-        }
+        let _ = lines.pop() ?? ""
     }
     let replaced: bool = false
     let out: Vec<str> = []
@@ -415,7 +411,7 @@ priv fn local_crate_names(root: str) -> Vec<str> needs { std.sys.Fs } fails { Sy
 /// Rule: when `VERSION` exists it is authoritative and must be valid SemVer; if `Cargo.toml` also
 /// exists they must agree. When only `Cargo.toml` exists (historical fixture), its
 /// `[workspace.package].version` is used.
-pub fn resolve_authoritative_version(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
+priv fn resolve_authoritative_version(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
     let version_opt = read_text_opt(join_path(root, "VERSION"))?
     let cargo_opt = read_text_opt(join_path(root, "Cargo.toml"))?
     match (version_opt, cargo_opt) {
@@ -567,7 +563,7 @@ priv fn collect_read_opt(path: str, mut problems: Vec<str>) -> Option<str> needs
 /// Cross-checks `VERSION`, Blood manifests/generated constants/app sources,
 /// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile` and legacy Cargo
 /// manifests/lockfiles when present, returning every mismatch found.
-pub fn check_versions_all(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
+priv fn check_versions_all(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
     let version: str = resolve_authoritative_version(root)?
     let py_expected: str = python_version(version)
     let problems: Vec<str> = []
@@ -612,7 +608,7 @@ pub fn check_versions_all(root: str) -> str needs { std.sys.Fs } fails { SyncErr
     }
 
     let crates_dir: str = join_path(root, "crates")
-    let has_crates: bool = try { std.sys.Fs.exists(crates_dir)? } catch { _ => false }
+    let has_crates: bool = try { std.sys.Fs.exists(crates_dir)? } catch { std.sys.IoError { .. } => false }
     let local_names: Vec<str> = []
     if has_crates {
         let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(crates_dir)?) } catch { e => { problems.push("cannot list ${crates_dir}: ${e.kind}"); .None } }
@@ -758,14 +754,14 @@ pub fn check_versions_all(root: str) -> str needs { std.sys.Fs } fails { SyncErr
 /// Cross-checks `VERSION`, Blood manifests/generated constants/app sources,
 /// `hosts/python/pyproject.toml`, `frontend/package.json`, `Dockerfile` and legacy Cargo
 /// manifests/lockfiles purely as text.
-pub fn check_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
+priv fn check_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
     check_versions_all(root)?
 }
 
 /// Rewrites every Blood version declaration (`package.blood`, `packages/contracts/version.blood`
 /// and the independent `apps/recover/version.blood`) to match the authoritative version. Legacy
 /// `Cargo.lock`/`fuzz/Cargo.lock` fixtures are still synchronized when present.
-pub fn sync_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
+priv fn sync_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } {
     let version: str = resolve_authoritative_version(root)?
     let py_version: str = python_version(version)
 
@@ -860,7 +856,7 @@ pub fn sync_versions(root: str) -> str needs { std.sys.Fs } fails { SyncError } 
 
 /// Validates and bumps every version marker (`VERSION` when present, `Cargo.toml`, `Dockerfile`,
 /// `hosts/python/pyproject.toml`, `frontend/package.json`) and synchronizes both lockfiles.
-pub fn bump_version(root: str, version: str) needs { std.sys.Fs } fails { SyncError } {
+priv fn bump_version(root: str, version: str) needs { std.sys.Fs } fails { SyncError } {
     if !is_valid_release_version(version) {
         fail SyncError.Version { message: "expected a SemVer like 1.2.3 or 1.2.3-beta.1, got '${version}'" }
     }

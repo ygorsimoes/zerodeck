@@ -39,7 +39,7 @@ priv fn emit_gate_run(run: GateRun) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Human-mode diagnostic for a graph root without any `package.blood` manifest.
-pub fn graph_missing_manifest_text() -> str {
+priv fn graph_missing_manifest_text() -> str {
     "check-graph: no package.blood found\n  next: run from the ZeroDeck checkout or pass --root <checkout>"
 }
 

@@ -14,7 +14,7 @@ priv fn ops_resolve_path(path: str) -> Result<str, OpError> needs { std.sys.Fs }
 }
 
 priv fn ops_managed_service_active(systemctl: str) -> bool needs { std.sys.Process } {
-    match host_fs.is_active(systemctl, "zerodeck.service".clone()) {
+    match host_fs.is_active(systemctl, "zerodeck.service") {
         .Ok(active) => active,
         .Err(_) => false,
     }
@@ -44,7 +44,7 @@ priv fn ops_restore_rollback(homebrew: str, applied: Vec<OpsRestoreApplied>) nee
     let _ = homebrew
 }
 
-pub fn ops_remove_tree_quiet(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn ops_remove_tree_quiet(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.remove_tree(path.clone())?)
     } catch {
@@ -95,7 +95,7 @@ priv fn ops_remove_path_if_exists(path: str) -> Result<(), OpError> needs { std.
 /// Restores plugin data roots from a SHA-256-verified archive after ensuring the managed service
 /// is stopped. Returns a JSON `restored` list or a plain-text root list; leaves the archive and
 /// plugin tree untouched on verification or extraction failure.
-pub fn op_restore(
+priv fn op_restore(
     root: str,
     homebrew: str,
     archive: str,
@@ -176,7 +176,7 @@ pub fn op_restore(
             w.end_object()
             .Ok(ops_json_writer_text(move w))
         } else {
-            let list = vec_join(replaced, ",".clone())
+            let list = vec_join(replaced, ",")
             .Ok("restored: roots=${list}\n".clone())
         }
     }

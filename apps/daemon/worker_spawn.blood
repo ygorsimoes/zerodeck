@@ -98,7 +98,7 @@ priv fn verify_socket_file(path: str, uid: u32) -> Result<(), str> needs { std.s
         .Ok(s) => s,
         .Err(e) => return .Err("cannot inspect native socket `${path}`: ${storage.io_error_detail(e)}"),
     }
-    if !is_socket_stat(st.clone()) {
+    if !is_socket_stat(st) {
         return .Err("native socket `${path}` is not a socket".clone())
     }
     let owner_uid = match storage.lstat_owner(path.clone()) {
@@ -117,7 +117,7 @@ priv fn verify_socket_file(path: str, uid: u32) -> Result<(), str> needs { std.s
 
 priv fn native_remove_path_quiet(path: str) needs { std.sys.Fs } {
     if path.len() > 0u64 {
-        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -135,7 +135,7 @@ priv fn cleanup_native_child(
     std.sys.Net.close_quiet(move out_fd)
     std.sys.Net.close_quiet(move err_fd)
     if pid > 0i32 {
-        let _ = try { processes.wait_kill_timeout(pid, SIGKILL, 1000u64)?; true } catch { _ => false }
+        let _ = try { processes.wait_kill_timeout(pid, SIGKILL, 1000u64)?; true } catch { std.sys.IoError { .. } => false }
     }
     native_remove_path_quiet(socket_path)
 }
@@ -210,7 +210,7 @@ priv fn start_native_worker(
     }
     let expected_uid = match host_uid {
         .Some(u) => u,
-        .None => return .Err("native backend uid is unresolved".clone()),
+        .None => return .Err("native backend uid is unresolved"),
     }
     let socket_dir = match native_socket_dir(cfg, plugin, is_root, euid) {
         .Ok(d) => d,
@@ -223,7 +223,7 @@ priv fn start_native_worker(
     }
     match (try std.sys.Fs.lstat(socket_path.clone())) {
         .Ok(st) => {
-            if is_socket_stat(st.clone()) {
+            if is_socket_stat(st) {
                 match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(socket_path.clone()))) {
                     .Ok(()) => {}
                     .Err(e) => return .Err("cannot remove stale native socket: ${storage.io_error_detail(e)}"),

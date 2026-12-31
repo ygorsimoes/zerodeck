@@ -22,13 +22,13 @@ priv const NATIVE_SOCKET_BACKLOG: i32 = 16i32
 /// Maximum timed-out wire calls tolerated above live-client calls before a worker is considered
 /// saturated. Zero headroom means any orphaned timed-out work is counted (ADR-0002 keeps the
 /// physical worker running; this only surfaces the degraded state and never rejects new calls).
-pub const WORKER_SATURATION_HEADROOM: u64 = 0u64
+priv const WORKER_SATURATION_HEADROOM: u64 = 0u64
 /// How long timed-out work may remain outstanding before the worker is marked degraded.
-pub const WORKER_DEGRADED_AFTER_NS: u64 = 5_000_000_000u64
+priv const WORKER_DEGRADED_AFTER_NS: u64 = 5_000_000_000u64
 /// Stable structured log event and code for hung-worker saturation observability.
-pub const EVENT_WORKER_DEGRADED: str = "worker.degraded"
+priv const EVENT_WORKER_DEGRADED: str = "worker.degraded"
 /// Stable telemetry code reported when timed-out work exceeds saturation headroom.
-pub const CODE_WORKER_HUNG_SATURATION: str = "worker_hung_saturation"
+priv const CODE_WORKER_HUNG_SATURATION: str = "worker_hung_saturation"
 
 /// Discovered plugin metadata from `UNPRIVILEGED_PATH/plugins/<dir>`.
 @derive(Eq)
@@ -150,7 +150,7 @@ pub linear struct PluginWorker {
 }
 
 /// Reads resident memory bytes from `/proc/<pid>/statm` (best-effort).
-pub fn sample_rss_bytes(pid: i32) -> Option<u64> needs { std.sys.Fs } {
+priv fn sample_rss_bytes(pid: i32) -> Option<u64> needs { std.sys.Fs } {
     if pid <= 0i32 {
         return .None
     }
@@ -213,12 +213,12 @@ pub fn PluginWorker.health(w: PluginWorker) -> PluginHealthDto needs { std.sys.F
     }
     let rss_opt: Option<u64> = if !w.dead { sample_rss_bytes(w.pid) } else { .None }
     let state = match w.state {
-        plugins.PluginState.Running => "Running".clone(),
-        plugins.PluginState.Starting => "Starting".clone(),
-        plugins.PluginState.BackingOff => "BackingOff".clone(),
-        plugins.PluginState.Failed => "Failed".clone(),
-        plugins.PluginState.Stopping => "Stopping".clone(),
-        plugins.PluginState.Stopped => "Stopped".clone(),
+        plugins.PluginState.Running => "Running",
+        plugins.PluginState.Starting => "Starting",
+        plugins.PluginState.BackingOff => "BackingOff",
+        plugins.PluginState.Failed => "Failed",
+        plugins.PluginState.Stopping => "Stopping",
+        plugins.PluginState.Stopped => "Stopped",
     }
     PluginHealthDto {
         name: w.info.name.clone(),

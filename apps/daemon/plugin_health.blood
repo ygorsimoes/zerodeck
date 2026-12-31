@@ -3,24 +3,24 @@ namespace daemon
 
 /// Normalizes internal worker state spellings to the frozen wire enum (`Starting`, `Running`,
 /// `BackingOff`, `Failed`, `Stopping`, `Stopped`); unknown states map to `Stopped`.
-pub fn wire_plugin_state(raw: str) -> str {
+priv fn wire_plugin_state(raw: str) -> str {
     if raw == "starting" || raw == "Starting" {
-        "Starting".clone()
+        "Starting"
     } else if raw == "running" || raw == "Running" {
-        "Running".clone()
+        "Running"
     } else if raw == "backing_off" || raw == "BackingOff" {
-        "BackingOff".clone()
+        "BackingOff"
     } else if raw == "failed" || raw == "Failed" {
-        "Failed".clone()
+        "Failed"
     } else if raw == "stopping" || raw == "Stopping" {
-        "Stopping".clone()
+        "Stopping"
     } else {
-        "Stopped".clone()
+        "Stopped"
     }
 }
 
 /// Records or replaces the failure reason for plugin `name` in the coordinator's failure map.
-pub fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
+priv fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
     let next = Vec.new<(str, str)>()
     for i in 0u64..coord.plugin_failures.len() {
         let pair = coord.plugin_failures[i].clone()
@@ -33,7 +33,7 @@ pub fn plugin_failure_set(mut coord: CallCoordinator, name: str, reason: str) {
 }
 
 /// Removes the recorded failure reason for plugin `name`, if any.
-pub fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
+priv fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
     let next = Vec.new<(str, str)>()
     for i in 0u64..coord.plugin_failures.len() {
         let pair = coord.plugin_failures[i].clone()
@@ -45,7 +45,7 @@ pub fn plugin_failure_clear(mut coord: CallCoordinator, name: str) {
 }
 
 /// Returns the latest recorded failure reason for plugin `name`.
-pub fn plugin_failure_reason(coord: CallCoordinator, name: str) -> Option<str> {
+priv fn plugin_failure_reason(coord: CallCoordinator, name: str) -> Option<str> {
     for i in 0u64..coord.plugin_failures.len() {
         if coord.plugin_failures[i].0 == name {
             return .Some(coord.plugin_failures[i].1.clone())
@@ -156,7 +156,7 @@ priv fn plugin_restart_sets(coord: CallCoordinator) -> (std.Set<str>, std.Set<st
 /// worker table. Matches the Rust order (pluginOrder then directory) and wire state casing.
 /// Precomputes the disabled set, restart breaker sets, failure index and worker-by-name index once
 /// per call and serializes every row into one capacity-sized JSON buffer.
-pub fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str {
+priv fn build_live_plugins_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str {
     let order = ordered_plugin_indices(coord)
     let disabled = disabled_name_set(coord)
     let failures = plugin_failure_index(coord)
@@ -256,7 +256,7 @@ priv fn worker_rss_cached(w: PluginWorker, pid: i32, now_ns: u64) -> Option<u64>
 /// Builds `zerodeck/health` entries for every installed plugin, including stopped ones. Uses the
 /// precomputed disabled/worker/failure indexes, one capacity-sized JSON buffer and a short-TTL
 /// `/proc/<pid>/statm` RSS cache.
-pub fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
+priv fn build_live_health_json(coord: CallCoordinator, workers: Vec<PluginWorker>) -> str needs { std.sys.Fs } {
     let order = ordered_plugin_indices(coord)
     let failures = plugin_failure_index(coord)
     let worker_by_name = worker_name_index(workers)

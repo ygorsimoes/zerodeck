@@ -7,7 +7,7 @@ priv fn install_reservation_conflict(plugin_name: str) -> (str, str) {
 
 /// True when an in-flight install has reserved `name_or_directory` (canonical plugin name or
 /// target directory). Admin operations touching that identity must fail closed.
-pub fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) -> bool {
+priv fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str) -> bool {
     if name_or_directory.len() == 0u64 {
         return false
     }
@@ -19,7 +19,7 @@ pub fn install_reservation_blocks(coord: CallCoordinator, name_or_directory: str
     false
 }
 
-pub fn reserve_plugin_install_name(
+priv fn reserve_plugin_install_name(
     mut coord: CallCoordinator,
     plugin_name: str,
     owner_ipc_id: str,
@@ -41,13 +41,13 @@ pub fn reserve_plugin_install_name(
     }
     coord.plugin_install_reservations.push(PluginInstallReservation {
         plugin_name: plugin_name.clone(),
-        directory: "".clone(),
+        directory: "",
         owner_ipc_id: owner_ipc_id.clone(),
     })
     .Ok(())
 }
 
-pub fn reserve_plugin_install_directory(
+priv fn reserve_plugin_install_directory(
     mut coord: CallCoordinator,
     owner_ipc_id: str,
     directory: str,
@@ -74,7 +74,7 @@ pub fn reserve_plugin_install_directory(
         }
     } else {
         coord.plugin_install_reservations.push(PluginInstallReservation {
-            plugin_name: "".clone(),
+            plugin_name: "",
             directory: directory.clone(),
             owner_ipc_id: owner_ipc_id.clone(),
         })
@@ -82,7 +82,7 @@ pub fn reserve_plugin_install_directory(
     .Ok(())
 }
 
-pub fn release_plugin_install_reservation(mut coord: CallCoordinator, owner_ipc_id: str) {
+priv fn release_plugin_install_reservation(mut coord: CallCoordinator, owner_ipc_id: str) {
     let kept = Vec.new<PluginInstallReservation>()
     let old = std.mem.replace<Vec<PluginInstallReservation>>(
         mut coord.plugin_install_reservations,
@@ -144,8 +144,8 @@ priv fn write_journal(path: str, journal: plugins.InstallJournal) -> Result<(), 
 
 priv fn install_error_code(err: plugins.InstallError) -> (str, str) {
     match err {
-        .MissingSha256 => ("MissingSha256Error", "missing required SHA-256 digest for remote installation".clone()),
-        .ConfirmationRequired => ("ConfirmationRequiredError", "local archive without SHA-256 requires explicit user confirmation".clone()),
+        .MissingSha256 => ("MissingSha256Error", "missing required SHA-256 digest for remote installation"),
+        .ConfirmationRequired => ("ConfirmationRequiredError", "local archive without SHA-256 requires explicit user confirmation"),
         .ManifestMismatch { field, expected, actual } => (
             "ArchiveError",
             "plugin manifest ${field} mismatch: expected `${expected}`, got `${actual}`".clone(),

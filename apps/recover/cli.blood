@@ -11,18 +11,18 @@
 namespace recover
 
 /// Default root-owned update root used when `--root` is absent.
-pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+priv const DEFAULT_ROOT: str = "/home/.zerodeck"
 
 /// Exit status for successful recovery or help/version output.
-pub const EXIT_OK: i32 = 0i32
+priv const EXIT_OK: i32 = 0i32
 /// Exit status for runtime or recovery failures.
-pub const EXIT_ERROR: i32 = 1i32
+priv const EXIT_ERROR: i32 = 1i32
 /// Exit status for CLI usage errors.
-pub const EXIT_USAGE: i32 = 2i32
+priv const EXIT_USAGE: i32 = 2i32
 
 /// Invocation form: standalone operator recovery or the boot-triggered service path.
 @derive(Copy, Eq)
-pub enum CliMode {
+priv enum CliMode {
     Standalone,
     RecoverBoot,
 }
@@ -37,7 +37,7 @@ pub struct RunOptions {
 
 /// Top-level parse result: a recovery run or an informational exit.
 @derive(Eq)
-pub enum CliCommand {
+priv enum CliCommand {
     Run { opts: RunOptions },
     Help,
     Version,
@@ -45,18 +45,18 @@ pub enum CliCommand {
 
 /// Usage error carrying its message and the exit status to report.
 @derive(Eq)
-pub struct CliError {
+priv struct CliError {
     pub message: str,
     pub exit_code: i32,
 }
 
 /// Returns the CLI help text documenting both standalone and `recover-boot` forms.
-pub fn help_text() -> str {
+priv fn help_text() -> str {
     "Restore an interrupted ZeroDeck transaction\n\nUsage: zerodeck-recover [recover-boot] [OPTIONS]\n\nOptions:\n      --root <ROOT>  Root-owned update root [default: /home/.zerodeck]\n      --check        Print the plan without restoring files\n  -h, --help         Print help\n  -V, --version      Print version"
 }
 
 /// Returns the `zerodeck-recover <version>` string from the generated version constant.
-pub fn version_text() -> str {
+priv fn version_text() -> str {
     "zerodeck-recover ${DECLARED_VERSION}"
 }
 
@@ -100,7 +100,7 @@ priv fn map_parse_error(err: cli.ParseError) -> CliError {
 }
 
 /// Parses CLI arguments (excluding argv[0]).
-pub fn parse_cli(args: [str]) -> Result<CliCommand, CliError> {
+priv fn parse_cli(args: [str]) -> Result<CliCommand, CliError> {
     let owned = Vec.with_capacity(args.len())
     let i: u64 = 0u64
     while i < args.len() {

@@ -95,7 +95,7 @@ priv fn finish_probe_outcome(
 }
 
 /// Validates trust rules and spawns the isolated Python-host import probe without waiting.
-pub fn start_python_host_probe(
+priv fn start_python_host_probe(
     python_bin: str,
     python_host_dir: str,
     timeout_ms: u64,
@@ -130,8 +130,8 @@ pub fn start_python_host_probe(
     let eff_drop_uid: Option<u32> = drop_uid
     let eff_drop_gid: Option<u32> = drop_gid
     let eff_drop_groups: Vec<u32> = drop_groups.clone()
-    let probe_from_root: str = "0".clone()
-    let expected_owner_arg: str = "".clone()
+    let probe_from_root: str = "0"
+    let expected_owner_arg: str = ""
     if is_root {
         match classify_python_host_dir(python_host_dir.clone()) {
             .Unsafe { reason } => {
@@ -148,16 +148,16 @@ pub fn start_python_host_probe(
                 eff_drop_uid = .Some(uid)
                 eff_drop_gid = .Some(resolved_gid)
                 eff_drop_groups = resolved_groups
-                probe_from_root = "0".clone()
+                probe_from_root = "0"
                 expected_owner_arg = "${uid}"
             }
             .RootSafe => {
-                expected_owner_arg = "0".clone()
+                expected_owner_arg = "0"
                 let will_drop = match (eff_drop_uid, eff_drop_gid) {
                     (.Some(u), .Some(_)) => u != 0u32,
                     _ => false,
                 }
-                probe_from_root = if will_drop { "0".clone() } else { "1".clone() }
+                probe_from_root = if will_drop { "0" } else { "1" }
             }
         }
     }
@@ -220,7 +220,7 @@ pub fn start_python_host_probe(
 }
 
 /// Polls an in-flight Python-host probe once without blocking the reactor thread.
-pub fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> PythonProbeStep needs { processes.SpawnHost, std.sys.Net } {
+priv fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> PythonProbeStep needs { processes.SpawnHost, std.sys.Net } {
     drain_probe_stderr(mut probe)
     let wait_res = try processes.wait_try(probe.pid)
     match move wait_res {
@@ -245,7 +245,7 @@ pub fn poll_python_host_probe(move probe: PendingPythonProbe, now_ns: u64) -> Py
 }
 
 /// Terminates and reaps an in-flight Python-host probe when the daemon exits early.
-pub fn abort_python_host_probe(move probe: PendingPythonProbe) needs { processes.SpawnHost, std.sys.Net } {
+priv fn abort_python_host_probe(move probe: PendingPythonProbe) needs { processes.SpawnHost, std.sys.Net } {
     let PendingPythonProbe {
         pid,
         out_fd,

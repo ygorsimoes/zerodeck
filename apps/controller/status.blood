@@ -6,12 +6,12 @@
 namespace controller
 
 /// Schema version of the public status sidecar document.
-pub const PUBLIC_STATUS_SCHEMA: u32 = 1u32
+priv const PUBLIC_STATUS_SCHEMA: u32 = 1u32
 /// Human detail used when no readable public snapshot exists.
-pub const PUBLIC_STATUS_NOT_AVAILABLE_DETAIL: str =
+priv const PUBLIC_STATUS_NOT_AVAILABLE_DETAIL: str =
     "no readable public status snapshot; it is refreshed on the next install, update or check"
 /// Machine-readable JSON payload returned when no readable public snapshot exists.
-pub const PUBLIC_STATUS_UNAVAILABLE_JSON: str =
+priv const PUBLIC_STATUS_UNAVAILABLE_JSON: str =
     "{\"available\":false,\"detail\":\"no readable public status snapshot; it is refreshed on the next install, update or check\",\"schema\":1}"
 
 /// Redacted view of an in-flight activation transaction in the public snapshot.
@@ -29,7 +29,7 @@ pub struct PublicPending {
 
 /// Redacted view of the active preview session in status documents.
 @derive(Eq)
-pub struct PublicPreview {
+priv struct PublicPreview {
     /// Pull request number.
     pub pr: u64,
     /// Preview release version.
@@ -121,7 +121,7 @@ pub struct PublicRelease {
 
 /// Parsed single-slot apply request summary (`kind` plus target generation digest).
 @derive(Eq)
-pub struct StatusRequest {
+priv struct StatusRequest {
     /// Request kind (`upgrade`, `rollback` or `preview`).
     pub kind: str,
     /// Target generation digest text as written in the request.
@@ -130,7 +130,7 @@ pub struct StatusRequest {
 
 /// One parsed private status document (`zerodeckctl --json status`).
 @derive(Eq)
-pub struct ControllerStatus {
+priv struct ControllerStatus {
     /// Active generation digest from the `current` pointer.
     pub active: Option<str>,
     /// Retained rollback target digest.
@@ -156,7 +156,7 @@ pub struct ControllerStatus {
 }
 
 /// Returns true only for exactly 64 lowercase hexadecimal characters (a SHA-256 digest).
-pub fn valid_sha256_hex(value: str) -> bool {
+priv fn valid_sha256_hex(value: str) -> bool {
     if value.len() != 64u64 {
         return false
     }
@@ -171,7 +171,7 @@ pub fn valid_sha256_hex(value: str) -> bool {
 }
 
 /// Returns true when `value` is a valid release version label accepted by the state model.
-pub fn valid_version_label(value: str) -> bool {
+priv fn valid_version_label(value: str) -> bool {
     state.valid_version(value.clone())
 }
 
@@ -266,7 +266,7 @@ priv fn status_write_public_update(mut w: std.json.Writer, value: PublicUpdate) 
     w.key("available_digest")
     json_opt_str(mut w, value.available_digest)
     w.key("valid_until")
-    json_opt_u64(mut w, value.valid_until.clone())
+    json_opt_u64(mut w, value.valid_until)
     w.key("failure")
     json_opt_str(mut w, value.failure)
     w.end_object()
@@ -327,15 +327,11 @@ priv fn status_pretty_with_newline(compact: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     out.push_str(text)
     out.push_byte(10u8)
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 /// Pretty JSON text of `status` with a trailing newline.
-pub fn public_status_text(status: PublicStatus) -> str {
+priv fn public_status_text(status: PublicStatus) -> str {
     let w = std.json.Writer.new()
     status_write_public_status(mut w, status)
     let compact = w.finish()
@@ -343,7 +339,7 @@ pub fn public_status_text(status: PublicStatus) -> str {
 }
 
 /// UTF-8 bytes of the pretty public-status JSON document, as written to `public-status.json`.
-pub fn public_status_bytes(status: PublicStatus) -> Vec<u8> {
+priv fn public_status_bytes(status: PublicStatus) -> Vec<u8> {
     let text = public_status_text(status)
     std.bytes.of_str(text)
 }
@@ -436,9 +432,9 @@ priv fn status_parse_preview_value(value: std.json.Value) -> Result<PublicPrevie
         },
         .None => 0u64,
     }
-    let version = match status_parse_opt_str_value(value, "version")? { .Some(v) => v, .None => "".clone() }
-    let build_id = match status_parse_opt_str_value(value, "build_id")? { .Some(v) => v, .None => "".clone() }
-    let digest = match status_parse_opt_str_value(value, "digest")? { .Some(v) => v, .None => "".clone() }
+    let version = match status_parse_opt_str_value(value, "version")? { .Some(v) => v, .None => "" }
+    let build_id = match status_parse_opt_str_value(value, "build_id")? { .Some(v) => v, .None => "" }
+    let digest = match status_parse_opt_str_value(value, "digest")? { .Some(v) => v, .None => "" }
     let tested_sha = status_parse_opt_str_value(value, "tested_sha")?
     let scope = status_parse_opt_str_value(value, "scope")?
     let anchor = status_parse_opt_str_value(value, "anchor")?
@@ -474,8 +470,8 @@ priv fn status_parse_update_value(value: std.json.Value) -> Result<PublicUpdate,
         },
         .None => 0u64,
     }
-    let channel = match status_parse_opt_str_value(value, "channel")? { .Some(v) => v, .None => "".clone() }
-    let outcome_raw = match status_parse_opt_str_value(value, "outcome")? { .Some(v) => v, .None => "".clone() }
+    let channel = match status_parse_opt_str_value(value, "channel")? { .Some(v) => v, .None => "" }
+    let outcome_raw = match status_parse_opt_str_value(value, "outcome")? { .Some(v) => v, .None => "" }
     let outcome = match status_parse_outcome_name(outcome_raw.clone()) {
         .Some(name) => name,
         .None => return .Err(.Invalid { path: "", code: "invalid_field", detail: "update.outcome is invalid" }),
@@ -504,7 +500,7 @@ priv fn status_parse_update_value(value: std.json.Value) -> Result<PublicUpdate,
 
 /// Parses `state/update-check.json` (`UpdateStatus`) into its public-safe summary.
 /// Missing, malformed or unsupported-schema snapshots yield `None` (never a failure).
-pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs } {
+priv fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs } {
     let path = update_check_path(root)
     let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
         .Ok(.Some(b)) => b,
@@ -601,7 +597,7 @@ pub fn read_public_update(root: str) -> Option<PublicUpdate> needs { std.sys.Fs 
 
 /// Builds the redacted public snapshot from durable private state; paths, URLs, tokens and
 /// journal text are omitted so the `0644` sidecar can be world-readable.
-pub fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus needs { std.sys.Fs, std.sys.Clock } {
+priv fn build_public_status(root: str, state: state.UpdateState) -> PublicStatus needs { std.sys.Fs, std.sys.Clock } {
     let current: Option<str> = match read_current(root.clone()) {
         .Some(g) => .Some(g.as_str()),
         .None => .None,
@@ -689,8 +685,8 @@ priv fn public_preview_of(session: state.PreviewSession) -> PublicPreview {
         digest: session.digest.as_str(),
         tested_sha: .Some(session.tested_sha.clone()),
         scope: .Some(match session.scope {
-            .Managed => "managed".clone(),
-            .Full => "full".clone(),
+            .Managed => "managed",
+            .Full => "full",
         }),
         anchor: match session.anchor.clone() {
             .Some(anchor) => .Some(anchor.generation.as_str()),
@@ -705,7 +701,7 @@ priv fn public_preview_of(session: state.PreviewSession) -> PublicPreview {
 }
 
 /// Parses `public-status.json` (`PublicStatus`), returning `None` when absent or unusable.
-pub fn read_public_status(root: str) -> Option<PublicStatus> needs { std.sys.Fs } {
+priv fn read_public_status(root: str) -> Option<PublicStatus> needs { std.sys.Fs } {
     let path = public_status_path(root)
     let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES) {
         .Ok(.Some(b)) => b,
@@ -845,7 +841,7 @@ pub fn read_public_status(root: str) -> Option<PublicStatus> needs { std.sys.Fs 
 }
 
 /// Refreshes `<root>/public-status.json` for `state`; failures are swallowed (best effort).
-pub fn write_status_sidecar_best_effort(root: str, state: state.UpdateState) needs { std.sys.Fs, std.sys.Clock } {
+priv fn write_status_sidecar_best_effort(root: str, state: state.UpdateState) needs { std.sys.Fs, std.sys.Clock } {
     let status = build_public_status(root.clone(), state)
     let bytes = public_status_bytes(status)
     let path = public_status_path(root)
@@ -863,7 +859,7 @@ priv fn status_write_public_text_bytes(path: str, bytes: [u8]) -> Result<(), Sto
 }
 
 /// Reads the candidate release persisted in `state/catalog.json`.
-pub fn read_catalog_candidate(root: str) -> Result<Option<PublicRelease>, StoreError> needs { std.sys.Fs } {
+priv fn read_catalog_candidate(root: str) -> Result<Option<PublicRelease>, StoreError> needs { std.sys.Fs } {
     let path = std.path.join_in(.Posix, std.path.join_in(.Posix, root, STATE_DIR), "catalog.json")
     let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES)? {
         .Some(b) => b,
@@ -936,9 +932,9 @@ priv fn read_apply_request(root: str) -> Result<(Option<StatusRequest>, bool), S
     }
     let .Some(kind_raw) = kind_opt else { return .Ok((.None, true)) }
     let kind: str = match kind_raw {
-        "upgrade" => "upgrade".clone(),
-        "rollback" => "rollback".clone(),
-        "preview" => "preview".clone(),
+        "upgrade" => "upgrade",
+        "rollback" => "rollback",
+        "preview" => "preview",
         _ => return .Ok((.None, true)),
     }
     let generation_opt: Option<str> = match status_parse_opt_str_value(value, "generation") {
@@ -961,7 +957,7 @@ priv fn redact_status_text(value: str, root: str) -> str {
             || cleaned.starts_with("~/")
             || cleaned.starts_with("<root>")
         if looks {
-            out.push("<path>".clone())
+            out.push("<path>")
         } else {
             out.push(token.clone())
         }
@@ -975,11 +971,7 @@ priv fn redact_status_text(value: str, root: str) -> str {
         b.push_str(out[i].clone())
         i = i + 1u64
     }
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 priv fn trim_path_punctuation(text: str) -> str {
@@ -1006,7 +998,7 @@ priv fn trim_path_punctuation(text: str) -> str {
 
 /// Builds the full controller status document for `zerodeckctl status`, redacting last-result and
 /// last-error text before exposing it to the caller.
-pub fn build_controller_status(root: str, state: state.UpdateState) -> ControllerStatus needs { std.sys.Fs } {
+priv fn build_controller_status(root: str, state: state.UpdateState) -> ControllerStatus needs { std.sys.Fs } {
     let active: Option<str> = match read_current(root.clone()) {
         .Some(g) => .Some(g.as_str()),
         .None => .None,
@@ -1051,11 +1043,11 @@ pub fn build_controller_status(root: str, state: state.UpdateState) -> Controlle
     }
     let last_result = redact_status_text(match state.last_result.clone() {
         .Some(t) => t,
-        .None => "none".clone(),
+        .None => "none",
     }, root.clone())
     let last_error = redact_status_text(match state.last_error.clone() {
         .Some(t) => t,
-        .None => "none".clone(),
+        .None => "none",
     }, root)
     ControllerStatus {
         active,
@@ -1158,14 +1150,14 @@ priv fn status_write_controller_status(mut w: std.json.Writer, status: Controlle
 }
 
 /// Pretty JSON text of the private controller status document with a trailing newline.
-pub fn controller_status_text(status: ControllerStatus) -> str {
+priv fn controller_status_text(status: ControllerStatus) -> str {
     let w = std.json.Writer.new()
     status_write_controller_status(mut w, status)
     status_pretty_with_newline(w.finish())
 }
 
 /// Public snapshot bytes when private state is absent/unreadable, or unavailable JSON text.
-pub fn public_status_cli_text(root: str, json: bool) -> str needs { std.sys.Fs } {
+priv fn public_status_cli_text(root: str, json: bool) -> str needs { std.sys.Fs } {
     match read_public_status(root.clone()) {
         .Some(status) => {
             if json {
@@ -1178,7 +1170,7 @@ pub fn public_status_cli_text(root: str, json: bool) -> str needs { std.sys.Fs }
             if json {
                 "${PUBLIC_STATUS_UNAVAILABLE_JSON}\n".clone()
             } else {
-                "status: unavailable (no readable public snapshot; it is refreshed on the next install, update or check)\n".clone()
+                "status: unavailable (no readable public snapshot; it is refreshed on the next install, update or check)\n"
             }
         }
     }
@@ -1186,9 +1178,9 @@ pub fn public_status_cli_text(root: str, json: bool) -> str needs { std.sys.Fs }
 
 priv fn update_outcome_human(outcome: str) -> str {
     match outcome {
-        "up_to_date" => "up-to-date".clone(),
-        "available" => "available".clone(),
-        "failed" => "failed".clone(),
+        "up_to_date" => "up-to-date",
+        "available" => "available",
+        "failed" => "failed",
         _ => outcome.clone(),
     }
 }
@@ -1201,24 +1193,24 @@ priv fn update_failure_human(failure: str) -> str {
 }
 
 /// Renders the human-readable public status summary, noting that private detail requires root.
-pub fn render_public_status_text(status: PublicStatus) -> str {
+priv fn render_public_status_text(status: PublicStatus) -> str {
     let b = std.bytes.Bytes.new()
-    let installed_version = match status.installed_version.clone() { .Some(v) => v, .None => "unknown".clone() }
-    let installed_build = match status.installed_build_id.clone() { .Some(v) => v, .None => "unknown".clone() }
+    let installed_version = match status.installed_version.clone() { .Some(v) => v, .None => "unknown" }
+    let installed_build = match status.installed_build_id.clone() { .Some(v) => v, .None => "unknown" }
     b.push_str("runtime: ${installed_version} (${installed_build})\n")
-    let selection = if status.pinned { "pinned".clone() } else {
-        match status.selected_channel.clone() { .Some(v) => v, .None => "unknown".clone() }
+    let selection = if status.pinned { "pinned" } else {
+        match status.selected_channel.clone() { .Some(v) => v, .None => "unknown" }
     }
     b.push_str("selection: ${selection}\n")
-    let current = match status.current.clone() { .Some(v) => v, .None => "none".clone() }
+    let current = match status.current.clone() { .Some(v) => v, .None => "none" }
     b.push_str("current: ${current}\n")
-    let last_confirmed = match status.last_confirmed.clone() { .Some(v) => v, .None => "none".clone() }
+    let last_confirmed = match status.last_confirmed.clone() { .Some(v) => v, .None => "none" }
     b.push_str("last confirmed: ${last_confirmed}\n")
-    let rollback = match status.rollback.clone() { .Some(v) => v, .None => "none".clone() }
+    let rollback = match status.rollback.clone() { .Some(v) => v, .None => "none" }
     b.push_str("rollback: ${rollback}\n")
     match status.pending.clone() {
         .Some(p) => {
-            let candidate = match p.candidate.clone() { .Some(v) => v, .None => "host".clone() }
+            let candidate = match p.candidate.clone() { .Some(v) => v, .None => "host" }
             let running = if p.was_running { "true" } else { "false" }
             b.push_str("pending: ${p.phase} candidate=${candidate} was_running=${running}\n")
         }
@@ -1245,20 +1237,16 @@ pub fn render_public_status_text(status: PublicStatus) -> str {
     b.push_str("quarantine: ${status.quarantined}\n")
     b.push_str("controller: ${status.controller_version}\n")
     b.push_str("source: public snapshot; run `sudo zerodeckctl status` for private detail\n")
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 /// Renders the human-readable controller status summary (active/rollback/candidate/quarantine,
 /// pending transaction, request, preview and redacted last result/error).
-pub fn render_controller_status_text(status: ControllerStatus) -> str {
+priv fn render_controller_status_text(status: ControllerStatus) -> str {
     let b = std.bytes.Bytes.new()
-    let active = match status.active.clone() { .Some(v) => v, .None => "none".clone() }
+    let active = match status.active.clone() { .Some(v) => v, .None => "none" }
     b.push_str("active: ${active}\n")
-    let rollback = match status.rollback.clone() { .Some(v) => v, .None => "none".clone() }
+    let rollback = match status.rollback.clone() { .Some(v) => v, .None => "none" }
     b.push_str("rollback: ${rollback}\n")
     if status.candidate_unknown {
         b.push_str("candidate: unknown\n")
@@ -1278,8 +1266,8 @@ pub fn render_controller_status_text(status: ControllerStatus) -> str {
     }
     match status.pending.clone() {
         .Some(p) => {
-            let candidate = match p.candidate.clone() { .Some(v) => v, .None => "host".clone() }
-            let previous = match p.previous.clone() { .Some(v) => v, .None => "none".clone() }
+            let candidate = match p.candidate.clone() { .Some(v) => v, .None => "host" }
+            let previous = match p.previous.clone() { .Some(v) => v, .None => "none" }
             let running = if p.was_running { "true" } else { "false" }
             b.push_str("pending: ${p.phase} candidate=${candidate} previous=${previous} was_running=${running}\n")
         }
@@ -1295,16 +1283,12 @@ pub fn render_controller_status_text(status: ControllerStatus) -> str {
     }
     match status.preview.clone() {
         .Some(p) => {
-            let anchor = match p.anchor.clone() { .Some(v) => v, .None => "none".clone() }
+            let anchor = match p.anchor.clone() { .Some(v) => v, .None => "none" }
             b.push_str("preview: pr=${p.pr} version=${p.version} digest=${p.digest} anchor=${anchor}\n")
         }
         .None => b.push_str("preview: none\n"),
     }
     b.push_str("last_result: ${status.last_result}\n")
     b.push_str("last_error: ${status.last_error}\n")
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }

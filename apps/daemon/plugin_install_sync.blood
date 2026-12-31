@@ -3,7 +3,7 @@ namespace daemon
 
 /// Installs a plugin from a local or remote ZIP/TAR archive using the transactional journal layout,
 /// verifying backend readiness before confirming and rolling back on failure.
-pub fn install_plugin_managed(
+priv fn install_plugin_managed(
     mut coord: CallCoordinator,
     req: InstallRequest,
 ) -> Result<str, (str, str)> needs {
@@ -25,7 +25,7 @@ pub fn install_plugin_managed(
 }
 
 /// Same as `install_plugin_managed`, coordinating directly with the live daemon worker table.
-pub fn install_plugin_managed_with_workers(
+priv fn install_plugin_managed_with_workers(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     req: InstallRequest,
@@ -45,12 +45,12 @@ pub fn install_plugin_managed_with_workers(
     gateway_fetch.FetchTls,
 } {
     if coord.safe_mode {
-        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
     }
     let plugins_dir = if coord.plugins_dir.len() > 0u64 {
         coord.plugins_dir.clone()
     } else {
-        return .Err(("BackendError", "plugin manager is not initialized".clone()))
+        return .Err(("BackendError", "plugin manager is not initialized"))
     }
     match storage.create_dir_mode(plugins_dir.clone(), 0o755u32) {
         .Ok(()) => {}
@@ -150,7 +150,7 @@ pub fn install_plugin_managed_with_workers(
                                 if n == 0u64 {
                                     upstream.close()
                                     std.sys.Fs.close_quiet(move dest_fd)
-                                    return .Err(("BackendError", "short write storing downloaded plugin archive".clone()))
+                                    return .Err(("BackendError", "short write storing downloaded plugin archive"))
                                 }
                                 written = written + n
                             }
@@ -186,11 +186,11 @@ pub fn install_plugin_managed_with_workers(
         let roots = coord.filepicker_roots.clone()
         let safe_set = match storage.SafePathSet.from_existing(roots) {
             .Ok(s) => s,
-            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable".clone())),
+            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable")),
         }
         let canonical = match safe_set.resolve(decoded.clone()) {
             .Ok(p) => p,
-            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots".clone())),
+            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots")),
         }
         match plugins.validate_source_policy(.LocalZip, req.sha256, req.user_confirmed, allow_unverified) {
             .Ok(()) => {}
@@ -254,7 +254,7 @@ pub fn install_plugin_managed_with_workers(
         }
     }
     let staged_dir = extracted.staged_dir.clone()
-    let staged_plugin = match discover_single_plugin(staged_dir.clone(), "staged".clone()) {
+    let staged_plugin = match discover_single_plugin(staged_dir.clone(), "staged") {
         .Ok(p) => p,
         .Err(msg) => {
             remove_tree_quiet(staging_root)
@@ -275,7 +275,7 @@ pub fn install_plugin_managed_with_workers(
     }
     if coord.safe_mode {
         remove_tree_quiet(staging_root)
-        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
     }
     if install_reservation_blocks(coord, staged_plugin.name.clone()) {
         remove_tree_quiet(staging_root)
@@ -374,11 +374,11 @@ pub fn install_plugin_managed_with_workers(
     let id_bytes = std.bytes.of_str("${install_id}\n")
     if storage.write_durable_mode("${staged_dir}/${plugins.PLUGIN_REVISION_FILE}", rev_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
         remove_tree_quiet(staging_root)
-        return .Err(("BackendError", "cannot record plugin revision".clone()))
+        return .Err(("BackendError", "cannot record plugin revision"))
     }
     if storage.write_durable_mode("${staged_dir}/${plugins.INSTALL_ID_FILE}", id_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
         remove_tree_quiet(staging_root)
-        return .Err(("BackendError", "cannot record plugin install identity".clone()))
+        return .Err(("BackendError", "cannot record plugin install identity"))
     }
     match write_journal(journal_path.clone(), journal) {
         .Ok(()) => {}
@@ -407,7 +407,7 @@ pub fn install_plugin_managed_with_workers(
                 if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
                     remove_path_quiet(journal_path)
                     remove_tree_quiet(staging_root)
-                    return .Err(("BackendError", "cannot park the existing plugin tree".clone()))
+                    return .Err(("BackendError", "cannot park the existing plugin tree"))
                 }
             }
             .Ok(.None) => {}
@@ -439,7 +439,7 @@ pub fn install_plugin_managed_with_workers(
                 remove_path_quiet(journal_path.clone())
             }
             remove_tree_quiet(staging_root)
-            return .Err(("BackendError", "cannot move the installed plugin into place".clone()))
+            return .Err(("BackendError", "cannot move the installed plugin into place"))
         }
     }
     let pending = PendingReplacement {

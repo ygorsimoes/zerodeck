@@ -28,22 +28,22 @@ pub const WS_CODE_EVENT: i16 = 5i16
 /// Canonical wire error names shared by `/ws` dispatch and replay admission
 /// (`packages/contracts/error.blood`).
 /// Error name for a `FULL_SYNC` outcome that cannot be answered without executing a non-safe route.
-pub const ERR_INDETERMINATE_CALL_OUTCOME: str = "IndeterminateCallOutcome"
+priv const ERR_INDETERMINATE_CALL_OUTCOME: str = "IndeterminateCallOutcome"
 /// Error name when the per-connection pending call queue is full.
-pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+priv const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
 /// Error name when a queued call's permit wait exceeds its deadline.
-pub const ERR_CALL_TIMEOUT: str = "CallTimeoutError"
+priv const ERR_CALL_TIMEOUT: str = "CallTimeoutError"
 /// Error name for a malformed or absent-required `session` query parameter.
-pub const ERR_INVALID_SESSION: str = "InvalidSession"
+priv const ERR_INVALID_SESSION: str = "InvalidSession"
 /// Error name for `args` JSON that fails parsing or canonicalization.
-pub const ERR_INVALID_ARGS_JSON: str = "InvalidArgsJson"
+priv const ERR_INVALID_ARGS_JSON: str = "InvalidArgsJson"
 /// Error name for a wire frame whose code is not valid in the inbound direction.
-pub const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = "UnexpectedMessageDirection"
+priv const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = "UnexpectedMessageDirection"
 
 /// Exact 8 side-effect-free routes allowed to re-execute on an unrecorded `FULL_SYNC`
 /// (matching `packages/contracts/routes.blood`).
 /// Every other route — including unknown routes and arbitrary plugin methods — fails closed.
-pub const REPLAY_SAFE_ROUTES: [str; 8] = [
+priv const REPLAY_SAFE_ROUTES: [str; 8] = [
     "utilities/ping",
     "utilities/filepicker",
     "loader/get_plugins",
@@ -95,7 +95,7 @@ pub fn IndeterminateReason.error_name(reason: IndeterminateReason) -> str {
 
 /// Outcome of the replay admission machine.
 @derive(Eq)
-pub enum AdmitOutcome {
+priv enum AdmitOutcome {
     /// Caller owns a newly inserted `InFlight` entry and must acquire permits, execute, and
     /// call `complete` (or `abort_in_flight` on failure/permit exhaustion).
     Leader { key: DedupKey, replay_safe: bool },
@@ -180,7 +180,7 @@ pub fn admit(
 }
 
 /// Convenience wrapper that validates the optional raw `session` parameter before calling `admit`.
-pub fn admit_with_raw_session(
+priv fn admit_with_raw_session(
     mut cache: ReplayCache,
     now_ns: u64,
     raw_session: Option<str>,
@@ -226,7 +226,7 @@ pub fn AcquireOutcome.error_name(outcome: AcquireOutcome) -> str {
 ///   `.TimedOut { reason: .CallTimeoutError }`.
 ///
 /// Admission-time per-connection queue overflow remains `TooManyPendingCalls` in `admit`.
-pub fn acquire_or_rollback(
+priv fn acquire_or_rollback(
     mut cache: ReplayCache,
     now_ns: u64,
     key: DedupKey,

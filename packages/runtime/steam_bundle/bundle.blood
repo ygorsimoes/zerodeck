@@ -8,21 +8,21 @@
 namespace steam_bundle
 
 /// Canonical bundle asset entrypoint script served under `<frontend_base_url>/frontend/`.
-pub const BUNDLE_ENTRY_SCRIPT: str = "bootstrap.js"
+priv const BUNDLE_ENTRY_SCRIPT: str = "bootstrap.js"
 /// Main loader bundle script loaded by `bootstrap.js`.
-pub const BUNDLE_INDEX_SCRIPT: str = "index.js"
+priv const BUNDLE_INDEX_SCRIPT: str = "index.js"
 /// Dependency-free fallback banner loaded on bootstrap failure or incompatibility.
-pub const BUNDLE_FALLBACK_SCRIPT: str = "fallback.js"
+priv const BUNDLE_FALLBACK_SCRIPT: str = "fallback.js"
 
 /// Strict CDP method allowlist: only `Runtime.evaluate` may be dispatched.
 pub const CDP_ALLOWED_METHOD: str = "Runtime.evaluate"
 
 /// Default upper bound on CDP diagnostic strings.
-pub const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
+priv const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
 
 /// Exact page-side bootstrap script injected via `Runtime.evaluate`; kept inline because
 /// `steam_bundle` has `caps: []` (no `Fs`).
-pub const BOOTSTRAP_PAGE_JS: str = r#"function zerodeckBootstrap(page) {
+priv const BOOTSTRAP_PAGE_JS: str = r#"function zerodeckBootstrap(page) {
   const info = page.__zerodeckCef || {};
   const state = page.__zerodeckBootstrap;
   const mode = typeof page.__zerodeckQamMode === 'string' ? page.__zerodeckQamMode : '';
@@ -85,7 +85,7 @@ priv fn hex_upper(n: u8) -> u8 {
 }
 
 /// RFC 3986 percent-encoder for query parameter values (`cef_instance`, `cef_context`, `cef_attempt`).
-pub fn percent_encode_query_component(raw: str) -> str {
+priv fn percent_encode_query_component(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0u64
     while i < raw.len() {
@@ -104,7 +104,7 @@ pub fn percent_encode_query_component(raw: str) -> str {
 
 /// Role of one asset in the injected QAM frontend bundle.
 @derive(Copy, Eq)
-pub enum BundleAssetKind {
+priv enum BundleAssetKind {
     /// Entrypoint injected by `zerodeckBootstrap` (`bootstrap.js`).
     Entrypoint,
     /// Main loader bundle loaded by `bootstrap.js` after Steam globals validate (`index.js`).
@@ -115,7 +115,7 @@ pub enum BundleAssetKind {
 
 /// Resolved module asset URL tagged with exact attempt binding.
 @derive(Eq)
-pub struct BundleAsset {
+priv struct BundleAsset {
     pub kind: BundleAssetKind,
     pub name: str,
     pub url: str,
@@ -130,7 +130,7 @@ pub struct InjectionSpec {
 }
 
 /// Validates that an `InjectionSpec` targets loopback HTTP/WS and carries non-empty identity.
-pub fn validate_injection_spec(spec: InjectionSpec) -> Result<(), steam.CefError> {
+priv fn validate_injection_spec(spec: InjectionSpec) -> Result<(), steam.CefError> {
     let _ = parse_loopback_http_endpoint(spec.frontend_base_url)?
     let _ = parse_loopback_ws_endpoint(spec.attempt.websocket_url)?
     if spec.attempt.instance.is_empty() {
@@ -152,7 +152,7 @@ pub fn validate_injection_spec(spec: InjectionSpec) -> Result<(), steam.CefError
 }
 
 /// Resolves the QAM bundle asset URLs tagged with the exact attempt tuple.
-pub fn qam_bundle_assets(
+priv fn qam_bundle_assets(
     frontend_base_url: str,
     attempt: steam.InjectionAttempt,
     mount: Option<str>,

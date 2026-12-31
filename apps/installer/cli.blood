@@ -7,36 +7,36 @@
 namespace installer
 
 /// Default channel used when `--channel` is omitted.
-pub const DEFAULT_CHANNEL: str = "stable"
+priv const DEFAULT_CHANNEL: str = "stable"
 /// Base URL of the signed channel metadata documents.
-pub const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
+priv const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
 /// Base URL for downloaded release archives.
-pub const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
+priv const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
 /// Default update root holding generations and host state.
-pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+priv const DEFAULT_ROOT: str = "/home/.zerodeck"
 /// Default systemd unit directory for installed services.
-pub const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
+priv const DEFAULT_SYSTEMD_DIR: str = "/etc/systemd/system"
 /// Default configuration directory.
-pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+priv const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
 /// Default `atomic-update` keep-list directory.
-pub const DEFAULT_KEEP_LIST_DIR: str = "/etc/atomic-update.conf.d"
+priv const DEFAULT_KEEP_LIST_DIR: str = "/etc/atomic-update.conf.d"
 /// Default unprivileged plugin data/homebrew directory.
-pub const DEFAULT_DATA_DIR: str = "/home/deck/homebrew"
+priv const DEFAULT_DATA_DIR: str = "/home/deck/homebrew"
 /// Daemon readiness URL polled after a host install.
-pub const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
+priv const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
 /// Default `systemctl` executable used to manage installed units.
-pub const DEFAULT_SYSTEMCTL: str = "systemctl"
+priv const DEFAULT_SYSTEMCTL: str = "systemctl"
 
 /// Process exit status for success (including help and version).
-pub const EXIT_OK: u8 = 0u8
+priv const EXIT_OK: u8 = 0u8
 /// Process exit status for installation, verification or authorization failure.
-pub const EXIT_ERROR: u8 = 1u8
+priv const EXIT_ERROR: u8 = 1u8
 /// Process exit status for a command-line usage error.
-pub const EXIT_USAGE: u8 = 2u8
+priv const EXIT_USAGE: u8 = 2u8
 
 /// Stable usage-error kinds, all mapped to exit code 2 except `Help`.
 @derive(Copy, Eq)
-pub enum CliErrorKind {
+priv enum CliErrorKind {
     Help,
     MissingSubcommand,
     UnknownSubcommand,
@@ -171,7 +171,7 @@ pub enum ParsedCli {
 }
 
 /// Constructs a usage error of `kind` with the top-level usage string.
-pub fn cli_error(kind: CliErrorKind, message: str) -> CliError {
+priv fn cli_error(kind: CliErrorKind, message: str) -> CliError {
     CliError {
         kind,
         message: message.clone(),
@@ -207,7 +207,7 @@ priv fn add_flag(
 }
 
 /// Builds the declarative `std.cli` specification for `zerodeck-install`.
-pub fn installer_spec() -> cli.Spec {
+priv fn installer_spec() -> cli.Spec {
     let s = cli.root("zerodeck-install", "Verify, plan, and install a signed ZeroDeck release")
     let verify = cli.sub(mut s, cli.ROOT_CMD, "verify", "Verify the detached signature and print the normalized manifest")
     add_opt(mut s, verify, "manifest", "manifest", "PATH", "Signed manifest path")
@@ -314,12 +314,12 @@ priv fn map_parse_error(err: cli.ParseError) -> CliError {
 }
 
 /// Returns the top-level help text listing subcommands, exit codes and global flags.
-pub fn help_text() -> str {
+priv fn help_text() -> str {
     "Verify, plan, and install a signed ZeroDeck release\n\nUsage: zerodeck-install <COMMAND> [OPTIONS]\n\nCommands:\n  verify   Verify the detached signature and print the normalized manifest\n  plan     Verify and plan downloads/disk use without changing anything\n  install  Download, verify and install a signed release (or local verified archives)\n  host     Install the host transaction (controller, units, recovery binary and one generation)\n\nNote:\n  Administrative commands (`admin`, `bootstrap`, `adopt-plugin`) live in `zerodeckctl`.\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Success\n  1  Installation, verification, or authorization failure\n  2  Usage error\n\nRun `zerodeck-install <COMMAND> --help` for command-specific options."
 }
 
 /// Returns the help text for `cmd`, falling back to `help_text()` for unknown commands.
-pub fn subcommand_help_text(cmd: str) -> str {
+priv fn subcommand_help_text(cmd: str) -> str {
     match cmd {
         "verify" => "Verify the detached signature and print the normalized manifest\n\nUsage: zerodeck-install verify --manifest <PATH> --signature <PATH> --keys <PATH> [OPTIONS]\n\nOptions:\n      --manifest <PATH>       Signed manifest path [required]\n      --signature <PATH>      Detached signature path [required]\n      --keys <PATH>           Trusted root JSON path [required]\n      --channel <CHANNEL>     Channel name [default: stable]\n      --min-sequence <N>      Minimum accepted metadata sequence\n      --json                  Print machine-readable JSON\n      --no-color              Disable color output\n      --report-to-stderr      Emit structured report sentinel to stderr\n  -h, --help                  Print help",
         "plan" => "Verify and plan downloads/disk use without changing anything\n\nUsage: zerodeck-install plan --manifest <PATH> --signature <PATH> --keys <PATH> --free-bytes <N> [OPTIONS]\n\nOptions:\n      --manifest <PATH>            Signed manifest path [required]\n      --signature <PATH>           Detached signature path [required]\n      --keys <PATH>                Trusted root JSON path [required]\n      --free-bytes <N>             Available free disk space in bytes [required]\n      --channel <CHANNEL>          Channel name [default: stable]\n      --installed-version <VER>    Currently installed version\n      --min-sequence <N>           Minimum accepted metadata sequence\n      --json                       Print machine-readable JSON\n      --no-color                   Disable color output\n      --report-to-stderr           Emit structured report sentinel to stderr\n  -h, --help                       Print help",
@@ -480,7 +480,7 @@ priv fn decode_install(m: cli.Matches, cmd: cli.CmdId) -> Result<ParsedCli, CliE
     let root_val = root
     let controller = controller_root_opt ?? root_val.clone()
     let channel_val = if beta {
-        "beta".clone()
+        "beta"
     } else {
         channel_opt ?? DEFAULT_CHANNEL
     }
@@ -574,7 +574,7 @@ priv fn decode_host(m: cli.Matches, cmd: cli.CmdId) -> Result<ParsedCli, CliErro
 /// Parses argv (excluding the program name) into a `ParsedCli`; top-level `-h`/`--help`/`--version`
 /// return a `Help` error carrying help/version text, subcommands accept `-h`/`--help`, and
 /// `install --version <V>` selects a release version.
-pub fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
+priv fn parse(args: Vec<str>) -> Result<ParsedCli, CliError> {
     if args.len() == 0u64 {
         return .Err(cli_error(.MissingSubcommand, "a subcommand is required: verify, plan, install or host"))
     }

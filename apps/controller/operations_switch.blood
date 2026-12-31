@@ -41,7 +41,7 @@ priv fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start:
         .Some(confirmed) => match confirmed.selection.clone() {
             .Follow { channel: active } => {
                 if active == wanted_channel {
-                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "" }
                     return .Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: already following ${channel_name}".clone()))
                 }
             }
@@ -146,7 +146,7 @@ priv fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
 /// preview (`pr N`, with `full` allowed only for previews), or an exact installed version.
 /// Rejects pending activations and channel changes while a preview is active, and emits a no-op
 /// result when the target is already active.
-pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
+priv fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
@@ -181,15 +181,15 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
                                 anchor.selection,
                                 anchor.data_schema,
                                 true,
-                                "returned from preview".clone(),
+                                "returned from preview",
                                 json,
                                 start,
                             ))
                         }
-                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview".clone(), start)),
+                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview", start)),
                     }
                 }
-                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back".clone(), start)),
+                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back", start)),
             }
         }
         if target_trim == "stable" || target_trim == "beta" || target_trim == "testing" {
@@ -204,7 +204,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
         if is_pr {
             let pr_text = target_trim[3u64..target_trim.len()].trim().clone()
             let pr = try {
-                std.num.parse_u64(pr_text.clone())?
+                std.num.parse_u64(pr_text)?
             } catch {
                 _ => return op_from_result(.Err(op_fail("pr target must be a number")))
             }
@@ -218,7 +218,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
             }
             if state.preview.clone() is .Some(session) {
                 if session.pr == pr {
-                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "" }
                     return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
                 }
             }

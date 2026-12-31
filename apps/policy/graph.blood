@@ -70,12 +70,12 @@ pub fn GraphReport.is_ok(r: GraphReport) -> bool {
 }
 
 /// Success line for human-readable output reporting `packages` checked manifests.
-pub fn format_graph_human_ok(packages: u64) -> str {
+priv fn format_graph_human_ok(packages: u64) -> str {
     "check-graph: ok (${packages} packages)"
 }
 
 /// Formats violation lines with the `check-graph` prefix and a trailing problem count.
-pub fn format_graph_human_errors(errors: [str]) -> Vec<str> {
+priv fn format_graph_human_errors(errors: [str]) -> Vec<str> {
     let lines: Vec<str> = []
     for err in errors {
         lines.push("check-graph: ${err}")
@@ -85,7 +85,7 @@ pub fn format_graph_human_errors(errors: [str]) -> Vec<str> {
 }
 
 /// Serializes `report` as the machine-readable `ok`/`packages`/`errors` JSON object.
-pub fn format_graph_json(report: GraphReport) -> str {
+priv fn format_graph_json(report: GraphReport) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("ok")
@@ -123,7 +123,7 @@ priv fn g_path_less(a: str, b: str) -> bool {
 }
 
 /// Returns a copy of `items_in` sorted by path component order for deterministic diagnostics.
-pub fn g_sort_paths(items_in: Vec<str>) -> Vec<str> {
+priv fn g_sort_paths(items_in: Vec<str>) -> Vec<str> {
     let items: Vec<str> = []
     for item in items_in {
         items.push(item.clone())
@@ -334,28 +334,28 @@ priv fn g_rules() -> GraphRuleSet {
 }
 
 /// Checks the static package-graph policy under `root` without invoking `blood map`.
-pub fn check_graph_files(root: str) -> GraphReport needs { std.sys.Fs } {
+priv fn check_graph_files(root: str) -> GraphReport needs { std.sys.Fs } {
     g_check_root(root)
 }
 
 /// Checks the static package-graph policy under `root_in` and, if `blood` is available,
 /// appends any `blood map` rejection as an additional violation.
-pub fn check_graph_with_blood_map(root_in: str) -> GraphReport needs {
+priv fn check_graph_with_blood_map(root_in: str) -> GraphReport needs {
     std.sys.Fs, std.sys.Env, std.sys.Process
 } {
     let root_abs: str = try {
         std.sys.Fs.resolve(root_in.clone())?
     } catch {
-        _ => root_in.clone(),
+        std.sys.IoError { .. } => root_in.clone(),
     }
     let report: GraphReport = g_check_root(root_abs.clone())
     if report.no_manifests {
         return report
     }
-    let blood_found: Option<str> = std.sys.which("blood".clone(), .BinaryOnly)
+    let blood_found: Option<str> = std.sys.which("blood", .BinaryOnly)
     if blood_found is .Some(_) {
-        let cmd = std.sys.command("blood".clone())
-        std.sys.arg(mut cmd, "map".clone())
+        let cmd = std.sys.command("blood")
+        std.sys.arg(mut cmd, "map")
         std.sys.in_dir(mut cmd, root_abs.clone())
         std.sys.timeout(mut cmd, 300000000000u64)
         let out_res: Result<std.sys.Output, std.sys.IoError> = try {

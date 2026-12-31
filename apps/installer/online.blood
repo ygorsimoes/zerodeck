@@ -5,21 +5,21 @@
 namespace installer
 
 /// Maximum size of a fetched signed channel document.
-pub const ONLINE_MAX_CHANNEL_BYTES: u64 = 16u64 * 1024u64
+priv const ONLINE_MAX_CHANNEL_BYTES: u64 = 16u64 * 1024u64
 /// Maximum size of a detached hex signature fetched over the network.
-pub const ONLINE_MAX_SIGNATURE_BYTES: u64 = 1024u64
+priv const ONLINE_MAX_SIGNATURE_BYTES: u64 = 1024u64
 /// Maximum size of a fetched signed descriptor or manifest document.
-pub const ONLINE_MAX_MANIFEST_BYTES: u64 = 1024u64 * 1024u64
+priv const ONLINE_MAX_MANIFEST_BYTES: u64 = 1024u64 * 1024u64
 /// Maximum number of HTTP redirects followed for a single fetch.
-pub const ONLINE_MAX_REDIRECTS: u64 = 5u64
+priv const ONLINE_MAX_REDIRECTS: u64 = 5u64
 /// Connection timeout for outbound requests, in milliseconds.
-pub const ONLINE_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+priv const ONLINE_CONNECT_TIMEOUT_MS: u64 = 10_000u64
 /// Response-header timeout for outbound requests, in milliseconds.
-pub const ONLINE_HEADER_TIMEOUT_MS: u64 = 30_000u64
+priv const ONLINE_HEADER_TIMEOUT_MS: u64 = 30_000u64
 /// Idle timeout while streaming a response body, in milliseconds.
-pub const ONLINE_IDLE_TIMEOUT_MS: u64 = 30_000u64
+priv const ONLINE_IDLE_TIMEOUT_MS: u64 = 30_000u64
 /// Reserved free-space allowance for extraction and the protected host transaction.
-pub const ONLINE_INSTALL_OVERHEAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const ONLINE_INSTALL_OVERHEAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 priv struct OnlineContext {
     pub policy: network_policy.OutboundPolicy,
@@ -35,7 +35,7 @@ priv struct OnlineContext {
 
 /// Verified signed online install plan with both archive descriptors and the trust candidate
 /// to commit atomically with the host transaction.
-pub struct OnlinePlan {
+priv struct OnlinePlan {
     pub channel: str,
     pub version: str,
     pub build_id: str,
@@ -70,37 +70,37 @@ priv struct OnlineChannelDocument {
 
 priv fn online_plan_error(detail: str) -> MappedError {
     MappedError {
-        stage: "plan".clone(),
-        code: "PLAN_REJECTED".clone(),
-        title: "The signed installation plan was rejected or changed.".clone(),
+        stage: "plan",
+        code: "PLAN_REJECTED",
+        title: "The signed installation plan was rejected or changed.",
         detail: detail.clone(),
-        next_step: "Review the reported reason, verify network/clock/trust state, and rerun the installer.".clone(),
+        next_step: "Review the reported reason, verify network/clock/trust state, and rerun the installer.",
     }
 }
 
 priv fn online_download_error(detail: str) -> MappedError {
     MappedError {
-        stage: "download".clone(),
-        code: "DOWNLOAD_NETWORK".clone(),
-        title: "Could not download a signed file.".clone(),
+        stage: "download",
+        code: "DOWNLOAD_NETWORK",
+        title: "Could not download a signed file.",
         detail: detail.clone(),
-        next_step: "Check network/proxy connectivity, then rerun the installer.".clone(),
+        next_step: "Check network/proxy connectivity, then rerun the installer.",
     }
 }
 
 priv fn online_http_error(url: str, status: u16) -> MappedError {
     let code: str = "DOWNLOAD_HTTP_${status}"
     let next_step: str = if status == 404u16 {
-        "The release asset is missing; check the selected version/channel or retry after publishing.".clone()
+        "The release asset is missing; check the selected version/channel or retry after publishing."
     } else if status == 429u16 {
-        "The server is rate-limiting requests; wait and retry.".clone()
+        "The server is rate-limiting requests; wait and retry."
     } else if status >= 500u16 && status <= 599u16 {
-        "The server is temporarily unavailable; retry shortly.".clone()
+        "The server is temporarily unavailable; retry shortly."
     } else {
-        "Check the repository URLs and network access, then retry.".clone()
+        "Check the repository URLs and network access, then retry."
     }
     MappedError {
-        stage: "download".clone(),
+        stage: "download",
         code,
         title: "Download failed with HTTP ${status}.".clone(),
         detail: "HTTP request to ${url} returned status ${status}".clone(),
@@ -110,21 +110,21 @@ priv fn online_http_error(url: str, status: u16) -> MappedError {
 
 priv fn online_too_large_error(url: str, limit: u64) -> MappedError {
     MappedError {
-        stage: "download".clone(),
-        code: "DOWNLOAD_TOO_LARGE".clone(),
-        title: "A downloaded file exceeded its signed size limit.".clone(),
+        stage: "download",
+        code: "DOWNLOAD_TOO_LARGE",
+        title: "A downloaded file exceeded its signed size limit.",
         detail: "download ${url} exceeded the ${limit}-byte limit".clone(),
-        next_step: "Check that the repository endpoint is serving the expected release.".clone(),
+        next_step: "Check that the repository endpoint is serving the expected release.",
     }
 }
 
 priv fn online_integrity_error(detail: str) -> MappedError {
     MappedError {
-        stage: "integrity".clone(),
-        code: "INTEGRITY_MISMATCH".clone(),
-        title: "Downloaded or installed content failed integrity verification.".clone(),
+        stage: "integrity",
+        code: "INTEGRITY_MISMATCH",
+        title: "Downloaded or installed content failed integrity verification.",
         detail: detail.clone(),
-        next_step: "Do not use the modified files; rerun install or run `zerodeck repair --check`.".clone(),
+        next_step: "Do not use the modified files; rerun install or run `zerodeck repair --check`.",
     }
 }
 
@@ -139,7 +139,7 @@ priv fn online_trim_slashes(raw: str) -> str {
 priv fn online_join_path(base: str, rel: str) -> str {
     let b: str = online_trim_slashes(base)
     let r: str = rel.trim().clone()
-    let p: str = r.clone()
+    let p: str = r
     while p.len() > 0u64 && p.byte(0u64) == 47u8 {
         p = p[1u64..p.len()].clone()
     }
@@ -219,9 +219,9 @@ priv fn online_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn online_preview_key_path(cli: InstallCli) -> str needs { std.sys.Env } {
-    match online_env_nonempty("ZERODECK_PREVIEW_ROOT".clone()) {
+    match online_env_nonempty("ZERODECK_PREVIEW_ROOT") {
         .Some(path) => path,
-        .None => host.path_join(cli.config_dir.clone(), "preview-root.json".clone()),
+        .None => host.path_join(cli.config_dir.clone(), "preview-root.json"),
     }
 }
 
@@ -245,7 +245,7 @@ priv fn online_build_policy(
     hosts = online_add_host(hosts, meta.host.clone())
     hosts = online_add_host(hosts, targets.host.clone())
     if online_is_github_host(meta.host.clone()) || online_is_github_host(targets.host.clone()) {
-        for h in ["github.com".clone(), "raw.githubusercontent.com".clone(), "objects.githubusercontent.com".clone(), "release-assets.githubusercontent.com".clone(), "*.githubusercontent.com".clone()] {
+        for h in ["github.com", "raw.githubusercontent.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "*.githubusercontent.com"] {
             hosts = online_add_host(hosts, h)
         }
     }
@@ -263,11 +263,11 @@ priv fn online_build_policy(
         loop_ports = online_add_port(loop_ports, targets.port)
     }
     let preview_urls: Vec<str> = []
-    match online_env_nonempty("ZERODECK_PREVIEW_INDEX_URL".clone()) {
+    match online_env_nonempty("ZERODECK_PREVIEW_INDEX_URL") {
         .Some(v) => preview_urls.push(v),
         .None => {}
     }
-    match online_env_nonempty("ZERODECK_PREVIEW_TARGETS_URL".clone()) {
+    match online_env_nonempty("ZERODECK_PREVIEW_TARGETS_URL") {
         .Some(v) => preview_urls.push(v),
         .None => {}
     }
@@ -303,11 +303,11 @@ priv fn online_fetch_config(policy: network_policy.OutboundPolicy) -> gateway_fe
         header_timeout_ms: ONLINE_HEADER_TIMEOUT_MS,
         idle_timeout_ms: ONLINE_IDLE_TIMEOUT_MS,
         stream_chunk_bytes: 16_384u64,
-        auth_token: "".clone(),
+        auth_token: "",
         enforce_auth: false,
         tls_ca_file: match std.sys.Env.var("ZERODECK_TLS_CA_FILE") {
             .Some(path) => path,
-            .None => "".clone(),
+            .None => "",
         },
         local_direct: false,
     }
@@ -315,8 +315,8 @@ priv fn online_fetch_config(policy: network_policy.OutboundPolicy) -> gateway_fe
 
 priv fn online_fetch_headers() -> Vec<network_policy.HeaderPair> {
     let headers: Vec<network_policy.HeaderPair> = []
-    headers.push(network_policy.HeaderPair { name: "Accept".clone(), value: "*/*".clone() })
-    headers.push(network_policy.HeaderPair { name: "User-Agent".clone(), value: "zerodeck-install".clone() })
+    headers.push(network_policy.HeaderPair { name: "Accept", value: "*/*" })
+    headers.push(network_policy.HeaderPair { name: "User-Agent", value: "zerodeck-install" })
     headers
 }
 
@@ -382,11 +382,11 @@ priv fn online_remove_file_quiet(path: str) needs { std.sys.Fs } {
         std.sys.Fs.remove_os(std.path.OsPath.from_str(path.clone()))?
         0u64
     } catch {
-        _ => 0u64,
+        std.sys.IoError { .. } => 0u64,
     }
 }
 
-pub fn online_fetch_to_file(
+priv fn online_fetch_to_file(
     ctx: OnlineContext,
     url: str,
     destination: str,
@@ -498,7 +498,7 @@ pub fn online_fetch_to_file(
 }
 
 priv fn online_read_trust(root: str) -> Result<trust.TrustState, MappedError> needs { std.sys.Fs } {
-    let path: str = host.path_join(root.clone(), "state/trust.json".clone())
+    let path: str = host.path_join(root.clone(), "state/trust.json")
     match host_fs.lstat_optional(path.clone()) {
         .Ok(.None) => return .Ok(trust.empty_state()),
         .Ok(.Some(st)) => {
@@ -522,7 +522,7 @@ priv fn online_read_trust(root: str) -> Result<trust.TrustState, MappedError> ne
 }
 
 priv fn online_write_trust(root: str, state: trust.TrustState) -> Result<(), MappedError> needs { std.sys.Fs } {
-    let path: str = host.path_join(root.clone(), "state/trust.json".clone())
+    let path: str = host.path_join(root.clone(), "state/trust.json")
     let bytes: Vec<u8> = trust.to_bytes(state)
     match host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o600u32, true) {
         .Ok(()) => .Ok(()),
@@ -549,7 +549,7 @@ priv fn online_commit_trust(
 priv fn online_validate_pinned_root(ctx: OnlineContext, current: trust.TrustState) -> Result<(), MappedError> needs { std.sys.Fs } {
     match current.trusted_root.clone() {
         .Some(expected) => {
-            let pinned: str = host.path_join(ctx.config_dir.clone(), "trusted-root.json".clone())
+            let pinned: str = host.path_join(ctx.config_dir.clone(), "trusted-root.json")
             match host_fs.lstat_optional(pinned.clone()) {
                 .Ok(.None) => {}
                 .Ok(.Some(st)) => {
@@ -575,8 +575,8 @@ priv fn online_validate_pinned_root(ctx: OnlineContext, current: trust.TrustStat
 priv fn online_installed_version(root: str) -> Option<str> needs { std.sys.Fs } {
     let .Some(generation) = read_current_generation(root.clone()) else { return .None }
     let path: str = host.path_join(
-        host.path_join(host.path_join(root.clone(), "generations".clone()), generation),
-        "release.json".clone(),
+        host.path_join(host.path_join(root.clone(), "generations"), generation),
+        "release.json",
     )
     let bytes = match host_fs.read_regular_bounded(path.clone(), 1024u64 * 1024u64, false) {
         .Ok(b) => b,
@@ -623,9 +623,9 @@ priv fn online_parse_asset(value: std.json.Value, field: str, label: str) -> Res
     if !asset.is_object() {
         return .Err(online_plan_error("malformed ${label}: ${field} is not an object"))
     }
-    let name = online_json_str(asset.clone(), "name".clone(), "${label} ${field}")?
-    let digest = online_json_str(asset.clone(), "digest".clone(), "${label} ${field}")?
-    let size = online_json_u64(asset.clone(), "size".clone(), "${label} ${field}")?
+    let name = online_json_str(asset.clone(), "name", "${label} ${field}")?
+    let digest = online_json_str(asset.clone(), "digest", "${label} ${field}")?
+    let size = online_json_u64(asset.clone(), "size", "${label} ${field}")?
     if !manifest_valid_asset_name(name.clone()) {
         return .Err(online_plan_error("malformed ${label}: unsafe ${field} asset name"))
     }
@@ -667,40 +667,40 @@ priv fn online_parse_channel_doc(
     if !value.is_object() {
         return .Err(online_plan_error("malformed channel document: not an object"))
     }
-    let schema = online_json_u64(value.clone(), "schema".clone(), "channel document".clone())?
+    let schema = online_json_u64(value.clone(), "schema", "channel document")?
     if schema != 1u64 {
         return .Err(online_plan_error("unsupported channel schema ${schema}"))
     }
-    let doc_channel = online_json_str(value.clone(), "channel".clone(), "channel document".clone())?
+    let doc_channel = online_json_str(value.clone(), "channel", "channel document")?
     if doc_channel != channel {
         return .Err(online_plan_error("channel document is for `${doc_channel}`, not `${channel}`"))
     }
-    let sequence = online_json_u64(value.clone(), "sequence".clone(), "channel document".clone())?
-    let expires = online_json_u64(value.clone(), "expires".clone(), "channel document".clone())?
+    let sequence = online_json_u64(value.clone(), "sequence", "channel document")?
+    let expires = online_json_u64(value.clone(), "expires", "channel document")?
     if expires <= now_secs {
         return .Err(online_plan_error("the ${channel} channel document is expired"))
     }
-    let version = online_json_str(value.clone(), "version".clone(), "channel document".clone())?
+    let version = online_json_str(value.clone(), "version", "channel document")?
     if host.parse_semver(version.clone()) is .None {
         return .Err(online_plan_error("channel document version is invalid: ${version}"))
     }
-    let digest = online_json_str(value.clone(), "digest".clone(), "channel document".clone())?
+    let digest = online_json_str(value.clone(), "digest", "channel document")?
     if !manifest_lower_hex_64(digest.clone()) {
         return .Err(online_plan_error("channel document digest is not a lowercase SHA-256"))
     }
-    let size = online_json_u64(value.clone(), "size".clone(), "channel document".clone())?
+    let size = online_json_u64(value.clone(), "size", "channel document")?
     if size == 0u64 || size > MAX_INSTALL_ASSET_BYTES {
         return .Err(online_plan_error("channel document size is outside 1..=${MAX_INSTALL_ASSET_BYTES}"))
     }
-    let build_id = online_json_str(value.clone(), "build_id".clone(), "channel document".clone())?
+    let build_id = online_json_str(value.clone(), "build_id", "channel document")?
     if build_id.len() == 0u64 || build_id.len() > 200u64 || host.has_control_char(build_id.clone()) {
         return .Err(online_plan_error("channel document build id is empty or unsafe"))
     }
-    let min_updater = online_json_str(value.clone(), "min_updater".clone(), "channel document".clone())?
+    let min_updater = online_json_str(value.clone(), "min_updater", "channel document")?
     if host.parse_semver(min_updater.clone()) is .None {
         return .Err(online_plan_error("channel document min_updater is invalid"))
     }
-    let target = online_json_str(value.clone(), "target".clone(), "channel document".clone())?
+    let target = online_json_str(value.clone(), "target", "channel document")?
     let slash: Option<u64> = ops_find_slash(target.clone())
     let .Some(pos) = slash else {
         return .Err(online_plan_error("channel document target must be `<tag>/<asset>`"))
@@ -800,7 +800,7 @@ priv fn online_prepare_channel(
     let doc_url: str = online_join_path(ctx.metadata_base.clone(), "${channel}.json".clone())
     let doc_bytes = online_fetch_bytes(ctx, doc_url.clone(), ONLINE_MAX_CHANNEL_BYTES)?
     let sig_bytes = online_fetch_bytes(ctx, "${doc_url}.sig".clone(), ONLINE_MAX_SIGNATURE_BYTES)?
-    verify_detached_bytes_with_keys(doc_bytes.view_of(), sig_bytes.view_of(), ctx.keys_path.clone(), "channel document".clone())?
+    verify_detached_bytes_with_keys(doc_bytes.view_of(), sig_bytes.view_of(), ctx.keys_path.clone(), "channel document")?
     let doc = online_parse_channel_doc(doc_bytes.view_of(), channel.clone(), ctx.now_secs)?
 
     let manifest_name: str = "${channel}-install.json".clone()
@@ -820,7 +820,7 @@ priv fn online_prepare_channel(
     let .Some(trust_channel) = trust.parse_channel(channel.clone()) else {
         return .Err(online_plan_error("invalid channel: ${channel}"))
     }
-    let floor: u64 = trust.channel_floor(current_trust, trust_channel.clone())
+    let floor: u64 = trust.channel_floor(current_trust, trust_channel)
     let floor_opt: Option<u64> = if floor > 0u64 { .Some(floor) } else { .None }
     let manifest: VerifiedManifest = verify_manifest_files(
         manifest_path,
@@ -916,39 +916,39 @@ priv fn online_parse_exact(
     if !value.is_object() {
         return .Err(online_plan_error("malformed release descriptor: not an object"))
     }
-    let schema = online_json_u64(value.clone(), "schema".clone(), "release descriptor".clone())?
+    let schema = online_json_u64(value.clone(), "schema", "release descriptor")?
     if schema != 1u64 {
         return .Err(online_plan_error("unsupported release descriptor schema ${schema}"))
     }
-    let tag = online_json_str(value.clone(), "tag".clone(), "release descriptor".clone())?
+    let tag = online_json_str(value.clone(), "tag", "release descriptor")?
     if tag != expected_tag {
         return .Err(online_plan_error("release descriptor is for ${tag}, not ${expected_tag}"))
     }
-    let version = online_json_str(value.clone(), "version".clone(), "release descriptor".clone())?
+    let version = online_json_str(value.clone(), "version", "release descriptor")?
     if host.parse_semver(version.clone()) is .None {
         return .Err(online_plan_error("release descriptor version is invalid: ${version}"))
     }
     if tag != "v${version}" {
         return .Err(online_plan_error("release descriptor tag does not match its version"))
     }
-    let build_id = online_json_str(value.clone(), "build_id".clone(), "release descriptor".clone())?
+    let build_id = online_json_str(value.clone(), "build_id", "release descriptor")?
     if build_id.len() == 0u64 || build_id.len() > 200u64 || host.has_control_char(build_id.clone()) {
         return .Err(online_plan_error("release descriptor build id is empty or unsafe"))
     }
-    let source_sha = online_json_str(value.clone(), "source_sha".clone(), "release descriptor".clone())?
+    let source_sha = online_json_str(value.clone(), "source_sha", "release descriptor")?
     if !online_valid_commit(source_sha.clone()) {
         return .Err(online_plan_error("release descriptor source_sha is not a 40-character commit"))
     }
-    let expires = online_json_u64(value.clone(), "expires".clone(), "release descriptor".clone())?
+    let expires = online_json_u64(value.clone(), "expires", "release descriptor")?
     if expires <= now_secs {
         return .Err(online_plan_error("release descriptor is expired"))
     }
-    let sequence = online_json_u64(value.clone(), "sequence".clone(), "release descriptor".clone())?
-    let (manual_name, manual_digest, manual_size) = online_parse_asset(value.clone(), "manual".clone(), "release descriptor".clone())?
-    let (managed_name, managed_digest, managed_size) = online_parse_asset(value.clone(), "managed".clone(), "release descriptor".clone())?
-    let _ = online_parse_asset(value.clone(), "installer".clone(), "release descriptor".clone())?
-    let _ = online_parse_asset(value.clone(), "launcher".clone(), "release descriptor".clone())?
-    let _ = online_parse_asset(value.clone(), "helper".clone(), "release descriptor".clone())?
+    let sequence = online_json_u64(value.clone(), "sequence", "release descriptor")?
+    let (manual_name, manual_digest, manual_size) = online_parse_asset(value.clone(), "manual", "release descriptor")?
+    let (managed_name, managed_digest, managed_size) = online_parse_asset(value.clone(), "managed", "release descriptor")?
+    let _ = online_parse_asset(value.clone(), "installer", "release descriptor")?
+    let _ = online_parse_asset(value.clone(), "launcher", "release descriptor")?
+    let _ = online_parse_asset(value.clone(), "helper", "release descriptor")?
     .Ok(OnlineExactDescriptor {
         schema,
         tag,
@@ -983,12 +983,12 @@ priv fn online_prepare_exact(
     }
     let tag: str = "v${stripped}"
     let descriptor_url: str = online_join_path(
-        online_join_path(ctx.metadata_base.clone(), "releases".clone()),
+        online_join_path(ctx.metadata_base.clone(), "releases"),
         "${tag}/install-release.json".clone(),
     )
     let descriptor_bytes = online_fetch_bytes(ctx, descriptor_url.clone(), ONLINE_MAX_MANIFEST_BYTES)?
     let sig_bytes = online_fetch_bytes(ctx, "${descriptor_url}.sig".clone(), ONLINE_MAX_SIGNATURE_BYTES)?
-    verify_detached_bytes_with_keys(descriptor_bytes.view_of(), sig_bytes.view_of(), ctx.keys_path.clone(), "release descriptor".clone())?
+    verify_detached_bytes_with_keys(descriptor_bytes.view_of(), sig_bytes.view_of(), ctx.keys_path.clone(), "release descriptor")?
     let descriptor = online_parse_exact(descriptor_bytes.view_of(), tag.clone(), ctx.now_secs)?
     let floor: u64 = trust.descriptor_floor(current_trust, tag.clone())
     if descriptor.sequence < floor {
@@ -1013,7 +1013,7 @@ priv fn online_prepare_exact(
     }
     online_validate_pinned_root(ctx, current_trust)?
     .Ok(OnlinePlan {
-        channel: "stable".clone(),
+        channel: "stable",
         version: descriptor.version.clone(),
         build_id: descriptor.build_id.clone(),
         tag: descriptor.tag.clone(),
@@ -1139,8 +1139,8 @@ priv fn online_fail(cli: InstallCli, operation: str, mapped: MappedError) -> Fai
 
 priv fn online_create_work() -> Result<str, MappedError> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
     let base: str = match std.sys.Env.var("TMPDIR") {
-        .Some(v) => if std.text.starts_with(v.clone(), "/") { v } else { "/tmp".clone() },
-        .None => "/tmp".clone(),
+        .Some(v) => if std.text.starts_with(v.clone(), "/") { v } else { "/tmp" },
+        .None => "/tmp",
     }
     let id: str = match new_uuid() {
         .Some(u) => u.text(),
@@ -1153,8 +1153,8 @@ priv fn online_create_work() -> Result<str, MappedError> needs { std.sys.Env, st
     }
 }
 
-pub fn online_context(cli: InstallCli, work: str, now_secs: u64) -> Result<OnlineContext, MappedError> needs { std.sys.Fs, std.sys.Env } {
-    let keys = match manifest_read_file(cli.keys.clone(), MAX_TRUSTED_KEYS_BYTES, "trusted keys".clone()) {
+priv fn online_context(cli: InstallCli, work: str, now_secs: u64) -> Result<OnlineContext, MappedError> needs { std.sys.Fs, std.sys.Env } {
+    let keys = match manifest_read_file(cli.keys.clone(), MAX_TRUSTED_KEYS_BYTES, "trusted keys") {
         .Ok(b) => b,
         .Err(err) => return .Err(err),
     }
@@ -1252,17 +1252,17 @@ priv fn online_parse_preview_entry(value: std.json.Value) -> Result<OnlinePrevie
     if !value.is_object() {
         return .Err(online_plan_error("preview index entry is not an object"))
     }
-    let pr = online_json_u64(value, "pr".clone(), "preview index entry".clone())?
-    let tag = online_json_str(value, "tag".clone(), "preview index entry".clone())?
-    let release_id = online_json_u64(value, "releaseId".clone(), "preview index entry".clone())?
-    let scope = online_json_str(value, "scope".clone(), "preview index entry".clone())?
-    let tested_sha = online_json_str(value, "testedSha".clone(), "preview index entry".clone())?
-    let digest = online_json_str(value, "digest".clone(), "preview index entry".clone())?
-    let size = online_json_u64(value, "size".clone(), "preview index entry".clone())?
-    let managed = online_json_str(value, "managed".clone(), "preview index entry".clone())?
-    let descriptor = online_json_str(value, "descriptor".clone(), "preview index entry".clone())?
-    let descriptor_signature = online_json_str(value, "descriptorSignature".clone(), "preview index entry".clone())?
-    let expires = online_json_u64(value, "expires".clone(), "preview index entry".clone())?
+    let pr = online_json_u64(value, "pr", "preview index entry")?
+    let tag = online_json_str(value, "tag", "preview index entry")?
+    let release_id = online_json_u64(value, "releaseId", "preview index entry")?
+    let scope = online_json_str(value, "scope", "preview index entry")?
+    let tested_sha = online_json_str(value, "testedSha", "preview index entry")?
+    let digest = online_json_str(value, "digest", "preview index entry")?
+    let size = online_json_u64(value, "size", "preview index entry")?
+    let managed = online_json_str(value, "managed", "preview index entry")?
+    let descriptor = online_json_str(value, "descriptor", "preview index entry")?
+    let descriptor_signature = online_json_str(value, "descriptorSignature", "preview index entry")?
+    let expires = online_json_u64(value, "expires", "preview index entry")?
     if pr == 0u64 || release_id == 0u64 || size == 0u64 || size > MAX_INSTALL_ASSET_BYTES
         || !online_valid_commit(tested_sha.clone()) || !manifest_lower_hex_64(digest.clone())
         || !online_safe_segment(tag.clone()) || !online_safe_segment(managed.clone())
@@ -1294,12 +1294,12 @@ priv fn online_parse_preview_index(bytes: [u8], now_secs: u64) -> Result<OnlineP
     if !value.is_object() {
         return .Err(online_plan_error("preview index is not an object"))
     }
-    let schema = online_json_u64(value.clone(), "schema".clone(), "preview index".clone())?
+    let schema = online_json_u64(value.clone(), "schema", "preview index")?
     if schema != 1u64 {
         return .Err(online_plan_error("unsupported preview index schema ${schema}"))
     }
-    let sequence = online_json_u64(value.clone(), "sequence".clone(), "preview index".clone())?
-    let expires = online_json_u64(value.clone(), "expires".clone(), "preview index".clone())?
+    let sequence = online_json_u64(value.clone(), "sequence", "preview index")?
+    let expires = online_json_u64(value.clone(), "expires", "preview index")?
     if expires <= now_secs {
         return .Err(online_plan_error("preview index is expired"))
     }
@@ -1354,23 +1354,23 @@ priv fn online_parse_preview_descriptor(bytes: [u8], now_secs: u64) -> Result<On
     if !value.is_object() {
         return .Err(online_plan_error("preview descriptor is not an object"))
     }
-    let schema = online_json_u64(value.clone(), "schema".clone(), "preview descriptor".clone())?
+    let schema = online_json_u64(value.clone(), "schema", "preview descriptor")?
     if schema != 1u64 && schema != 2u64 {
         return .Err(online_plan_error("unsupported preview descriptor schema ${schema}"))
     }
-    let pr = online_json_u64(value.clone(), "pr".clone(), "preview descriptor".clone())?
-    let _ = online_json_str(value.clone(), "head_sha".clone(), "preview descriptor".clone())?
-    let tested_sha = online_json_str(value.clone(), "tested_sha".clone(), "preview descriptor".clone())?
-    let _ = online_json_str(value.clone(), "base_sha".clone(), "preview descriptor".clone())?
-    let run_id = online_json_u64(value.clone(), "run_id".clone(), "preview descriptor".clone())?
-    let run_attempt = online_json_u64(value.clone(), "run_attempt".clone(), "preview descriptor".clone())?
-    let artifact_id = online_json_u64(value.clone(), "artifact_id".clone(), "preview descriptor".clone())?
-    let scope = online_json_str(value.clone(), "scope".clone(), "preview descriptor".clone())?
-    let version = online_json_str(value.clone(), "version".clone(), "preview descriptor".clone())?
-    let build_id = online_json_str(value.clone(), "build_id".clone(), "preview descriptor".clone())?
-    let digest = online_json_str(value.clone(), "digest".clone(), "preview descriptor".clone())?
-    let size = online_json_u64(value.clone(), "size".clone(), "preview descriptor".clone())?
-    let expires = online_json_u64(value.clone(), "expires".clone(), "preview descriptor".clone())?
+    let pr = online_json_u64(value.clone(), "pr", "preview descriptor")?
+    let _ = online_json_str(value.clone(), "head_sha", "preview descriptor")?
+    let tested_sha = online_json_str(value.clone(), "tested_sha", "preview descriptor")?
+    let _ = online_json_str(value.clone(), "base_sha", "preview descriptor")?
+    let run_id = online_json_u64(value.clone(), "run_id", "preview descriptor")?
+    let run_attempt = online_json_u64(value.clone(), "run_attempt", "preview descriptor")?
+    let artifact_id = online_json_u64(value.clone(), "artifact_id", "preview descriptor")?
+    let scope = online_json_str(value.clone(), "scope", "preview descriptor")?
+    let version = online_json_str(value.clone(), "version", "preview descriptor")?
+    let build_id = online_json_str(value.clone(), "build_id", "preview descriptor")?
+    let digest = online_json_str(value.clone(), "digest", "preview descriptor")?
+    let size = online_json_u64(value.clone(), "size", "preview descriptor")?
+    let expires = online_json_u64(value.clone(), "expires", "preview descriptor")?
     if pr == 0u64 || run_id == 0u64 || run_attempt == 0u64 || artifact_id == 0u64
         || !online_valid_commit(tested_sha.clone()) || (scope != "managed" && scope != "full")
         || host.parse_semver(version.clone()) is .None || build_id.len() == 0u64 || build_id.len() > 200u64
@@ -1394,14 +1394,14 @@ priv fn online_parse_preview_descriptor(bytes: [u8], now_secs: u64) -> Result<On
         if scope != "full" {
             return .Err(online_plan_error("managed preview descriptor must not carry a full asset table"))
         }
-        let (_, managed_digest, managed_size) = online_parse_asset(assets, "managed".clone(), "preview descriptor assets".clone())?
+        let (_, managed_digest, managed_size) = online_parse_asset(assets, "managed", "preview descriptor assets")?
         if managed_digest != digest || managed_size != size {
             return .Err(online_plan_error("preview descriptor managed asset differs from its generation identity"))
         }
-        let _ = online_parse_asset(assets, "manual".clone(), "preview descriptor assets".clone())?
-        let _ = online_parse_asset(assets, "installer".clone(), "preview descriptor assets".clone())?
-        let _ = online_parse_asset(assets, "recover".clone(), "preview descriptor assets".clone())?
-        let units = online_json_str(assets, "units".clone(), "preview descriptor assets".clone())?
+        let _ = online_parse_asset(assets, "manual", "preview descriptor assets")?
+        let _ = online_parse_asset(assets, "installer", "preview descriptor assets")?
+        let _ = online_parse_asset(assets, "recover", "preview descriptor assets")?
+        let units = online_json_str(assets, "units", "preview descriptor assets")?
         if !manifest_lower_hex_64(units) {
             return .Err(online_plan_error("preview descriptor units digest is invalid"))
         }
@@ -1441,13 +1441,13 @@ priv fn online_preview_prepare(
         .Err(err) => return .Err(online_plan_error("preview keyring is invalid: ${err.detail}")),
     }
     let keys_digest: str = sha256_hex(keys_bytes.view_of())
-    let index_url: str = match online_env_nonempty("ZERODECK_PREVIEW_INDEX_URL".clone()) {
+    let index_url: str = match online_env_nonempty("ZERODECK_PREVIEW_INDEX_URL") {
         .Some(v) => v,
-        .None => "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels/previews.json".clone(),
+        .None => "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels/previews.json",
     }
     let index_bytes = online_fetch_bytes(ctx, index_url.clone(), 1024u64 * 1024u64)?
     let index_sig_bytes = online_fetch_bytes(ctx, "${index_url}.sig".clone(), ONLINE_MAX_SIGNATURE_BYTES)?
-    verify_detached_bytes_with_keys(index_bytes.view_of(), index_sig_bytes.view_of(), keys_path.clone(), "preview index".clone())?
+    verify_detached_bytes_with_keys(index_bytes.view_of(), index_sig_bytes.view_of(), keys_path.clone(), "preview index")?
     let index = online_parse_preview_index(index_bytes.view_of(), ctx.now_secs)?
     let entries = Vec.new<selection.PreviewEntry>()
     for entry in index.entries.clone() {
@@ -1458,8 +1458,8 @@ priv fn online_preview_prepare(
             release_id: entry.release_id,
             scope,
             tested_sha: entry.tested_sha.clone(),
-            version: "".clone(),
-            build_id: "".clone(),
+            version: "",
+            build_id: "",
             digest: entry.digest.clone(),
             size: entry.size,
             expires_ns: entry.expires * 1_000_000_000u64,
@@ -1493,16 +1493,16 @@ priv fn online_preview_prepare(
     let .Some(selected) = selected_opt else {
         return .Err(online_plan_error("preview index selection was inconsistent"))
     }
-    let preview_targets: str = match online_env_nonempty("ZERODECK_PREVIEW_TARGETS_URL".clone()) {
+    let preview_targets: str = match online_env_nonempty("ZERODECK_PREVIEW_TARGETS_URL") {
         .Some(v) => v,
-        .None => "https://github.com/ygorsimoes/zerodeck/releases/download".clone(),
+        .None => "https://github.com/ygorsimoes/zerodeck/releases/download",
     }
     let base: str = online_join_path(preview_targets, selected.tag.clone())
     let descriptor_url: str = online_join_path(base.clone(), selected.descriptor.clone())
     let descriptor_sig_url: str = online_join_path(base, selected.descriptor_signature.clone())
     let descriptor_bytes = online_fetch_bytes(ctx, descriptor_url, 64u64 * 1024u64)?
     let descriptor_sig_bytes = online_fetch_bytes(ctx, descriptor_sig_url, ONLINE_MAX_SIGNATURE_BYTES)?
-    verify_detached_bytes_with_keys(descriptor_bytes.view_of(), descriptor_sig_bytes.view_of(), keys_path, "preview descriptor".clone())?
+    verify_detached_bytes_with_keys(descriptor_bytes.view_of(), descriptor_sig_bytes.view_of(), keys_path, "preview descriptor")?
     let descriptor = online_parse_preview_descriptor(descriptor_bytes.view_of(), host_fs.now_secs())?
     if descriptor.pr != selected.pr || descriptor.tested_sha != selected.tested_sha
         || descriptor.digest != selected.digest || descriptor.size != selected.size
@@ -1532,7 +1532,7 @@ priv fn online_preview_summary(preview: OnlinePreviewPlan) -> str {
 /// downloads both archives with streaming SHA-256 caps, and applies them via
 /// `run_host_with_trust` with the verified trust update. `--check` stops after producing the plan
 /// without mutating the host.
-pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
+priv fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Failed> needs {
     std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, gateway_fetch.FetchTls,
     tls_native.TlsClient, storage.SafeFs, trust_crypto.SodiumHost
@@ -1546,7 +1546,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
             std.sys.Fs.remove_tree(work.clone())?
             0u64
         } catch {
-            _ => 0u64,
+            std.sys.IoError { .. } => 0u64,
         }
     }
     let now_secs: u64 = host_fs.now_secs()
@@ -1611,7 +1611,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
                 false,
                 json_doc,
                 check_text,
-                "".clone(),
+                "",
             )
             return .Ok(online_done(
                 cli,
@@ -1641,7 +1641,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
             false,
             json_doc,
             check_text,
-            "".clone(),
+            "",
         )
         return .Ok(online_done(
             cli,
@@ -1662,7 +1662,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
         if !cli.quiet && !cli.json {
             write_stdout(style_output(theme, plan_text.clone()))
         }
-        match install_confirm(cli.yes, "Install this verified plan? [y/N]".clone(), theme) {
+        match install_confirm(cli.yes, "Install this verified plan? [y/N]", theme) {
             .Ok(()) => {}
             .Err(mapped) => return .Err(online_fail(cli, operation.clone(), mapped)),
         }
@@ -1678,7 +1678,7 @@ pub fn run_install_online(cli: InstallCli, operation: str) -> Result<Done, Faile
         baseline_cli.version = .None
         baseline_cli.check = false
         baseline_cli.json = false
-        let base_result = run_install_online(baseline_cli, "install".clone())
+        let base_result = run_install_online(baseline_cli, "install")
         match base_result {
             .Ok(_) => {}
             .Err(failed) => return .Err(failed),
@@ -1806,7 +1806,7 @@ priv fn run_preview_switch(
             false,
         ))
     }
-    let controller: str = host.path_join(host.path_join(cli.controller_root.clone(), "bin".clone()), "zerodeckctl".clone())
+    let controller: str = host.path_join(host.path_join(cli.controller_root.clone(), "bin"), "zerodeckctl")
     match host_fs.lstat_optional(controller.clone()) {
         .Ok(.Some(st)) => {
             if !(st.kind is .File) {
@@ -1817,25 +1817,25 @@ priv fn run_preview_switch(
     }
     let preview_root: str = online_preview_key_path(cli)
     let cmd = std.sys.command(controller.clone())
-    std.sys.arg(mut cmd, "--root".clone())
+    std.sys.arg(mut cmd, "--root")
     std.sys.arg(mut cmd, cli.root.clone())
-    std.sys.arg(mut cmd, "--metadata-url".clone())
+    std.sys.arg(mut cmd, "--metadata-url")
     std.sys.arg(mut cmd, cli.metadata_url.clone())
-    std.sys.arg(mut cmd, "--targets-url".clone())
+    std.sys.arg(mut cmd, "--targets-url")
     std.sys.arg(mut cmd, cli.targets_url.clone())
-    std.sys.arg(mut cmd, "switch".clone())
-    std.sys.arg(mut cmd, "pr".clone())
+    std.sys.arg(mut cmd, "switch")
+    std.sys.arg(mut cmd, "pr")
     std.sys.arg(mut cmd, "${pr}")
-    std.sys.arg(mut cmd, "--start".clone())
+    std.sys.arg(mut cmd, "--start")
     if cli.full {
-        std.sys.arg(mut cmd, "--full".clone())
+        std.sys.arg(mut cmd, "--full")
     }
     if cli.quiet {
-        std.sys.arg(mut cmd, "--quiet".clone())
+        std.sys.arg(mut cmd, "--quiet")
     }
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
-    cmd.env = .Some(online_env_with("ZERODECK_PREVIEW_ROOT".clone(), preview_root))
+    cmd.env = .Some(online_env_with("ZERODECK_PREVIEW_ROOT", preview_root))
     let output: Result<std.sys.Output, std.sys.IoError> = try {
         .Ok(std.sys.Process.run_status(cmd)?)
     } catch {
@@ -1848,7 +1848,7 @@ priv fn run_preview_switch(
                 _ => 1u8,
             }
             if code != 0u8 {
-                let detail: str = if out.stderr.trim().len() > 0u64 { out.stderr.trim().clone() } else { "official baseline installed; preview switch failed".clone() }
+                let detail: str = if out.stderr.trim().len() > 0u64 { out.stderr.trim().clone() } else { "official baseline installed; preview switch failed" }
                 return .Err(online_fail(cli, operation.clone(), online_plan_error(detail)))
             }
             let _ = out

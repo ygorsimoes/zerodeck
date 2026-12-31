@@ -13,10 +13,10 @@ pub const DEFAULT_MAX_REDIRECTS: u64 = 5u64
 pub const MAX_FETCH_REQUEST_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 /// Prefix for translated headers passed through `/fetch`.
-pub const DECKY_HEADER_PREFIX: str = "x-decky-header-"
+priv const DECKY_HEADER_PREFIX: str = "x-decky-header-"
 
 /// Comma-separated list of request headers additionally excluded by `/fetch`.
-pub const EXCLUDED_HEADERS_KEY: str = "x-decky-fetch-excluded-headers"
+priv const EXCLUDED_HEADERS_KEY: str = "x-decky-fetch-excluded-headers"
 
 /// Outbound URL scheme (cleartext HTTP or HTTPS).
 @derive(Copy, Eq)
@@ -26,7 +26,7 @@ pub enum Scheme {
 }
 
 /// Effective default port for `scheme`.
-pub fn default_port(scheme: Scheme) -> u16 {
+priv fn default_port(scheme: Scheme) -> u16 {
     match scheme {
         .Http => 80u16,
         .Https => 443u16,
@@ -34,7 +34,7 @@ pub fn default_port(scheme: Scheme) -> u16 {
 }
 
 /// Lowercase ASCII name of `scheme`.
-pub fn scheme_name(scheme: Scheme) -> str {
+priv fn scheme_name(scheme: Scheme) -> str {
     match scheme {
         .Http => "http",
         .Https => "https",
@@ -102,7 +102,7 @@ pub enum IpClass {
 
 /// Caller profile controlling default scheme, private-LAN, and host allowlist rules.
 @derive(Copy, Eq)
-pub enum Profile {
+priv enum Profile {
     /// Plugin installs and `/fetch`: allows `http://` and `https://`, public + RFC 1918 / ULA LAN.
     /// Blocks loopback, unspecified, link-local, metadata, multicast, broadcast.
     Plugin,
@@ -302,7 +302,7 @@ pub fn policy_error_message(err: PolicyError) -> str {
 }
 
 /// Short label for `IpClass`.
-pub fn ip_class_label(kind: IpClass) -> str {
+priv fn ip_class_label(kind: IpClass) -> str {
     match kind {
         .Public => "public",
         .Private => "private",
@@ -316,7 +316,7 @@ pub fn ip_class_label(kind: IpClass) -> str {
 }
 
 /// Default `OutboundPolicy` for `profile`.
-pub fn OutboundPolicy.for_profile(profile: Profile) -> OutboundPolicy {
+priv fn OutboundPolicy.for_profile(profile: Profile) -> OutboundPolicy {
     match profile {
         .Plugin => OutboundPolicy {
             profile: .Plugin,
@@ -392,7 +392,7 @@ pub fn OutboundPolicy.with_allow_loopback_for_tests(p: OutboundPolicy, allow: bo
 }
 
 /// Returns a copy of `p` with cleartext `http://` permission set to `allow`.
-pub fn OutboundPolicy.with_allow_http(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
+priv fn OutboundPolicy.with_allow_http(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,
         allow_http: allow,
@@ -406,7 +406,7 @@ pub fn OutboundPolicy.with_allow_http(p: OutboundPolicy, allow: bool) -> Outboun
 }
 
 /// Returns a copy of `p` with RFC 1918 / ULA private-address permission set to `allow`.
-pub fn OutboundPolicy.with_allow_private(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
+priv fn OutboundPolicy.with_allow_private(p: OutboundPolicy, allow: bool) -> OutboundPolicy {
     OutboundPolicy {
         profile: p.profile,
         allow_http: p.allow_http,
@@ -420,7 +420,7 @@ pub fn OutboundPolicy.with_allow_private(p: OutboundPolicy, allow: bool) -> Outb
 }
 
 /// Returns a copy of `p` whose host allowlist is normalized and stripped of empty entries.
-pub fn OutboundPolicy.with_allowed_hosts(p: OutboundPolicy, hosts: Vec<str>) -> OutboundPolicy {
+priv fn OutboundPolicy.with_allowed_hosts(p: OutboundPolicy, hosts: Vec<str>) -> OutboundPolicy {
     let norm = Vec.new<str>()
     for h in hosts {
         let nh = normalize_host(h)

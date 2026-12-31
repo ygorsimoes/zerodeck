@@ -13,7 +13,7 @@ priv fn promote_is_hex_ascii(b: u8) -> bool {
 }
 
 /// Validates `sha256:` followed by exactly 64 hexadecimal characters (any case).
-pub fn validate_image_digest(digest: str) -> Result<(), str> {
+priv fn validate_image_digest(digest: str) -> Result<(), str> {
     if !digest.starts_with("sha256:") || digest.len != 71u64 {
         return .Err("invalid image digest: ${digest}")
     }
@@ -56,8 +56,8 @@ priv fn promote_semver_cmp(a: SemVer, b: SemVer) -> i32 {
         let ap: str = a_parts[i].clone()
         let bp: str = b_parts[i].clone()
         if ap != bp {
-            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { _ => .None }
-            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { _ => .None }
+            let an: Option<u64> = try { .Some(std.num.parse_u64(ap.clone())?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+            let bn: Option<u64> = try { .Some(std.num.parse_u64(bp.clone())?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
             match (an, bn) {
                 (.Some(x), .Some(y)) => return if x < y { -1i32 } else { 1i32 },
                 (.Some(_), .None) => return -1i32,
@@ -111,7 +111,7 @@ priv fn latest_published_release(releases: [GithubRelease], prerelease_only: boo
 }
 
 /// Computes the exact `docker` argv for the alias promotion command (pure, exercised by tests).
-pub fn alias_promotion_args(
+priv fn alias_promotion_args(
     repo: str,
     tag: str,
     digest: str,
@@ -159,12 +159,12 @@ pub fn alias_promotion_args(
         }
     }
     let args: Vec<str> = []
-    args.push("buildx".clone())
-    args.push("imagetools".clone())
-    args.push("create".clone())
-    args.push("--prefer-index=false".clone())
+    args.push("buildx")
+    args.push("imagetools")
+    args.push("create")
+    args.push("--prefer-index=false")
     for tag_item in tags {
-        args.push("--tag".clone())
+        args.push("--tag")
         args.push(tag_item.clone())
     }
     args.push("${image}@${digest}")
@@ -172,7 +172,7 @@ pub fn alias_promotion_args(
 }
 
 /// Promotes the published digest to the channel/series aliases using the given docker binary.
-pub fn promote_image_aliases_with(
+priv fn promote_image_aliases_with(
     cfg: ApiConfig,
     docker_bin: str,
     tag: str,
@@ -193,7 +193,7 @@ pub fn promote_image_aliases_with(
 }
 
 /// Promotes a published digest to its channel/series aliases with the `docker` binary on `PATH`.
-pub fn promote_image_aliases(
+priv fn promote_image_aliases(
     cfg: ApiConfig,
     tag: str,
     digest: str,
@@ -201,5 +201,5 @@ pub fn promote_image_aliases(
 ) -> Result<(), str>
     needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
 {
-    promote_image_aliases_with(cfg, "docker".clone(), tag, digest, image_version)
+    promote_image_aliases_with(cfg, "docker", tag, digest, image_version)
 }

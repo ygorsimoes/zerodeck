@@ -16,7 +16,7 @@ priv fn hash_fd(fd: std.os.Fd, size: u64) -> Result<str, (str, str)> needs { std
             }
         }
         if n == 0u64 {
-            return .Err(("BackendError", "archive changed while hashing".clone()))
+            return .Err(("BackendError", "archive changed while hashing"))
         }
         hasher = hasher.update(chunk.view_of())
         off = off + n
@@ -24,7 +24,7 @@ priv fn hash_fd(fd: std.os.Fd, size: u64) -> Result<str, (str, str)> needs { std
     chunk.clear()
     match (try std.sys.Fs.read_at(fd, size, 1u64, mut chunk)) {
         .Ok(got) => if got > 0u64 {
-            return .Err(("BackendError", "archive changed while hashing".clone()))
+            return .Err(("BackendError", "archive changed while hashing"))
         },
         .Err(err) => return .Err(("BackendError", "cannot hash archive: ${storage.io_error_detail(err)}")),
     }
@@ -52,7 +52,7 @@ priv fn open_archive_source(path: str, max_bytes: u64) -> Result<std.os.Fd, (str
         .Ok(f) => move f,
         .Err(err) => {
             if err.kind is .Other { code } && code == std.os.ELOOP {
-                return .Err(("ValueError", "install source must not be a symbolic link".clone()))
+                return .Err(("ValueError", "install source must not be a symbolic link"))
             }
             return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}"))
         }
@@ -66,11 +66,11 @@ priv fn open_archive_source(path: str, max_bytes: u64) -> Result<std.os.Fd, (str
     }
     if st.kind is .Symlink {
         std.sys.Fs.close_quiet(move fd)
-        return .Err(("ValueError", "install source must not be a symbolic link".clone()))
+        return .Err(("ValueError", "install source must not be a symbolic link"))
     }
     if !(st.kind is .File) {
         std.sys.Fs.close_quiet(move fd)
-        return .Err(("ValueError", "install source must be a regular file".clone()))
+        return .Err(("ValueError", "install source must be a regular file"))
     }
     if st.len > max_bytes {
         std.sys.Fs.close_quiet(move fd)
@@ -164,7 +164,7 @@ priv fn copy_verified_archive(
             match w_res {
                 .Ok(written) => {
                     if written == 0u64 {
-                        copy_err = .Some(("BackendError", "short write copying archive".clone()))
+                        copy_err = .Some(("BackendError", "short write copying archive"))
                         break
                     }
                     written_total = written_total + written
@@ -205,7 +205,7 @@ priv fn copy_verified_archive(
     }
     if !(st.kind is .File) || st.len != off {
         std.sys.Fs.close_quiet(move fd)
-        return .Err(("BackendError", "private archive copy is not a complete regular file".clone()))
+        return .Err(("BackendError", "private archive copy is not a complete regular file"))
     }
     .Ok(VerifiedArchive { fd, sha256: hasher.hex() })
 }
@@ -229,14 +229,14 @@ priv fn open_private_downloaded_archive(
     }
     if !(st.kind is .File) || st.len > max_bytes {
         std.sys.Fs.close_quiet(move fd)
-        return .Err(("BackendError", "downloaded archive is not a bounded regular file".clone()))
+        return .Err(("BackendError", "downloaded archive is not a bounded regular file"))
     }
     .Ok(VerifiedArchive { fd, sha256: sha256.clone() })
 }
 
 /// Computes the lowercase SHA-256 hex digest of a bounded regular file opened without following
 /// symlinks; returns a wire `(error_name, message)` on failure.
-pub fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
+priv fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
     let verified = match open_verified_archive(path, max_bytes) {
         .Ok(v) => move v,
         .Err(err) => return .Err(err),
@@ -257,7 +257,7 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         let r = archives.ZipReader.from_fd(move fd, limits)?
         .Ok(r)
     } catch {
-        _ => .Err(("ArchiveError", "invalid or unsafe ZIP archive".clone())),
+        _ => .Err(("ArchiveError", "invalid or unsafe ZIP archive")),
     }
     let reader = match move opened {
         .Ok(r) => move r,
@@ -270,7 +270,7 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         let entry = entries[i].clone()
         match plugins.validate_safe_install_mode(entry.unix_mode ?? 0u32) {
             .Ok(()) => {}
-            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions".clone())),
+            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions")),
         }
         let dest = "${raw_dir}/${entry.path}"
         if entry.is_dir {
@@ -283,7 +283,7 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         let content = Vec.new<u8>()
         let stream = match (try archives.ZipReader.open_entry(reader, i)) {
             .Ok(s) => s,
-            .Err(_) => return .Err(("ArchiveError", "invalid ZIP entry".clone())),
+            .Err(_) => return .Err(("ArchiveError", "invalid ZIP entry")),
         }
         loop {
             let part: Vec<u8> = []
@@ -291,7 +291,7 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
                 let n = stream.next(mut part, 65_536u64)?
                 .Ok(n)
             } catch {
-                _ => .Err(("ArchiveError", "ZIP entry is corrupt or fails CRC verification".clone())),
+                _ => .Err(("ArchiveError", "ZIP entry is corrupt or fails CRC verification")),
             }
             match move step_res {
                 .Ok(.Some(_)) => content.push_bytes(part.view_of()),
@@ -301,7 +301,7 @@ priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         }
         total = total + content.len()
         if total > MAX_PLUGIN_EXTRACT_BYTES {
-            return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+            return .Err(("ArchiveError", "archive exceeds the maximum extracted size"))
         }
         let mode = normalize_zip_mode(entry)
         match write_extracted_file(dest, content.view_of(), mode) {
@@ -318,7 +318,7 @@ priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         let r = archives.TarReader.from_fd(move fd, limits)?
         .Ok(r)
     } catch {
-        _ => .Err(("ArchiveError", "invalid or unsafe TAR archive".clone())),
+        _ => .Err(("ArchiveError", "invalid or unsafe TAR archive")),
     }
     let reader = match move opened {
         .Ok(r) => move r,
@@ -331,7 +331,7 @@ priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
             let n = reader.next_entry()?
             .Ok(n)
         } catch {
-            _ => .Err(("ArchiveError", "invalid or unsafe TAR entry".clone())),
+            _ => .Err(("ArchiveError", "invalid or unsafe TAR entry")),
         }
         let next = match move next_res {
             .Ok(v) => v,
@@ -342,7 +342,7 @@ priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         }
         match plugins.validate_safe_install_mode(entry.mode & 0o777u32) {
             .Ok(()) => {}
-            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions".clone())),
+            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions")),
         }
         let dest = "${raw_dir}/${entry.path}"
         if entry.kind is .Directory {
@@ -359,7 +359,7 @@ priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
                 let n = reader.next_data(mut part, 65_536u64)?
                 .Ok(n)
             } catch {
-                _ => .Err(("ArchiveError", "truncated TAR entry".clone())),
+                _ => .Err(("ArchiveError", "truncated TAR entry")),
             }
             match move step_res {
                 .Ok(.Some(_)) => content.push_bytes(part.view_of()),
@@ -369,7 +369,7 @@ priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str
         }
         total = total + content.len()
         if total > MAX_PLUGIN_EXTRACT_BYTES {
-            return .Err(("ArchiveError", "archive exceeds the maximum extracted size".clone()))
+            return .Err(("ArchiveError", "archive exceeds the maximum extracted size"))
         }
         match write_extracted_file(dest, content.view_of(), entry.mode) {
             .Ok(()) => {}
@@ -404,7 +404,7 @@ priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<
     match lstat_optional(root_manifest) {
         .Ok(.Some(st)) => {
             if !(st.kind is .File) {
-                return .Err(("ArchiveError", "archive root plugin.json is not a regular file".clone()))
+                return .Err(("ArchiveError", "archive root plugin.json is not a regular file"))
             }
             return .Ok(ExtractedStaging { staging_root, staged_dir: raw_dir.clone(), wrapper_dir: .None })
         }
@@ -413,7 +413,7 @@ priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<
     }
     let entries = match (try std.sys.Fs.list(raw_dir)) {
         .Ok(l) => l,
-        .Err(_) => return .Err(("ArchiveError", "cannot list extracted archive".clone())),
+        .Err(_) => return .Err(("ArchiveError", "cannot list extracted archive")),
     }
     let kept = Vec.new<std.sys.DirEntry>()
     for i in 0u64..entries.len() {
@@ -424,20 +424,20 @@ priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<
         kept.push(entry)
     }
     if kept.len() != 1u64 {
-        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
+        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest"))
     }
     let wrapper = kept[0u64].clone()
     if !(wrapper.kind is .Dir) || wrapper.name.starts_with(".") {
-        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
+        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest"))
     }
     let wrapper_path = "${raw_dir}/${wrapper.name}"
     match lstat_optional("${wrapper_path}/plugin.json") {
         .Ok(.Some(st)) => {
             if !(st.kind is .File) {
-                return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone()))
+                return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest"))
             }
         }
-        .Ok(.None) => return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest".clone())),
+        .Ok(.None) => return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest")),
         .Err(err) => return .Err(("ArchiveError", "cannot inspect extracted archive: ${storage.io_error_detail(err)}")),
     }
     .Ok(ExtractedStaging {

@@ -211,7 +211,7 @@ pub enum LayoutError {
 }
 
 /// Formats a `LayoutError` as its stable human-readable message.
-pub fn layout_error_message(err: LayoutError) -> str {
+priv fn layout_error_message(err: LayoutError) -> str {
     match err {
         .Missing { entry } => "generation is missing `${entry}`",
         .BadEntry { entry } => "generation entry `${entry}` is not a plain file or directory inside the generation",
@@ -345,7 +345,7 @@ pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
 // ---------------------------------------------------------------------------
 
 /// Looks up `key` in injected `(key, value)` environment pairs, returning the first match.
-pub fn lookup_env(entries: [(str, str)], key: str) -> Option<str> {
+priv fn lookup_env(entries: [(str, str)], key: str) -> Option<str> {
     for (k, v) in entries {
         if k == key {
             return .Some(v.clone())
@@ -410,7 +410,7 @@ pub fn filepicker_roots(user_home: str, unprivileged_root: str) -> Vec<str> {
 
 /// Privilege drop target for a plugin worker: `HostUser` or `Root`.
 @derive(Copy, Eq)
-pub enum PrivilegeTarget {
+priv enum PrivilegeTarget {
     HostUser
     Root
 }
@@ -448,7 +448,7 @@ struct PasswdEntry {
 
 /// Parses `/etc/passwd`-format text into entries, skipping empty, comment and malformed lines;
 /// uid/gid values outside `u32` are skipped.
-pub fn parse_passwd(contents: str) -> Vec<PasswdEntry> {
+priv fn parse_passwd(contents: str) -> Vec<PasswdEntry> {
     let out = Vec.new<PasswdEntry>()
     for raw in std.text.lines(contents) {
         let line = std.text.trim(raw)

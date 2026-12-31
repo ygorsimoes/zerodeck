@@ -25,12 +25,12 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
 /// Default maximum CDP WebSocket message size (1 MiB).
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: u64 = 1_048_576u64
 /// Default maximum HTTP header block size (16 KiB).
-pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16_384u64
+priv const DEFAULT_MAX_HEADER_BYTES: u64 = 16_384u64
 /// Default socket read chunk size (16 KiB).
-pub const DEFAULT_IO_READ_CHUNK: u64 = 16_384u64
+priv const DEFAULT_IO_READ_CHUNK: u64 = 16_384u64
 
 /// RFC 6455 §4.2.2 WebSocket GUID used in the `Sec-WebSocket-Accept` derivation.
-pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 /// Configuration for the loopback CDP transport adapter.
 @derive(Eq)
@@ -63,7 +63,7 @@ pub fn CdpConfig.validate(cfg: CdpConfig) -> Result<(), steam.CefError> {
 }
 
 /// Converts a validated loopback endpoint to a `std.sys.SocketAddr` without DNS lookup.
-pub fn socket_addr_for_loopback(ep: steam_bundle.LoopbackEndpoint) -> std.sys.SocketAddr {
+priv fn socket_addr_for_loopback(ep: steam_bundle.LoopbackEndpoint) -> std.sys.SocketAddr {
     match ep.host_kind {
         .Ipv4 { a, b, c, d } => {
             let bits: u32 = (a.to_u32() << 24u32)
@@ -81,7 +81,7 @@ pub fn socket_addr_for_loopback(ep: steam_bundle.LoopbackEndpoint) -> std.sys.So
 
 /// Computes RFC 6455 `base64(SHA1(key24 || GUID))` for verifying `101 Switching Protocols`
 /// (non-secret framing check; not cryptographic authentication).
-pub fn ws_accept_key(client_key: str) -> str {
+priv fn ws_accept_key(client_key: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(client_key.len() + WS_GUID.len())
     buf.push_str(client_key)
     buf.push_str(WS_GUID)
@@ -92,7 +92,7 @@ pub fn ws_accept_key(client_key: str) -> str {
 }
 
 /// Draws a fresh unpredictable 4-byte client masking key from `std.sys.Random`.
-pub fn random_mask_key() -> Result<[u8; 4], steam.CefError> needs { std.sys.Random } {
+priv fn random_mask_key() -> Result<[u8; 4], steam.CefError> needs { std.sys.Random } {
     let raw: Vec<u8> = match (try std.sys.Random.bytes(4u64)) {
         .Ok(v) => v,
         .Err(_) => return .Err(.CdpResponse { detail: "CDP WS random mask key failed" }),
@@ -104,7 +104,7 @@ pub fn random_mask_key() -> Result<[u8; 4], steam.CefError> needs { std.sys.Rand
 }
 
 /// Draws a fresh canonical 24-char Base64 `Sec-WebSocket-Key` (16 octets) from `std.sys.Random`.
-pub fn generate_ws_key() -> Result<str, steam.CefError> needs { std.sys.Random } {
+priv fn generate_ws_key() -> Result<str, steam.CefError> needs { std.sys.Random } {
     let raw: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
         .Ok(v) => v,
         .Err(_) => return .Err(.CdpResponse { detail: "CDP WS random key failed" }),
@@ -142,7 +142,7 @@ priv const INITIAL_POLL_BACKOFF_NS: u64 = 250_000u64
 priv const MAX_POLL_BACKOFF_NS: u64 = 10_000_000u64
 
 /// Saturating `now_ns + timeout_ns` for reactor-free deadlines.
-pub fn sat_add_ns(now_ns: u64, timeout_ns: u64) -> u64 {
+priv fn sat_add_ns(now_ns: u64, timeout_ns: u64) -> u64 {
     if timeout_ns >= u64.MAX || now_ns > u64.MAX - timeout_ns {
         u64.MAX
     } else {
@@ -152,7 +152,7 @@ pub fn sat_add_ns(now_ns: u64, timeout_ns: u64) -> u64 {
 
 /// Converts a nanosecond timeout into a `Timespec` for `std.sys.Net.connect`.
 /// Returns `None` only when `timeout_ns == 0`.
-pub fn timeout_ns_to_timespec(timeout_ns: u64) -> Option<std.os.Timespec> {
+priv fn timeout_ns_to_timespec(timeout_ns: u64) -> Option<std.os.Timespec> {
     if timeout_ns == 0u64 {
         return .None
     }

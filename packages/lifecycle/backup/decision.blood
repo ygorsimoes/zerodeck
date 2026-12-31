@@ -12,7 +12,7 @@
 namespace backup
 
 /// Explicit list of paths that restore must never overwrite or delete (ADR 0017).
-pub fn forbidden_paths() -> Vec<str> {
+priv fn forbidden_paths() -> Vec<str> {
     let list = Vec.with_capacity<str>(1u64)
     list.push("state/trust.json")
     list
@@ -31,7 +31,7 @@ pub struct TxMarkers {
 
 /// Resolution required for one stale transaction.
 @derive(Copy, Eq)
-pub enum ArtifactResolution {
+priv enum ArtifactResolution {
     /// Confirmed and not aborted: discard parked previous trees and markers.
     CommitAndCleanup,
     /// Aborted (even if confirm marker is present) or unconfirmed with parked/rollback trees:
@@ -45,7 +45,7 @@ pub enum ArtifactResolution {
 
 /// Paired transaction id and its recovery action.
 @derive(Eq)
-pub struct TxResolution {
+priv struct TxResolution {
     pub tx_id: str,
     pub resolution: ArtifactResolution,
 }
@@ -53,7 +53,7 @@ pub struct TxResolution {
 /// Resolves markers for one interrupted transaction.
 ///
 /// Abort marker ALWAYS wins over confirmation marker, whether written before or after confirm.
-pub fn resolve_tx_markers(markers: TxMarkers) -> ArtifactResolution {
+priv fn resolve_tx_markers(markers: TxMarkers) -> ArtifactResolution {
     let has_parked = !markers.parked_roots.is_empty()
     let has_rollback = !markers.rollback_roots.is_empty()
     let confirmed = markers.has_confirm && !markers.has_abort
@@ -92,7 +92,7 @@ pub struct Markers {
 
 /// Action chosen for a single root by `decide`.
 @derive(Copy, Eq)
-pub enum RootDecisionKind {
+priv enum RootDecisionKind {
     Replace,
     RecreateEmpty,
     Remove,
@@ -102,14 +102,14 @@ pub enum RootDecisionKind {
 
 /// Per-root decision returned inside `RestoreAction::Apply`.
 @derive(Eq)
-pub struct RootDecision {
+priv struct RootDecision {
     pub root: str,
     pub kind: RootDecisionKind,
 }
 
 /// Pure top-level restore decision.
 @derive(Eq)
-pub enum RestoreAction {
+priv enum RestoreAction {
     /// Abandoned artifacts exist: recover them BEFORE accepting a new restore.
     ResolveStaleFirst { resolutions: Vec<TxResolution> },
     /// Ready to apply the validated decisions atomically.
@@ -159,7 +159,7 @@ priv fn contains_str(items: Vec<str>, target: str) -> bool {
 /// 2. Reject any requested path targeting forbidden trust state (`state/trust.json`).
 /// 3. Validate manifest schema and covered roots.
 /// 4. Compute per-root decisions (v2 exact state; v1 missing tree = preserve + warning).
-pub fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
+priv fn decide(markers: Markers, manifest: Manifest) -> RestoreAction {
     let resolutions = Vec.new<TxResolution>()
     for stale_tx in markers.stale {
         let res = resolve_tx_markers(stale_tx)
@@ -272,7 +272,7 @@ priv fn find_root_entry_pub(entries: Vec<RootEntry>, root: str) -> Option<RootEn
 
 /// Abstract tree state for simulating idempotence of restore decisions in pure tests.
 @derive(Copy, Eq)
-pub enum SimRootState {
+priv enum SimRootState {
     Absent,
     Empty,
     PresentNew,
@@ -298,7 +298,7 @@ priv fn apply_root_decision(current: SimRootState, kind: RootDecisionKind) -> Si
 }
 
 /// Applies a `RestoreAction` to a simulated tree without touching `trust_preserved`.
-pub fn apply_simulated(tree: SimTree, action: RestoreAction) -> SimTree {
+priv fn apply_simulated(tree: SimTree, action: RestoreAction) -> SimTree {
     let next = tree
     match action {
         .Apply { decisions, .. } => {

@@ -2,12 +2,12 @@
 namespace daemon
 
 /// Maximum size of a plugin `plugin.json` or `package.json` manifest read (64 KiB).
-pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
+priv const MAX_PLUGIN_MANIFEST_BYTES: u64 = 65_536u64
 /// Maximum size of a `.zerodeck-revision` marker file (256 bytes).
-pub const MAX_PLUGIN_REVISION_BYTES: u64 = 256u64
+priv const MAX_PLUGIN_REVISION_BYTES: u64 = 256u64
 
 /// Reads a bounded regular file without following symlinks, returning UTF-8 text.
-pub fn read_manifest_text(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+priv fn read_manifest_text(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
     let raw: Result<std.bytes.Bytes, std.sys.IoError> = try {
         .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?)
     } catch {
@@ -16,7 +16,7 @@ pub fn read_manifest_text(path: str, max_bytes: u64) -> Result<str, str> needs {
     match move raw {
         .Ok(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
             .Ok(text) => .Ok(text.clone()),
-            .Err(_) => .Err("manifest is not valid UTF-8".clone()),
+            .Err(_) => .Err("manifest is not valid UTF-8"),
         },
         .Err(e) => .Err("cannot read `${path}`: ${storage.io_error_detail(e)}"),
     }
@@ -24,7 +24,7 @@ pub fn read_manifest_text(path: str, max_bytes: u64) -> Result<str, str> needs {
 
 priv fn parse_manifest_fields(parsed: std.json.Value) -> Result<(str, str, Vec<str>, i64, Option<str>), str> {
     if !(parsed is .Object { .. }) {
-        return .Err("plugin.json must be a JSON object".clone())
+        return .Err("plugin.json must be a JSON object")
     }
     let name: Option<str> = .None
     let author: Option<str> = .None
@@ -56,7 +56,7 @@ priv fn parse_manifest_fields(parsed: std.json.Value) -> Result<(str, str, Vec<s
                 } else {
                     match v.as_str() {
                         .Some(s) => backend = .Some(s.clone()),
-                        .None => return .Err("plugin.json `backend` must be a string or null".clone()),
+                        .None => return .Err("plugin.json `backend` must be a string or null"),
                     }
                 }
             } else if k == "flags" {
@@ -65,24 +65,24 @@ priv fn parse_manifest_fields(parsed: std.json.Value) -> Result<(str, str, Vec<s
                         let item = items[i].clone()
                         match item.as_str() {
                             .Some(s) => flags.push(s.clone()),
-                            .None => return .Err("plugin.json `flags` elements must be strings".clone()),
+                            .None => return .Err("plugin.json `flags` elements must be strings"),
                         }
                     }
                 } else if !v.is_null() {
-                    return .Err("plugin.json `flags` must be an array of strings".clone())
+                    return .Err("plugin.json `flags` must be an array of strings")
                 }
             }
         }
     }
     let .Some(plugin_name) = name else {
-        return .Err("plugin.json has no non-empty `name`".clone())
+        return .Err("plugin.json has no non-empty `name`")
     }
-    .Ok((plugin_name, author ?? "".clone(), flags, api_version, backend))
+    .Ok((plugin_name, author ?? "", flags, api_version, backend))
 }
 
 priv fn parse_remote_binary_entry(item: std.json.Value) -> Result<contracts.plugin.RemoteBinarySpec, str> {
     if !(item is .Object { .. }) {
-        return .Err("package.json `remote_binary` entries must be objects".clone())
+        return .Err("package.json `remote_binary` entries must be objects")
     }
     let name: Option<str> = .None
     let url: Option<str> = .None
@@ -94,12 +94,12 @@ priv fn parse_remote_binary_entry(item: std.json.Value) -> Result<contracts.plug
             if k == "name" {
                 match v.as_str() {
                     .Some(s) => if s.len() > 0u64 { name = .Some(s.clone()) },
-                    .None => return .Err("package.json `remote_binary.name` must be a non-empty string".clone()),
+                    .None => return .Err("package.json `remote_binary.name` must be a non-empty string"),
                 }
             } else if k == "url" {
                 match v.as_str() {
                     .Some(s) => if s.len() > 0u64 { url = .Some(s.clone()) },
-                    .None => return .Err("package.json `remote_binary.url` must be a non-empty string".clone()),
+                    .None => return .Err("package.json `remote_binary.url` must be a non-empty string"),
                 }
             } else if k == "sha256hash" {
                 if v.is_null() {
@@ -107,17 +107,17 @@ priv fn parse_remote_binary_entry(item: std.json.Value) -> Result<contracts.plug
                 } else {
                     match v.as_str() {
                         .Some(s) => sha256hash = .Some(s.clone()),
-                        .None => return .Err("package.json `remote_binary.sha256hash` must be a string or null".clone()),
+                        .None => return .Err("package.json `remote_binary.sha256hash` must be a string or null"),
                     }
                 }
             }
         }
     }
     let .Some(entry_name) = name else {
-        return .Err("package.json `remote_binary` entry is missing `name`".clone())
+        return .Err("package.json `remote_binary` entry is missing `name`")
     }
     let .Some(entry_url) = url else {
-        return .Err("package.json `remote_binary` entry is missing `url`".clone())
+        return .Err("package.json `remote_binary` entry is missing `url`")
     }
     .Ok(contracts.plugin.RemoteBinarySpec {
         name: entry_name,
@@ -130,7 +130,7 @@ priv fn parse_package_fields(
     parsed: std.json.Value,
 ) -> Result<(Option<str>, u8, Vec<contracts.plugin.RemoteBinarySpec>), str> {
     if !(parsed is .Object { .. }) {
-        return .Err("package.json must be a JSON object".clone())
+        return .Err("package.json must be a JSON object")
     }
     let version: Option<str> = .None
     let load_type: u8 = 0u8
@@ -145,13 +145,13 @@ priv fn parse_package_fields(
                 } else {
                     match v.as_str() {
                         .Some(s) => if s.len() > 0u64 { version = .Some(s.clone()) },
-                        .None => return .Err("package.json `version` must be a string or null".clone()),
+                        .None => return .Err("package.json `version` must be a string or null"),
                     }
                 }
             } else if k == "type" {
                 match v.as_str() {
                     .Some(s) => load_type = if s == "module" { 1u8 } else { 0u8 },
-                    .None => if v.is_null() { load_type = 0u8 } else { return .Err("package.json `type` must be a string or null".clone()) },
+                    .None => if v.is_null() { load_type = 0u8 } else { return .Err("package.json `type` must be a string or null") },
                 }
             } else if k == "remote_binary" {
                 if v is .List(items) {
@@ -162,7 +162,7 @@ priv fn parse_package_fields(
                         }
                     }
                 } else if !v.is_null() {
-                    return .Err("package.json `remote_binary` must be an array".clone())
+                    return .Err("package.json `remote_binary` must be an array")
                 }
             }
         }
@@ -177,7 +177,7 @@ priv fn discover_single_plugin_with_manifest(
 ) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
     let parsed = match (try std.json.Value.parse(raw)) {
         .Ok(v) => v,
-        .Err(_) => return .Err("plugin.json is not valid JSON".clone()),
+        .Err(_) => return .Err("plugin.json is not valid JSON"),
     }
     let (name, author, flags, api_version, backend) = parse_manifest_fields(parsed)?
     let root_flag = false
@@ -192,7 +192,7 @@ priv fn discover_single_plugin_with_manifest(
     }
     if backend.clone() is .Some(raw_backend) {
         if root_flag {
-            return .Err("`root` plugins cannot declare a native backend".clone())
+            return .Err("`root` plugins cannot declare a native backend")
         }
         match plugins.validate_manifest_backend_syntax(raw_backend.clone()) {
             .Ok(_) => {}
@@ -205,14 +205,14 @@ priv fn discover_single_plugin_with_manifest(
     let load_type: u8 = 0u8
     let remote_binaries = Vec.new<contracts.plugin.RemoteBinarySpec>()
     let pkg_exists = match (try std.sys.Fs.lstat(package_path.clone())) {
-        .Ok(st) => if st.kind is .File { true } else if st.kind is .Dir { return .Err("package.json is a directory".clone()) } else { return .Err("package.json is not a regular file".clone()) },
-        .Err(e) => if e.kind is .NotFound { false } else { return .Err("cannot inspect package.json".clone()) },
+        .Ok(st) => if st.kind is .File { true } else if st.kind is .Dir { return .Err("package.json is a directory") } else { return .Err("package.json is not a regular file") },
+        .Err(e) => if e.kind is .NotFound { false } else { return .Err("cannot inspect package.json") },
     }
     if pkg_exists {
         let pkg_raw = read_manifest_text(package_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
         let pkg_parsed = match (try std.json.Value.parse(pkg_raw)) {
             .Ok(v) => v,
-            .Err(_) => return .Err("package.json is not valid JSON".clone()),
+            .Err(_) => return .Err("package.json is not valid JSON"),
         }
         let (v, lt, remotes) = parse_package_fields(pkg_parsed)?
         version = v
@@ -263,7 +263,7 @@ priv fn discover_single_plugin_with_manifest(
 }
 
 /// Discovers and validates one plugin directory (`plugin.json` + optional `package.json`).
-pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
+priv fn discover_single_plugin(dir_path: str, directory: str) -> Result<DiscoveredPlugin, str> needs { std.sys.Fs } {
     let manifest_path = "${dir_path}/plugin.json"
     let raw = read_manifest_text(manifest_path.clone(), MAX_PLUGIN_MANIFEST_BYTES)?
     discover_single_plugin_with_manifest(dir_path, directory, raw)
@@ -272,7 +272,7 @@ pub fn discover_single_plugin(dir_path: str, directory: str) -> Result<Discovere
 /// Discovers runnable plugins under `plugins_dir` (non-hidden directories with a valid
 /// `plugin.json` read through `SafePath` + `O_NOFOLLOW` and a 64 KiB cap), sorted by directory
 /// and deduplicated by manifest name.
-pub fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs, storage.SafeFs } {
+priv fn discover_plugins(plugins_dir: str) -> Vec<DiscoveredPlugin> needs { std.sys.Fs, storage.SafeFs } {
     let out = Vec.new<DiscoveredPlugin>()
     let entries = match (try std.sys.Fs.list(plugins_dir)) {
         .Ok(list) => list,

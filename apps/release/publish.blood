@@ -22,7 +22,7 @@ pub struct PublishOutcome {
 }
 
 /// Sorts strings lexicographically.
-pub fn sorted_strings(mut items: Vec<str>) -> Vec<str> {
+priv fn sorted_strings(mut items: Vec<str>) -> Vec<str> {
     let out: Vec<str> = items.clone()
     out.sort()
     out
@@ -39,27 +39,27 @@ priv fn contains_name(names: [str], target: str) -> bool {
 
 priv fn file_exists(dist: str, name: str) -> bool needs { std.sys.Fs } {
     let path: str = path_join(dist, name)
-    match (try { std.sys.Fs.lstat(path)? } catch { _ => return false }) {
+    match (try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }) {
         st => st.kind is .File,
     }
 }
 
 /// Release assets that must exist in a complete dist: the canonical set plus `release.json` and
 /// `release.json.sig` when those files are present (signed release-descriptor assets).
-pub fn expected_asset_names(dist: str, tag: str) -> Vec<str> needs { std.sys.Fs } {
-    let names: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
-    if file_exists(dist.clone(), "release.json".clone()) {
-        names.push("release.json".clone())
+priv fn expected_asset_names(dist: str, tag: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = release_assets(tag.clone(), "x86_64")
+    if file_exists(dist.clone(), "release.json") {
+        names.push("release.json")
     }
-    if file_exists(dist.clone(), "release.json.sig".clone()) {
-        names.push("release.json.sig".clone())
+    if file_exists(dist.clone(), "release.json.sig") {
+        names.push("release.json.sig")
     }
     sorted_strings(mut names)
 }
 
 /// Builds the sorted asset table with SHA-256 and size for every release asset except
 /// `candidate.json` (`SHA256SUMS.txt` is optional here).
-pub fn build_asset_table(dist: str, tag: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
+priv fn build_asset_table(dist: str, tag: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
     let names: Vec<str> = expected_asset_names(dist.clone(), tag.clone())
     let records: Vec<AssetRecord> = []
     for name in names {
@@ -87,7 +87,7 @@ pub fn build_asset_table(dist: str, tag: str) -> Result<Vec<AssetRecord>, str> n
 }
 
 /// Serializes the asset table as `{"<name>": {"sha256": "<hex>", "size": N}, ...}`.
-pub fn format_asset_table_json(records: [AssetRecord]) -> str {
+priv fn format_asset_table_json(records: [AssetRecord]) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     for rec in records {
@@ -106,7 +106,7 @@ pub fn format_asset_table_json(records: [AssetRecord]) -> str {
 }
 
 /// Writes the asset table JSON to `output` atomically.
-pub fn write_asset_table(dist: str, tag: str, output: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
+priv fn write_asset_table(dist: str, tag: str, output: str) -> Result<Vec<AssetRecord>, str> needs { std.sys.Fs } {
     let records: Vec<AssetRecord> = build_asset_table(dist, tag)?
     let text: str = format_asset_table_json(records.view_of())
     let bytes: [u8] = text
@@ -154,7 +154,7 @@ priv fn parse_candidate_assets(
                 let parsed: Option<u64> = try {
                     .Some(std.num.parse_u64(value.text.clone())?)
                 } catch {
-                    _ => .None,
+                    std.Overflow { .. } | std.Malformed { .. } => .None,
                 }
                 match parsed {
                     .Some(n) => n,
@@ -170,7 +170,7 @@ priv fn parse_candidate_assets(
 
 /// Validates a local dist directory against `SHA256SUMS.txt`, `install.sh.sha256`,
 /// `candidate.json` (exact asset set, digests and sizes) and the tag/release id identity.
-pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+priv fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let _ = ReleaseTag.parse(tag.clone())?
     let names: Vec<str> = expected_asset_names(dist.clone(), tag.clone())
     for name in names {
@@ -191,7 +191,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
         std.sys.IoError { kind, .. } => return .Err("cannot read ${sums_path}: ${kind}"),
         std.Malformed { .. } => return .Err("checksum manifest ${sums_path} is not UTF-8"),
     }
-    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+    let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
     let entries: Vec<ChecksumEntry> = try { parse_checksums_text(sums_text, manual_name)? } catch { e => return .Err(ManifestError.message(e)) }
     let expected_checksums: Vec<str> = []
     for name in names {
@@ -263,7 +263,7 @@ pub fn validate_dist(dist: str, tag: str, release_id: u64) -> Result<Vec<str>, s
             let parsed: Option<u64> = try {
                 .Some(std.num.parse_u64(value.text.clone())?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             parsed == .Some(release_id)
         }
@@ -407,7 +407,7 @@ priv fn upload_one(cfg: ApiConfig, release: GithubRelease, dist: str, name: str)
 ///
 /// A published release is never modified: mismatched bytes fail closed and ask for a new version.
 /// Draft uploads are idempotent and replace only assets whose remote digest differs.
-pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOutcome, str>
+priv fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOutcome, str>
     needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     let _ = ReleaseTag.parse(opts.tag.clone())?
@@ -535,7 +535,7 @@ pub fn publish_release(cfg: ApiConfig, opts: PublishOptions) -> Result<PublishOu
 }
 
 /// Creates a draft release (or a full release when `draft=false`) through the API.
-pub fn tag_release(
+priv fn tag_release(
     cfg: ApiConfig,
     tag: str,
     target_commitish: str,
@@ -573,8 +573,8 @@ priv fn body_asset_table(records: [AssetRecord]) -> str {
     }
     let sorted_names: Vec<str> = sorted_strings(mut names)
     let lines: Vec<str> = []
-    lines.push("| Asset | Size | SHA-256 |".clone())
-    lines.push("|---|---|---|".clone())
+    lines.push("| Asset | Size | SHA-256 |")
+    lines.push("|---|---|---|")
     for name in sorted_names {
         for rec in records {
             if rec.name == name {
@@ -622,7 +622,7 @@ priv fn parse_asset_table_file(path: str) -> Result<Vec<AssetRecord>, str> needs
                 let parsed: Option<u64> = try {
                     .Some(std.num.parse_u64(value.text.clone())?)
                 } catch {
-                    _ => .None,
+                    std.Overflow { .. } | std.Malformed { .. } => .None,
                 }
                 match parsed {
                     .Some(n) => n,
@@ -637,7 +637,7 @@ priv fn parse_asset_table_file(path: str) -> Result<Vec<AssetRecord>, str> needs
 }
 
 /// Renders the asset table into `<!-- zerodeck-assets -->` in the release notes body.
-pub fn render_release_body(input: str, assets: Option<str>, output: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn render_release_body(input: str, assets: Option<str>, output: str) -> Result<(), str> needs { std.sys.Fs } {
     let body_bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(input.clone(), 16_777_216u64)?
     } catch {
@@ -653,7 +653,7 @@ pub fn render_release_body(input: str, assets: Option<str>, output: str) -> Resu
             let records: Vec<AssetRecord> = parse_asset_table_file(path)?
             body_asset_table(records.view_of())
         }
-        .None => "_Assets are attached by CI._".clone(),
+        .None => "_Assets are attached by CI._",
     }
     let rendered: str = trim_end_ws(body.replace("<!-- zerodeck-assets -->", table))
     let parent: str = parent_dir(output.clone())

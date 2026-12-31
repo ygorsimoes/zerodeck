@@ -576,12 +576,12 @@ priv fn validate_command(cmd: Command) -> Result<(), CliError> {
 }
 
 /// Parses `args` (excluding `argv[0]`) using the shipped default environment paths.
-pub fn parse(args: [str]) -> Result<Command, CliError> {
+priv fn parse(args: [str]) -> Result<Command, CliError> {
     parse_with_env(args, EnvDefaults.default())
 }
 
 /// Parses `args` (excluding `argv[0]`) using caller-supplied environment defaults.
-pub fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError> {
+priv fn parse_with_env(args: [str], env: EnvDefaults) -> Result<Command, CliError> {
     let spec = zerodeck_spec(env.clone())
     let scan = scan_argv(spec, args)?
 

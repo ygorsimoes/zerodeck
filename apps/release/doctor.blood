@@ -7,14 +7,14 @@ namespace release
 
 /// Outcome of a single diagnostic check.
 @derive(Copy, Eq, Show)
-pub enum CheckStatus {
+priv enum CheckStatus {
     Ok,
     Warn,
     Fail,
 }
 
 /// Fixed-width display label for the human-readable report.
-pub fn CheckStatus.label(s: CheckStatus) -> str {
+priv fn CheckStatus.label(s: CheckStatus) -> str {
     match s {
         .Ok => "ok  ",
         .Warn => "warn",
@@ -23,7 +23,7 @@ pub fn CheckStatus.label(s: CheckStatus) -> str {
 }
 
 /// Stable machine-readable status used by `--json`.
-pub fn CheckStatus.as_str(s: CheckStatus) -> str {
+priv fn CheckStatus.as_str(s: CheckStatus) -> str {
     match s {
         .Ok => "ok",
         .Warn => "warn",
@@ -126,7 +126,7 @@ pub fn DoctorReport.render_json(r: DoctorReport) -> str {
 }
 
 /// Pure check: compares a declared SemVer against an observed marker/artifact version.
-pub fn check_version_match(label: str, declared: str, actual: str) -> Check {
+priv fn check_version_match(label: str, declared: str, actual: str) -> Check {
     if !is_valid_semver(declared) {
         return Check.new(label, .Fail, "declared version is invalid SemVer: ${declared}")
             .with_code("invalid_version")
@@ -143,7 +143,7 @@ pub fn check_version_match(label: str, declared: str, actual: str) -> Check {
 }
 
 /// Pure check: verifies a SHA-256 digest is valid lowercase non-zero hex and matches `expected`.
-pub fn check_digest_match(name: str, expected: str, actual: str) -> Check {
+priv fn check_digest_match(name: str, expected: str, actual: str) -> Check {
     if !is_nonzero_sha256(expected) {
         return Check.new(name, .Fail, "expected digest is malformed or all zeroes: ${expected}")
             .with_code("invalid_digest")
@@ -160,7 +160,7 @@ pub fn check_digest_match(name: str, expected: str, actual: str) -> Check {
 }
 
 /// Pure check: verifies POSIX permission bits reject group/other write and match `expected_mode`.
-pub fn check_mode_policy(name: str, raw_mode: u32, expected_mode: Option<u32>) -> Check {
+priv fn check_mode_policy(name: str, raw_mode: u32, expected_mode: Option<u32>) -> Check {
     let perms: u32 = raw_mode & 0o777u32
     if (perms & 0o022u32) != 0u32 {
         return Check.new(name, .Fail, "group/other writable mode")
@@ -176,7 +176,7 @@ pub fn check_mode_policy(name: str, raw_mode: u32, expected_mode: Option<u32>) -
 }
 
 /// Pure check: verifies manual and managed archives share the same `(version, build_id)`.
-pub fn check_archive_pair_identity(
+priv fn check_archive_pair_identity(
     manual_version: str,
     manual_build_id: str,
     managed_version: str,
@@ -193,7 +193,7 @@ pub fn check_archive_pair_identity(
 }
 
 /// Pure check: verifies all 6 required systemd units are present.
-pub fn check_units_present(present_units: [str]) -> Check {
+priv fn check_units_present(present_units: [str]) -> Check {
     let required: [str; 6] = [
         "zerodeck.service",
         "zerodeck-apply.service",
@@ -224,7 +224,7 @@ pub fn check_units_present(present_units: [str]) -> Check {
 }
 
 /// Pure check: counts interrupted plugin store leftovers from directory entry names.
-pub fn check_plugin_leftover_names(entry_names: [str]) -> Check {
+priv fn check_plugin_leftover_names(entry_names: [str]) -> Check {
     let replacements: u64 = 0u64
     let staging: u64 = 0u64
     let downloads: u64 = 0u64
@@ -255,8 +255,8 @@ pub fn check_plugin_leftover_names(entry_names: [str]) -> Check {
 
 /// Pure check: verifies the complete canonical release asset layout is present in `dist`
 /// (`release.json` and `release.json.sig` are optional signed-descriptor extras).
-pub fn check_release_layout(entry_names: [str], tag: str) -> Check {
-    let required: Vec<str> = release_assets(tag.clone(), "x86_64".clone())
+priv fn check_release_layout(entry_names: [str], tag: str) -> Check {
+    let required: Vec<str> = release_assets(tag.clone(), "x86_64")
     let missing: Vec<str> = []
     for req in required {
         if !doctor_contains_str(entry_names, req.clone()) {
@@ -281,7 +281,7 @@ priv fn doctor_contains_str(list: [str], target: str) -> bool {
 }
 
 /// Pure check: `SHA256SUMS.txt` lists exactly the expected checksummed release assets.
-pub fn check_release_checksum_set(listed_names: [str], tag: str) -> Check {
+priv fn check_release_checksum_set(listed_names: [str], tag: str) -> Check {
     let expected: Vec<str> = checksum_assets(tag, "x86_64")
     let missing: Vec<str> = []
     let unexpected: Vec<str> = []
@@ -313,7 +313,7 @@ pub fn check_release_checksum_set(listed_names: [str], tag: str) -> Check {
 }
 
 /// Pure check: outcome of a detached signature verification step.
-pub fn check_signature_valid(label: str, valid: bool, detail: str) -> Check {
+priv fn check_signature_valid(label: str, valid: bool, detail: str) -> Check {
     if valid {
         Check.new(label, .Ok, if detail.len == 0u64 { "signature verified" } else { detail })
     } else {
@@ -322,7 +322,7 @@ pub fn check_signature_valid(label: str, valid: bool, detail: str) -> Check {
 }
 
 /// Pure check: outcome of a candidate manifest consistency step.
-pub fn check_candidate_manifest(ok: bool, detail: str) -> Check {
+priv fn check_candidate_manifest(ok: bool, detail: str) -> Check {
     if ok {
         Check.new("candidate manifest", .Ok, detail)
     } else {

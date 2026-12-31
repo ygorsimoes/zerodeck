@@ -8,10 +8,10 @@
 namespace archives
 
 /// POSIX `NAME_MAX`: longest accepted single path component in bytes.
-pub const NAME_MAX: u64 = 255u64
+priv const NAME_MAX: u64 = 255u64
 
 /// POSIX `PATH_MAX`: longest accepted normalized entry path in bytes.
-pub const PATH_MAX: u64 = 4096u64
+priv const PATH_MAX: u64 = 4096u64
 
 /// Why an archive entry name was rejected before any filesystem use.
 @derive(Eq, Show, Copy)

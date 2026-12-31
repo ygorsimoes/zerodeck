@@ -12,20 +12,20 @@
 namespace admin
 
 /// Seconds converted to the single unit used by this package.
-pub const NS_PER_SECOND: u64 = 1_000_000_000u64
+priv const NS_PER_SECOND: u64 = 1_000_000_000u64
 
 /// Plan TTL: 300 s.
-pub const PLAN_WINDOW_NS: u64 = 300u64 * NS_PER_SECOND
+priv const PLAN_WINDOW_NS: u64 = 300u64 * NS_PER_SECOND
 
 /// Operation lease without a commit or pending marker: 900 s.
-pub const OPERATION_LEASE_NS: u64 = 900u64 * NS_PER_SECOND
+priv const OPERATION_LEASE_NS: u64 = 900u64 * NS_PER_SECOND
 
 /// Sanitized error recorded when the operation lease expires.
-pub const LEASE_EXPIRED_ERROR: str =
+priv const LEASE_EXPIRED_ERROR: str =
     "the administrative operation lease expired before a terminal result"
 
 /// Fail-closed reason when the injected clock moves behind `started_at_ns`.
-pub const CLOCK_ROLLBACK_ERROR: str =
+priv const CLOCK_ROLLBACK_ERROR: str =
     "the administrative operation clock moved backwards"
 
 /// Durable markers observed by the projection.
@@ -54,7 +54,7 @@ pub fn Markers.none() -> Markers {
 
 /// The persistence work the caller still owns after projecting the view.
 @derive(Copy, Eq)
-pub enum WindowAction {
+priv enum WindowAction {
     None,
     PersistSucceeded,
     PersistFailed,
@@ -63,7 +63,7 @@ pub enum WindowAction {
 
 /// Effective operation view plus the transition the controller may persist.
 @derive(Eq)
-pub struct EffectiveWindow {
+priv struct EffectiveWindow {
     pub operation: Option<OperationState>,
     pub action: WindowAction,
     pub live: bool,
@@ -81,7 +81,7 @@ priv fn marker_is(marker: Option<str>, id: str) -> bool {
 ///
 /// Both the controller and the daemon check `last_committed_transaction` and the
 /// recovery-journal marker.
-pub fn has_durable_commit(markers: Markers, id: str) -> bool {
+priv fn has_durable_commit(markers: Markers, id: str) -> bool {
     marker_is(markers.committed_transaction, id)
         || marker_is(markers.journal_marker, id)
 }

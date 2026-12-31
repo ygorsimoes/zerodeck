@@ -33,7 +33,7 @@ priv fn path_extension(path: str) -> str {
 
 /// Infers the response MIME type from the lowercase file extension, defaulting to
 /// `application/octet-stream`.
-pub fn content_type_for_path(path: str) -> str {
+priv fn content_type_for_path(path: str) -> str {
     let ext = path_extension(path)
     if ext.len() == 0u64 {
         return "application/octet-stream"
@@ -406,7 +406,7 @@ priv fn fetch_plugin_scope_file_cached(
 }
 
 /// Metadata-only view of `plugins_dir/<name>/<rel_path>` for conditional GET validation.
-pub fn load_plugin_asset_metadata(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
+priv fn load_plugin_asset_metadata(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetMetadata> needs { std.sys.Fs, storage.SafeFs } {
     if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
         return .None
     }
@@ -418,7 +418,7 @@ pub fn load_plugin_asset_metadata(plugins_dir: str, name: str, rel_path: str) ->
 
 /// Loads `plugins_dir/<name>/<rel_path>` through `storage.SafePath`, rejecting traversal,
 /// symlinks, and non-regular files.
-pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
+priv fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<gateway_http.AssetBody> needs { std.sys.Fs, storage.SafeFs } {
     if !is_safe_plugin_name(name) || rel_path.len() == 0u64 {
         return .None
     }
@@ -431,7 +431,7 @@ pub fn load_plugin_asset(plugins_dir: str, name: str, rel_path: str) -> Option<g
 /// Reads `plugins_dir/<dir_name>/plugin.json` through `storage.SafePath` (`openat` with
 /// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) and a strict 64 KiB cap so a plugin cannot swap
 /// `plugin.json` for a symlink, FIFO, device, or oversized file.
-pub fn read_jailed_manifest_text(
+priv fn read_jailed_manifest_text(
     plugins_dir: str,
     dir_name: str,
 ) -> Option<str> needs { std.sys.Fs, storage.SafeFs } {
@@ -523,7 +523,7 @@ pub fn PluginDirCache.new(plugins_dir: str) -> PluginDirCache {
 }
 
 /// Returns another reference to the same shared cache; every reference must be released once.
-pub fn PluginDirCache.share(cache: PluginDirCache) -> PluginDirCache {
+priv fn PluginDirCache.share(cache: PluginDirCache) -> PluginDirCache {
     PluginDirCache {
         plugins_dir: cache.plugins_dir.clone(),
         inner: std.sync.Shared.share<std.sync.Mutex<PluginDirCacheState>>(cache.inner),
@@ -820,7 +820,7 @@ priv fn find_plugin_dir(plugins_dir: str, plugin_id: str) -> Option<(str, str)> 
 
 /// Loads a file under `frontend_dir` for one of the `StaticRoot` scopes through `storage.SafePath`,
 /// returning `None` when the frontend directory is unavailable or the path is rejected.
-pub fn load_static_file(
+priv fn load_static_file(
     frontend_dir: Option<str>,
     root: gateway_http.StaticRoot,
     rel_path: str,
@@ -842,7 +842,7 @@ pub fn load_static_file(
 }
 
 /// Metadata-only sibling of `load_static_file` for conditional GET validation.
-pub fn load_static_file_metadata(
+priv fn load_static_file_metadata(
     frontend_dir: Option<str>,
     root: gateway_http.StaticRoot,
     rel_path: str,
@@ -961,7 +961,7 @@ priv fn load_plugin_scope_file_metadata(
 }
 
 /// Metadata-only variant of `load_plugin_scope_file_cached` using `cache` to resolve the plugin.
-pub fn load_plugin_scope_file_cached_metadata(
+priv fn load_plugin_scope_file_cached_metadata(
     cache: PluginDirCache,
     data_dir: str,
     name: str,
@@ -980,7 +980,7 @@ pub fn load_plugin_scope_file_cached_metadata(
 /// Loads a plugin-scoped asset for `name` after resolving its directory (`FrontendBundle` =
 /// `dist/index.js`, `Dist` = `dist/*`, `Assets` = `assets/*`, `Data` = `<data_dir>/<dir>/*`,
 /// `Relative` = `dist/*` then `assets/*`); every path is jailed via `storage.SafePath`.
-pub fn load_plugin_scope_file(
+priv fn load_plugin_scope_file(
     plugins_dir: str,
     data_dir: str,
     name: str,
@@ -997,7 +997,7 @@ pub fn load_plugin_scope_file(
 }
 
 /// Cached variant of `load_plugin_scope_file` that resolves the plugin directory via `cache`.
-pub fn load_plugin_scope_file_cached(
+priv fn load_plugin_scope_file_cached(
     cache: PluginDirCache,
     data_dir: str,
     name: str,

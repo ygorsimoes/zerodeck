@@ -9,15 +9,11 @@
 namespace daemon
 
 priv fn dispatch_bytes_str(move out: std.bytes.Bytes) -> str {
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 /// Encodes a `REPLY` (`type: 1`) envelope using the exact Rust wire format.
-pub fn encode_ws_reply(id: u64, result_json: str) -> str {
+priv fn encode_ws_reply(id: u64, result_json: str) -> str {
     let out = std.bytes.Bytes.with_capacity(result_json.len() + 48u64)
     out.push_str("{\"type\":${replay.WS_CODE_REPLY},\"id\":")
     out.push_u64(id)
@@ -28,7 +24,7 @@ pub fn encode_ws_reply(id: u64, result_json: str) -> str {
 }
 
 /// Encodes an `ERROR` (`type: -1`) envelope matching `WsErrorDetail` (`{name,error,traceback}`).
-pub fn encode_ws_error(id: u64, name: str, message: str) -> str {
+priv fn encode_ws_error(id: u64, name: str, message: str) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64 + name.len() + message.len())
     out.push_str("{\"type\":${replay.WS_CODE_ERROR},\"id\":")
     out.push_u64(id)
@@ -41,7 +37,7 @@ pub fn encode_ws_error(id: u64, name: str, message: str) -> str {
 }
 
 /// Encodes a `DISCARD` (`type: 2`) envelope.
-pub fn encode_ws_discard(id: u64) -> str {
+priv fn encode_ws_discard(id: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(48u64)
     out.push_str("{\"type\":${replay.WS_CODE_DISCARD},\"id\":")
     out.push_u64(id)
@@ -50,7 +46,7 @@ pub fn encode_ws_discard(id: u64) -> str {
 }
 
 /// Renders a `replay.ReplyFrame` back into a wire JSON envelope.
-pub fn encode_reply_frame(frame: replay.ReplyFrame) -> str {
+priv fn encode_reply_frame(frame: replay.ReplyFrame) -> str {
     match frame {
         .Reply { id, result_json } => encode_ws_reply(id, result_json),
         .Error { id, name, message } => encode_ws_error(id, name, message),
@@ -68,7 +64,7 @@ pub struct ParsedCall {
 
 /// One decoded inbound WebSocket message.
 @derive(Eq)
-pub enum ParsedInbound {
+priv enum ParsedInbound {
     Call { call: ParsedCall },
     Ack { id: u64 },
     FullSync { calls: Vec<ParsedCall> },
@@ -78,7 +74,7 @@ pub enum ParsedInbound {
 /// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message using
 /// `contracts.wire.parse_client_message_raw` as the single-pass wire authority; `args` are
 /// forwarded as raw JSON slices without re-encoding.
-pub fn parse_ws_inbound(text: str) -> ParsedInbound {
+priv fn parse_ws_inbound(text: str) -> ParsedInbound {
     match contracts.wire.parse_client_message_raw(text) {
         .Ok(.Call { id, route, args_json }) => {
             if route.len() == 0u64 {
@@ -129,13 +125,13 @@ pub struct OutboundWs {
 
 /// Explicit delivery origin/destination for an admitted RPC call.
 @derive(Eq)
-pub enum CallOrigin {
+priv enum CallOrigin {
     Ws { token_raw: u64 },
     Http { call_id: u64 },
 }
 
 /// Converts a `replay.ReplyFrame` into the legacy HTTP JSON status/body pair.
-pub fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
+priv fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
     match frame {
         .Reply { id: _, result_json } => {
             let out = std.bytes.Bytes.with_capacity(result_json.len() + 32u64)
@@ -150,7 +146,7 @@ pub fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallH
         .Error { id: _, name, message } => backend_error_reply(name, message),
         .Discard { id: _ } => gateway_http.PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}".clone(),
+            body: "{\"success\":false,\"result\":\"plugin call discarded because the worker stopped\"}",
         },
     }
 }
@@ -164,7 +160,7 @@ priv fn backend_error_body(message: str) -> str {
 }
 
 /// Maps a typed RPC error `(name, message)` into the legacy HTTP status/body contract.
-pub fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
+priv fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
     if name == "CallTimeoutError" {
         return gateway_http.PluginCallHttpReply {
             status: 504u16,
@@ -247,7 +243,7 @@ pub fn CallCoordinator.live_client_calls(coord: CallCoordinator, plugin_name: st
 }
 
 /// Server-side call deadline budget for `route` (60 s for plugin RPC, 30 min for install/uninstall).
-pub fn call_timeout_ns_for_route(route: str) -> u64 {
+priv fn call_timeout_ns_for_route(route: str) -> u64 {
     if route == "loader/install_plugin"
         || route == "utilities/install_plugin"
         || route == "loader/uninstall_plugin"
@@ -262,7 +258,7 @@ pub fn call_timeout_ns_for_route(route: str) -> u64 {
 /// Saturating-adds `encoded_bytes` per plugin, and either increments the active count plus
 /// `pending_ipc_index` when `ipc_id` is non-empty or the waiting count for calls without an IPC
 /// id yet.
-pub fn pending_index_add_entry(
+priv fn pending_index_add_entry(
     mut coord: CallCoordinator,
     idx: u64,
     ipc_id: str,
@@ -383,7 +379,7 @@ priv fn estimate_ipc_line_bytes(method_name: str, args_json: str) -> u64 {
 }
 
 /// One promoted call ready to be written to its plugin worker.
-pub struct PluginInvocation {
+priv struct PluginInvocation {
     pub ipc_id: str,
     pub plugin_name: str,
     pub method_name: str,
@@ -401,9 +397,9 @@ pub struct PluginInstallReservation {
 }
 
 /// Stable structured log event and schema for the daemon counters snapshot (F37).
-pub const EVENT_COUNTERS_SNAPSHOT: str = "counters.snapshot"
+priv const EVENT_COUNTERS_SNAPSHOT: str = "counters.snapshot"
 /// Version of the counters snapshot log schema; bump when fields change.
-pub const COUNTERS_SNAPSHOT_SCHEMA: u64 = 1u64
+priv const COUNTERS_SNAPSHOT_SCHEMA: u64 = 1u64
 
 /// Minimal daemon failure/saturation counters for paths changed in this review pass.
 ///
@@ -455,7 +451,7 @@ pub fn DaemonCounters.record_settings_persist_failure(mut c: DaemonCounters, det
 }
 
 /// Records a mutating route failure carrying the stable uninstall/settings telemetry codes.
-pub fn DaemonCounters.record_route_error(mut c: DaemonCounters, route: str, message: str) {
+priv fn DaemonCounters.record_route_error(mut c: DaemonCounters, route: str, message: str) {
     if route == "loader/uninstall_plugin" && message.contains(CODE_UNINSTALL_PARTIAL_PURGE) {
         c.uninstall_partial_purge = c.uninstall_partial_purge + 1u64
     }
@@ -490,13 +486,13 @@ pub fn DaemonCounters.record_reactor_fatal(mut c: DaemonCounters, component: str
 }
 
 /// Pure formatter for the shutdown counters snapshot (stable keys, bounded numeric values only).
-pub fn format_counters_snapshot(c: DaemonCounters) -> str {
+priv fn format_counters_snapshot(c: DaemonCounters) -> str {
     "zerodeckd event=${EVENT_COUNTERS_SNAPSHOT} schema=${COUNTERS_SNAPSHOT_SCHEMA} uninstall_partial_purge=${c.uninstall_partial_purge} settings_persist_failed=${c.settings_persist_failed} settings_persist_indeterminate=${c.settings_persist_indeterminate} reactor_fatal_http=${c.reactor_fatal_http} reactor_fatal_ws=${c.reactor_fatal_ws} ws_connection_rejected=${c.ws_connection_rejected} ws_detach_item_rejected=${c.ws_detach_item_rejected} ws_rejected_bytes=${c.ws_rejected_bytes} ws_frame_rejected=${c.ws_frame_rejected} worker_call_timeouts=${c.worker_call_timeouts} worker_degraded_transitions=${c.worker_degraded_transitions} worker_degraded_current=${c.worker_degraded_current} worker_orphaned_calls=${c.worker_orphaned_calls}"
 }
 
 /// A `loader/set_setting` call whose reply waits for the durable background flush of the
 /// snapshot that covers `revision`.
-pub struct PendingSettingsAck {
+priv struct PendingSettingsAck {
     pub id: u64,
     pub key: replay.DedupKey,
     pub subscribers: Vec<u64>,
@@ -658,7 +654,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         admin_authorization: "cli-only",
         admin_capabilities: Vec.new<str>(),
         admin_last_plan_ns: 0u64,
-        systemctl_path: "systemctl".clone(),
+        systemctl_path: "systemctl",
         fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
         cef_instance: "",
         cef_machine: .None,
@@ -739,7 +735,7 @@ pub fn CallCoordinator.with_limits(
         admin_authorization: "cli-only",
         admin_capabilities: Vec.new<str>(),
         admin_last_plan_ns: 0u64,
-        systemctl_path: "systemctl".clone(),
+        systemctl_path: "systemctl",
         fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
         cef_instance: "",
         cef_machine: .None,
@@ -845,9 +841,9 @@ pub fn CallCoordinator.complete_pending_settings_acks(
     for ack in move done {
         if ack.revision <= up_to_revision {
             let frame = if ok {
-                replay.ReplyFrame.Reply { id: ack.id, result_json: "true".clone() }
+                replay.ReplyFrame.Reply { id: ack.id, result_json: "true" }
             } else {
-                replay.ReplyFrame.Error { id: ack.id, name: "BackendError".clone(), message: err_msg.clone() }
+                replay.ReplyFrame.Error { id: ack.id, name: "BackendError", message: err_msg.clone() }
             }
             let _ = coord.cache.complete(now_ns, ack.key, frame)
             if !ack.subscribers.is_empty() {
@@ -889,7 +885,7 @@ priv fn wants_include_revision(args_json: str) -> bool {
 /// `loader/call_legacy_plugin_method` (optional kwargs object). Returns
 /// `(plugin_name, method_name, forwarded_args_json, legacy)`. Uses a single-pass `Pull` parser
 /// and forwards the remaining argument values as raw JSON slices without re-encoding.
-pub fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
+priv fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
     let p = std.json.Pull.new(args_json)
     let root_kind = match (try p.peek_kind()) {
         .Ok(k) => k,
@@ -1089,7 +1085,7 @@ priv fn admit_plugin_rpc_leader(
                     encoded_bytes: call_bytes,
                     http_call_id,
                 })
-                pending_index_add_entry(mut coord, new_idx, "".clone(), plugin_name, call_bytes)
+                pending_index_add_entry(mut coord, new_idx, "", plugin_name, call_bytes)
                 return .Queued
             }
             let ipc_id = "${coord.next_ipc_id}"
@@ -1141,7 +1137,7 @@ pub fn CallCoordinator.handle_http_plugin_rpc(
     let outcome = replay.admit(
         mut coord.cache,
         now_ns,
-        replay.SyncScope.Session("legacy-http-session".clone()),
+        replay.SyncScope.Session("legacy-http-session"),
         replay.WS_CODE_CALL,
         call_id,
         route.clone(),
@@ -1153,14 +1149,14 @@ pub fn CallCoordinator.handle_http_plugin_rpc(
             frame: replay.ReplyFrame.Error {
                 id: call_id,
                 name: "IndeterminateCallOutcome",
-                message: "legacy HTTP call collided with an in-flight call".clone(),
+                message: "legacy HTTP call collided with an in-flight call",
             },
         },
         .Acked { .. } => .SendNow {
             frame: replay.ReplyFrame.Error {
                 id: call_id,
                 name: "IndeterminateCallOutcome",
-                message: "legacy HTTP call was already acknowledged".clone(),
+                message: "legacy HTTP call was already acknowledged",
             },
         },
         .Indeterminate { reason } => .SendNow {
@@ -1323,7 +1319,7 @@ pub fn CallCoordinator.handle_call_with(
                             ipc_id: ipc_id.clone(),
                             plugin_name: ADMIN_PLUGIN_NAME.clone(),
                             method_name: call.route.clone(),
-                            args_json: "[]".clone(),
+                            args_json: "[]",
                             key: key.clone(),
                             subscribers: subs,
                             legacy: false,

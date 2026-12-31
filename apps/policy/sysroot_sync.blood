@@ -50,7 +50,7 @@ priv fn is_from_as(line: str, stage: str) -> bool {
 }
 
 /// Extracts the lines of `FROM ... AS <stage>` through the line before the next `FROM`.
-pub fn extract_stage(text: str, stage: str) -> Vec<str> {
+priv fn extract_stage(text: str, stage: str) -> Vec<str> {
     let out: Vec<str> = []
     let found: bool = false
     for line in split_lines(text.clone()) {
@@ -90,7 +90,7 @@ priv fn is_sysroot_chmod_line(line: str) -> bool {
 }
 
 /// Extracts the `COPY --from=glibc-sysroot ...` block through its final chmod line.
-pub fn extract_sysroot_block(text: str) -> Option<Vec<str>> {
+priv fn extract_sysroot_block(text: str) -> Option<Vec<str>> {
     let out: Vec<str> = []
     let found: bool = false
     for line in split_lines(text.clone()) {
@@ -110,11 +110,11 @@ pub fn extract_sysroot_block(text: str) -> Option<Vec<str>> {
 }
 
 /// Normalizes the one permitted COPY source difference in the main Dockerfile block.
-pub fn normalize_main_sysroot_block(lines: [str]) -> Vec<str> {
+priv fn normalize_main_sysroot_block(lines: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for line in lines {
         if line == "COPY tools/blood/glibc-sysroot-clang /opt/glibc-sysroot/bin/clang" {
-            out.push("COPY glibc-sysroot-clang /opt/glibc-sysroot/bin/clang".clone())
+            out.push("COPY glibc-sysroot-clang /opt/glibc-sysroot/bin/clang")
         } else {
             out.push(line.clone())
         }
@@ -144,9 +144,9 @@ priv fn error_run(message: str) -> GateRun {
 }
 
 /// Runs the `sysroot-sync` subcommand against `root` (or the current directory).
-pub fn run_sysroot_sync(root: str) -> GateRun needs { std.sys.Fs } {
-    let main_path: str = if root == "." { "./Dockerfile".clone() } else { "${root}/Dockerfile".clone() }
-    let blood_path: str = if root == "." { "./tools/blood/Dockerfile".clone() } else { "${root}/tools/blood/Dockerfile".clone() }
+priv fn run_sysroot_sync(root: str) -> GateRun needs { std.sys.Fs } {
+    let main_path: str = if root == "." { "./Dockerfile" } else { "${root}/Dockerfile".clone() }
+    let blood_path: str = if root == "." { "./tools/blood/Dockerfile" } else { "${root}/tools/blood/Dockerfile".clone() }
     for path in [main_path.clone(), blood_path.clone()] {
         let present: bool = match (try std.sys.Fs.stat(path.clone())) {
             .Ok(st) => st.kind is .File,
@@ -168,11 +168,11 @@ pub fn run_sysroot_sync(root: str) -> GateRun needs { std.sys.Fs } {
         std.sys.IoError { kind, .. } => return error_run("check-sysroot-sync: cannot read ${blood_path}: ${kind.message()}"),
         std.Malformed { .. } => return error_run("check-sysroot-sync: cannot read ${blood_path}: invalid UTF-8"),
     }
-    let main_stage: Vec<str> = extract_stage(main_text.clone(), "glibc-sysroot".clone())
+    let main_stage: Vec<str> = extract_stage(main_text.clone(), "glibc-sysroot")
     if main_stage.len() == 0u64 {
         return error_run("check-sysroot-sync: Dockerfile has no glibc-sysroot stage")
     }
-    let blood_stage: Vec<str> = extract_stage(blood_text.clone(), "glibc-sysroot".clone())
+    let blood_stage: Vec<str> = extract_stage(blood_text.clone(), "glibc-sysroot")
     if blood_stage.len() == 0u64 {
         return error_run("check-sysroot-sync: tools/blood/Dockerfile has no glibc-sysroot stage")
     }

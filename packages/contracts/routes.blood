@@ -39,15 +39,15 @@ pub const UNKNOWN_ROUTE_ERROR: str = "RouteNotFoundError"
 pub const UNKNOWN_ROUTE_MESSAGE_PREFIX: str = "Route "
 
 /// Auth mode: no token required.
-pub const AUTH_PUBLIC: str = "public"
+priv const AUTH_PUBLIC: str = "public"
 /// Auth mode: public `GET` only; mutating methods require the ephemeral token.
-pub const AUTH_PUBLIC_GET: str = "public-get"
+priv const AUTH_PUBLIC_GET: str = "public-get"
 /// Header carrying the ephemeral daemon auth token.
 pub const AUTH_TOKEN_HEADER: str = "X-Decky-Auth"
 /// Query parameter carrying the ephemeral daemon auth token for WebSocket/proxy requests.
 pub const AUTH_TOKEN_QUERY: str = "?auth="
 /// Auth mode: ephemeral token required.
-pub const AUTH_TOKEN_ONLY: str = "token"
+priv const AUTH_TOKEN_ONLY: str = "token"
 
 /// Exact 18 HTTP routes in declaration order; the daemon router must match this table.
 pub const HTTP_ROUTES: [HttpRoute; 18] = [
@@ -72,13 +72,13 @@ pub const HTTP_ROUTES: [HttpRoute; 18] = [
 ]
 
 /// Default server-side RPC deadline: 60 s.
-pub const TIMEOUT_RPC_NS: u64 = 60000000000
+priv const TIMEOUT_RPC_NS: u64 = 60000000000
 /// Server-side install/uninstall deadline: 30 min.
-pub const TIMEOUT_INSTALL_NS: u64 = 1800000000000
+priv const TIMEOUT_INSTALL_NS: u64 = 1800000000000
 /// Server-side `zerodeck/system/check` deadline: 180 s.
-pub const TIMEOUT_CHECK_NS: u64 = 180000000000
+priv const TIMEOUT_CHECK_NS: u64 = 180000000000
 /// Server-side `zerodeck/system/plan` deadline: 120 s.
-pub const TIMEOUT_PLAN_NS: u64 = 120000000000
+priv const TIMEOUT_PLAN_NS: u64 = 120000000000
 
 /// Exact 25 `CALL` routes in declaration order.
 /// A route not in this table is answered with `RouteNotFoundError` (fail-closed).

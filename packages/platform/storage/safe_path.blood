@@ -68,7 +68,7 @@ pub fn io_error_detail(err: std.sys.IoError) -> str {
 
 /// Maps an I/O failure to `PlatformError.Io`, falling back to the OS error's path when `path`
 /// is empty.
-pub fn io_error(path: str, err: std.sys.IoError) -> PlatformError {
+priv fn io_error(path: str, err: std.sys.IoError) -> PlatformError {
     let target = if path.len() > 0u64 { path.clone() } else { err.path.clone() }
     .Io { path: target, detail: io_error_detail(err) }
 }
@@ -514,7 +514,7 @@ pub fn SafePathSet.from_existing(roots: Vec<str>) -> Result<SafePathSet, Platfor
             let _ = std.sys.Fs.lstat(c)?
             .Some(c)
         } catch {
-            _ => .None,
+            std.sys.IoError { .. } => .None,
         }
         if ok is .Some(c) {
             canonical_roots.push(c)

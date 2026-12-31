@@ -39,7 +39,7 @@ pub enum HostFsError {
 }
 
 /// Stable machine-readable error code.
-pub fn HostFsError.code(err: HostFsError) -> str {
+priv fn HostFsError.code(err: HostFsError) -> str {
     match err {
         .NotRoot => "not_root",
         .Io { .. } => "filesystem_io",

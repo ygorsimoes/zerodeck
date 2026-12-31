@@ -16,7 +16,7 @@ priv fn find_realpath(items: Vec<(str, str)>, name: str) -> str {
 
 /// Parses `utilities/filepicker` arguments and lists the jailed directory.
 /// Returns the listing JSON or a wire `(error_name, message)`.
-pub fn list_filepicker_for_args(
+priv fn list_filepicker_for_args(
     args_json: str,
     roots: Vec<str>,
     home: str,
@@ -129,7 +129,7 @@ pub fn list_filepicker_for_args(
 /// Admits one `utilities/filepicker` call through the replay cache and computes the jailed
 /// listing only when this call is a newly admitted leader. Replayed, joined, acked, refused
 /// (`shutting_down`/queue/indeterminate) calls never touch the filesystem.
-pub fn handle_filepicker_call(
+priv fn handle_filepicker_call(
     mut coord: CallCoordinator,
     now_ns: u64,
     token_raw: u64,

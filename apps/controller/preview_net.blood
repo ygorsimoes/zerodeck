@@ -4,7 +4,7 @@ namespace controller
 /// One signed preview entry from the preview index, binding a PR to its tested merge commit,
 /// archive digest and descriptor asset names.
 @derive(Eq)
-pub struct NetPreviewEntry {
+priv struct NetPreviewEntry {
     /// Pull request number the preview belongs to.
     pub pr: u64,
     /// Release tag that hosts the preview assets.
@@ -37,7 +37,7 @@ pub struct NetPreviewEntry {
 
 /// Parsed preview index with its monotonic sequence and revocation list.
 @derive(Eq)
-pub struct NetPreviewIndex {
+priv struct NetPreviewIndex {
     /// Monotonic preview index sequence used for rollback protection.
     pub sequence: u64,
     /// Index expiry in Unix seconds.
@@ -50,7 +50,7 @@ pub struct NetPreviewIndex {
 
 /// Parsed signed preview descriptor (schema 1 managed-only or schema 2 with asset table).
 @derive(Eq)
-pub struct NetPreviewDescriptor {
+priv struct NetPreviewDescriptor {
     /// Descriptor schema version (`1` or `2`).
     pub schema: u32,
     /// Pull request number the descriptor names.
@@ -99,19 +99,19 @@ priv fn net_parse_asset(value: std.json.Value, label: str) -> Result<state.Previ
     if !value.is_object() {
         return .Err(op_fail("preview descriptor ${label} asset is not an object"))
     }
-    let name = match net_json_str(value, "name".clone()) {
+    let name = match net_json_str(value, "name") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor ${label} asset has no name")),
     }
-    let digest = match net_json_str(value, "digest".clone()) {
+    let digest = match net_json_str(value, "digest") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor ${label} asset has no digest")),
     }
-    let size = match net_json_u64(value, "size".clone()) {
+    let size = match net_json_u64(value, "size") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor ${label} asset has no size")),
     }
-    if name.is_empty() || ops_text_find(name.clone(), "/".clone()) is .Some(_) {
+    if name.is_empty() || ops_text_find(name.clone(), "/") is .Some(_) {
         return .Err(op_fail("preview descriptor ${label} asset name is unsafe"))
     }
     if !net_valid_sha256(digest.clone()) || size == 0u64 || size > NET_PREVIEW_ARCHIVE_MAX_BYTES {
@@ -125,34 +125,34 @@ priv fn net_parse_assets(value: std.json.Value) -> Result<state.PreviewAssets, O
         return .Err(op_fail("preview descriptor assets are not an object"))
     }
     let managed = match value.get_view("managed") {
-        .Some(v) => match net_parse_asset(v, "managed".clone()) {
+        .Some(v) => match net_parse_asset(v, "managed") {
             .Ok(a) => a,
             .Err(err) => return .Err(err),
         },
         .None => return .Err(op_fail("preview descriptor assets.managed is missing")),
     }
     let manual = match value.get_view("manual") {
-        .Some(v) => match net_parse_asset(v, "manual".clone()) {
+        .Some(v) => match net_parse_asset(v, "manual") {
             .Ok(a) => a,
             .Err(err) => return .Err(err),
         },
         .None => return .Err(op_fail("preview descriptor assets.manual is missing")),
     }
     let installer = match value.get_view("installer") {
-        .Some(v) => match net_parse_asset(v, "installer".clone()) {
+        .Some(v) => match net_parse_asset(v, "installer") {
             .Ok(a) => a,
             .Err(err) => return .Err(err),
         },
         .None => return .Err(op_fail("preview descriptor assets.installer is missing")),
     }
     let recover = match value.get_view("recover") {
-        .Some(v) => match net_parse_asset(v, "recover".clone()) {
+        .Some(v) => match net_parse_asset(v, "recover") {
             .Ok(a) => a,
             .Err(err) => return .Err(err),
         },
         .None => return .Err(op_fail("preview descriptor assets.recover is missing")),
     }
-    let units = match net_json_str(value, "units".clone()) {
+    let units = match net_json_str(value, "units") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor assets.units is missing")),
     }
@@ -166,19 +166,19 @@ priv fn net_parse_preview_entry(value: std.json.Value) -> Result<NetPreviewEntry
     if !value.is_object() {
         return .Err(op_fail("preview index entry is not an object"))
     }
-    let pr = match net_json_u64(value, "pr".clone()) {
+    let pr = match net_json_u64(value, "pr") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index entry has invalid pr")),
     }
-    let tag = match net_json_str(value, "tag".clone()) {
+    let tag = match net_json_str(value, "tag") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid tag")),
     }
-    let release_id = match net_json_u64(value, "releaseId".clone()) {
+    let release_id = match net_json_u64(value, "releaseId") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index entry has invalid releaseId")),
     }
-    let scope_raw = match net_json_str(value, "scope".clone()) {
+    let scope_raw = match net_json_str(value, "scope") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid scope")),
     }
@@ -186,43 +186,43 @@ priv fn net_parse_preview_entry(value: std.json.Value) -> Result<NetPreviewEntry
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has unsupported scope `${scope_raw}`")),
     }
-    let tested_sha = match net_json_str(value, "testedSha".clone()) {
+    let tested_sha = match net_json_str(value, "testedSha") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid testedSha")),
     }
-    let digest = match net_json_str(value, "digest".clone()) {
+    let digest = match net_json_str(value, "digest") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid digest")),
     }
-    let size = match net_json_u64(value, "size".clone()) {
+    let size = match net_json_u64(value, "size") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index entry has invalid size")),
     }
-    let managed = match net_json_str(value, "managed".clone()) {
+    let managed = match net_json_str(value, "managed") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid managed")),
     }
-    let manual = match net_json_opt_str(value, "manual".clone()) {
+    let manual = match net_json_opt_str(value, "manual") {
         .Some(v) => v,
         .None => return .Err(op_fail("preview index entry has invalid manual")),
     }
-    let installer = match net_json_opt_str(value, "installer".clone()) {
+    let installer = match net_json_opt_str(value, "installer") {
         .Some(v) => v,
         .None => return .Err(op_fail("preview index entry has invalid installer")),
     }
-    let recover = match net_json_opt_str(value, "recover".clone()) {
+    let recover = match net_json_opt_str(value, "recover") {
         .Some(v) => v,
         .None => return .Err(op_fail("preview index entry has invalid recover")),
     }
-    let descriptor = match net_json_str(value, "descriptor".clone()) {
+    let descriptor = match net_json_str(value, "descriptor") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid descriptor")),
     }
-    let descriptor_signature = match net_json_str(value, "descriptorSignature".clone()) {
+    let descriptor_signature = match net_json_str(value, "descriptorSignature") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview index entry has invalid descriptorSignature")),
     }
-    let expires = match net_json_u64(value, "expires".clone()) {
+    let expires = match net_json_u64(value, "expires") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index entry has invalid expires")),
     }
@@ -240,26 +240,26 @@ priv fn net_parse_preview_entry(value: std.json.Value) -> Result<NetPreviewEntry
 
 /// Parses and validates a preview index: schema 1, valid revocations and entries, required
 /// numeric/hex fields, bounded sizes, and no duplicate `(pr, digest)` entries.
-pub fn net_parse_preview_index(bytes: [u8]) -> Result<NetPreviewIndex, OpError> {
-    let value = match net_parse_json(bytes, "preview index".clone()) {
+priv fn net_parse_preview_index(bytes: [u8]) -> Result<NetPreviewIndex, OpError> {
+    let value = match net_parse_json(bytes, "preview index") {
         .Ok(v) => v,
         .Err(err) => return .Err(err),
     }
     if !value.is_object() {
         return .Err(op_fail("preview index is not an object"))
     }
-    let schema = match net_json_u64(value, "schema".clone()) {
+    let schema = match net_json_u64(value, "schema") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index has invalid schema")),
     }
     if schema != 1u64 {
         return .Err(op_fail("unsupported preview index schema ${schema}"))
     }
-    let sequence = match net_json_u64(value, "sequence".clone()) {
+    let sequence = match net_json_u64(value, "sequence") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index has invalid sequence")),
     }
-    let expires = match net_json_u64(value, "expires".clone()) {
+    let expires = match net_json_u64(value, "expires") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview index has invalid expires")),
     }
@@ -314,18 +314,18 @@ pub fn net_parse_preview_index(bytes: [u8]) -> Result<NetPreviewIndex, OpError> 
 
 /// Parses and validates a preview descriptor against `now_s`: schema 1/2 rules, PR/run/artifact
 /// identity, commit/version/digest/size checks, asset-table agreement and non-expiry.
-pub fn net_parse_preview_descriptor(
+priv fn net_parse_preview_descriptor(
     bytes: [u8],
     now_s: u64,
 ) -> Result<NetPreviewDescriptor, OpError> {
-    let value = match net_parse_json(bytes, "preview descriptor".clone()) {
+    let value = match net_parse_json(bytes, "preview descriptor") {
         .Ok(v) => v,
         .Err(err) => return .Err(err),
     }
     if !value.is_object() {
         return .Err(op_fail("preview descriptor is not an object"))
     }
-    let schema_u64 = match net_json_u64(value, "schema".clone()) {
+    let schema_u64 = match net_json_u64(value, "schema") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid schema")),
     };
@@ -333,7 +333,7 @@ pub fn net_parse_preview_descriptor(
         return .Err(op_fail("preview descriptor schema ${schema_u64} is unsupported"))
     }
     let schema = schema_u64.to_u32()
-    let pr = match net_json_u64(value, "pr".clone()) {
+    let pr = match net_json_u64(value, "pr") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid pr")),
     }
@@ -349,23 +349,23 @@ pub fn net_parse_preview_descriptor(
             return .Err(op_fail("preview descriptor ${field} is not a 40-character lowercase commit"))
         }
     }
-    let tested_sha = net_json_str(value, "tested_sha".clone()) ?? "".clone()
-    let run_id = match net_json_u64(value, "run_id".clone()) {
+    let tested_sha = net_json_str(value, "tested_sha") ?? ""
+    let run_id = match net_json_u64(value, "run_id") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid run_id")),
     }
-    let run_attempt = match net_json_u64(value, "run_attempt".clone()) {
+    let run_attempt = match net_json_u64(value, "run_attempt") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid run_attempt")),
     }
-    let artifact_id = match net_json_u64(value, "artifact_id".clone()) {
+    let artifact_id = match net_json_u64(value, "artifact_id") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid artifact_id")),
     }
     if run_id == 0u64 || run_attempt == 0u64 || artifact_id == 0u64 {
         return .Err(op_fail("preview descriptor must name a run, attempt and artifact id"))
     }
-    let scope_raw = match net_json_str(value, "scope".clone()) {
+    let scope_raw = match net_json_str(value, "scope") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor has invalid scope")),
     }
@@ -373,14 +373,14 @@ pub fn net_parse_preview_descriptor(
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor has unsupported scope `${scope_raw}`")),
     }
-    let version = match net_json_str(value, "version".clone()) {
+    let version = match net_json_str(value, "version") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor has invalid version")),
     }
     if !state.valid_version(version.clone()) {
         return .Err(op_fail("preview descriptor version `${version}` is invalid"))
     }
-    let build_id = match net_json_str(value, "build_id".clone()) {
+    let build_id = match net_json_str(value, "build_id") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor has invalid build_id")),
     }
@@ -393,14 +393,14 @@ pub fn net_parse_preview_descriptor(
             return .Err(op_fail("preview descriptor build_id is empty or unsafe"))
         }
     }
-    let digest = match net_json_str(value, "digest".clone()) {
+    let digest = match net_json_str(value, "digest") {
         .Some(s) => s,
         .None => return .Err(op_fail("preview descriptor has invalid digest")),
     }
     if !net_valid_sha256(digest.clone()) {
         return .Err(op_fail("preview descriptor digest is not 64 lowercase hex"))
     }
-    let size = match net_json_u64(value, "size".clone()) {
+    let size = match net_json_u64(value, "size") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid size")),
     }
@@ -430,7 +430,7 @@ pub fn net_parse_preview_descriptor(
             return .Err(op_fail("schema 2 managed asset disagrees with the top-level digest/size"))
         }
     }
-    let expires = match net_json_u64(value, "expires".clone()) {
+    let expires = match net_json_u64(value, "expires") {
         .Some(n) => n,
         .None => return .Err(op_fail("preview descriptor has invalid expires")),
     }
@@ -459,7 +459,7 @@ priv fn net_preview_env(name: str, fallback: str) -> str needs { std.sys.Env } {
 }
 
 priv fn net_preview_keys_path() -> str needs { std.sys.Env } {
-    match ops_env_nonempty("ZERODECK_PREVIEW_ROOT".clone()) {
+    match ops_env_nonempty("ZERODECK_PREVIEW_ROOT") {
         .Some(v) => v,
         .None => {
             let cfg = ops_config_dir()
@@ -469,11 +469,11 @@ priv fn net_preview_keys_path() -> str needs { std.sys.Env } {
 }
 
 priv fn net_preview_index_url() -> str needs { std.sys.Env } {
-    net_preview_env("ZERODECK_PREVIEW_INDEX_URL".clone(), DEFAULT_PREVIEW_INDEX_URL.clone())
+    net_preview_env("ZERODECK_PREVIEW_INDEX_URL", DEFAULT_PREVIEW_INDEX_URL.clone())
 }
 
 priv fn net_preview_targets_url() -> str needs { std.sys.Env } {
-    net_preview_env("ZERODECK_PREVIEW_TARGETS_URL".clone(), DEFAULT_PREVIEW_TARGETS_URL.clone())
+    net_preview_env("ZERODECK_PREVIEW_TARGETS_URL", DEFAULT_PREVIEW_TARGETS_URL.clone())
 }
 
 priv fn net_preview_entry_from_selection(
@@ -552,7 +552,7 @@ priv fn net_download_and_extract_preview(
 
 /// Fetches and verifies a signed preview index, descriptor and archive, then enters the preview
 /// while retaining the pre-preview anchor for offline `switch back`.
-pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, start: bool) -> OpOutcome needs {
+priv fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, start: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
@@ -570,7 +570,7 @@ pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, star
         }
         if current_state.preview is .Some(session) {
             if session.pr == pr {
-                let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "" }
                 return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
             }
         }
@@ -604,7 +604,7 @@ pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, star
             .Ok(b) => b,
             .Err(err) => return op_from_result(.Err(err)),
         }
-        match net_verify_detached(index_doc.view_of(), index_sig.view_of(), keys, "preview index".clone()) {
+        match net_verify_detached(index_doc.view_of(), index_sig.view_of(), keys, "preview index") {
             .Ok(()) => {}
             .Err(err) => return op_from_result(.Err(op_fail("preview descriptor/index verification failed: ${err.message}"))),
         }
@@ -628,8 +628,8 @@ pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, star
                 release_id: entry.release_id,
                 scope,
                 tested_sha: entry.tested_sha.clone(),
-                version: "".clone(),
-                build_id: "".clone(),
+                version: "",
+                build_id: "",
                 digest: entry.digest.clone(),
                 size: entry.size,
                 expires_ns: entry.expires * 1_000_000_000u64,
@@ -683,7 +683,7 @@ pub fn op_switch_preview_online(root: str, pr: u64, full: bool, json: bool, star
             .Ok(b) => b,
             .Err(err) => return op_from_result(.Err(err)),
         }
-        match net_verify_detached(descriptor_doc.view_of(), descriptor_sig.view_of(), keys, "preview descriptor".clone()) {
+        match net_verify_detached(descriptor_doc.view_of(), descriptor_sig.view_of(), keys, "preview descriptor") {
             .Ok(()) => {}
             .Err(err) => return op_from_result(.Err(op_fail("preview descriptor verification failed: ${err.message}"))),
         }

@@ -29,9 +29,9 @@ priv fn str_value(value: std.json.Value, field: str) -> str {
     match value.get_view(field.clone()) {
         .Some(v) => match v.as_str() {
             .Some(s) => s,
-            .None => "".clone(),
+            .None => "",
         },
-        .None => "".clone(),
+        .None => "",
     }
 }
 
@@ -136,10 +136,10 @@ pub fn parse_status(text: str) -> Result<StatusView, str> {
     let value: std.json.Value = try {
         std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Err("invalid JSON".clone()),
+        std.json.Bad { .. } => return .Err("invalid JSON"),
     }
     if !value.is_object() {
-        return .Err("JSON document is not an object".clone())
+        return .Err("JSON document is not an object")
     }
     let available: Option<bool> = match value.get_view("available") {
         .Some(v) => v.as_bool(),
@@ -147,7 +147,7 @@ pub fn parse_status(text: str) -> Result<StatusView, str> {
     }
     match available {
         .Some(false) => {
-            let detail = opt_str(value.clone(), "detail") ?? "status unavailable".clone()
+            let detail = opt_str(value.clone(), "detail") ?? "status unavailable"
             return .Ok(StatusView.unavailable(detail))
         }
         _ => {}
@@ -166,7 +166,7 @@ pub fn parse_status(text: str) -> Result<StatusView, str> {
     if has_controller {
         return parse_controller_status(value)
     }
-    .Err("unknown status format".clone())
+    .Err("unknown status format")
 }
 
 priv fn parse_public_status(value: std.json.Value) -> Result<StatusView, str> {
@@ -226,10 +226,10 @@ pub fn parse_doctor(text: str) -> Result<DoctorView, str> {
     let value: std.json.Value = try {
         std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Err("invalid doctor JSON".clone()),
+        std.json.Bad { .. } => return .Err("invalid doctor JSON"),
     }
     if !value.is_object() {
-        return .Err("doctor JSON is not an object".clone())
+        return .Err("doctor JSON is not an object")
     }
     let d = DoctorView { healthy: opt_bool(value.clone(), "healthy", false), checks: Vec.new<DoctorCheckView>() }
     match value.get_view("checks") {
@@ -272,10 +272,10 @@ pub fn parse_qam(text: str) -> Result<QamView, str> {
     let value: std.json.Value = try {
         std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Err("invalid qam JSON".clone()),
+        std.json.Bad { .. } => return .Err("invalid qam JSON"),
     }
     if !value.is_object() {
-        return .Err("qam JSON is not an object".clone())
+        return .Err("qam JSON is not an object")
     }
     .Ok(QamView {
         mode: str_value(value.clone(), "mode"),
@@ -284,11 +284,11 @@ pub fn parse_qam(text: str) -> Result<QamView, str> {
 }
 
 /// Parses `zerodeck/health` (array of plugin health entries) or an object carrying `plugins`.
-pub fn parse_plugins(text: str) -> Result<Vec<PluginHealthView>, str> {
+priv fn parse_plugins(text: str) -> Result<Vec<PluginHealthView>, str> {
     let value: std.json.Value = try {
         std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Err("invalid plugin health JSON".clone()),
+        std.json.Bad { .. } => return .Err("invalid plugin health JSON"),
     }
     let out = Vec.new<PluginHealthView>()
     let list_owner: std.json.Value = try {

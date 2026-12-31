@@ -18,15 +18,15 @@
 namespace gateway_fetch
 
 /// Default TCP connect timeout per upstream hop (10 s).
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+priv const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000u64
 /// Default timeout for receiving upstream response headers (30 s).
-pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 30_000u64
+priv const DEFAULT_HEADER_TIMEOUT_MS: u64 = 30_000u64
 /// Default idle timeout between upstream body chunks (30 s).
-pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000u64
+priv const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000u64
 /// Default bounded buffer size for streaming response chunks (16 KiB).
-pub const DEFAULT_STREAM_CHUNK_BYTES: u64 = 16_384u64
+priv const DEFAULT_STREAM_CHUNK_BYTES: u64 = 16_384u64
 /// Default cap on a single upstream reply head (64 KiB).
-pub const DEFAULT_MAX_REPLY_HEAD_BYTES: u64 = 65_536u64
+priv const DEFAULT_MAX_REPLY_HEAD_BYTES: u64 = 65_536u64
 
 /// Configuration for the `/fetch` proxy and pinned upstream client.
 pub struct FetchConfig {
@@ -99,7 +99,7 @@ pub fn fetch_error_message(err: FetchError) -> str {
 }
 
 /// Re-exported framing/body header predicate so `gateway_http` keeps its existing dep graph.
-pub fn is_body_header(name: str) -> bool {
+priv fn is_body_header(name: str) -> bool {
     network_policy.is_body_header(name)
 }
 
@@ -117,7 +117,7 @@ pub fn response_header_tuples(headers: Vec<network_policy.HeaderPair>) -> Vec<(s
 }
 
 /// Converts a `network_policy.HttpMethod` to `http.Method`.
-pub fn to_http_method(m: network_policy.HttpMethod) -> http.Method {
+priv fn to_http_method(m: network_policy.HttpMethod) -> http.Method {
     match m {
         .Get => .Get,
         .Head => .Head,
@@ -158,7 +158,7 @@ priv fn to_http_url(url: network_policy.Url) -> http.Url {
 }
 
 /// Converts a pinned `network_policy.IpAddr` and port to `std.sys.SocketAddr` (IPv4 or IPv6).
-pub fn to_socket_addr(ip: network_policy.IpAddr, port: u16) -> std.sys.SocketAddr {
+priv fn to_socket_addr(ip: network_policy.IpAddr, port: u16) -> std.sys.SocketAddr {
     match ip {
         .V4 { a, b, c, d } => {
             let word = (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
@@ -205,7 +205,7 @@ priv fn has_crlf_or_ctl(s: str) -> bool {
 /// Serializes `headers` into CRLF-terminated lines for `http.format_request_head`.
 /// Drops any `Host`, `Connection`, `Content-Length`, or `Transfer-Encoding` entries because
 /// `http.format_request_head` emits the authoritative values for the current hop.
-pub fn format_header_lines(headers: Vec<network_policy.HeaderPair>) -> str {
+priv fn format_header_lines(headers: Vec<network_policy.HeaderPair>) -> str {
     let out = std.text.with_capacity(256u64)
     for h in headers {
         if has_crlf_or_ctl(h.name) || has_crlf_or_ctl(h.value) {
@@ -229,7 +229,7 @@ pub fn format_header_lines(headers: Vec<network_policy.HeaderPair>) -> str {
 }
 
 /// Parses raw CRLF-terminated `Name: value\r\n` header lines into `HeaderPair` entries.
-pub fn parse_header_lines(raw: str) -> Vec<network_policy.HeaderPair> {
+priv fn parse_header_lines(raw: str) -> Vec<network_policy.HeaderPair> {
     let out = Vec.new<network_policy.HeaderPair>()
     let n = raw.len()
     let pos: u64 = 0u64

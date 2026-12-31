@@ -288,7 +288,7 @@ pub fn Session.release_output(mut s: Session, id: u64) -> bool {
 }
 
 /// Marks a completed call's output as delivered/discarded (alias of `release_output`).
-pub fn Session.mark_delivered(mut s: Session, id: u64) -> bool {
+priv fn Session.mark_delivered(mut s: Session, id: u64) -> bool {
     s.release_output(id)
 }
 

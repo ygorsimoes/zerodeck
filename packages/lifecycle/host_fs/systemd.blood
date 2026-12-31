@@ -3,7 +3,7 @@ namespace host_fs
 
 /// Systemd identity snapshot for one managed unit.
 @derive(Eq)
-pub struct SystemctlState {
+priv struct SystemctlState {
     pub unit: str,
     pub active: bool,
     pub main_pid: u32,
@@ -37,7 +37,7 @@ pub fn run_captured(binary: str, args: Vec<str>) -> Result<std.sys.Output, HostF
 }
 
 /// Runs `binary` with `args` and requires exit code zero.
-pub fn run_checked(binary: str, unit: str, operation: str, args: Vec<str>) -> Result<(), HostFsError> needs { std.sys.Process } {
+priv fn run_checked(binary: str, unit: str, operation: str, args: Vec<str>) -> Result<(), HostFsError> needs { std.sys.Process } {
     let out = match run_captured(binary, args) {
         .Ok(o) => o,
         .Err(err) => {
@@ -69,7 +69,7 @@ pub fn run_checked(binary: str, unit: str, operation: str, args: Vec<str>) -> Re
 }
 
 /// Pure parser for human `is-active` words.
-pub fn parse_active_text(text: str) -> Option<bool> {
+priv fn parse_active_text(text: str) -> Option<bool> {
     let trimmed = text.trim()
     if trimmed.len() == 0u64 {
         return .None
@@ -88,7 +88,7 @@ pub fn parse_active_text(text: str) -> Option<bool> {
 
 /// Interpret `systemctl is-active --quiet -- <unit>`: exit 0 active, 3/4 inactive/unknown,
 /// other non-zero is an error.
-pub fn interpret_is_active(
+priv fn interpret_is_active(
     status: std.sys.Exit,
     stdout: str,
     stderr: str,
@@ -120,7 +120,7 @@ pub fn interpret_is_active(
 }
 
 /// Pure parser for `systemctl show --property=MainPID --value` output.
-pub fn parse_main_pid(raw: str) -> Result<u32, HostFsError> {
+priv fn parse_main_pid(raw: str) -> Result<u32, HostFsError> {
     let trimmed = raw.trim()
     let value_text = if std.text.starts_with(trimmed, "MainPID=") {
         host.str_slice(trimmed, 8u64, trimmed.len())
@@ -142,7 +142,7 @@ pub fn parse_main_pid(raw: str) -> Result<u32, HostFsError> {
 }
 
 /// Pure parser for `systemctl show --property=InvocationID --value` output.
-pub fn parse_invocation_id(raw: str) -> str {
+priv fn parse_invocation_id(raw: str) -> str {
     let trimmed = raw.trim()
     if std.text.starts_with(trimmed, "InvocationID=") {
         host.str_slice(trimmed, 13u64, trimmed.len()).trim().clone()
@@ -152,7 +152,7 @@ pub fn parse_invocation_id(raw: str) -> str {
 }
 
 /// Interpret a `show --property=MainPID --value` output object.
-pub fn interpret_main_pid(out: std.sys.Output, unit: str) -> Result<u32, HostFsError> {
+priv fn interpret_main_pid(out: std.sys.Output, unit: str) -> Result<u32, HostFsError> {
     match out.status {
         .Code { code } => {
             if code != 0u8 {
@@ -173,7 +173,7 @@ pub fn interpret_main_pid(out: std.sys.Output, unit: str) -> Result<u32, HostFsE
 }
 
 /// Interpret a `show --property=InvocationID --value` output object.
-pub fn interpret_invocation_id(out: std.sys.Output, unit: str) -> Result<str, HostFsError> {
+priv fn interpret_invocation_id(out: std.sys.Output, unit: str) -> Result<str, HostFsError> {
     match out.status {
         .Code { code } => {
             if code != 0u8 {
@@ -245,7 +245,7 @@ pub fn is_enabled(binary: str, unit: str) -> Result<bool, HostFsError> needs { s
 }
 
 /// `systemctl show --property=MainPID --value -- <unit>`.
-pub fn main_pid(binary: str, unit: str) -> Result<u32, HostFsError> needs { std.sys.Process } {
+priv fn main_pid(binary: str, unit: str) -> Result<u32, HostFsError> needs { std.sys.Process } {
     let args: Vec<str> = ["show", "--property=MainPID", "--value", "--", unit.clone()]
     let out = match run_captured(binary, args) {
         .Ok(o) => o,

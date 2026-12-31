@@ -22,7 +22,7 @@ pub struct PendingReplacement {
 }
 
 /// Builds a `DaemonConfig` for worker spawning from coordinator paths and host identity.
-pub fn config_from_coord(coord: CallCoordinator) -> DaemonConfig needs { std.sys.Fs, storage.SafeFs } {
+priv fn config_from_coord(coord: CallCoordinator) -> DaemonConfig needs { std.sys.Fs, storage.SafeFs } {
     let host_uid = coord.host_uid
     let host_gid = coord.host_gid
     let host_groups = coord.host_groups.clone()
@@ -86,7 +86,7 @@ priv fn coord_plugin_is_disabled(coord: CallCoordinator, name: str) -> bool {
 
 /// Stops and removes any worker currently registered under `plugin_name`.
 /// Returns `true` if an active (non-dead) worker was stopped.
-pub fn stop_worker_by_name(
+priv fn stop_worker_by_name(
     mut workers: Vec<PluginWorker>,
     plugin_name: str,
 ) -> bool needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Poll } {
@@ -108,7 +108,7 @@ pub fn stop_worker_by_name(
 /// Removes the candidate tree and restores the parked backup tree (when replacing).
 /// Returns `true` if disk state is cleanly restored so the journal can be removed.
 /// On failure, the `published` journal MUST remain on disk for startup reconciliation.
-pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
+priv fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
     let target_removed = match lstat_optional(pending.target_path.clone()) {
         .Ok(.None) => true,
         .Ok(.Some(_)) => match (try std.sys.Fs.remove_tree(pending.target_path.clone())) {
@@ -139,7 +139,7 @@ pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sy
 /// Rolls back a failed post-swap replacement: restores the previous tree, updates the catalog,
 /// removes the journal only when disk rollback succeeded, and restarts the previous worker when
 /// it was running before the upgrade.
-pub fn rollback_replacement(
+priv fn rollback_replacement(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     eff_cfg: DaemonConfig,
@@ -206,7 +206,7 @@ pub fn rollback_replacement(
 /// Completes the transactional install after the candidate tree has been swapped into
 /// `pending.target_path`: writes `published`, discovers, verifies backend readiness, durably
 /// writes `confirmed` (checking the result), and cleans up backup/journal only afterwards.
-pub fn finalize_swapped_install(
+priv fn finalize_swapped_install(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     eff_cfg: DaemonConfig,
@@ -235,7 +235,7 @@ pub fn finalize_swapped_install(
     }
     if write_journal(pending.journal_path.clone(), published) is .Err(_) {
         rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
-        return .Err(("BackendError", "cannot record plugin install publication".clone()))
+        return .Err(("BackendError", "cannot record plugin install publication"))
     }
     let published_pending = PendingReplacement {
         directory: pending.directory.clone(),
@@ -420,8 +420,8 @@ test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconn
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 10u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"SlowPlug\",\"op\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"SlowPlug\",\"op\"]",
             },
             "[]",
             "[]",
@@ -454,8 +454,8 @@ test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconn
             replay.WS_CODE_FULL_SYNC,
             ParsedCall {
                 id: 10u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"SlowPlug\",\"op\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"SlowPlug\",\"op\"]",
             },
             "[]",
             "[]",
@@ -483,8 +483,8 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,
-                    route: "loader/call_plugin_method".clone(),
-                    args_json: "[\"BusyPlug\",\"op\"]".clone(),
+                    route: "loader/call_plugin_method",
+                    args_json: "[\"BusyPlug\",\"op\"]",
                 },
                 "[]",
                 "[]",
@@ -501,8 +501,8 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 17u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"BusyPlug\",\"op\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"BusyPlug\",\"op\"]",
             },
             "[]",
             "[]",
@@ -518,7 +518,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             big.push_byte(97u8)
             j = j + 1u64
         }
-        let big_str = try { big.into_str()? } catch { _ => "" }
+        let big_str = big.into_str() ?? ""
         let oversized = coord.handle_call_with(
             t0,
             1u64,
@@ -526,7 +526,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 99u64,
-                route: "loader/call_plugin_method".clone(),
+                route: "loader/call_plugin_method",
                 args_json: "[\"BusyPlug\",\"op\",\"${big_str}\"]".clone(),
             },
             "[]",

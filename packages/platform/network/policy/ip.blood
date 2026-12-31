@@ -14,7 +14,7 @@ pub fn parse_ip(raw: str) -> Option<IpAddr> {
 }
 
 /// Formats `ip` as a bare canonical IPv4 or IPv6 literal (no brackets).
-pub fn format_ip(ip: IpAddr) -> str {
+priv fn format_ip(ip: IpAddr) -> str {
     match ip {
         .V4 { a, b, c, d } => {
             let out = std.text.with_capacity(15u64)
@@ -43,7 +43,7 @@ pub fn format_ip(ip: IpAddr) -> str {
 
 /// Classifies an IPv4 or IPv6 address (unwrapping IPv4-mapped `::ffff:0:0/96` and
 /// deprecated IPv4-compatible `::/96` addresses).
-pub fn classify_ip(ip: IpAddr) -> IpClass {
+priv fn classify_ip(ip: IpAddr) -> IpClass {
     match ip {
         .V4 { a, b, c, d } => classify_ipv4(a, b, c, d),
         .V6 { s0, s1, s2, s3, s4, s5, s6, s7 } => {

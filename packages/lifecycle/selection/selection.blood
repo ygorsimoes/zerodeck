@@ -19,13 +19,13 @@
 namespace selection
 
 /// Schema of a durable preview session.
-pub const PREVIEW_SESSION_SCHEMA: u32 = 1u32
+priv const PREVIEW_SESSION_SCHEMA: u32 = 1u32
 /// Schema of `UpdateState` v2.
-pub const UPDATE_STATE_SCHEMA: u32 = 2u32
+priv const UPDATE_STATE_SCHEMA: u32 = 2u32
 /// Default data schema.
-pub const CURRENT_DATA_SCHEMA: u32 = 1u32
+priv const CURRENT_DATA_SCHEMA: u32 = 1u32
 /// Update check snapshot schema.
-pub const UPDATE_STATUS_SCHEMA: u32 = 1u32
+priv const UPDATE_STATUS_SCHEMA: u32 = 1u32
 
 /// What a preview replaces.
 @derive(Copy, Eq)
@@ -115,7 +115,7 @@ pub struct BackendContext {
 
 /// Selected release target plus the advanced monotonic trust floor.
 @derive(Eq)
-pub enum Target {
+priv enum Target {
     ChannelRelease {
         channel: trust.Channel,
         tag: str,
@@ -234,7 +234,7 @@ pub struct SelectionState {
 
 /// Errors produced by `preview_switch`, `switch_back`, or `bump`.
 @derive(Eq)
-pub enum SwitchError {
+priv enum SwitchError {
     BaselineMismatch { expected: str, actual: str },
     InvalidDigest { value: str },
     Quarantined { digest: str },
@@ -262,7 +262,7 @@ pub enum PreviewChoice {
 
 /// Public outcome of an advisory update check.
 @derive(Copy, Eq)
-pub enum CheckOutcome {
+priv enum CheckOutcome {
     Available,
     UpToDate,
     Failed,

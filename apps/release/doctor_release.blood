@@ -27,7 +27,7 @@ pub struct ReleaseDoctorOptions {
 
 /// Runs release diagnostics; `dist` requires `tag`, and any signature option requires all three
 /// of descriptor, signature and trusted root.
-pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> DoctorReport
+priv fn run_release_doctor(opts: ReleaseDoctorOptions) -> DoctorReport
     needs { std.sys.Fs, trust_crypto.SodiumHost } fails { DoctorError }
 {
     let checks: Vec<Check> = []
@@ -61,7 +61,7 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> DoctorReport
             let sums_text_res: Result<str, str> = try { .Ok(read_small_text(sums_path)?) } catch { e => .Err(DoctorError.message(e)) }
             let sums_check: Check = match sums_text_res {
                 .Ok(text) => {
-                    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
+                    let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
                     let parsed_res: Result<Vec<ChecksumEntry>, str> = try { .Ok(parse_checksums_text(text, manual_name)?) } catch { e => .Err(ManifestError.message(e)) }
                     match parsed_res {
                         .Ok(entries) => {
@@ -218,7 +218,7 @@ priv fn parse_candidate_release_id(text: str) -> u64 fails { DoctorError } {
             let parsed: Option<u64> = try {
                 .Some(std.num.parse_u64(value.text.clone())?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             match parsed {
                 .Some(n) => n,

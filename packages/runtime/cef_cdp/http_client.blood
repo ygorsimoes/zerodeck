@@ -4,7 +4,7 @@ namespace cef_cdp
 // --- Non-blocking loopback HTTP/1.1 GET client ---
 
 /// Progress result of one non-blocking HTTP GET step.
-pub enum HttpStep {
+priv enum HttpStep {
     Pending,
     Done { status: u16, body: Vec<u8> },
     Failed { err: steam.CefError },
@@ -232,7 +232,7 @@ pub fn HttpGetClient.step(mut c: HttpGetClient, now_ns: u64) -> HttpStep needs {
 
 /// Runs a loopback HTTP GET to completion until `timeout_ns` expires, backing off between
 /// pending polls instead of busy-spinning.
-pub fn http_get_loopback(
+priv fn http_get_loopback(
     base_url: str,
     path: str,
     timeout_ns: u64,
@@ -259,7 +259,7 @@ pub fn http_get_loopback(
 }
 
 /// Queries CEF `GET /json/version`.
-pub fn fetch_version(cfg: CdpConfig) -> Result<steam_bundle.CdpVersionInfo, steam.CefError>
+priv fn fetch_version(cfg: CdpConfig) -> Result<steam_bundle.CdpVersionInfo, steam.CefError>
     needs { std.sys.Net, std.sys.Clock }
 {
     cfg.validate()?
@@ -276,7 +276,7 @@ pub fn fetch_version(cfg: CdpConfig) -> Result<steam_bundle.CdpVersionInfo, stea
 }
 
 /// Queries CEF `GET /json/list` (or any explicit path such as `/json`).
-pub fn fetch_tabs_at(cfg: CdpConfig, path: str) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError>
+priv fn fetch_tabs_at(cfg: CdpConfig, path: str) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError>
     needs { std.sys.Net, std.sys.Clock }
 {
     cfg.validate()?
@@ -293,7 +293,7 @@ pub fn fetch_tabs_at(cfg: CdpConfig, path: str) -> Result<Vec<steam.CdpTabDescri
 }
 
 /// Queries CEF `GET /json/list`.
-pub fn fetch_tabs(cfg: CdpConfig) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError>
+priv fn fetch_tabs(cfg: CdpConfig) -> Result<Vec<steam.CdpTabDescriptor>, steam.CefError>
     needs { std.sys.Net, std.sys.Clock }
 {
     fetch_tabs_at(cfg, "/json/list")

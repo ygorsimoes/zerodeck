@@ -179,7 +179,7 @@ pub fn parse_url(raw: str) -> Result<Url, PolicyError> {
 }
 
 /// Formats `url` as a canonical string (brackets IPv6 literals, omits default port).
-pub fn format_url(url: Url) -> str {
+priv fn format_url(url: Url) -> str {
     let out = std.text.with_capacity(url.host.len() + url.path_and_query.len() + 24u64)
     out.push(scheme_name(url.scheme))
     out.push("://")
@@ -199,7 +199,7 @@ pub fn format_url(url: Url) -> str {
 }
 
 /// Formats the RFC 9110 `Host` header authority for `url` (omitting default ports).
-pub fn host_header_value(url: Url) -> str {
+priv fn host_header_value(url: Url) -> str {
     let out = std.text.with_capacity(url.host.len() + 8u64)
     if url.host.contains(":") {
         out.push("[")
@@ -265,7 +265,7 @@ priv fn normalize_dot_segments(path: str) -> str {
 }
 
 /// Resolves a `Location` header value relative to `current` (RFC 3986 §5.2 subset).
-pub fn resolve_redirect_url(current: Url, location: str) -> Result<Url, PolicyError> {
+priv fn resolve_redirect_url(current: Url, location: str) -> Result<Url, PolicyError> {
     let loc = trim_ascii(location)
     if loc.is_empty() {
         return .Err(.InvalidRedirect { detail: "empty Location header" })
@@ -358,7 +358,7 @@ pub fn resolve_redirect_url(current: Url, location: str) -> Result<Url, PolicyEr
 }
 
 /// True when `a` and `b` have different scheme, normalized host, or effective port.
-pub fn is_cross_origin(a: Url, b: Url) -> bool {
+priv fn is_cross_origin(a: Url, b: Url) -> bool {
     a.scheme != b.scheme
         || normalize_host(a.host) != normalize_host(b.host)
         || a.port != b.port

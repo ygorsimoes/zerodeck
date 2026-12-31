@@ -3,7 +3,7 @@ namespace daemon
 
 /// Enables or disables an installed plugin by manifest name and persists `loader.json`
 /// transactionally: persist the candidate settings before committing in-memory state or revision.
-pub fn set_plugin_disabled(
+priv fn set_plugin_disabled(
     mut coord: CallCoordinator,
     plugin_name: str,
     disable: bool,
@@ -19,7 +19,7 @@ pub fn set_plugin_disabled(
         return .Err(install_reservation_conflict(plugin.name.clone()))
     }
     if !disable && coord.safe_mode {
-        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
     }
     let name = plugin.name.clone()
     let next = Vec.new<str>()
@@ -48,17 +48,17 @@ pub fn set_plugin_disabled(
     coord.settings_json = next_json
     coord.settings_dirty = false
     coord.settings_revision = coord.settings_revision + 1u64
-    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "".clone())
+    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "")
     if disable {
         coord.discard_and_queue_outputs(now_ns, name.clone())
     }
     coord.plugin_mutation_dirty = true
     coord.inventory_revision = coord.inventory_revision + 1u64
-    .Ok("true".clone())
+    .Ok("true")
 }
 
 /// Updates `pluginOrder` and persists `loader.json` transactionally.
-pub fn set_plugin_order_managed(
+priv fn set_plugin_order_managed(
     mut coord: CallCoordinator,
     order: Vec<str>,
     now_ns: u64 = 0u64,
@@ -80,14 +80,14 @@ pub fn set_plugin_order_managed(
     coord.settings_json = next_json
     coord.settings_dirty = false
     coord.settings_revision = coord.settings_revision + 1u64
-    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "".clone())
+    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "")
     coord.plugin_mutation_dirty = true
     coord.inventory_revision = coord.inventory_revision + 1u64
-    .Ok("true".clone())
+    .Ok("true")
 }
 
 /// Reloads metadata for an installed plugin from disk and schedules its worker replacement.
-pub fn reload_plugin_managed(
+priv fn reload_plugin_managed(
     mut coord: CallCoordinator,
     plugin_name: str,
     now_ns: u64 = 0u64,
@@ -96,7 +96,7 @@ pub fn reload_plugin_managed(
         return .Err(install_reservation_conflict(plugin_name.clone()))
     }
     if coord.safe_mode {
-        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins".clone()))
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
     }
     let .Some(existing) = find_known_plugin(coord, plugin_name.clone()) else {
         return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
@@ -149,5 +149,5 @@ pub fn reload_plugin_managed(
         }
     }
     replace_plugin_entry(mut coord, refreshed)
-    .Ok("true".clone())
+    .Ok("true")
 }

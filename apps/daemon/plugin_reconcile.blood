@@ -4,15 +4,15 @@
 namespace daemon
 
 /// Crash-loop window for worker restart tracking (60 s).
-pub const PLUGIN_CRASH_WINDOW_NS: u64 = 60_000_000_000u64
+priv const PLUGIN_CRASH_WINDOW_NS: u64 = 60_000_000_000u64
 /// Maximum crashes/startup failures allowed within `PLUGIN_CRASH_WINDOW_NS`.
-pub const PLUGIN_MAX_CRASHES_IN_WINDOW: u64 = 5u64
+priv const PLUGIN_MAX_CRASHES_IN_WINDOW: u64 = 5u64
 /// Uptime required to clear prior crash history and reset backoff (30 s).
-pub const PLUGIN_STABILITY_WINDOW_NS: u64 = 30_000_000_000u64
+priv const PLUGIN_STABILITY_WINDOW_NS: u64 = 30_000_000_000u64
 /// Initial exponential backoff delay after an unexpected exit (1 s).
-pub const PLUGIN_INITIAL_BACKOFF_NS: u64 = 1_000_000_000u64
+priv const PLUGIN_INITIAL_BACKOFF_NS: u64 = 1_000_000_000u64
 /// Maximum exponential backoff delay (30 s).
-pub const PLUGIN_MAX_BACKOFF_NS: u64 = 30_000_000_000u64
+priv const PLUGIN_MAX_BACKOFF_NS: u64 = 30_000_000_000u64
 
 priv const RETRY_U64_MAX: u64 = 18446744073709551615u64
 
@@ -55,7 +55,7 @@ priv fn prune_crashes(crashes: Vec<u64>, now_ns: u64) -> Vec<u64> {
 }
 
 /// Looks up restart/circuit-breaker state for `name`.
-pub fn plugin_restart_state(coord: CallCoordinator, name: str) -> Option<PluginRestartState> {
+priv fn plugin_restart_state(coord: CallCoordinator, name: str) -> Option<PluginRestartState> {
     for i in 0u64..coord.plugin_restarts.len() {
         let st = coord.plugin_restarts[i].clone()
         if st.plugin_name == name {
@@ -82,7 +82,7 @@ priv fn plugin_is_tripped(coord: CallCoordinator, name: str) -> bool {
 }
 
 /// Clears all restart/backoff/breaker history for `name`.
-pub fn clear_plugin_restart(mut coord: CallCoordinator, name: str) {
+priv fn clear_plugin_restart(mut coord: CallCoordinator, name: str) {
     let next = Vec.new<PluginRestartState>()
     for i in 0u64..coord.plugin_restarts.len() {
         let st = coord.plugin_restarts[i].clone()
@@ -107,7 +107,7 @@ priv fn upsert_plugin_restart(mut coord: CallCoordinator, entry: PluginRestartSt
 
 /// Records the timestamp of a successful worker spawn without clearing crash history until
 /// `PLUGIN_STABILITY_WINDOW_NS` elapses.
-pub fn note_plugin_spawned(mut coord: CallCoordinator, name: str, now_ns: u64) {
+priv fn note_plugin_spawned(mut coord: CallCoordinator, name: str, now_ns: u64) {
     let st = match plugin_restart_state(coord, name.clone()) {
         .Some(existing) => PluginRestartState {
             plugin_name: existing.plugin_name.clone(),
@@ -133,7 +133,7 @@ pub fn note_plugin_spawned(mut coord: CallCoordinator, name: str, now_ns: u64) {
 
 /// Records a worker crash or startup failure, updates inventory `plugin_failures`, computes the
 /// next backoff deadline, and trips the crash-loop circuit breaker when the threshold is reached.
-pub fn record_plugin_crash(
+priv fn record_plugin_crash(
     mut coord: CallCoordinator,
     name: str,
     reason: str,
@@ -200,7 +200,7 @@ pub fn record_plugin_crash(
 }
 
 /// Returns `true` when any descriptor field of the catalog entry differs from the running worker.
-pub fn plugin_descriptor_changed(running: DiscoveredPlugin, catalog: DiscoveredPlugin) -> bool {
+priv fn plugin_descriptor_changed(running: DiscoveredPlugin, catalog: DiscoveredPlugin) -> bool {
     running != catalog
 }
 
@@ -314,7 +314,7 @@ priv fn reconcile_needed(
 /// Returns the next monotonic deadline at which reconciliation must run (immediate for dirty
 /// catalog/reload/dead worker, short poll for `starting` workers, or earliest backoff retry
 /// deadline), or `None` when the live worker table matches the catalog.
-pub fn reconcile_next_deadline_ns(
+priv fn reconcile_next_deadline_ns(
     coord: CallCoordinator,
     workers: Vec<PluginWorker>,
     now_ns: u64,
@@ -365,7 +365,7 @@ pub fn reconcile_next_deadline_ns(
 }
 
 /// True when any live worker currently has an unanswered IPC call on the wire.
-pub fn has_in_flight_worker_calls(workers: Vec<PluginWorker>) -> bool {
+priv fn has_in_flight_worker_calls(workers: Vec<PluginWorker>) -> bool {
     for i in 0u64..workers.len_linear() {
         if !workers.items[i].dead && workers.items[i].in_flight_calls > 0u64 {
             return true
@@ -377,7 +377,7 @@ pub fn has_in_flight_worker_calls(workers: Vec<PluginWorker>) -> bool {
 /// Advances every worker currently in `starting` through its non-blocking readiness probe.
 /// Successful workers are registered as spawned; failed probes are stopped and recorded as
 /// startup failures so the existing backoff/circuit breaker state machine handles retries.
-pub fn advance_starting_workers(
+priv fn advance_starting_workers(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     now_ns: u64,
@@ -402,7 +402,7 @@ pub fn advance_starting_workers(
                 }
                 .Failed { reason } => {
                     let _ = w.stop()
-                    let why = if dead_before { "worker exited during startup".clone() } else { reason.clone() }
+                    let why = if dead_before { "worker exited during startup" } else { reason.clone() }
                     record_plugin_crash(mut coord, name, why, now_ns, true)
                 }
             }
@@ -413,7 +413,7 @@ pub fn advance_starting_workers(
 }
 
 /// True when any live worker is still in the asynchronous `starting` phase.
-pub fn has_starting_workers(workers: Vec<PluginWorker>) -> bool {
+priv fn has_starting_workers(workers: Vec<PluginWorker>) -> bool {
     for i in 0u64..workers.len_linear() {
         if workers.items[i].state == plugins.PluginState.Starting && !workers.items[i].dead {
             return true
@@ -425,7 +425,7 @@ pub fn has_starting_workers(workers: Vec<PluginWorker>) -> bool {
 /// Brings worker processes in line with the catalog at monotonic timestamp `now_ns`.
 /// Restarts workers whose descriptor changed, automatically recovers dead workers with backoff
 /// and crash-loop circuit breaking, and never sleeps on the reactor loop.
-pub fn reconcile_plugin_workers_at(
+priv fn reconcile_plugin_workers_at(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     cfg: DaemonConfig,
@@ -478,7 +478,7 @@ pub fn reconcile_plugin_workers_at(
                         record_plugin_crash(
                             mut coord,
                             name.clone(),
-                            "plugin worker exited unexpectedly".clone(),
+                            "plugin worker exited unexpectedly",
                             now_ns,
                             false,
                         )
@@ -535,7 +535,7 @@ pub fn reconcile_plugin_workers_at(
 /// Brings worker processes in line with the catalog using the current monotonic clock. Direct
 /// callers get the compatibility behaviour of waiting until every started probe settles; the
 /// live daemon loop uses `reconcile_plugin_workers_at` so the reactor never waits.
-pub fn reconcile_plugin_workers(
+priv fn reconcile_plugin_workers(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     cfg: DaemonConfig,

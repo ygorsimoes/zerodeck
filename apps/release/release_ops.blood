@@ -75,7 +75,7 @@ pub struct CutOutcome {
 }
 
 /// Current Unix wall-clock seconds (not the monotonic scheduler clock).
-pub fn wall_secs() -> u64 needs { std.sys.Clock } {
+priv fn wall_secs() -> u64 needs { std.sys.Clock } {
     let ns: i64 = std.time.wall_ns()
     if ns <= 0i64 {
         return 0u64
@@ -170,13 +170,13 @@ priv fn ops_lines(text: str) -> Vec<str> {
 }
 
 priv fn ops_delete_tree_quiet(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+    let _ = std.sys.Fs.remove_tree(path) ?? ()
 }
 
 priv fn ops_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
     let base: str = match std.sys.Env.var("TMPDIR") {
-        .Some(v) => if v.starts_with("/") { v } else { "/tmp".clone() },
-        .None => "/tmp".clone(),
+        .Some(v) => if v.starts_with("/") { v } else { "/tmp" },
+        .None => "/tmp",
     }
     let id: str = match gen_uuid() {
         .Some(u) => u.text(),
@@ -222,14 +222,14 @@ priv fn ops_write_text_file(path: str, text: str) -> Result<(), str> needs { std
 // --- Git and subprocess helpers ---
 
 /// Runs `git -C root <args>`, returning stdout; non-zero exit becomes an error with stderr.
-pub fn git_run(root: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+priv fn git_run(root: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
     let full: Vec<str> = Vec.with_capacity(args.len() + 3u64)
-    full.push("-C".clone())
+    full.push("-C")
     full.push(root.clone())
     for a in args {
         full.push(a.clone())
     }
-    let out: ProcOutput = run_program("git".clone(), full)?
+    let out: ProcOutput = run_program("git", full)?
     if !out.success() {
         let detail: str = out.stderr.trim().clone()
         if detail.len == 0u64 {
@@ -241,22 +241,22 @@ pub fn git_run(root: str, args: [str]) -> Result<str, str> needs { std.sys.Proce
 }
 
 priv fn git_show(root: str, reference: str, path_rel: str) -> Result<str, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["show".clone(), "${reference}:${path_rel}".clone()]
+    let args: Vec<str> = ["show", "${reference}:${path_rel}".clone()]
     git_run(root, args)
 }
 
 priv fn git_rev_parse(root: str, reference: str) -> Result<str, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["rev-parse".clone(), "--verify".clone(), "${reference}^{commit}".clone()]
+    let args: Vec<str> = ["rev-parse", "--verify", "${reference}^{commit}".clone()]
     let out: str = git_run(root, args)?
     .Ok(out.trim().clone())
 }
 
 priv fn git_is_ancestor(root: str, ancestor: str, descendant: str) -> bool needs { std.sys.Process } {
     let args: Vec<str> = [
-        "-C".clone(), root.clone(), "merge-base".clone(), "--is-ancestor".clone(),
+        "-C", root.clone(), "merge-base", "--is-ancestor",
         ancestor.clone(), descendant.clone(),
     ]
-    match run_program("git".clone(), args) {
+    match run_program("git", args) {
         .Ok(out) => out.success(),
         .Err(_) => false,
     }
@@ -264,17 +264,17 @@ priv fn git_is_ancestor(root: str, ancestor: str, descendant: str) -> bool needs
 
 priv fn git_tag_exists(root: str, tag: str) -> bool needs { std.sys.Process } {
     let args: Vec<str> = [
-        "-C".clone(), root.clone(), "rev-parse".clone(), "--verify".clone(), "--quiet".clone(),
+        "-C", root.clone(), "rev-parse", "--verify", "--quiet",
         "refs/tags/${tag}".clone(),
     ]
-    match run_program("git".clone(), args) {
+    match run_program("git", args) {
         .Ok(out) => out.success(),
         .Err(_) => false,
     }
 }
 
 priv fn git_tags(root: str) -> Result<Vec<str>, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["tag".clone(), "--list".clone()]
+    let args: Vec<str> = ["tag", "--list"]
     let out: str = git_run(root, args)?
     let tags: Vec<str> = []
     for line in ops_lines(out) {

@@ -153,7 +153,7 @@ priv fn trim_trailing_slashes_path(path: str) -> str {
 }
 
 /// Exact canonical trust-state check anchored at `canonical_root` (ADR 0017).
-pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
+priv fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
     let norm_path = trim_trailing_slashes_path(path)
     if norm_path == "state/trust.json" {
         return true
@@ -474,6 +474,6 @@ pub fn decide(state: State) -> Action {
 }
 
 /// Idempotent reconciliation decision: repeated calls on the same state return the same action.
-pub fn reconcile(state: State) -> Action {
+priv fn reconcile(state: State) -> Action {
     decide(state)
 }

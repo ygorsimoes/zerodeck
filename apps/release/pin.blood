@@ -6,21 +6,21 @@
 namespace release
 
 /// Pin files and allowlists consumed by `pin check` and `pin upgrade`.
-pub const PIN_REL: str = "tools/blood/toolchain.env"
+priv const PIN_REL: str = "tools/blood/toolchain.env"
 /// Workspace manifest whose `toolchain` field mirrors `BLOOD_VERSION`.
-pub const WORKSPACE_REL: str = "workspace.blood"
+priv const WORKSPACE_REL: str = "workspace.blood"
 /// Lockfile mirrored into the license sidecar by `sync-licenses`.
-pub const PACKAGE_LOCK_REL: str = "package.lock"
+priv const PACKAGE_LOCK_REL: str = "package.lock"
 /// License sidecar updated by `sync-licenses`.
-pub const LICENSES_REL: str = "package-licenses.json"
+priv const LICENSES_REL: str = "package-licenses.json"
 /// Node/pnpm pin file checked for drift.
-pub const NODE_TOOLCHAIN_REL: str = "tools/node-toolchain.env"
+priv const NODE_TOOLCHAIN_REL: str = "tools/node-toolchain.env"
 /// Canonical normalized Blood repository URL.
-pub const BLOOD_REPO_NORMALIZED: str = "https://github.com/anomalyco/blood"
+priv const BLOOD_REPO_NORMALIZED: str = "https://github.com/anomalyco/blood"
 /// Blood release download base URL.
-pub const BLOOD_RELEASES_URL: str = "https://github.com/anomalyco/blood/releases/download"
+priv const BLOOD_RELEASES_URL: str = "https://github.com/anomalyco/blood/releases/download"
 /// Blood commits API base URL.
-pub const BLOOD_API_COMMITS_URL: str = "https://api.github.com/repos/anomalyco/blood/commits"
+priv const BLOOD_API_COMMITS_URL: str = "https://api.github.com/repos/anomalyco/blood/commits"
 
 /// Result of one `pin` CLI invocation; emitted by `main.blood`.
 pub struct PinCommandResult {
@@ -38,7 +38,7 @@ pub struct PinValues {
 }
 
 /// Fully validated Blood pin values.
-pub struct LoadedPin {
+priv struct LoadedPin {
     pub version: str,
     pub sha256_amd64: str,
     pub sha256_arm64: str,
@@ -46,7 +46,7 @@ pub struct LoadedPin {
 }
 
 /// Parsed `tools/node-toolchain.env` values (present keys only).
-pub struct NodePinValues {
+priv struct NodePinValues {
     pub node_version: Option<str>,
     pub node_sha256_amd64: Option<str>,
     pub node_sha256_arm64: Option<str>,
@@ -55,13 +55,13 @@ pub struct NodePinValues {
 }
 
 /// Parsed `SHA256SUMS.txt` matches for the requested Blood version.
-pub struct SumsDigests {
+priv struct SumsDigests {
     pub sha256_amd64: Option<str>,
     pub sha256_arm64: Option<str>,
 }
 
 /// One `LockedDep` extracted from `package.lock`.
-pub struct LockedDep {
+priv struct LockedDep {
     pub name: str,
     pub url: str,
     pub commit: str,
@@ -69,7 +69,7 @@ pub struct LockedDep {
 }
 
 /// Options parsed from `pin upgrade`.
-pub struct UpgradeOptions {
+priv struct UpgradeOptions {
     pub version: str,
     pub sha256_amd64: Option<str>,
     pub sha256_arm64: Option<str>,
@@ -150,7 +150,7 @@ priv fn pin_is_hex_byte(b: u8) -> bool {
 }
 
 /// Whether `s` is exactly `n` ASCII hex characters.
-pub fn pin_is_hex(s: str, n: u64) -> bool {
+priv fn pin_is_hex(s: str, n: u64) -> bool {
     if s.len() != n {
         return false
     }
@@ -327,7 +327,7 @@ priv fn pin_basename(path: str) -> str {
 // --- Pin parsing, validation and loading ---
 
 /// Parses `tools/blood/toolchain.env` text; returns present values and all format errors.
-pub fn parse_pin_text(text: str) -> (PinValues, Vec<str>) {
+priv fn parse_pin_text(text: str) -> (PinValues, Vec<str>) {
     let values = PinValues {
         version: .None,
         sha256_amd64: .None,
@@ -341,7 +341,7 @@ pub fn parse_pin_text(text: str) -> (PinValues, Vec<str>) {
         let lineno: u64 = idx + 1u64
         let line: str = lines[idx].trim().clone()
         if line.len() > 0u64 && !line.starts_with("#") {
-            let eq_opt: Option<u64> = pin_find_sub(line.clone(), "=".clone(), 0u64)
+            let eq_opt: Option<u64> = pin_find_sub(line.clone(), "=", 0u64)
             match eq_opt {
                 .None => errors.push("${PIN_REL}:${lineno}: expected KEY=VALUE"),
                 .Some(eq) => {
@@ -397,7 +397,7 @@ pub fn parse_pin_text(text: str) -> (PinValues, Vec<str>) {
 }
 
 /// Parses `tools/node-toolchain.env` text; returns present values and all format errors.
-pub fn parse_node_toolchain_text(text: str) -> (NodePinValues, Vec<str>) {
+priv fn parse_node_toolchain_text(text: str) -> (NodePinValues, Vec<str>) {
     let values = NodePinValues {
         node_version: .None,
         node_sha256_amd64: .None,
@@ -412,7 +412,7 @@ pub fn parse_node_toolchain_text(text: str) -> (NodePinValues, Vec<str>) {
         let lineno: u64 = idx + 1u64
         let line: str = lines[idx].trim().clone()
         if line.len() > 0u64 && !line.starts_with("#") {
-            let eq_opt: Option<u64> = pin_find_sub(line.clone(), "=".clone(), 0u64)
+            let eq_opt: Option<u64> = pin_find_sub(line.clone(), "=", 0u64)
             match eq_opt {
                 .None => errors.push("${NODE_TOOLCHAIN_REL}:${lineno}: expected KEY=VALUE"),
                 .Some(eq) => {
@@ -506,16 +506,16 @@ pub fn parse_node_toolchain_text(text: str) -> (NodePinValues, Vec<str>) {
 }
 
 /// Parses a strict SemVer version, returning `.None` for invalid values.
-pub fn pin_parse_semver(value: str) -> Option<semver.Version> {
+priv fn pin_parse_semver(value: str) -> Option<semver.Version> {
     try {
         .Some(semver.Version.parse(value.clone())?)
     } catch {
-        _ => .None
+        semver.Error { .. } => .None
     }
 }
 
 /// Compares two strict SemVer strings by precedence; `.None` when either is invalid.
-pub fn pin_semver_cmp(a: str, b: str) -> Option<std.Ordering> {
+priv fn pin_semver_cmp(a: str, b: str) -> Option<std.Ordering> {
     let pa: Option<semver.Version> = pin_parse_semver(a.clone())
     let pb: Option<semver.Version> = pin_parse_semver(b.clone())
     match (pa, pb) {
@@ -525,7 +525,7 @@ pub fn pin_semver_cmp(a: str, b: str) -> Option<std.Ordering> {
 }
 
 /// Validates Blood pin value formats; returns every problem found.
-pub fn validate_pin_values(values: PinValues) -> Vec<str> {
+priv fn validate_pin_values(values: PinValues) -> Vec<str> {
     let errors: Vec<str> = []
     match values.version {
         .Some(v) => if pin_parse_semver(v.clone()) is .None {
@@ -555,7 +555,7 @@ pub fn validate_pin_values(values: PinValues) -> Vec<str> {
 }
 
 /// Loads and validates the Blood pin file under `root`.
-pub fn pin_load(root: str) -> Result<LoadedPin, str> needs { std.sys.Fs } {
+priv fn pin_load(root: str) -> Result<LoadedPin, str> needs { std.sys.Fs } {
     let pin_path: str = pin_join_path(root, PIN_REL.clone())
     let text_opt: Option<str> = pin_read_text_opt(pin_path)
     let text: str = match text_opt {
@@ -585,11 +585,11 @@ priv fn pin_image(pin: LoadedPin) -> str {
 // --- Filesystem helpers ---
 
 priv fn pin_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
     if !exists {
         return .None
     }
-    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { _ => .None }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
     match st_opt {
         .Some(st) => {
             if !(st.kind is .File) {
@@ -601,28 +601,28 @@ priv fn pin_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_text(path.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
     }
 }
 
 priv fn pin_read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
     if !exists {
         return .None
     }
     try {
         .Some(std.sys.Fs.read(path.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
 }
 
 priv fn pin_is_file(path: str) -> bool needs { std.sys.Fs } {
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
     if !exists {
         return false
     }
-    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { _ => .None }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
     match st_opt {
         .Some(st) => st.kind is .File,
         .None => false,
@@ -630,11 +630,11 @@ priv fn pin_is_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn pin_is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
     if !exists {
         return false
     }
-    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { _ => .None }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
     match st_opt {
         .Some(st) => st.kind is .Dir,
         .None => false,
@@ -738,7 +738,7 @@ priv fn pin_pin_key_from_line(body: str) -> Option<str> {
 }
 
 /// Rewrites the four pin values in `tools/blood/toolchain.env` text, preserving comments/endings.
-pub fn rewrite_pin_text(text: str, version: str, sha256_amd64: str, sha256_arm64: str, commit: str) -> Result<str, str> {
+priv fn rewrite_pin_text(text: str, version: str, sha256_amd64: str, sha256_arm64: str, commit: str) -> Result<str, str> {
     let lines: Vec<str> = pin_split_lines_keepends(text)
     let seen: Vec<str> = []
     let out = std.bytes.Bytes.with_capacity(text.len())
@@ -786,7 +786,7 @@ priv fn pin_workspace_line(prefix: str, value: str) -> Option<str> {
     while mut_i < prefix.len() && pin_is_ws_byte(prefix.byte(mut_i)) {
         mut_i += 1u64
     }
-    if !pin_starts_at(prefix, mut_i, "toolchain".clone()) {
+    if !pin_starts_at(prefix, mut_i, "toolchain") {
         return .None
     }
     let mut_j: u64 = mut_i + 9u64
@@ -804,13 +804,13 @@ priv fn pin_workspace_line(prefix: str, value: str) -> Option<str> {
         return .None
     }
     let val_start: u64 = mut_j + 1u64
-    let val_end_opt: Option<u64> = pin_find_sub(prefix.clone(), "\"".clone(), val_start)
+    let val_end_opt: Option<u64> = pin_find_sub(prefix.clone(), "\"", val_start)
     let .Some(val_end) = val_end_opt else { return .None }
     .Some("${prefix[0u64..val_start]}${value}${prefix[val_end..prefix.len()]}")
 }
 
 /// Rewrites the first `toolchain = "..."` declaration in `workspace.blood` text.
-pub fn rewrite_workspace_toolchain(text: str, version: str) -> Result<str, str> {
+priv fn rewrite_workspace_toolchain(text: str, version: str) -> Result<str, str> {
     let lines: Vec<str> = pin_split_lines_keepends(text)
     let out = std.bytes.Bytes.with_capacity(text.len())
     let replaced: bool = false
@@ -881,7 +881,7 @@ priv fn rewrite_prose_text(
 // --- SHA256SUMS and GitHub fetches ---
 
 /// Parses a Blood `SHA256SUMS.txt` body and picks the amd64/arm64 tarball digests.
-pub fn pin_parse_sums_file(text: str, version: str) -> Result<SumsDigests, str> {
+priv fn pin_parse_sums_file(text: str, version: str) -> Result<SumsDigests, str> {
     let names: Vec<str> = []
     let digests: Vec<str> = []
     let lines: Vec<str> = pin_split_lines(text)
@@ -925,8 +925,8 @@ pub fn pin_parse_sums_file(text: str, version: str) -> Result<SumsDigests, str> 
         }
         idx += 1u64
     }
-    let amd64_opt: Option<str> = pin_pick_sums_digest(names.view_of(), digests.view_of(), version.clone(), ["x86_64".clone(), "amd64".clone()])
-    let arm64_opt: Option<str> = pin_pick_sums_digest(names.view_of(), digests.view_of(), version.clone(), ["aarch64".clone(), "arm64".clone()])
+    let amd64_opt: Option<str> = pin_pick_sums_digest(names.view_of(), digests.view_of(), version.clone(), ["x86_64", "amd64"])
+    let arm64_opt: Option<str> = pin_pick_sums_digest(names.view_of(), digests.view_of(), version.clone(), ["aarch64", "arm64"])
     .Ok(SumsDigests { sha256_amd64: amd64_opt, sha256_arm64: arm64_opt })
 }
 
@@ -970,16 +970,16 @@ priv fn pin_pick_sums_digest(names: [str], digests: [str], version: str, tokens:
 
 priv fn pin_http_config() -> ApiConfig {
     let hosts: Vec<str> = []
-    hosts.push("github.com".clone())
-    hosts.push("api.github.com".clone())
-    hosts.push("objects.githubusercontent.com".clone())
-    hosts.push("release-assets.githubusercontent.com".clone())
-    hosts.push("github-releases.githubusercontent.com".clone())
+    hosts.push("github.com")
+    hosts.push("api.github.com")
+    hosts.push("objects.githubusercontent.com")
+    hosts.push("release-assets.githubusercontent.com")
+    hosts.push("github-releases.githubusercontent.com")
     ApiConfig {
-        repo: "anomalyco/blood".clone(),
-        api_base: "https://api.github.com".clone(),
+        repo: "anomalyco/blood",
+        api_base: "https://api.github.com",
         upload_base: .None,
-        token: "".clone(),
+        token: "",
         allow_loopback: false,
         allowed_hosts: hosts,
     }
@@ -989,8 +989,8 @@ priv fn pin_fetch_text(url: str) -> Result<str, str>
     needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let headers: Vec<network_policy.HeaderPair> = []
-    headers.push(network_policy.HeaderPair { name: "User-Agent".clone(), value: "zerodeck-blood-pin".clone() })
-    headers.push(network_policy.HeaderPair { name: "Accept".clone(), value: "application/vnd.github+json, text/plain;q=0.9, */*;q=0.8".clone() })
+    headers.push(network_policy.HeaderPair { name: "User-Agent", value: "zerodeck-blood-pin" })
+    headers.push(network_policy.HeaderPair { name: "Accept", value: "application/vnd.github+json, text/plain;q=0.9, */*;q=0.8" })
     let resp = request(pin_http_config(), .Get, url.clone(), headers, Vec.new<u8>())?
     if resp.status < 200u16 || resp.status >= 300u16 {
         return .Err("HTTP ${resp.status}")
@@ -1158,13 +1158,13 @@ priv fn pin_digit_run_end(text: str, start: u64) -> u64 {
 
 priv fn pin_dev_shell_sources_rel(root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    out.push("scripts/dev.sh".clone())
-    let lib_dir: str = pin_join_path(root, "scripts/lib".clone())
+    out.push("scripts/dev.sh")
+    let lib_dir: str = pin_join_path(root, "scripts/lib")
     if pin_is_dir(lib_dir.clone()) {
         let items: Option<Vec<std.sys.DirEntry>> = try {
             .Some(std.sys.Fs.list(lib_dir.clone())?)
         } catch {
-            _ => .None
+            std.sys.IoError { .. } => .None
         }
         match items {
             .Some(entries) => {
@@ -1205,14 +1205,14 @@ priv fn pin_read_dev_shell(root: str) -> str needs { std.sys.Fs } {
     pin_bytes_str(out)
 }
 
-pub fn pin_workspace_toolchain_value(text: str) -> Option<str> {
+priv fn pin_workspace_toolchain_value(text: str) -> Option<str> {
     for line in pin_split_lines(text) {
         let body: str = line
         let mut_i: u64 = 0u64
         while mut_i < body.len() && pin_is_ws_byte(body.byte(mut_i)) {
             mut_i += 1u64
         }
-        if !pin_starts_at(body.clone(), mut_i, "toolchain".clone()) {
+        if !pin_starts_at(body.clone(), mut_i, "toolchain") {
             continue
         }
         let mut_j: u64 = mut_i + 9u64
@@ -1230,7 +1230,7 @@ pub fn pin_workspace_toolchain_value(text: str) -> Option<str> {
             continue
         }
         let val_start: u64 = mut_j + 1u64
-        let close_opt: Option<u64> = pin_find_sub(body.clone(), "\"".clone(), val_start)
+        let close_opt: Option<u64> = pin_find_sub(body.clone(), "\"", val_start)
         match close_opt {
             .Some(close) => return .Some(body[val_start..close].clone()),
             .None => {}
@@ -1312,7 +1312,7 @@ priv fn pin_dev_pnpm_versions(text: str) -> Vec<str> {
             continue
         }
         let val_start: u64 = needle.len()
-        let close_opt: Option<u64> = pin_find_sub(body.clone(), "\"".clone(), val_start)
+        let close_opt: Option<u64> = pin_find_sub(body.clone(), "\"", val_start)
         match close_opt {
             .Some(close) => {
                 let mut_k: u64 = close + 1u64
@@ -1374,7 +1374,7 @@ priv fn pin_has_action_pin_step(text: str) -> bool {
 }
 
 /// Runs the full repo-wide pin consistency check; returns the success line or all errors.
-pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
+priv fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
     let errors: Vec<str> = []
     let mut_pin = PinValues {
         version: .None,
@@ -1427,7 +1427,7 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
                 continue
             }
         }
-        for name in ["BLOOD_VERSION".clone(), "BLOOD_SHA256_AMD64".clone(), "BLOOD_SHA256_ARM64".clone()] {
+        for name in ["BLOOD_VERSION", "BLOOD_SHA256_AMD64", "BLOOD_SHA256_ARM64"] {
             let n: u64 = pin_arg_usage_lines(text.clone(), name.clone())
             let k: u64 = 0u64
             while k < n {
@@ -1435,7 +1435,7 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
                 k += 1u64
             }
         }
-        let expected_pin: str = if rel == "Dockerfile" { "tools/blood/toolchain.env".clone() } else { "toolchain.env".clone() }
+        let expected_pin: str = if rel == "Dockerfile" { "tools/blood/toolchain.env" } else { "toolchain.env" }
         if !pin_has_copy_line(text.clone(), expected_pin.clone()) {
             errors.push("${rel} must COPY ${expected_pin} into the image")
         }
@@ -1444,10 +1444,10 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
         }
     }
 
-    let justfile_path: str = pin_join_path(root, "justfile".clone())
+    let justfile_path: str = pin_join_path(root, "justfile")
     match pin_read_text_opt(justfile_path) {
         .Some(text) => {
-            if !pin_has_non_comment_reference(text, "tools/blood/toolchain.env".clone()) {
+            if !pin_has_non_comment_reference(text, "tools/blood/toolchain.env") {
                 errors.push("justfile must reference tools/blood/toolchain.env")
             }
         }
@@ -1476,7 +1476,7 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
         }
     }
 
-    let dev_script_path: str = pin_join_path(root, "scripts/dev.sh".clone())
+    let dev_script_path: str = pin_join_path(root, "scripts/dev.sh")
     let dev_script_exists: bool = pin_is_file(dev_script_path)
     if dev_script_exists {
         let dev_text: str = pin_read_dev_shell(root.clone())
@@ -1491,7 +1491,7 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
     }
 
     let mut_pnpm_version: Option<str> = .None
-    let package_json_path: str = pin_join_path(root, "package.json".clone())
+    let package_json_path: str = pin_join_path(root, "package.json")
     match pin_read_text_opt(package_json_path) {
         .None => errors.push("missing package.json"),
         .Some(text) => match pin_package_manager_version(text) {
@@ -1502,10 +1502,10 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
     let mut_pnpm_version = mut_pnpm_version
     match mut_pnpm_version.clone() {
         .Some(pnpm_version) => {
-            let dockerfile_path: str = pin_join_path(root, "Dockerfile".clone())
+            let dockerfile_path: str = pin_join_path(root, "Dockerfile")
             match pin_read_text_opt(dockerfile_path) {
                 .Some(docker_text) => {
-                    let values: Vec<str> = pin_arg_assignment_values(docker_text, "PNPM_VERSION".clone())
+                    let values: Vec<str> = pin_arg_assignment_values(docker_text, "PNPM_VERSION")
                     if values.len() == 0u64 {
                         errors.push("Dockerfile must declare ARG PNPM_VERSION=<version> matching package.json")
                     }
@@ -1567,10 +1567,10 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
         }
     }
 
-    let dockerfile_path: str = pin_join_path(root, "Dockerfile".clone())
+    let dockerfile_path: str = pin_join_path(root, "Dockerfile")
     match pin_read_text_opt(dockerfile_path) {
         .Some(docker_text) => {
-            let pnpm_shas: Vec<str> = pin_arg_assignment_values(docker_text.clone(), "PNPM_SHA256".clone())
+            let pnpm_shas: Vec<str> = pin_arg_assignment_values(docker_text.clone(), "PNPM_SHA256")
             if pnpm_shas.len() == 0u64 {
                 errors.push("Dockerfile must declare ARG PNPM_SHA256=<digest> matching ${NODE_TOOLCHAIN_REL}")
             }
@@ -1621,7 +1621,7 @@ pub fn pin_check_report(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
     }
     let version: str = match mut_pin.version {
         .Some(v) => v,
-        .None => "".clone(),
+        .None => "",
     }
     .Ok("zerodeck-release pin: ok (Blood ${version})")
 }
@@ -1657,7 +1657,7 @@ priv fn pin_walk_suffix_files(
     let items_opt: Option<Vec<std.sys.DirEntry>> = try {
         .Some(std.sys.Fs.list(full_dir.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
     let items = match items_opt {
         .Some(v) => v,
@@ -1674,7 +1674,7 @@ priv fn pin_walk_suffix_files(
         let st_opt: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.lstat(full.clone())?)
         } catch {
-            _ => .None
+            std.sys.IoError { .. } => .None
         }
         match st_opt {
             .Some(st) => {
@@ -1699,22 +1699,22 @@ priv fn pin_collect_allowlist(root: str) -> Vec<str> needs { std.sys.Fs } {
             out.push(rel.clone())
         }
     }
-    pin_walk_suffix_files(root.clone(), "docs".clone(), [".md".clone()], mut out)
+    pin_walk_suffix_files(root.clone(), "docs", [".md"], mut out)
     pin_walk_suffix_files(
         root.clone(),
-        "website/src".clone(),
-        [".astro".clone(), ".ts".clone(), ".tsx".clone()],
+        "website/src",
+        [".astro", ".ts", ".tsx"],
         mut out,
     )
     pin_walk_suffix_files(
         root.clone(),
-        ".github".clone(),
-        [".yml".clone(), ".yaml".clone(), ".md".clone()],
+        ".github",
+        [".yml", ".yaml", ".md"],
         mut out,
     )
-    if pin_is_file(pin_join_path(root, "Dockerfile".clone())) {
-        if !pin_contains_str(out.view_of(), "Dockerfile".clone()) {
-            out.push("Dockerfile".clone())
+    if pin_is_file(pin_join_path(root, "Dockerfile")) {
+        if !pin_contains_str(out.view_of(), "Dockerfile") {
+            out.push("Dockerfile")
         }
     }
     let filtered: Vec<str> = []
@@ -1747,7 +1747,7 @@ priv fn pin_scan_leftovers_dir(
     let items_opt: Option<Vec<std.sys.DirEntry>> = try {
         .Some(std.sys.Fs.list(full_dir.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
     let items = match items_opt {
         .Some(v) => v,
@@ -1764,7 +1764,7 @@ priv fn pin_scan_leftovers_dir(
         let st_opt: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.lstat(full.clone())?)
         } catch {
-            _ => .None
+            std.sys.IoError { .. } => .None
         }
         let st = match st_opt {
             .Some(v) => v,
@@ -1822,7 +1822,7 @@ priv fn pin_scan_leftovers_dir(
 
 priv fn pin_scan_leftovers(root: str, old_version: str, planned: [(str, str)]) -> Vec<(str, u64)> needs { std.sys.Fs } {
     let out: Vec<(str, u64)> = []
-    pin_scan_leftovers_dir(root, "".clone(), old_version, planned, mut out)
+    pin_scan_leftovers_dir(root, "", old_version, planned, mut out)
     let sorted: Vec<(str, u64)> = out
     sorted.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering {
         std.text.cmp(a.0, b.0)
@@ -1908,13 +1908,13 @@ priv fn pin_upgrade_notes_and_rewrite(
         std.text.cmp(a.0, b.0)
     })
     for pair in sorted_counts {
-        let noun: str = if pair.1 == 1u64 { "replacement".clone() } else { "replacements".clone() }
+        let noun: str = if pair.1 == 1u64 { "replacement" } else { "replacements" }
         stdout_lines.push("  ${pair.0} (${pair.1} ${noun})")
     }
     if leftovers.len() > 0u64 {
         stdout_lines.push("review these leftovers (outside the allowlist; update or regenerate):")
         for pair in leftovers {
-            let noun: str = if pair.1 == 1u64 { "occurrence".clone() } else { "occurrences".clone() }
+            let noun: str = if pair.1 == 1u64 { "occurrence" } else { "occurrences" }
             stdout_lines.push("  ${pair.0}: ${pair.1} ${noun}")
         }
     } else {
@@ -1944,7 +1944,7 @@ priv fn pin_upgrade_notes_and_rewrite(
     .Ok(PinCommandResult { exit_code: 0u8, stdout: stdout_lines, stderr: stderr_lines.clone() })
 }
 
-pub fn pin_run_upgrade(root: str, opts: UpgradeOptions) -> Result<PinCommandResult, str>
+priv fn pin_run_upgrade(root: str, opts: UpgradeOptions) -> Result<PinCommandResult, str>
     needs {
         std.sys.Fs,
         std.sys.Net,
@@ -2039,10 +2039,10 @@ pub fn pin_run_upgrade(root: str, opts: UpgradeOptions) -> Result<PinCommandResu
     if mut_amd is .None || mut_arm is .None {
         let missing: Vec<str> = []
         if mut_amd is .None {
-            missing.push("x86_64".clone())
+            missing.push("x86_64")
         }
         if mut_arm is .None {
-            missing.push("aarch64".clone())
+            missing.push("aarch64")
         }
         return .Err("SHA256SUMS has no digest for Blood ${new_version} linux ${std.text.join(missing, "/")} tarball")
     }
@@ -2150,11 +2150,11 @@ priv fn pin_is_blood_repo_url(url: str) -> bool {
 }
 
 /// Parses every `LockedDep { ... }` block from `package.lock` text.
-pub fn pin_parse_package_lock(text: str) -> Result<Vec<LockedDep>, str> {
+priv fn pin_parse_package_lock(text: str) -> Result<Vec<LockedDep>, str> {
     let deps: Vec<LockedDep> = []
     let mut_pos: u64 = 0u64
     while mut_pos < text.len() {
-        let hit_opt: Option<u64> = pin_find_sub(text.clone(), "LockedDep".clone(), mut_pos)
+        let hit_opt: Option<u64> = pin_find_sub(text.clone(), "LockedDep", mut_pos)
         let hit = match hit_opt {
             .Some(v) => v,
             .None => break,
@@ -2168,7 +2168,7 @@ pub fn pin_parse_package_lock(text: str) -> Result<Vec<LockedDep>, str> {
             continue
         }
         let body_start: u64 = mut_after + 1u64
-        let close_opt: Option<u64> = pin_find_sub(text.clone(), "}".clone(), body_start)
+        let close_opt: Option<u64> = pin_find_sub(text.clone(), "}", body_start)
         let close = match close_opt {
             .Some(v) => v,
             .None => break,
@@ -2192,7 +2192,7 @@ priv fn pin_locked_field(body: str, field: str) -> Option<str> {
             }
             if mut_j < trim_left.len() && trim_left.byte(mut_j) == 34u8 {
                 let start: u64 = mut_j + 1u64
-                let close_opt: Option<u64> = pin_find_sub(trim_left.clone(), "\"".clone(), start)
+                let close_opt: Option<u64> = pin_find_sub(trim_left.clone(), "\"", start)
                 match close_opt {
                     .Some(close) => return .Some(trim_left[start..close].clone()),
                     .None => return .None,
@@ -2204,13 +2204,13 @@ priv fn pin_locked_field(body: str, field: str) -> Option<str> {
 }
 
 priv fn pin_parse_locked_dep_body(body: str) -> Result<LockedDep, str> {
-    let name_opt: Option<str> = pin_locked_field(body.clone(), "name".clone())
+    let name_opt: Option<str> = pin_locked_field(body.clone(), "name")
     let .Some(name) = name_opt else { return .Err("${PACKAGE_LOCK_REL} entry is missing name") }
-    let url_opt: Option<str> = pin_locked_field(body.clone(), "url".clone())
+    let url_opt: Option<str> = pin_locked_field(body.clone(), "url")
     let .Some(url) = url_opt else { return .Err("${PACKAGE_LOCK_REL} entry is missing url") }
-    let commit_opt: Option<str> = pin_locked_field(body.clone(), "commit".clone())
+    let commit_opt: Option<str> = pin_locked_field(body.clone(), "commit")
     let .Some(commit) = commit_opt else { return .Err("${PACKAGE_LOCK_REL} entry is missing commit") }
-    let hash_opt: Option<str> = pin_locked_field(body, "hash".clone())
+    let hash_opt: Option<str> = pin_locked_field(body, "hash")
     let .Some(hash) = hash_opt else { return .Err("${PACKAGE_LOCK_REL} entry is missing hash") }
     .Ok(LockedDep { name, url, commit, hash })
 }
@@ -2220,7 +2220,7 @@ priv fn pin_rewrite_license_source(source: str, new_commit: str) -> (str, u64) {
     let count: u64 = 0u64
     let i: u64 = 0u64
     while i < source.len() {
-        if pin_starts_at(source, i, "at commit".clone()) {
+        if pin_starts_at(source, i, "at commit") {
             let mut_j: u64 = i + 9u64
             let ws_start: u64 = mut_j
             while mut_j < source.len() && pin_is_ws_byte(source.byte(mut_j)) {
@@ -2241,7 +2241,7 @@ priv fn pin_rewrite_license_source(source: str, new_commit: str) -> (str, u64) {
 }
 
 /// Mirrors Blood dependency commits/hashes from `package.lock` into `package-licenses.json`.
-pub fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommandResult, str> needs { std.sys.Fs } {
+priv fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommandResult, str> needs { std.sys.Fs } {
     let lock_path: str = pin_join_path(root.clone(), PACKAGE_LOCK_REL.clone())
     let licenses_path: str = pin_join_path(root, LICENSES_REL.clone())
     if !pin_is_file(lock_path.clone()) {
@@ -2290,7 +2290,7 @@ pub fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommand
         .Some(v) => v,
         .None => return .Err("${LICENSES_REL} is missing a packages object"),
     }
-    let mut_license_source: str = match pin_json_str_field(top.clone(), "license_source".clone()) {
+    let mut_license_source: str = match pin_json_str_field(top.clone(), "license_source") {
         .Some(s) => s,
         .None => return .Err("${LICENSES_REL} is missing a license_source string"),
     }
@@ -2318,23 +2318,23 @@ pub fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommand
         if !pin_contains_str(commits.view_of(), commit.clone()) {
             commits.push(commit.clone())
         }
-        let old_commit: Option<str> = pin_json_str_field(mut_entry.clone(), "commit".clone())
+        let old_commit: Option<str> = pin_json_str_field(mut_entry.clone(), "commit")
         let commit_same: bool = match old_commit {
             .Some(v) => v == commit,
             .None => false,
         }
         if !commit_same {
-            mut_entry = pin_json_set(mut_entry, "commit".clone(), std.json.Value.Str { value: commit.clone() })
+            mut_entry = pin_json_set(mut_entry, "commit", std.json.Value.Str { value: commit.clone() })
             mut_commit_updates += 1u64
         }
         let lock_hash: str = dep.hash.clone()
         if lock_hash.len() > 0u64 && !lock_hash.starts_with("blake3:") {
             return .Err("${PACKAGE_LOCK_REL} ${dep.name} hash must start with 'blake3:': '${lock_hash}'")
         }
-        let recorded_opt: Option<str> = pin_json_str_field(mut_entry.clone(), "hash".clone())
+        let recorded_opt: Option<str> = pin_json_str_field(mut_entry.clone(), "hash")
         let recorded_display: str = match recorded_opt.clone() {
             .Some(v) => v,
-            .None => "None".clone(),
+            .None => "None",
         }
         let hash_same: bool = match recorded_opt {
             .Some(v) => v == lock_hash,
@@ -2343,7 +2343,7 @@ pub fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommand
         if lock_hash.starts_with("blake3:") && !hash_same {
             mut_mismatches.push((dep.name.clone(), recorded_display, lock_hash.clone()))
             if force_hashes {
-                mut_entry = pin_json_set(mut_entry, "hash".clone(), std.json.Value.Str { value: lock_hash.clone() })
+                mut_entry = pin_json_set(mut_entry, "hash", std.json.Value.Str { value: lock_hash.clone() })
                 mut_hash_updates += 1u64
             }
         }
@@ -2368,8 +2368,8 @@ pub fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommand
         return .Err("${LICENSES_REL} license_source does not contain an 'at commit <sha>' reference")
     }
     mut_license_source = updated_source
-    let mut_top: std.json.Value = pin_json_set(top, "license_source".clone(), std.json.Value.Str { value: mut_license_source.clone() })
-    mut_top = pin_json_set(mut_top, "packages".clone(), mut_packages.clone())
+    let mut_top: std.json.Value = pin_json_set(top, "license_source", std.json.Value.Str { value: mut_license_source.clone() })
+    mut_top = pin_json_set(mut_top, "packages", mut_packages.clone())
     let new_json: str = pin_json_pretty(mut_top)
     let stdout_lines: Vec<str> = []
     if new_json != old_json_text {
@@ -2468,7 +2468,7 @@ priv fn pin_show_result(root: str, field: Option<str>) -> Result<PinCommandResul
 }
 
 /// Executes one `zerodeck-release pin ...` invocation.
-pub fn pin_command(args: [str], default_root: str) -> PinCommandResult
+priv fn pin_command(args: [str], default_root: str) -> PinCommandResult
     needs {
         std.sys.Fs,
         std.sys.Net,
@@ -2488,13 +2488,13 @@ pub fn pin_command(args: [str], default_root: str) -> PinCommandResult
         tail.push(args[idx].clone())
         idx += 1u64
     }
-    let root: str = match pin_flag_value(tail.view_of(), "--repo-root".clone()) {
+    let root: str = match pin_flag_value(tail.view_of(), "--repo-root") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => default_root.clone(),
         .Err(msg) => return pin_usage_error(msg),
     }
     if sub == "show" {
-        let positionals: Vec<str> = pin_positionals(tail.view_of(), ["--repo-root".clone()])
+        let positionals: Vec<str> = pin_positionals(tail.view_of(), ["--repo-root"])
         if positionals.len() > 1u64 {
             return pin_usage_error("unrecognized arguments: ${positionals[1u64]}")
         }
@@ -2530,32 +2530,32 @@ pub fn pin_command(args: [str], default_root: str) -> PinCommandResult
     }
     if sub == "upgrade" {
         let positionals: Vec<str> = pin_positionals(tail.view_of(), [
-            "--repo-root".clone(),
-            "--sha256-amd64".clone(),
-            "--sha256-arm64".clone(),
-            "--commit".clone(),
-            "--sums-file".clone(),
+            "--repo-root",
+            "--sha256-amd64",
+            "--sha256-arm64",
+            "--commit",
+            "--sums-file",
         ])
         if positionals.len() != 1u64 {
             return pin_usage_error("usage: zerodeck-release pin upgrade <version> [options]")
         }
-        let sha_amd: Option<str> = match pin_flag_value(tail.view_of(), "--sha256-amd64".clone()) {
+        let sha_amd: Option<str> = match pin_flag_value(tail.view_of(), "--sha256-amd64") {
             .Ok(v) => v,
             .Err(msg) => return pin_usage_error(msg),
         }
-        let sha_arm: Option<str> = match pin_flag_value(tail.view_of(), "--sha256-arm64".clone()) {
+        let sha_arm: Option<str> = match pin_flag_value(tail.view_of(), "--sha256-arm64") {
             .Ok(v) => v,
             .Err(msg) => return pin_usage_error(msg),
         }
-        let commit: Option<str> = match pin_flag_value(tail.view_of(), "--commit".clone()) {
+        let commit: Option<str> = match pin_flag_value(tail.view_of(), "--commit") {
             .Ok(v) => v,
             .Err(msg) => return pin_usage_error(msg),
         }
-        let sums_file: Option<str> = match pin_flag_value(tail.view_of(), "--sums-file".clone()) {
+        let sums_file: Option<str> = match pin_flag_value(tail.view_of(), "--sums-file") {
             .Ok(v) => v,
             .Err(msg) => return pin_usage_error(msg),
         }
-        let dry_run: bool = arg_present(tail.view_of(), "--dry-run".clone())
+        let dry_run: bool = arg_present(tail.view_of(), "--dry-run")
         let opts = UpgradeOptions {
             version: positionals[0u64].clone(),
             sha256_amd64: sha_amd,
@@ -2570,7 +2570,7 @@ pub fn pin_command(args: [str], default_root: str) -> PinCommandResult
         }
     }
     if sub == "sync-licenses" {
-        let force_hashes: bool = arg_present(tail.view_of(), "--force-hashes".clone())
+        let force_hashes: bool = arg_present(tail.view_of(), "--force-hashes")
         return match pin_run_sync_licenses(root, force_hashes) {
             .Ok(r) => r,
             .Err(msg) => pin_error_result(msg),

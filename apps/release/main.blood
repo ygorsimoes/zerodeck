@@ -6,7 +6,7 @@
 namespace release
 
 /// Default GitHub repository slug when neither `--repo` nor `GITHUB_REPOSITORY` is set.
-pub const DEFAULT_REPO: str = "ygorsimoes/zerodeck"
+priv const DEFAULT_REPO: str = "ygorsimoes/zerodeck"
 
 /// Parsed global options shared by every `zerodeck-release` subcommand.
 pub struct GlobalOpts {
@@ -47,16 +47,16 @@ priv fn main_run() needs {
     std.sys.Random,
 } {
     let raw = std.os.args()
-    let repo_default: str = env_first(["GITHUB_REPOSITORY".clone()], DEFAULT_REPO.clone())
-    let api_default: str = env_first(["ZERODECK_API_BASE".clone(), "GITHUB_API_URL".clone()], DEFAULT_API_BASE.clone())
+    let repo_default: str = env_first(["GITHUB_REPOSITORY"], DEFAULT_REPO.clone())
+    let api_default: str = env_first(["ZERODECK_API_BASE", "GITHUB_API_URL"], DEFAULT_API_BASE.clone())
     let upload_default: Option<str> = match std.sys.Env.var("ZERODECK_UPLOAD_BASE") {
         .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
         .None => .None,
     }
-    let gh_default: str = env_first(["GH_BIN".clone(), "ZERODECK_GH_BIN".clone()], "gh".clone())
+    let gh_default: str = env_first(["GH_BIN", "ZERODECK_GH_BIN"], "gh")
     let defaults = GlobalOpts {
         repo: repo_default,
-        root: ".".clone(),
+        root: ".",
         api_base: api_default,
         upload_base: upload_default,
         gh_bin: gh_default,

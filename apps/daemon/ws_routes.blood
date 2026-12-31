@@ -2,7 +2,7 @@
 namespace daemon
 
 /// Renders a boolean as the JSON literal `true` or `false`.
-pub fn json_bool(b: bool) -> str {
+priv fn json_bool(b: bool) -> str {
     if b { "true" } else { "false" }
 }
 
@@ -87,7 +87,7 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
 /// Sets dotted `key` to the parsed `value_json` in `settings_json` and returns the encoded updated
 /// object, creating nested objects as needed. Rejects invalid dotted paths or JSON and treats a
 /// non-object existing document as `{}`; unlike `settings_set`, it does not reject managed keys.
-pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
+priv fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
     let .Ok(segments) = inventory.parse_dotted_segments(key) else {
         return .Err("invalid setting: `${key}`")
     }
@@ -109,10 +109,10 @@ pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Resul
 }
 
 /// Removes a top-level key from the settings object (used to retire legacy managed keys).
-pub fn settings_remove_top_key(settings_json: str, key: str) -> str {
+priv fn settings_remove_top_key(settings_json: str, key: str) -> str {
     let root = match (try std.json.Value.parse(settings_json)) {
         .Ok(v) => v,
-        .Err(_) => return "{}".clone(),
+        .Err(_) => return "{}",
     }
     if root is .Object { keys, values } {
         let ob = std.json.object()
@@ -123,7 +123,7 @@ pub fn settings_remove_top_key(settings_json: str, key: str) -> str {
         }
         return std.json.encode(ob.finish())
     }
-    "{}".clone()
+    "{}"
 }
 
 priv fn settings_set(settings_json: str, key: str, value: std.json.Value) -> Result<str, str> {
@@ -223,7 +223,7 @@ priv fn parse_plan_id_arg(args_json: str) -> Result<str, (str, str)> {
 
 /// Dispatches the non-RPC routes among the 25 frozen WS routes. Returns either the JSON result
 /// text or a wire `(error_name, message)` pair.
-pub fn dispatch_route(
+priv fn dispatch_route(
     mut coord: CallCoordinator,
     route: str,
     args_json: str,

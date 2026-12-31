@@ -6,7 +6,7 @@
 namespace zerodeck_cli
 
 /// Returns the completion script for `shell`.
-pub fn completion_script(shell: Shell) -> str {
+priv fn completion_script(shell: Shell) -> str {
     match shell {
         .Bash => cli.complete(zerodeck_spec(EnvDefaults.default()), .Bash),
         .Zsh => cli.complete(zerodeck_spec(EnvDefaults.default()), .Zsh),

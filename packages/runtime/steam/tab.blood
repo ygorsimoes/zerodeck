@@ -68,7 +68,7 @@ priv fn is_ipv4_loopback(host: [u8]) -> bool {
 }
 
 /// Returns `true` when `raw` is a loopback `ws://` URL without userinfo.
-pub fn is_loopback_ws_url(raw: str) -> bool {
+priv fn is_loopback_ws_url(raw: str) -> bool {
     let buf = std.bytes.Bytes.new()
     buf.push_str(raw)
     let bytes = buf.view_of()

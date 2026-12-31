@@ -2,7 +2,7 @@
 namespace daemon
 
 /// Structured log event emitted for a fatal HTTP/WS reactor failure.
-pub const EVENT_REACTOR_FATAL: str = "reactor.fatal"
+priv const EVENT_REACTOR_FATAL: str = "reactor.fatal"
 
 /// Why the daemon's HTTP/WS reactor loop exited.
 ///
@@ -157,10 +157,10 @@ priv fn stop_runtime_leftover_within_logged(
     }
     let DaemonRuntimeState { coord, workers, watch: _ } = move st
     if fatal_http {
-        coord.counters.record_reactor_fatal("http".clone())
+        coord.counters.record_reactor_fatal("http")
     }
     if fatal_ws {
-        coord.counters.record_reactor_fatal("ws".clone())
+        coord.counters.record_reactor_fatal("ws")
     }
     coord.counters.record_ws_rejections(
         ws_connection_rejected,

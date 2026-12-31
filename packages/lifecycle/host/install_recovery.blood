@@ -55,7 +55,7 @@ pub fn journal_paths_for(
 /// A readable but different/non-canonical marker is not a commit proof, so failure restores the
 /// journal exactly like `journal.restore`; when the marker matches, the committed state is
 /// preserved even if cleanup failed.
-pub fn on_failure(
+priv fn on_failure(
     stage: InstallStage,
     tx_journal: Option<journal.Journal>,
     commit_marker: Option<str>,

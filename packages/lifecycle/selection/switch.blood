@@ -6,7 +6,7 @@ namespace selection
 ///
 /// If a preview session is already active, the ORIGINAL anchor, anchor_host, and
 /// anchor_host_backup are preserved so offline `switch_back` still returns to the real release.
-pub fn preview_switch(
+priv fn preview_switch(
     state: SelectionState,
     entry: PreviewEntry,
     expected_baseline: Option<str>,
@@ -101,7 +101,7 @@ pub fn preview_switch(
 
 /// Commits the pending transaction into `confirmed`, rotating rollback and managing preview
 /// entry/exit.
-pub fn commit_pending(state: SelectionState) -> SelectionState {
+priv fn commit_pending(state: SelectionState) -> SelectionState {
     let .Some(pending) = state.pending else {
         return state.clone()
     }
@@ -212,7 +212,7 @@ pub fn commit_pending(state: SelectionState) -> SelectionState {
 }
 
 /// Abandons an interrupted pending transaction without changing confirmed, rollback, or preview.
-pub fn revert_pending(state: SelectionState) -> SelectionState {
+priv fn revert_pending(state: SelectionState) -> SelectionState {
     SelectionState {
         schema: state.schema,
         confirmed: state.confirmed.clone(),
@@ -228,7 +228,7 @@ pub fn revert_pending(state: SelectionState) -> SelectionState {
 }
 
 /// Advances the active generation and records the new selection.
-pub fn bump(
+priv fn bump(
     state: SelectionState,
     new_generation: str,
     next_selection: trust.Selection,
@@ -275,7 +275,7 @@ pub fn bump(
 
 /// Offline `switch_back`: restores the saved anchor generation, selection and (for `Full`
 /// previews) the anchor host identity (ADR 0018, ADR 0019).
-pub fn switch_back(state: SelectionState) -> SwitchOutcome {
+priv fn switch_back(state: SelectionState) -> SwitchOutcome {
     match state.preview {
         .Some(session) => {
             let .Some(anchor) = session.anchor else {

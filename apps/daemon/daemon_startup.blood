@@ -9,7 +9,7 @@ priv struct ProbeIdentity {
 
 priv fn filepicker_roots_for(cfg: DaemonConfig) -> Vec<str> {
     let roots = Vec.new<str>()
-    let candidates: [str; 3] = [cfg.user_home.clone(), "/run/media".clone(), cfg.unprivileged_path.clone()]
+    let candidates: [str; 3] = [cfg.user_home.clone(), "/run/media", cfg.unprivileged_path.clone()]
     for candidate in candidates {
         if candidate.len() == 0u64 {
             continue
@@ -32,7 +32,7 @@ priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
     let text: str = try {
         std.sys.Fs.read_text(path)?.clone()
     } catch {
-        _ => return "{}"
+        std.sys.IoError { .. } | std.Malformed { .. } => return "{}"
     }
     match (try std.json.Value.parse(text)) {
         .Ok(v) => if v is .Object { .. } { std.json.encode(v) } else { "{}" },
@@ -95,7 +95,7 @@ priv fn persist_settings_if_dirty(
 }
 
 /// Formats the daemon startup log line including resolved frontend/python/update paths.
-pub fn startup_log_line(
+priv fn startup_log_line(
     version: str,
     plugins_dir: str,
     discovered: u64,
@@ -107,7 +107,7 @@ pub fn startup_log_line(
 ) -> str {
     let frontend_label = match frontend_dir {
         .Some(d) => d,
-        .None => "none".clone(),
+        .None => "none",
     }
     "zerodeckd starting version=${version} plugins_dir=${plugins_dir} discovered=${discovered} python_host_ready=${python_host_ready} frontend_dir=${frontend_label} frontend_ready=${frontend_ready} python_host_dir=${python_host_dir} update_root=${update_root}"
 }
@@ -258,7 +258,7 @@ priv fn resolve_probe_identity(cfg: DaemonConfig) -> ProbeIdentity needs { std.s
 priv fn check_frontend_readiness(frontend_dir: Option<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let frontend_dir_label = match frontend_dir.clone() {
         .Some(d) => d,
-        .None => "none".clone(),
+        .None => "none",
     }
     let frontend_ready = match frontend_dir.clone() {
         .Some(dir) => (try std.sys.Fs.exists("${dir}/index.js")) is .Ok(true),

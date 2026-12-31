@@ -10,22 +10,22 @@
 namespace archives
 
 /// Local file header signature (`PK\x03\x04`).
-pub const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
 /// Central directory header signature (`PK\x01\x02`).
-pub const ZIP_SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const ZIP_SIG_CENTRAL: u32 = 0x0201_4b50u32
 /// End-of-central-directory record signature (`PK\x05\x06`).
-pub const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
 
 /// Remote plugin ZIP download limit (128 MiB).
 pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 /// Maximum entries accepted in a plugin archive.
-pub const DEFAULT_MAX_ENTRIES: u64 = 10_000u64
+priv const DEFAULT_MAX_ENTRIES: u64 = 10_000u64
 /// Maximum total uncompressed bytes across all entries (512 MiB).
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 /// Per-entry declared uncompressed size limit (64 MiB).
-pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const DEFAULT_MAX_ENTRY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 /// `pkg/zip` reference ceiling (16,384 entries); kept as a named constant for parity checks.
-pub const PKG_ZIP_REFERENCE_MAX_ENTRIES: u64 = 16_384u64
+priv const PKG_ZIP_REFERENCE_MAX_ENTRIES: u64 = 16_384u64
 
 /// Knobs for `ZipReader`; defaults match the project limits above.
 @derive(Eq, Show, Copy)
@@ -109,7 +109,7 @@ pub struct ZipLocalHeader {
 
 /// Finds and validates the end-of-central-directory record in `tail` (the last at most
 /// 22 + 65,535 bytes of the archive). `file_size` is the full descriptor size.
-pub fn parse_eocd(tail: [u8], file_size: u64, limits: ZipLimits) -> Result<ZipEocd, ZipError> {
+priv fn parse_eocd(tail: [u8], file_size: u64, limits: ZipLimits) -> Result<ZipEocd, ZipError> {
     if file_size > limits.max_archive_bytes {
         return .Err(.ArchiveTooLarge { size: file_size, max: limits.max_archive_bytes })
     }
@@ -175,7 +175,7 @@ priv fn unsupported_flags(flags: u16) -> bool {
 /// Parses and validates every central-directory header without touching entry payloads.
 /// Duplicate names are accepted here (matching the pre-Blood ZIP reader); TAR release staging
 /// rejects duplicates instead.
-pub fn parse_central_directory(cd: [u8], eocd: ZipEocd, limits: ZipLimits) -> Result<Vec<ZipEntry>, ZipError> {
+priv fn parse_central_directory(cd: [u8], eocd: ZipEocd, limits: ZipLimits) -> Result<Vec<ZipEntry>, ZipError> {
     let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(eocd.entries)
     let pos: u64 = 0u64
     let declared_total: u64 = 0u64
@@ -277,7 +277,7 @@ pub fn parse_central_directory(cd: [u8], eocd: ZipEocd, limits: ZipLimits) -> Re
 
 /// Cross-checks the 30-byte local fixed header against its central-directory record.
 /// Data-descriptor local headers (bit 3) may carry zero CRC/sizes or repeat the central values.
-pub fn validate_local_header(header: [u8], central: ZipEntry) -> Result<ZipLocalHeader, ZipError> {
+priv fn validate_local_header(header: [u8], central: ZipEntry) -> Result<ZipLocalHeader, ZipError> {
     if header.len < 30u64 {
         return .Err(.Truncated)
     }
@@ -314,7 +314,7 @@ pub fn validate_local_header(header: [u8], central: ZipEntry) -> Result<ZipLocal
 }
 
 /// True when the local header's raw name bytes equal the central directory's raw UTF-8 name.
-pub fn local_name_matches(local_name: [u8], raw_name: str) -> bool {
+priv fn local_name_matches(local_name: [u8], raw_name: str) -> bool {
     let expected: [u8] = raw_name
     if local_name.len != expected.len {
         return false

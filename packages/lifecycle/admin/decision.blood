@@ -48,7 +48,7 @@ pub fn Phase.as_str(phase: Phase) -> str {
 ///
 /// Active phases are exactly the non-idle, non-terminal progress phases shared by the
 /// controller and the daemon projection.
-pub fn is_active(phase: Phase) -> bool {
+priv fn is_active(phase: Phase) -> bool {
     match phase {
         .Checking | .Downloading | .Verifying | .Applying | .Reconnecting => true,
         .Idle | .Succeeded | .Failed | .RolledBack => false,
@@ -56,7 +56,7 @@ pub fn is_active(phase: Phase) -> bool {
 }
 
 /// Whether a phase is terminal and must never reopen.
-pub fn is_terminal(phase: Phase) -> bool {
+priv fn is_terminal(phase: Phase) -> bool {
     match phase {
         .Succeeded | .Failed | .RolledBack => true,
         .Idle | .Checking | .Downloading | .Verifying | .Applying | .Reconnecting => false,
@@ -98,7 +98,7 @@ pub fn OperationState.new(
 
 /// Inputs for one pure operation transition.
 @derive(Eq)
-pub enum OperationEvent {
+priv enum OperationEvent {
     Checking,
     Downloading,
     Verifying,
@@ -112,14 +112,14 @@ pub enum OperationEvent {
 
 /// Typed refusal of an invalid transition.
 @derive(Eq)
-pub enum DecisionError {
+priv enum DecisionError {
     Terminal { phase: Phase },
     InvalidProgress { percent: u8 },
     MissingTerminalReason,
 }
 
 /// Stable machine-readable code for tests and status reports.
-pub fn DecisionError.code(err: DecisionError) -> str {
+priv fn DecisionError.code(err: DecisionError) -> str {
     match err {
         .Terminal { .. } => "terminal",
         .InvalidProgress { .. } => "invalid_progress",

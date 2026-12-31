@@ -19,7 +19,7 @@ pub struct ControllerDefaultsInput {
 
 /// Resolved controller path defaults.
 @derive(Eq)
-pub struct ControllerDefaults {
+priv struct ControllerDefaults {
     pub root: str,
     pub controller: str,
     pub homebrew: str,
@@ -43,34 +43,34 @@ priv fn ctl_join(base: str, child: str) -> str {
 }
 
 /// Resolves the controller root, controller executable and homebrew directory.
-pub fn resolve_controller_defaults(input: ControllerDefaultsInput) -> ControllerDefaults {
+priv fn resolve_controller_defaults(input: ControllerDefaultsInput) -> ControllerDefaults {
     let data_base: str = match ctl_nonempty(input.xdg_data_home) {
         .Some(v) => v,
         .None => if input.home.len > 0u64 {
-            ctl_join(input.home.clone(), ".local/share".clone())
+            ctl_join(input.home.clone(), ".local/share")
         } else {
-            "".clone()
+            ""
         },
     }
     let data_dir: str = if data_base.len > 0u64 {
-        ctl_join(data_base, "zerodeck".clone())
+        ctl_join(data_base, "zerodeck")
     } else {
-        "/home/.zerodeck".clone()
+        "/home/.zerodeck"
     }
     let managed: bool = input.managed_root_exists || input.euid == 0u32
     let dev_home: Option<str> = ctl_nonempty(input.dev_home)
     let root: str = match ctl_nonempty(input.update_root) {
         .Some(r) => r,
         .None => match dev_home.clone() {
-            .Some(dev) => ctl_join(dev, "update-root".clone()),
+            .Some(dev) => ctl_join(dev, "update-root"),
             .None => if managed { DEFAULT_ROOT.clone() } else { data_dir.clone() },
         },
     }
     let controller: str = match ctl_nonempty(input.controller) {
         .Some(c) => c,
         .None => match dev_home.clone() {
-            .Some(dev) => ctl_join(ctl_join(dev, "bin".clone()), "zerodeckctl".clone()),
-            .None => ctl_join(ctl_join(root.clone(), "bin".clone()), "zerodeckctl".clone()),
+            .Some(dev) => ctl_join(ctl_join(dev, "bin"), "zerodeckctl"),
+            .None => ctl_join(ctl_join(root.clone(), "bin"), "zerodeckctl"),
         },
     }
     let homebrew: str = match ctl_nonempty(input.unprivileged_path) {
@@ -84,10 +84,10 @@ pub fn resolve_controller_defaults(input: ControllerDefaultsInput) -> Controller
 }
 
 /// Resolves controller path defaults from the process environment and managed-root marker.
-pub fn load_controller_defaults() -> ControllerDefaults needs { std.sys.Env, std.sys.Fs } {
+priv fn load_controller_defaults() -> ControllerDefaults needs { std.sys.Env, std.sys.Fs } {
     let home: str = match std.sys.Env.var("HOME") {
         .Some(v) => v,
-        .None => "".clone(),
+        .None => "",
     }
     let euid: u32 = match std.os.current_euid() {
         .Some(uid) => uid,
@@ -110,7 +110,7 @@ pub fn load_controller_defaults() -> ControllerDefaults needs { std.sys.Env, std
 }
 
 /// Resolves the loopback daemon endpoint from ZERODECK_READY_URL, then ZERODECK_DEV_PORT.
-pub fn resolve_ready_url() -> str needs { std.sys.Env } {
+priv fn resolve_ready_url() -> str needs { std.sys.Env } {
     match ops_env_nonempty("ZERODECK_READY_URL") {
         .Some(v) => return v,
         .None => {}
@@ -120,7 +120,7 @@ pub fn resolve_ready_url() -> str needs { std.sys.Env } {
             let parsed: Result<u64, str> = try {
                 .Ok(std.num.parse_u64(raw.clone())?)
             } catch {
-                _ => .Err("invalid".clone())
+                _ => .Err("invalid")
             }
             match parsed {
                 .Ok(n) => if n >= 1u64 && n <= 65535u64 {
@@ -131,5 +131,5 @@ pub fn resolve_ready_url() -> str needs { std.sys.Env } {
         }
         .None => {}
     }
-    "http://127.0.0.1:1337".clone()
+    "http://127.0.0.1:1337"
 }

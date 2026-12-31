@@ -14,7 +14,7 @@ priv fn uninstall_journal_owned(
         .Ok(.None) => return .Ok(false),
         .Ok(.Some(st)) => {
             if st.kind is .Dir {
-                return .Err("install journal path is a directory".clone())
+                return .Err("install journal path is a directory")
             }
         }
         .Err(err) => return .Err("cannot inspect install journal: ${storage.io_error_detail(err)}"),
@@ -55,7 +55,7 @@ priv fn uninstall_journal_owned(
 /// Removes an installed plugin tree, its install journal/parked backups and optionally its data.
 /// Durable removals are verified and any failure is reported as `uninstall_partial_purge`; the
 /// catalog and settings stay unchanged so an idempotent retry can converge.
-pub fn uninstall_plugin_managed(
+priv fn uninstall_plugin_managed(
     mut coord: CallCoordinator,
     plugin_name: str,
     purge_data: bool,
@@ -153,11 +153,11 @@ pub fn uninstall_plugin_managed(
     }
     commit_prepared_strip(mut coord, prepared)
     if persisted_settings {
-        coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "".clone())
+        coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "")
     }
     remove_plugin_entry(mut coord, dir_name.clone())
     // In-flight RPCs are cancelled only after the durable purge, settings persistence, and catalog
     // removal committed so a partial purge failure leaves the plugin installed and responsive.
     coord.discard_and_queue_outputs(now_ns, plugin.name.clone())
-    .Ok("true".clone())
+    .Ok("true")
 }

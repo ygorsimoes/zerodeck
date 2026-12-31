@@ -8,11 +8,7 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")
-    try {
-        std.sys.Stdio.write_out(b.view_of())?
-    } catch {
-        std.sys.IoError { .. } => {}
-    }
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
 }
 
 priv fn emit_outcome(
@@ -27,18 +23,10 @@ priv fn emit_outcome(
         } else {
             outcome.stdout
         }
-        try {
-            std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
-        } catch {
-            std.sys.IoError { .. } => {}
-        }
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? ()
     }
     if outcome.stderr.len > 0u64 {
-        try {
-            std.sys.Stdio.write_err_bytes(std.bytes.of_str(outcome.stderr).view_of())?
-        } catch {
-            std.sys.IoError { .. } => {}
-        }
+        let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str(outcome.stderr).view_of()) ?? ()
     }
     match outcome.error_message {
         .Some(message) => {

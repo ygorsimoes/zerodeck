@@ -7,12 +7,12 @@
 namespace release
 
 /// Outcome of a docs-links check: one failure string per broken link or missing required path.
-pub struct DocsLinksReport {
+priv struct DocsLinksReport {
     pub failures: Vec<str>,
 }
 
 /// One link-like destination extracted from Markdown with its 1-based source line.
-pub struct DocsReference {
+priv struct DocsReference {
     pub line: u64,
     pub raw: str,
 }
@@ -161,7 +161,7 @@ priv fn dl_extract_html_attrs(
     mut refs: Vec<DocsReference>,
 ) {
     let masked: str = dl_mask_comments(fragment)
-    let attrs: [str; 3] = ["href".clone(), "src".clone(), "srcset".clone()]
+    let attrs: [str; 3] = ["href", "src", "srcset"]
     for attr in attrs {
         let search_from: u64 = 0u64
         loop {
@@ -447,7 +447,7 @@ priv fn dl_anchors_for_file(path: str) -> Vec<str> needs { std.sys.Fs } {
     let text: str = try {
         std.sys.Fs.read_text(path.clone())?
     } catch {
-        _ => return Vec.new<str>(),
+        std.sys.IoError { .. } | std.Malformed { .. } => return Vec.new<str>(),
     }
     dl_anchors_from_file_text(text)
 }
@@ -482,11 +482,7 @@ priv fn dl_normalize_path(path: str) -> str {
             if seg.len > 0u64 && seg != "." {
                 if seg == ".." {
                     if parts.len() > 0u64 {
-                        try {
-                            let _ = parts.pop()?
-                        } catch {
-                            std.NotFound { .. } => {}
-                        }
+                        let _ = parts.pop() ?? ""
                     }
                 } else {
                     parts.push(seg)
@@ -500,7 +496,7 @@ priv fn dl_normalize_path(path: str) -> str {
     if absolute {
         "/${joined}"
     } else if joined.len == 0u64 {
-        ".".clone()
+        "."
     } else {
         joined
     }
@@ -516,9 +512,9 @@ priv fn dl_parent_path(path: str) -> str {
         i += 1u64
     }
     if slash == path.len {
-        ".".clone()
+        "."
     } else if slash == 0u64 {
-        "/".clone()
+        "/"
     } else {
         path[0u64..slash].clone()
     }
@@ -528,7 +524,7 @@ priv fn dl_path_exists(path: str) -> bool needs { std.sys.Fs } {
     let res: Result<bool, std.sys.IoError> = try {
         .Ok(std.sys.Fs.exists(path.clone())?)
     } catch {
-        _ => return false,
+        std.sys.IoError { .. } => return false,
     }
     match res {
         .Ok(v) => v,
@@ -541,7 +537,7 @@ priv fn dl_resolve_target(joined: str) -> str needs { std.sys.Fs } {
         let res: Result<str, std.sys.IoError> = try {
             .Ok(std.sys.Fs.resolve(joined.clone())?)
         } catch {
-            _ => return dl_normalize_path(joined),
+            std.sys.IoError { .. } => return dl_normalize_path(joined),
         }
         match res {
             .Ok(v) => return v,
@@ -599,7 +595,7 @@ priv fn dl_collect_markdown(root: str, dir: str, rel: str, mut out: Vec<str>) ->
         let st = try {
             std.sys.Fs.lstat(full.clone())?
         } catch {
-            _ => continue
+            std.sys.IoError { .. } => continue
         }
         if st.kind is .Dir {
             dl_collect_markdown(root, full, child_rel, mut out)?
@@ -614,15 +610,15 @@ priv fn dl_split_url(raw: str) -> (bool, str, str) {
     // Returns (absolute, path, fragment).
     if raw.starts_with("//") {
         let rest: str = raw[2u64..raw.len].clone()
-        let slash: u64 = match dl_find_sub(rest.clone(), "/".clone(), 0u64) {
+        let slash: u64 = match dl_find_sub(rest.clone(), "/", 0u64) {
             .Some(p) => p,
             .None => rest.len,
         }
         if slash > 0u64 {
-            return (true, "".clone(), "".clone())
+            return (true, "", "")
         }
     }
-    match dl_find_sub(raw.clone(), ":".clone(), 0u64) {
+    match dl_find_sub(raw.clone(), ":", 0u64) {
         .Some(colon) => {
             let scheme: str = raw[0u64..colon]
             if scheme.len > 0u64 {
@@ -644,19 +640,19 @@ priv fn dl_split_url(raw: str) -> (bool, str, str) {
                 let before: str = raw[0u64..colon]
                 let no_delim: bool = !before.contains("/") && !before.contains("?") && !before.contains("#")
                 if valid && no_delim {
-                    return (true, "".clone(), "".clone())
+                    return (true, "", "")
                 }
             }
         }
         .None => {}
     }
-    let hash: u64 = match dl_find_sub(raw.clone(), "#".clone(), 0u64) {
+    let hash: u64 = match dl_find_sub(raw.clone(), "#", 0u64) {
         .Some(p) => p,
         .None => raw.len,
     }
     let before_frag: str = raw[0u64..hash].clone()
-    let fragment: str = if hash < raw.len { raw[hash + 1u64..raw.len].clone() } else { "".clone() }
-    let q: u64 = match dl_find_sub(before_frag.clone(), "?".clone(), 0u64) {
+    let fragment: str = if hash < raw.len { raw[hash + 1u64..raw.len].clone() } else { "" }
+    let q: u64 = match dl_find_sub(before_frag.clone(), "?", 0u64) {
         .Some(p) => p,
         .None => before_frag.len,
     }
@@ -676,7 +672,7 @@ priv fn dl_cached_anchors(path: str, mut cache: Vec<(str, Vec<str>)>) -> Vec<str
 }
 
 /// Checks relative links, local anchors and required files under `root`.
-pub fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport, str> needs { std.sys.Fs } {
+priv fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport, str> needs { std.sys.Fs } {
     let root: str = try {
         std.sys.Fs.resolve(root_in.clone())?
     } catch {

@@ -16,15 +16,15 @@
 namespace trust
 
 /// Schema version of the persisted monotonic `state/trust.json`.
-pub const TRUST_STATE_SCHEMA: u32 = 1u32
+priv const TRUST_STATE_SCHEMA: u32 = 1u32
 /// Schema version of the signed release channel document.
-pub const CHANNEL_SCHEMA: u32 = 1u32
+priv const CHANNEL_SCHEMA: u32 = 1u32
 /// Legacy schema version of the signed preview descriptor.
-pub const PREVIEW_DESCRIPTOR_SCHEMA_V1: u32 = 1u32
+priv const PREVIEW_DESCRIPTOR_SCHEMA_V1: u32 = 1u32
 /// Current schema version of the signed preview descriptor.
-pub const PREVIEW_DESCRIPTOR_SCHEMA_V2: u32 = 2u32
+priv const PREVIEW_DESCRIPTOR_SCHEMA_V2: u32 = 2u32
 /// Schema version of the signed preview index.
-pub const PREVIEW_INDEX_SCHEMA: u32 = 1u32
+priv const PREVIEW_INDEX_SCHEMA: u32 = 1u32
 /// Maximum size of `state/trust.json` (64 KiB).
 pub const MAX_TRUST_BYTES: u64 = 64u64 * 1024u64
 /// Nanoseconds per second used for wire timestamps.

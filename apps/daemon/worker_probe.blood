@@ -20,11 +20,11 @@ pub fn PythonHostProbe.is_ready(p: PythonHostProbe) -> bool {
 /// Human-readable reason for a probe outcome, used in diagnostics and startup logs.
 pub fn PythonHostProbe.describe(p: PythonHostProbe) -> str {
     match p {
-        .Ready => "ready".clone(),
-        .MissingBinary => "python interpreter binary not found".clone(),
-        .MissingPackage => "zerodeck_py_host package (__init__.py) not found".clone(),
+        .Ready => "ready",
+        .MissingBinary => "python interpreter binary not found",
+        .MissingPackage => "zerodeck_py_host package (__init__.py) not found",
         .SpawnFailed { detail } => "failed to execute python interpreter: ${detail}",
-        .TimedOut => "python import probe timed out".clone(),
+        .TimedOut => "python import probe timed out",
         .ImportFailed { exit_code, stderr } => {
             if stderr.len() > 0u64 {
                 "python import failed (exit ${exit_code}): ${stderr}"
@@ -37,7 +37,7 @@ pub fn PythonHostProbe.describe(p: PythonHostProbe) -> str {
 
 /// Trust classification of `python_host_dir` and its ancestors when probing from root.
 @derive(Eq, Show)
-pub enum PythonHostTrust {
+priv enum PythonHostTrust {
     RootSafe,
     OwnerOnly { uid: u32, gid: u32 },
     Unsafe { reason: str },
@@ -45,17 +45,17 @@ pub enum PythonHostTrust {
 
 priv fn normalize_abs_no_parent(path: str) -> Result<(str, Vec<str>), str> {
     if path.len() == 0u64 || path.byte(0u64) != 47u8 {
-        return .Err("python_host_dir is not an absolute real directory".clone())
+        return .Err("python_host_dir is not an absolute real directory")
     }
     let prefixes = Vec.new<str>()
-    prefixes.push("/".clone())
-    let cur = "/".clone()
+    prefixes.push("/")
+    let cur = "/"
     for raw in std.text.split(path, "/") {
         if raw.len() == 0u64 || raw == "." {
             continue
         }
         if raw == ".." {
-            return .Err("python_host_dir contains parent traversal".clone())
+            return .Err("python_host_dir contains parent traversal")
         }
         cur = std.path.join_in(.Posix, cur, raw)
         prefixes.push(cur.clone())
@@ -70,7 +70,7 @@ priv fn normalize_abs_no_parent(path: str) -> Result<(str, Vec<str>), str> {
 ///   ancestor rule), and every non-root uid across ancestors and entries is the single uid `X != 0`.
 /// - `Unsafe { reason }`: symlink, group/other-writable entry or dir, inconsistent owner uid,
 ///   unreadable directory, or missing metadata.
-pub fn classify_python_host_dir(root: str) -> PythonHostTrust needs { std.sys.Fs, storage.SafeFs } {
+priv fn classify_python_host_dir(root: str) -> PythonHostTrust needs { std.sys.Fs, storage.SafeFs } {
     let (norm_root, prefixes) = match normalize_abs_no_parent(root) {
         .Ok(v) => v,
         .Err(reason) => return .Unsafe { reason },
@@ -166,13 +166,9 @@ priv fn resolve_drop_identity_for_uid(uid: u32, fallback_gid: u32) -> (u32, Vec<
     let passwd: str = try {
         std.sys.Fs.read_text("/etc/passwd")?.clone()
     } catch {
-        _ => return (fallback_gid, Vec.new<u32>()),
+        std.sys.IoError { .. } | std.Malformed { .. } => return (fallback_gid, Vec.new<u32>()),
     }
-    let group: str = try {
-        std.sys.Fs.read_text("/etc/group")?.clone()
-    } catch {
-        _ => "",
-    }
+    let group: str = (std.sys.Fs.read_text("/etc/group") ?? "")
     for raw in std.text.lines(passwd) {
         let line = std.text.trim(raw)
         if line.len() == 0u64 || std.text.starts_with(line, "#") {
@@ -226,8 +222,8 @@ priv fn probe_python_host_core(
     let eff_drop_uid: Option<u32> = drop_uid
     let eff_drop_gid: Option<u32> = drop_gid
     let eff_drop_groups: Vec<u32> = drop_groups.clone()
-    let probe_from_root: str = "0".clone()
-    let expected_owner_arg: str = "".clone()
+    let probe_from_root: str = "0"
+    let expected_owner_arg: str = ""
     if is_root {
         match classify_python_host_dir(python_host_dir.clone()) {
             .Unsafe { reason } => return .ImportFailed { exit_code: 126i32, stderr: reason },
@@ -236,16 +232,16 @@ priv fn probe_python_host_core(
                 eff_drop_uid = .Some(uid)
                 eff_drop_gid = .Some(resolved_gid)
                 eff_drop_groups = resolved_groups
-                probe_from_root = "0".clone()
+                probe_from_root = "0"
                 expected_owner_arg = "${uid}"
             }
             .RootSafe => {
-                expected_owner_arg = "0".clone()
+                expected_owner_arg = "0"
                 let will_drop = match (eff_drop_uid, eff_drop_gid) {
                     (.Some(u), .Some(_)) => u != 0u32,
                     _ => false,
                 }
-                probe_from_root = if will_drop { "0".clone() } else { "1".clone() }
+                probe_from_root = if will_drop { "0" } else { "1" }
             }
         }
     }
@@ -309,7 +305,7 @@ priv fn probe_python_host_core(
 }
 
 /// Runs the Python host import probe after the path checks and a bounded timeout.
-pub fn probe_python_host_with_timeout(
+priv fn probe_python_host_with_timeout(
     python_bin: str,
     python_host_dir: str,
     timeout_ms: u64,
@@ -319,7 +315,7 @@ pub fn probe_python_host_with_timeout(
 
 /// Runs the Python host import probe with the default timeout, dropping to the resolved host
 /// identity when running as root so the import never executes privileged.
-pub fn probe_python_host_detail_for_user(
+priv fn probe_python_host_detail_for_user(
     python_bin: str,
     python_host_dir: str,
     drop_uid: Option<u32>,
@@ -330,7 +326,7 @@ pub fn probe_python_host_detail_for_user(
 }
 
 /// Runs the Python host import probe with the default timeout and returns the detailed outcome.
-pub fn probe_python_host_detail(
+priv fn probe_python_host_detail(
     python_bin: str,
     python_host_dir: str,
 ) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
@@ -338,7 +334,7 @@ pub fn probe_python_host_detail(
 }
 
 /// Checks if `python3 -c "import zerodeck_py_host"` succeeds with `python_host_dir` on `PYTHONPATH`.
-pub fn probe_python_host(
+priv fn probe_python_host(
     python_bin: str,
     python_host_dir: str,
 ) -> bool needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {

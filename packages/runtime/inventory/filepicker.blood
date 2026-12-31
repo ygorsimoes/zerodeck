@@ -7,9 +7,9 @@ namespace inventory
 /// Default maximum entries returned by one filepicker listing.
 pub const DEFAULT_FILEPICKER_MAX_ENTRIES: u64 = 5000u64
 /// Hard upper bound on a caller-requested `max_entries`.
-pub const MAX_FILEPICKER_MAX_ENTRIES: u64 = 20000u64
+priv const MAX_FILEPICKER_MAX_ENTRIES: u64 = 20000u64
 /// Maximum accepted length (in UTF-8 scalar values) of a filter string.
-pub const MAX_FILTER_CHARS: u64 = 256u64
+priv const MAX_FILTER_CHARS: u64 = 256u64
 
 /// Raw query parameters matching Decky/ZeroDeck's wire schema.
 @derive(Eq)
@@ -38,7 +38,7 @@ pub fn FilePickerQuery.default() -> FilePickerQuery {
 
 /// Compiled filter matcher.
 @derive(Eq)
-pub enum CompiledFilter {
+priv enum CompiledFilter {
     Substring { text: str },
     Glob { pattern: Vec<u8> },
 }
@@ -69,7 +69,7 @@ pub struct EntryFact {
 
 /// Typed errors produced while normalizing a filepicker query.
 @derive(Eq)
-pub enum FilePickerError {
+priv enum FilePickerError {
     FilterTooLong { actual: u64, max: u64 },
 }
 
@@ -84,7 +84,7 @@ priv fn fp_utf8_scalar_len(s: str) -> u64 {
 }
 
 /// Strips leading `.` bytes, ASCII-lowercases, and drops empties.
-pub fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
+priv fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
     let out = Vec.with_capacity<str>(extensions.len())
     for ext in extensions {
         let start = 0u64
@@ -108,7 +108,7 @@ pub fn normalize_extensions(extensions: Vec<str>) -> Vec<str> {
 /// - Longer than 256 UTF-8 scalar values -> `Err(FilterTooLong)`.
 /// - Contains `*` or `?` -> collapsed `Glob` (consecutive `*` merged).
 /// - Otherwise -> ASCII-lowercased `Substring`.
-pub fn compile_filter(filter: Option<str>) -> Result<Option<CompiledFilter>, FilePickerError> {
+priv fn compile_filter(filter: Option<str>) -> Result<Option<CompiledFilter>, FilePickerError> {
     let .Some(raw) = filter else {
         return .Ok(.None)
     }
@@ -208,7 +208,7 @@ priv fn fp_contains_bytes(haystack: str, needle: str) -> bool {
 }
 
 /// Byte-wise `*`/`?` glob matcher.
-pub fn glob_matches(pattern: Vec<u8>, text: str) -> bool {
+priv fn glob_matches(pattern: Vec<u8>, text: str) -> bool {
     let pi = 0u64
     let ti = 0u64
     let star_pi: Option<u64> = .None
@@ -246,7 +246,7 @@ pub fn glob_matches(pattern: Vec<u8>, text: str) -> bool {
 ///
 /// Requires a non-empty stem before `.ext`, so `.zip` and `myzip` do NOT match `zip`, while
 /// `alpha.tar.gz` matches `tar.gz`.
-pub fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
+priv fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
     if normalized_extensions.is_empty() {
         return true
     }
@@ -263,7 +263,7 @@ pub fn matches_extensions(name: str, normalized_extensions: Vec<str>) -> bool {
 }
 
 /// Evaluates a compiled filter against an entry name.
-pub fn filter_matches(filter: CompiledFilter, name: str) -> bool {
+priv fn filter_matches(filter: CompiledFilter, name: str) -> bool {
     let lowered = std.text.ascii_lower_str(name)
     match filter {
         .Substring { text } => fp_contains_bytes(lowered, text),

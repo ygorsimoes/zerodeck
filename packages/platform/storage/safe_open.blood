@@ -7,7 +7,7 @@ namespace storage
 
 /// Observed POSIX owner (`st_uid`, `st_gid`) from `lstat`.
 @derive(Copy, Eq)
-pub struct FileOwner {
+priv struct FileOwner {
     pub uid: u32
     pub gid: u32
 }
@@ -111,16 +111,8 @@ pub fn resolve_host_user(
     if euid != 0u32 {
         return storage_pure.resolve_host_user_from(user_home, identity, "", "", env_user, .None)
     }
-    let passwd: str = try {
-        std.sys.Fs.read_text("/etc/passwd")?.clone()
-    } catch {
-        _ => "",
-    }
-    let group: str = try {
-        std.sys.Fs.read_text("/etc/group")?.clone()
-    } catch {
-        _ => "",
-    }
+    let passwd: str = (std.sys.Fs.read_text("/etc/passwd") ?? "")
+    let group: str = (std.sys.Fs.read_text("/etc/group") ?? "")
     let home_owner_uid: Option<u32> = match lstat_owner(user_home) {
         .Ok(.Some(owner)) => .Some(owner.uid),
         _ => .None,

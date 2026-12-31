@@ -10,15 +10,15 @@
 namespace host
 
 /// Schema version of the signed release install manifest.
-pub const INSTALL_MANIFEST_SCHEMA: u32 = 1u32
+priv const INSTALL_MANIFEST_SCHEMA: u32 = 1u32
 /// Schema version of the exact-tag install descriptor.
-pub const EXACT_INSTALL_DESCRIPTOR_SCHEMA: u32 = 1u32
+priv const EXACT_INSTALL_DESCRIPTOR_SCHEMA: u32 = 1u32
 /// Maximum install manifest document size (1 MiB).
 pub const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024u64 * 1024u64       // 1 MiB
 /// Maximum size of a single install asset (512 MiB).
-pub const MAX_INSTALL_ASSET_BYTES: u64 = 512u64 * 1024u64 * 1024u64 // 512 MiB
+priv const MAX_INSTALL_ASSET_BYTES: u64 = 512u64 * 1024u64 * 1024u64 // 512 MiB
 /// Extra disk-space overhead reserved for an install (64 MiB).
-pub const INSTALL_OVERHEAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64   // 64 MiB
+priv const INSTALL_OVERHEAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64   // 64 MiB
 
 const U64_MAX: u64 = 18446744073709551615u64
 const MAX_BUILD_ID_LEN: u64 = 200u64
@@ -26,13 +26,13 @@ const MAX_ASSET_NAME_LEN: u64 = 255u64
 
 /// Install channels accepted by signed install manifests.
 @derive(Copy, Eq)
-pub enum InstallChannel {
+priv enum InstallChannel {
     Stable,
     Beta,
 }
 
 /// Stable lowercase wire name for `InstallChannel`.
-pub fn InstallChannel.as_str(ch: InstallChannel) -> str {
+priv fn InstallChannel.as_str(ch: InstallChannel) -> str {
     match ch {
         .Stable => "stable",
         .Beta => "beta",
@@ -40,7 +40,7 @@ pub fn InstallChannel.as_str(ch: InstallChannel) -> str {
 }
 
 /// Parses the closed install-channel set; unknown values fail closed to `.None`.
-pub fn parse_install_channel(raw: str) -> Option<InstallChannel> {
+priv fn parse_install_channel(raw: str) -> Option<InstallChannel> {
     if raw == "stable" {
         .Some(.Stable)
     } else if raw == "beta" {
@@ -91,7 +91,7 @@ pub struct ExactInstallDescriptor {
 
 /// Validated, bounded plan for one installation.
 @derive(Eq)
-pub struct InstallPlan {
+priv struct InstallPlan {
     pub channel: InstallChannel,
     pub version: SemVer,
     pub version_text: str,
@@ -149,7 +149,7 @@ pub fn ManifestError.code(err: ManifestError) -> str {
 }
 
 /// Validates `build_id` (non-empty, bounded, no control characters).
-pub fn validate_build_id(build_id: str) -> Result<(), ManifestError> {
+priv fn validate_build_id(build_id: str) -> Result<(), ManifestError> {
     if build_id.is_empty() || build_id.len() > MAX_BUILD_ID_LEN || has_control_char(build_id) {
         return .Err(.InvalidBuildId)
     }
@@ -157,7 +157,7 @@ pub fn validate_build_id(build_id: str) -> Result<(), ManifestError> {
 }
 
 /// Validates one archive entry name, lowercase SHA-256 digest, and size bounds.
-pub fn validate_asset(label: str, asset: InstallAsset) -> Result<(), ManifestError> {
+priv fn validate_asset(label: str, asset: InstallAsset) -> Result<(), ManifestError> {
     let name = asset.name
     if name.is_empty() || name.len() > MAX_ASSET_NAME_LEN || name.contains("..") || name.contains("/") {
         return .Err(.InvalidAssetName { label: label.clone(), name: name.clone() })
@@ -178,7 +178,7 @@ pub fn validate_asset(label: str, asset: InstallAsset) -> Result<(), ManifestErr
 }
 
 /// Validates a manifest after its detached signature was checked.
-pub fn validate_install_manifest(
+priv fn validate_install_manifest(
     manifest: InstallManifest,
     document_len: u64,
     signature_valid: bool,
@@ -224,7 +224,7 @@ pub fn validate_install_manifest(
 }
 
 /// Plans an installation from a verified manifest.
-pub fn plan_install(
+priv fn plan_install(
     manifest: InstallManifest,
     installed_version: Option<str>,
     free_bytes: u64,
@@ -326,7 +326,7 @@ pub fn validate_exact_descriptor(
 }
 
 /// Plans an exact-tag installation.
-pub fn plan_exact_install(
+priv fn plan_exact_install(
     descriptor: ExactInstallDescriptor,
     installed_version: Option<str>,
     free_bytes: u64,

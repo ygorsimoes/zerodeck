@@ -11,7 +11,7 @@ pub const INSTALL_JOURNAL_PREFIX: str = ".zerodeck-install-"
 /// Suffix of the per-plugin install journal filename.
 pub const INSTALL_JOURNAL_SUFFIX: str = ".json"
 /// Schema version accepted by the v1 install journal.
-pub const INSTALL_JOURNAL_SCHEMA: u32 = 1u32
+priv const INSTALL_JOURNAL_SCHEMA: u32 = 1u32
 /// Marker file recording the install identity inside a plugin directory.
 pub const INSTALL_ID_FILE: str = ".zerodeck-install-id"
 /// Marker file recording the artifact revision for ESM cache invalidation.
@@ -19,13 +19,13 @@ pub const PLUGIN_REVISION_FILE: str = ".zerodeck-revision"
 /// Maximum accepted install journal size on disk (64 KiB).
 pub const MAX_INSTALL_JOURNAL_BYTES: u64 = 65536u64 // 64 KiB
 /// Maximum accepted length of a journal `candidate_revision`.
-pub const MAX_REVISION_LEN: u64 = 128u64
+priv const MAX_REVISION_LEN: u64 = 128u64
 /// Maximum accepted length of a journal `install_id`.
 pub const MAX_INSTALL_ID_LEN: u64 = 64u64
 
 /// Durable phase of a plugin install journal (ADR 0001).
 @derive(Copy, Eq)
-pub enum InstallJournalState {
+priv enum InstallJournalState {
     /// Journal exists, but the swap may not have started or completed.
     Prepared,
     /// Candidate is in place and has not yet been confirmed by a ready worker.
@@ -35,7 +35,7 @@ pub enum InstallJournalState {
 }
 
 /// Wire name for `InstallJournalState` (snake_case).
-pub fn InstallJournalState.as_str(state: InstallJournalState) -> str {
+priv fn InstallJournalState.as_str(state: InstallJournalState) -> str {
     match state {
         .Prepared => "prepared",
         .Published => "published",
@@ -126,7 +126,7 @@ pub struct DiskState {
 
 /// Pure recovery action emitted by `recover(journal, disk)` (ADR 0001).
 @derive(Eq)
-pub enum Action {
+priv enum Action {
     /// Confirmed install: keep target, optionally remove parked tree, and remove journal.
     /// Cleanup errors on disk are logged and retried on a later boot (never fatal).
     CleanupConfirmed { remove_previous: bool, remove_journal: bool },
@@ -148,7 +148,7 @@ pub enum Action {
 
 /// Recovery decision for legacy parked trees without a journal.
 @derive(Copy, Eq)
-pub enum LegacyAction {
+priv enum LegacyAction {
     Nothing,
     RestoreSingleBackup,
     PreserveBesideTarget,
@@ -157,7 +157,7 @@ pub enum LegacyAction {
 
 /// Pure rollback/inventory plan after a failed upgrade or failed confirmation.
 @derive(Copy, Eq)
-pub struct RollbackPlan {
+priv struct RollbackPlan {
     pub stop_candidate_worker: bool,
     pub remove_inventory_entry: bool,
     pub restore_previous_tree: bool,
@@ -167,7 +167,7 @@ pub struct RollbackPlan {
 
 /// Source kind parsed from an install request.
 @derive(Copy, Eq)
-pub enum InstallSourceKind {
+priv enum InstallSourceKind {
     RemoteZip,
     LocalZip,
 }
@@ -200,7 +200,7 @@ priv fn inst_is_single_safe_segment(name: str) -> bool {
 }
 
 /// Validates a v1 install journal.
-pub fn validate_journal(journal: InstallJournal) -> Result<(), InstallError> {
+priv fn validate_journal(journal: InstallJournal) -> Result<(), InstallError> {
     if journal.schema != INSTALL_JOURNAL_SCHEMA {
         return .Err(.UnsupportedSchema { schema: journal.schema.to_u64() })
     }
@@ -409,7 +409,7 @@ pub fn reconcile_legacy(target_exists: bool, parked_count: u64) -> LegacyAction 
 ///
 /// The previous worker is restarted only if it was running before the upgrade, is non-passive,
 /// and is not disabled.
-pub fn plan_rollback(
+priv fn plan_rollback(
     had_previous: bool,
     had_running_worker: bool,
     previous_passive: bool,
@@ -431,7 +431,7 @@ pub fn plan_rollback(
 /// `PendingReplacement::confirm` already rolls back the tree via Drop when writing fails, so
 /// `restore_previous_tree` is false here; the manager stops the candidate worker, restores the
 /// inventory entry, and restarts the previous worker only if it was previously running.
-pub fn plan_failed_confirmation(
+priv fn plan_failed_confirmation(
     had_previous: bool,
     had_running_worker: bool,
     previous_passive: bool,

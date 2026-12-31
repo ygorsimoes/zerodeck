@@ -49,13 +49,13 @@ priv fn free_bytes_for_path(path: str) -> Result<u64, MappedError> needs { std.s
                     return .Err(map_fs_error(.Io { path: p, detail }))
                 }
                 .Err(_) => {
-                    return .Err(map_fs_error(.Io { path: probe, detail: "statvfs failed".clone() }))
+                    return .Err(map_fs_error(.Io { path: probe, detail: "statvfs failed" }))
                 }
             }
         }
         let parent = host.path_parent(probe.clone())
         if parent == probe || parent.len() == 0u64 {
-            return .Err(map_fs_error(.Io { path: path.clone(), detail: "cannot locate existing filesystem for free-space check".clone() }))
+            return .Err(map_fs_error(.Io { path: path.clone(), detail: "cannot locate existing filesystem for free-space check" }))
         }
         probe = parent
     }
@@ -71,7 +71,7 @@ priv fn new_uuid() -> Option<std.Uuid> needs { std.sys.Random } {
 }
 
 /// Returns the lowercase hex SHA-256 digest of `bytes` using the platform hash adapter.
-pub fn sha256_hex(bytes: [u8]) -> str {
+priv fn sha256_hex(bytes: [u8]) -> str {
     hash.sha256_hex(bytes)
 }
 
@@ -83,7 +83,7 @@ priv fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str>
                 let existing = try {
                     std.sys.Fs.read_link(link.clone())?
                 } catch {
-                    _ => return paths.clone(),
+                    std.sys.IoError { .. } => return paths.clone(),
                 }
                 existing == target
             } else {
@@ -106,7 +106,7 @@ priv fn drop_unchanged_link(paths: Vec<str>, link: str, target: str) -> Vec<str>
 
 /// Runs the offline `host` transaction with no monotonic trust update, delegating to
 /// `run_host_with_trust`.
-pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
+priv fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -122,7 +122,7 @@ pub fn run_host(cli: HostCli) -> Result<HostOutcome, MappedError> needs {
 }
 
 priv fn host_acquire_lock(root: str) -> Result<std.os.Fd, MappedError> needs { std.sys.Fs } {
-    let lock_path = host.path_join(root.clone(), "maintenance.lock".clone())
+    let lock_path = host.path_join(root.clone(), "maintenance.lock")
     let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path.clone()), .ReadWriteCreateNoFollow, 0o600u32)) {
         .Ok(f) => move f,
         .Err(err) => return .Err(map_fs_error(host_fs.io_error(lock_path.clone(), err))),
@@ -193,9 +193,9 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
     // 1. Preflight source archives and extract them into a private work directory.
     let temp_base = match std.sys.Env.var("TMPDIR") {
         .Some(v) => {
-            if std.text.starts_with(v.clone(), "/") { v } else { "/tmp".clone() }
+            if std.text.starts_with(v.clone(), "/") { v } else { "/tmp" }
         }
-        .None => "/tmp".clone(),
+        .None => "/tmp",
     }
     let work_uuid = new_uuid()
     let work_id = match work_uuid {
@@ -212,7 +212,7 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
             std.sys.Fs.remove_tree(work.clone())?
             0u64
         } catch {
-            _ => 0u64,
+            std.sys.IoError { .. } => 0u64,
         }
     }
 
@@ -222,7 +222,7 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
         .Err(err) => return .Err(map_fs_error(err)),
     };
     if !host.sha256_matches_ci(manual_verified.sha256.clone(), cli.sha256.clone()) {
-        return .Err(map_refusal(.DigestMismatch { label: "manual".clone() }))
+        return .Err(map_refusal(.DigestMismatch { label: "manual" }))
     }
     let managed_copy_path = host.path_join(work.clone(), "managed.archive")
     let managed_verified = match copy_verified(cli.generation.clone(), managed_copy_path.clone()) {
@@ -230,7 +230,7 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
         .Err(err) => return .Err(map_fs_error(err)),
     };
     if !host.sha256_matches_ci(managed_verified.sha256.clone(), cli.generation_sha256.clone()) {
-        return .Err(map_refusal(.DigestMismatch { label: "managed".clone() }))
+        return .Err(map_refusal(.DigestMismatch { label: "managed" }))
     }
     let manual_actual = manual_verified.sha256.clone()
     let managed_actual = managed_verified.sha256.clone()
@@ -284,8 +284,8 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
         false,
         destination_existed,
     )
-    let bin_link = host.path_join(host.path_join(cli.root.clone(), "bin"), "zerodeckctl".clone())
-    let controller_target = host.path_join(host.path_join(cli.controller_root.clone(), "bin"), "zerodeckctl".clone())
+    let bin_link = host.path_join(host.path_join(cli.root.clone(), "bin"), "zerodeckctl")
+    let controller_target = host.path_join(host.path_join(cli.controller_root.clone(), "bin"), "zerodeckctl")
     let journal_paths = drop_unchanged_link(journal_paths, bin_link, controller_target)
     let work_st = match host_fs.lstat_optional(work.clone()) {
         .Ok(.Some(st)) => st,
@@ -338,11 +338,11 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
         .Err(refusal) => return .Err(map_refusal(refusal)),
     }
     // Validate the archive facts (wrapper/trusted-root/bins/units/limits) before any shortcut.
-    match host.validate_archive("manual".clone(), manual_fact, true) {
+    match host.validate_archive("manual", manual_fact, true) {
         .Ok(_) => {}
         .Err(refusal) => return .Err(map_refusal(refusal)),
     }
-    match host.validate_archive("managed".clone(), managed_fact, false) {
+    match host.validate_archive("managed", managed_fact, false) {
         .Ok(_) => {}
         .Err(refusal) => return .Err(map_refusal(refusal)),
     }
@@ -470,7 +470,7 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
         .Ok(()) => {}
         .Err(mapped) => {
             if cli.start || service_before.zerodeck_active {
-                let _ = host_fs.stop(cli.systemctl.clone(), "zerodeck.service".clone());
+                let _ = host_fs.stop(cli.systemctl.clone(), "zerodeck.service");
             }
             let restore = host_fs.restore_install_plan(cli.root.clone(), pending);
             let detail = mapped.detail.clone()
@@ -480,7 +480,7 @@ priv fn run_host_with_trust(cli: HostCli, trust_update: Option<HostTrustUpdate>)
             }
             if service_before.zerodeck_active {
                 let _ = host_fs.daemon_reload(cli.systemctl.clone());
-                let _ = host_fs.start(cli.systemctl.clone(), "zerodeck.service".clone());
+                let _ = host_fs.start(cli.systemctl.clone(), "zerodeck.service");
             }
             return .Err(MappedError {
                 stage: mapped.stage.clone(),

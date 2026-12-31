@@ -16,7 +16,7 @@ priv const ERR_BUF_LEN: u64 = 256u64
 
 /// Typed DNS resolution error returned by `DnsClient.resolve`.
 @derive(Eq)
-pub struct DnsError {
+priv struct DnsError {
     pub host: str,
     pub detail: str,
 }
@@ -32,7 +32,7 @@ pub struct DnsResolveJob {
 }
 
 /// Progress of one asynchronous DNS lookup poll.
-pub enum DnsResolvePoll {
+priv enum DnsResolvePoll {
     Pending,
     Ready { addrs: Vec<network_policy.IpAddr> },
     Failed { host: str, detail: str },
@@ -64,7 +64,7 @@ pub layer DisabledDns: DnsClient {
     }
 
     fn resolve_poll(job: DnsResolveJob) -> DnsResolvePoll {
-        .Failed { host: job.host.clone(), detail: "system DNS resolver is disabled in this context".clone() }
+        .Failed { host: job.host.clone(), detail: "system DNS resolver is disabled in this context" }
     }
 
     fn resolve_cancel(_job: DnsResolveJob) {}
@@ -126,7 +126,7 @@ priv fn zeroed_vec(n: u64) -> Vec<u8> {
 
 /// Resolves `host` via the system resolver (`getaddrinfo`). Canonical IPv4/IPv6 literals are
 /// parsed directly without invoking C FFI.
-pub fn resolve_system(host: str) -> Vec<network_policy.IpAddr> needs { DnsSys } fails { DnsError } {
+priv fn resolve_system(host: str) -> Vec<network_policy.IpAddr> needs { DnsSys } fails { DnsError } {
     let norm = network_policy.normalize_host(host)
     if norm.is_empty() {
         fail DnsError {
@@ -154,7 +154,7 @@ pub fn resolve_system(host: str) -> Vec<network_policy.IpAddr> needs { DnsSys } 
         let detail = if clamped > 0u64 {
             std.text.from_utf8_lossy(err_buf.view_of()[0u64..clamped])
         } else {
-            "system DNS lookup failed".clone()
+            "system DNS lookup failed"
         }
         fail DnsError {
             host: host.clone(),
@@ -230,10 +230,10 @@ priv fn decode_dns_records(recs: [u8], count: u64) -> Vec<network_policy.IpAddr>
 priv fn resolve_system_start(host: str) -> DnsResolveJob needs { DnsSys } fails { DnsError } {
     let norm = network_policy.normalize_host(host)
     if norm.is_empty() {
-        fail DnsError { host: host.clone(), detail: "empty hostname".clone() }
+        fail DnsError { host: host.clone(), detail: "empty hostname" }
     }
     if !(std.os.target() is .Linux) {
-        fail DnsError { host: host.clone(), detail: "dns_native is currently supported on Linux only".clone() }
+        fail DnsError { host: host.clone(), detail: "dns_native is currently supported on Linux only" }
     }
     let handle: u64 = 0u64
     let err_buf = zeroed_vec(ERR_BUF_LEN)
@@ -245,7 +245,7 @@ priv fn resolve_system_start(host: str) -> DnsResolveJob needs { DnsSys } fails 
         let detail = if clamped > 0u64 {
             std.text.from_utf8_lossy(err_buf.view_of()[0u64..clamped])
         } else {
-            "system DNS lookup failed".clone()
+            "system DNS lookup failed"
         }
         fail DnsError { host: host.clone(), detail }
     }
@@ -271,7 +271,7 @@ priv fn resolve_system_poll(job: DnsResolveJob) -> DnsResolvePoll needs { DnsSys
     let detail = if clamped > 0u64 {
         std.text.from_utf8_lossy(err_buf.view_of()[0u64..clamped])
     } else {
-        "system DNS lookup failed".clone()
+        "system DNS lookup failed"
     }
     .Failed { host: job.host.clone(), detail }
 }

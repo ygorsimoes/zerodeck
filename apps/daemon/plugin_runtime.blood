@@ -4,9 +4,9 @@
 namespace daemon
 
 /// Maximum compressed plugin archive size accepted by installs (from `archives` defaults).
-pub const MAX_PLUGIN_ARCHIVE_BYTES: u64 = archives.DEFAULT_MAX_ARCHIVE_BYTES
+priv const MAX_PLUGIN_ARCHIVE_BYTES: u64 = archives.DEFAULT_MAX_ARCHIVE_BYTES
 /// Maximum total uncompressed bytes extracted from one plugin archive.
-pub const MAX_PLUGIN_EXTRACT_BYTES: u64 = archives.DEFAULT_MAX_TOTAL_BYTES
+priv const MAX_PLUGIN_EXTRACT_BYTES: u64 = archives.DEFAULT_MAX_TOTAL_BYTES
 priv const HASH_CHUNK_BYTES: u64 = 65_536u64
 
 priv fn opt_str_json(value: Option<str>) -> str {
@@ -17,7 +17,7 @@ priv fn opt_str_json(value: Option<str>) -> str {
 }
 
 /// Serializes a JSON array of strings.
-pub fn string_array_json(items: Vec<str>) -> str {
+priv fn string_array_json(items: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(items.len() * 8u64 + 2u64)
     out.push_byte(91u8)
     for i in 0u64..items.len() {
@@ -62,7 +62,7 @@ priv fn field_of(obj: std.json.Value, key: str) -> Option<std.json.Value> {
 }
 
 /// Parses `loader.json` into coordinator state (disabled plugins, plugin order).
-pub fn apply_loader_settings(mut coord: CallCoordinator) {
+priv fn apply_loader_settings(mut coord: CallCoordinator) {
     let root = match (try std.json.Value.parse(coord.settings_json.clone())) {
         .Ok(v) => v,
         .Err(_) => return,
@@ -95,8 +95,8 @@ priv fn allow_unverified_installs(settings_json: str) -> bool {
         .Ok(v) => v,
         .Err(_) => return false,
     }
-    match field_of(root.clone(), "developer".clone()) {
-        .Some(dev) => match field_of(dev, "allow_unverified_installs".clone()) {
+    match field_of(root.clone(), "developer") {
+        .Some(dev) => match field_of(dev, "allow_unverified_installs") {
             .Some(v) => v.as_bool() ?? false,
             .None => false,
         },
@@ -105,15 +105,15 @@ priv fn allow_unverified_installs(settings_json: str) -> bool {
 }
 
 /// Stable error/event codes for settings and uninstall failure telemetry (F37 slice).
-pub const CODE_SETTINGS_PERSIST_FAILED: str = "settings_persist_failed"
+priv const CODE_SETTINGS_PERSIST_FAILED: str = "settings_persist_failed"
 /// Error code for a settings write whose rename committed but durability sync failed.
-pub const CODE_SETTINGS_PERSIST_INDETERMINATE: str = "settings_persist_indeterminate"
+priv const CODE_SETTINGS_PERSIST_INDETERMINATE: str = "settings_persist_indeterminate"
 /// Error code for an uninstall that could not purge every plugin-owned path.
-pub const CODE_UNINSTALL_PARTIAL_PURGE: str = "uninstall_partial_purge"
+priv const CODE_UNINSTALL_PARTIAL_PURGE: str = "uninstall_partial_purge"
 /// Structured log event emitted when a dirty settings write is scheduled for retry.
-pub const EVENT_SETTINGS_PERSIST_RETRY: str = "settings_persist_retry"
+priv const EVENT_SETTINGS_PERSIST_RETRY: str = "settings_persist_retry"
 /// Structured log event emitted when a dirty settings write exhausts its attempt budget.
-pub const EVENT_SETTINGS_PERSIST_ABANDONED: str = "settings_persist_abandoned"
+priv const EVENT_SETTINGS_PERSIST_ABANDONED: str = "settings_persist_abandoned"
 
 /// Bounded retry state for the daemon tick's dirty-settings writer.
 pub struct SettingsPersistRetry {
@@ -134,25 +134,25 @@ pub fn SettingsPersistRetry.new() -> SettingsPersistRetry {
 }
 
 /// Initial backoff before retrying a failed dirty-settings write (25 ms).
-pub const SETTINGS_PERSIST_BACKOFF_BASE_NS: u64 = 25_000_000u64
+priv const SETTINGS_PERSIST_BACKOFF_BASE_NS: u64 = 25_000_000u64
 /// Upper bound on dirty-settings retry backoff (1.6 s).
-pub const SETTINGS_PERSIST_BACKOFF_MAX_NS: u64 = 1_600_000_000u64
+priv const SETTINGS_PERSIST_BACKOFF_MAX_NS: u64 = 1_600_000_000u64
 /// Number of failed dirty-settings write attempts before giving up (5).
-pub const SETTINGS_PERSIST_MAX_ATTEMPTS: u64 = 5u64
+priv const SETTINGS_PERSIST_MAX_ATTEMPTS: u64 = 5u64
 
 priv fn loader_settings_published(settings_dir: str, settings_json: str) -> bool needs { std.sys.Fs } {
     let path = "${settings_dir}/loader.json"
     let existing: str = try {
         std.sys.Fs.read_text(path)?.clone()
     } catch {
-        _ => return false,
+        std.sys.IoError { .. } | std.Malformed { .. } => return false,
     }
     existing == settings_json
 }
 
 /// Atomically persists `settings_json` to `<settings_dir>/loader.json`, distinguishing a
 /// pre-rename failure from an indeterminate commit after the rename succeeded.
-pub fn write_loader_settings_json(
+priv fn write_loader_settings_json(
     settings_dir: str,
     settings_json: str,
 ) -> Result<(), (str, str)> needs { std.sys.Fs } {
@@ -180,7 +180,7 @@ pub fn write_loader_settings_json(
 
 /// Persists `coord.settings_json` atomically to `<settings_dir>/loader.json`.
 /// Live `loader/set_setting` requests coalesce onto the background writer (`settings_writer.blood`).
-pub fn persist_loader_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
+priv fn persist_loader_settings(mut coord: CallCoordinator) -> Result<(), (str, str)> needs { std.sys.Fs } {
     match write_loader_settings_json(coord.settings_dir.clone(), coord.settings_json.clone()) {
         .Ok(()) => {
             coord.settings_dirty = false
@@ -279,7 +279,7 @@ priv fn commit_prepared_strip(mut coord: CallCoordinator, prepared: PreparedSett
 }
 
 /// Finds a plugin by manifest name or directory entry name.
-pub fn find_known_plugin(coord: CallCoordinator, id: str) -> Option<DiscoveredPlugin> {
+priv fn find_known_plugin(coord: CallCoordinator, id: str) -> Option<DiscoveredPlugin> {
     for i in 0u64..coord.plugins.len() {
         let p = coord.plugins[i].clone()
         if p.name == id || (!p.directory.is_empty() && p.directory == id) {
@@ -289,7 +289,7 @@ pub fn find_known_plugin(coord: CallCoordinator, id: str) -> Option<DiscoveredPl
     .None
 }
 
-pub fn replace_plugin_entry(mut coord: CallCoordinator, plugin: DiscoveredPlugin) {
+priv fn replace_plugin_entry(mut coord: CallCoordinator, plugin: DiscoveredPlugin) {
     let next = Vec.new<DiscoveredPlugin>()
     for i in 0u64..coord.plugins.len() {
         let p = coord.plugins[i].clone()
@@ -330,7 +330,7 @@ priv fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, std.sys.IoErro
 priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
         .Ok(.Some(_)) => {
-            let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+            let _ = std.sys.Fs.remove_tree(path) ?? ()
         }
         _ => {}
     }
@@ -378,7 +378,7 @@ priv fn remove_path_verified(path: str) -> Result<(), str> needs { std.sys.Fs } 
     }
     match lstat_optional(path.clone()) {
         .Ok(.None) => .Ok(()),
-        .Ok(.Some(_)) => .Err("path still exists after removal".clone()),
+        .Ok(.Some(_)) => .Err("path still exists after removal"),
         .Err(err) => .Err("cannot verify removal: ${storage.io_error_detail(err)}"),
     }
 }
@@ -387,9 +387,9 @@ priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     match lstat_optional(path.clone()) {
         .Ok(.Some(st)) => {
             if st.kind is .Dir {
-                let _ = try { std.sys.Fs.remove_tree(path)?; () } catch { _ => () }
+                let _ = std.sys.Fs.remove_tree(path) ?? ()
             } else {
-                let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?; () } catch { _ => () }
+                let _ = std.sys.Fs.remove_os(std.path.OsPath.from_str(path)) ?? ()
             }
         }
         _ => {}
@@ -399,9 +399,9 @@ priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
 priv fn parent_dir(path: str) -> str {
     try {
         let p = std.path.parent_in(.Posix, path)?
-        if p.len() == 0u64 { ".".clone() } else { p }
+        if p.len() == 0u64 { "." } else { p }
     } catch {
-        _ => ".".clone(),
+        std.NotFound { .. } => ".",
     }
 }
 
@@ -443,6 +443,6 @@ priv fn new_uuid_text() -> Result<str, (str, str)> needs { std.sys.Random } {
     }
     match res {
         .Ok(u) => .Ok(u.text()),
-        .Err(_) => .Err(("BackendError", "could not allocate a random plan or install id".clone())),
+        .Err(_) => .Err(("BackendError", "could not allocate a random plan or install id")),
     }
 }

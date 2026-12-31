@@ -2,7 +2,7 @@
 namespace state
 
 /// Parses a schema v2 state document.
-pub fn parse_v2(bytes: [u8]) -> Result<UpdateState, StateError> {
+priv fn parse_v2(bytes: [u8]) -> Result<UpdateState, StateError> {
     let value = parse_json(bytes)?
     if !value.is_object() {
         return .Err(.MalformedJson)

@@ -6,7 +6,7 @@ namespace signer
 
 /// Normalized option values shared by `sign`, `verify`, and `public-key`.
 @derive(Eq)
-pub struct SignCli {
+priv struct SignCli {
     pub key: Option<str>,
     pub input: Option<str>,
     pub output: Option<str>,
@@ -16,7 +16,7 @@ pub struct SignCli {
 
 /// Parsed offline signer subcommand or informational action.
 @derive(Eq)
-pub enum SignerCommand {
+priv enum SignerCommand {
     Help,
     SubcommandHelp { command: str },
     Version,
@@ -28,17 +28,17 @@ pub enum SignerCommand {
 
 /// Usage error reported before any signing or filesystem operation.
 @derive(Eq)
-pub struct CliError {
+priv struct CliError {
     pub message: str,
 }
 
 /// Returns top-level help text including the command list and exit-code contract.
-pub fn help_text() -> str {
+priv fn help_text() -> str {
     "ZeroDeck offline release document signer\n\nUsage: zerodeck-signer <COMMAND> [OPTIONS]\n\nCommands:\n  sign        Sign a document with an Ed25519 private key\n  verify      Verify a detached signature against a trusted-root key list\n  public-key  Print the hex public key for a private key\n  keygen      Generate a new 32-byte seed key file (mode 0600)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Success\n  1  Signing, verification, or I/O failure\n  2  Usage error\n\nRun 'zerodeck-signer <COMMAND> --help' for command-specific options."
 }
 
 /// Returns command-specific help for a known subcommand, falling back to top-level help.
-pub fn subcommand_help_text(command: str) -> str {
+priv fn subcommand_help_text(command: str) -> str {
     if command == "sign" {
         return "Sign a document with an Ed25519 private key\n\nUsage: zerodeck-signer sign --key <PATH> --input <PATH> [--output <PATH>]\n       zerodeck-signer sign --key <PATH> <INPUT> [--output <PATH>]\n\nOptions:\n  -k, --key <PATH>     Private key file (mode 0600 or stricter) [required]\n  -i, --input <PATH>   Document to sign (aliases: --document, --in) [required]\n  -o, --output <PATH>  Signature output [default: <input>.sig]\n  -h, --help           Print help\n  -V, --version        Print version"
     }
@@ -55,7 +55,7 @@ pub fn subcommand_help_text(command: str) -> str {
 }
 
 /// Returns the `zerodeck-signer <version>` string from the shared version constant.
-pub fn version_text() -> str {
+priv fn version_text() -> str {
     "zerodeck-signer ${contracts.version.DECLARED_VERSION}"
 }
 
@@ -113,7 +113,7 @@ priv fn signer_help_target(args: [str]) -> Option<str> {
         let arg = args[i]
         if arg == "-h" || arg == "--help" {
             if command_seen { return .Some(command.clone()) }
-            return .Some("".clone())
+            return .Some("")
         }
         if arg == "-V" || arg == "--version" {
             return .None
@@ -138,7 +138,7 @@ priv fn signer_help_target(args: [str]) -> Option<str> {
         }
         i = i + 1u64
     }
-    .Some("".clone())
+    .Some("")
 }
 
 priv fn map_parse_error(err: cli.ParseError) -> CliError {
@@ -179,7 +179,7 @@ priv fn checked_path_opt(m: cli.Matches, field: str, flag: str) -> Result<Option
 }
 
 /// Parses CLI arguments excluding argv[0].
-pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
+priv fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
     let owned = Vec.with_capacity(args.len())
     let ai: u64 = 0u64
     while ai < args.len() {
@@ -191,7 +191,7 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
         .Ok(matched) => matched,
         .Err(outcome) => match outcome.kind {
             .Help { .. } => {
-                let target = signer_help_target(args) ?? "".clone()
+                let target = signer_help_target(args) ?? ""
                 if target.len == 0u64 { return .Ok(.Help) }
                 return .Ok(.SubcommandHelp { command: target })
             }

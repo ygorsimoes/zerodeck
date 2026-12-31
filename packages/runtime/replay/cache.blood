@@ -28,28 +28,28 @@
 namespace replay
 
 /// Default completed-entry retention capacity.
-pub const DEFAULT_CACHE_CAPACITY: u64 = 256u64
+priv const DEFAULT_CACHE_CAPACITY: u64 = 256u64
 
 /// Default TTL for completed entries: 300 s in nanoseconds.
-pub const DEFAULT_CACHE_TTL_NS: u64 = 300_000_000_000u64
+priv const DEFAULT_CACHE_TTL_NS: u64 = 300_000_000_000u64
 
 /// Default per-connection executing call cap.
-pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
+priv const DEFAULT_MAX_EXECUTING: u64 = 64u64
 
 /// Default per-connection waiting call cap.
-pub const DEFAULT_MAX_WAITING: u64 = 1024u64
+priv const DEFAULT_MAX_WAITING: u64 = 1024u64
 
 /// Default global executing call cap across all connections.
-pub const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
+priv const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
 
 /// Default global byte ceiling for retained completed replies in one replay cache.
 /// Bounds the 256 × 16 MiB worst case to a single 64 MiB budget.
-pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const DEFAULT_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Largest single completed reply retained by the cache. Aligned with the 16 MiB WS message
 /// ceiling; larger replies are delivered to waiters
 /// but never retained for replay.
-pub const DEFAULT_MAX_REPLY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const DEFAULT_MAX_REPLY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 const U64_MAX: u64 = 18446744073709551615u64
 const ORDER_COMPACT_MIN_HEAD: u64 = 64u64
@@ -69,7 +69,7 @@ pub enum ReplyFrame {
 
 /// Bytes retained by a `ReplyFrame` payload (sum of owned string lengths; fixed-width ids and
 /// enum tags are not counted as heap retention).
-pub fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
+priv fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
     match frame {
         .Reply { result_json, .. } => result_json.len(),
         .Error { name, message, .. } => name.len() + message.len(),
@@ -79,7 +79,7 @@ pub fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
 
 /// State of one entry in `ReplayCache`.
 @derive(Eq)
-pub enum CacheEntryState {
+priv enum CacheEntryState {
     /// Call has been admitted and has not completed yet. Never expires; never evicted by capacity.
     InFlight {
         has_permit: bool,
@@ -96,14 +96,14 @@ pub enum CacheEntryState {
 
 /// One keyed cache entry `(scope, id, route, args_key) -> CacheEntryState`.
 @derive(Eq)
-pub struct CacheEntry {
+priv struct CacheEntry {
     pub key: DedupKey,
     pub state: CacheEntryState,
 }
 
 /// Outcome returned when a leader publishes a completed reply.
 @derive(Copy, Eq)
-pub struct CompleteOutcome {
+priv struct CompleteOutcome {
     /// `true` if a `Completed` entry is now retained (`false` when `capacity == 0`).
     pub retained: bool,
     /// `true` if a matching `InFlight` entry was transitioned.
@@ -330,7 +330,7 @@ priv fn ReplayCache.remove_completed_if_seq(mut cache: ReplayCache, key: DedupKe
 
 /// Lazily removes a single `Completed` entry if it is expired at `now_ns`.
 /// Returns `true` if an expired entry was removed.
-pub fn ReplayCache.expire_key_if_stale(mut cache: ReplayCache, key: DedupKey, now_ns: u64) -> bool {
+priv fn ReplayCache.expire_key_if_stale(mut cache: ReplayCache, key: DedupKey, now_ns: u64) -> bool {
     let expired_info: Option<(u64, u64)> = match cache.completed.get_view(key) {
         .Some(state) => match state {
             .Completed { reply, stored_at_ns, seq } => {
@@ -415,7 +415,7 @@ pub fn ReplayCache.is_in_flight(cache: ReplayCache, key: DedupKey) -> bool {
 /// Evicts the oldest `Completed` entries (smallest `seq`) from the front of `completed_order`
 /// until both entry capacity and global byte ceiling are satisfied. `InFlight` entries are never
 /// evicted.
-pub fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
+priv fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
     let total = cache.completed_order.len()
     while (cache.completed.len() > cache.capacity || cache.cache_bytes > cache.max_cache_bytes)
         && cache.order_head < total

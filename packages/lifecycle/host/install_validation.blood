@@ -2,7 +2,7 @@
 namespace host
 
 /// Required temporary filesystem space.
-pub fn required_temp_bytes(
+priv fn required_temp_bytes(
     manual_archive_bytes: u64,
     managed_archive_bytes: u64,
     manual_extracted_bytes: u64,
@@ -14,7 +14,7 @@ pub fn required_temp_bytes(
 }
 
 /// Required update-root filesystem space for staging and optional repair backup.
-pub fn required_root_bytes(
+priv fn required_root_bytes(
     managed_bytes: u64,
     existing_bytes: u64,
     destination_existed: bool,
@@ -31,7 +31,7 @@ pub fn required_root_bytes(
 }
 
 /// Ensures the private work directory is root-owned, non-symlink, and mode `0700`.
-pub fn validate_work_dir(fact: WorkDirFact) -> Result<(), InstallRefusal> {
+priv fn validate_work_dir(fact: WorkDirFact) -> Result<(), InstallRefusal> {
     if fact.is_symlink {
         return .Err(.WorkDirSymlink)
     }
@@ -123,7 +123,7 @@ pub fn verify_identities(
 }
 
 /// Verifies authenticated readiness of the new unit before confirming (ADR 0017).
-pub fn verify_readiness_fact(
+priv fn verify_readiness_fact(
     expected: ReleaseIdentity,
     fact: ReadinessFact,
 ) -> Result<(), InstallRefusal> {

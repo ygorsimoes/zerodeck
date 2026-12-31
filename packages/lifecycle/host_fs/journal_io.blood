@@ -6,15 +6,15 @@
 namespace host_fs
 
 /// Relative path of the recovery journal under the update root.
-pub const JOURNAL_FILE: str = "state/recovery-journal.json"
+priv const JOURNAL_FILE: str = "state/recovery-journal.json"
 /// Relative path of the durable commit marker under the update root.
-pub const MARKER_FILE: str = "state/last-committed"
+priv const MARKER_FILE: str = "state/last-committed"
 /// Relative directory holding per-transaction backup snapshots.
-pub const RECOVERY_DIR: str = "state/recovery"
+priv const RECOVERY_DIR: str = "state/recovery"
 /// Maximum recovery journal size (1 MiB).
-pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
+priv const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
 /// Maximum update state file size accepted by the adapter (512 MiB).
-pub const MAX_UPDATE_FILE: u64 = 512u64 * 1024u64 * 1024u64
+priv const MAX_UPDATE_FILE: u64 = 512u64 * 1024u64 * 1024u64
 
 /// Returns the recovery journal path under `root`.
 pub fn journal_path(root: str) -> str {
@@ -27,7 +27,7 @@ pub fn marker_path(root: str) -> str {
 }
 
 /// Returns the backup directory for transaction `id` under `root`.
-pub fn recovery_dir(root: str, id: std.Uuid) -> str {
+priv fn recovery_dir(root: str, id: std.Uuid) -> str {
     host.path_join(host.path_join(root, RECOVERY_DIR), id.text())
 }
 
@@ -145,7 +145,7 @@ pub fn cleanup_journal(root: str, j: journal.Journal) -> Result<(), HostFsError>
 }
 
 /// Cleans a committed leftover journal or fails closed when an uncommitted/ambiguous one exists.
-pub fn ensure_no_active_journal(root: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn ensure_no_active_journal(root: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let existing_res = read_journal(root.clone())
     let existing = match move existing_res {
         .Ok(.Some(j)) => j,
@@ -504,7 +504,7 @@ pub fn begin_journal(
 }
 
 /// Updates the journal phase to `committing` before writing the commit marker.
-pub fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
+priv fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
     let next = journal.Journal {
         id: j.id,
         schema: j.schema,
@@ -522,7 +522,7 @@ pub fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal,
 }
 
 /// Writes `state/last-committed` containing the canonical transaction UUID and a newline.
-pub fn mark_committed(root: str, id: std.Uuid) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn mark_committed(root: str, id: std.Uuid) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let text = "${id.text()}\n"
     write_secret(marker_path(root), std.bytes.of_str(text).view_of())
 }

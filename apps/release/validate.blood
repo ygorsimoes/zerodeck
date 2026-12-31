@@ -44,7 +44,7 @@ priv fn path_join(dir: str, leaf: str) -> str {
 }
 
 /// SHA-256 of a regular file on disk, formatted as lowercase hex.
-pub fn sha256_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn sha256_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -84,7 +84,7 @@ priv fn map_tar_error(err: archives.TarError) -> str {
 }
 
 /// Reads and policy-validates a release `.tar.gz` archive using `archives.TarReader`.
-pub fn open_and_read_archive(path: str) -> Result<Vec<ArchiveMember>, str> needs { std.sys.Fs } {
+priv fn open_and_read_archive(path: str) -> Result<Vec<ArchiveMember>, str> needs { std.sys.Fs } {
     let reader = try {
         archives.TarReader.open(path)?
     } catch {
@@ -257,7 +257,7 @@ priv fn sibling_archive_path(archive_path: str) -> Option<str> {
 priv fn validate_checksums_file(archive_path: str) -> Result<(), str> needs { std.sys.Fs } {
     let dir: str = parent_dir(archive_path)
     let sums_path: str = path_join(dir, SUMS)
-    let exists: bool = try { std.sys.Fs.exists(sums_path)? } catch { _ => false }
+    let exists: bool = try { std.sys.Fs.exists(sums_path)? } catch { std.sys.IoError { .. } => false }
     if !exists {
         return .Err("missing checksum manifest next to archive: ${sums_path}")
     }
@@ -271,7 +271,7 @@ priv fn validate_checksums_file(archive_path: str) -> Result<(), str> needs { st
     let entries: Vec<ChecksumEntry> = try { parse_checksums_text(text, leaf)? } catch { e => return .Err(ManifestError.message(e)) }
     for e in entries {
         let target: str = path_join(dir, e.name)
-        let ok_file: bool = try { std.sys.Fs.exists(target)? } catch { _ => false }
+        let ok_file: bool = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
         if !ok_file {
             return .Err("checksum manifest references a missing file: ${e.name}")
         }
@@ -284,7 +284,7 @@ priv fn validate_checksums_file(archive_path: str) -> Result<(), str> needs { st
 }
 
 /// Validates a managed or manual release archive with explicit expectation parameters (pure of Env).
-pub fn validate_archive_with(
+priv fn validate_archive_with(
     archive_path: str,
     mode: ArchiveMode,
     current: bool,
@@ -312,7 +312,7 @@ pub fn validate_archive_with(
             let rel = read_release_json_from(members.view_of(), "")?
             let id = check_identity(archive_path, rel.0, rel.1, expected_version, expected_build_id)?
             if sibling_archive_path(archive_path) is .Some(sib) {
-                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { _ => false }
+                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { std.sys.IoError { .. } => false }
                 if has_sib {
                     let sib_id = archive_identity(sib, .Manual)?
                     if sib_id.0 != id.0 || sib_id.1 != id.1 {
@@ -364,7 +364,7 @@ pub fn validate_archive_with(
             let rel = read_release_json_from(members.view_of(), "${wrapper}/")?
             let id = check_identity(archive_path, rel.0, rel.1, expected_version, expected_build_id)?
             if sibling_archive_path(archive_path) is .Some(sib) {
-                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { _ => false }
+                let has_sib: bool = try { std.sys.Fs.exists(sib)? } catch { std.sys.IoError { .. } => false }
                 if has_sib {
                     let sib_id = archive_identity(sib, .Managed)?
                     if sib_id.0 != id.0 || sib_id.1 != id.1 {
@@ -382,7 +382,7 @@ pub fn validate_archive_with(
 }
 
 /// Validates a release archive reading expectations from `ZERODECK_*` environment variables.
-pub fn validate_archive(archive_path: str, mode: ArchiveMode, current: bool)
+priv fn validate_archive(archive_path: str, mode: ArchiveMode, current: bool)
     -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
     let expected_ver = std.sys.Env.var("ZERODECK_EXPECTED_VERSION")
     let expected_bid = std.sys.Env.var("ZERODECK_EXPECTED_BUILD_ID")
@@ -394,7 +394,7 @@ pub fn validate_archive(archive_path: str, mode: ArchiveMode, current: bool)
 }
 
 /// Reads `(version, build_id)` from one archive without verifying checksums.
-pub fn archive_identity(archive_path: str, mode: ArchiveMode)
+priv fn archive_identity(archive_path: str, mode: ArchiveMode)
     -> Result<(str, str), str> needs { std.sys.Fs } {
     let members: Vec<ArchiveMember> = open_and_read_archive(archive_path)?
     let prefix: str = match mode {
@@ -411,7 +411,7 @@ pub fn archive_identity(archive_path: str, mode: ArchiveMode)
 }
 
 /// Computes `unitsSha256` from the systemd unit entries inside a manual archive.
-pub fn units_digest_from_archive(manual_archive_path: str)
+priv fn units_digest_from_archive(manual_archive_path: str)
     -> Result<str, str> needs { std.sys.Fs } {
     let members: Vec<ArchiveMember> = open_and_read_archive(manual_archive_path)?
     let names: Vec<str> = []

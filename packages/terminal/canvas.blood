@@ -3,7 +3,7 @@ namespace terminal
 
 /// One canvas cell: a single Unicode scalar (code point) and its semantic text style.
 @derive(Copy, Eq)
-pub struct Cell {
+priv struct Cell {
     pub cp: u32,
     pub style: Style,
 }
@@ -32,7 +32,7 @@ const ELLIPSIS: u32 = 0x2026u32 // …
 const ARROW_RIGHT: u32 = 0x25B6u32 // ▶
 
 /// Decodes one UTF-8 scalar at `at` in `s`, clamping malformed bytes to U+FFFD.
-pub fn utf8_next(s: str, at: u64) -> (u32, u64) {
+priv fn utf8_next(s: str, at: u64) -> (u32, u64) {
     if at >= s.len {
         return (0xFFFDu32, at)
     }
@@ -67,7 +67,7 @@ pub fn utf8_next(s: str, at: u64) -> (u32, u64) {
 }
 
 /// Number of UTF-8 scalars in `s`.
-pub fn scalar_count(s: str) -> u64 {
+priv fn scalar_count(s: str) -> u64 {
     let n = 0u64
     let i = 0u64
     while i < s.len {
@@ -94,7 +94,7 @@ pub fn take_scalars(s: str, max: u64) -> str {
 }
 
 /// Drops the first `skip` scalars of `s`.
-pub fn skip_scalars(s: str, skip: u64) -> str {
+priv fn skip_scalars(s: str, skip: u64) -> str {
     let n = 0u64
     let i = 0u64
     while i < s.len && n < skip {
@@ -113,7 +113,7 @@ pub struct Canvas {
 }
 
 /// Allocates a `cols`×`rows` grid pre-filled with unstyled spaces.
-pub fn Canvas.new(cols: u64, rows: u64) -> Canvas {
+priv fn Canvas.new(cols: u64, rows: u64) -> Canvas {
     let cells = Vec.with_capacity(cols * rows)
     let i = 0u64
     while i < cols * rows {
@@ -147,7 +147,7 @@ pub fn Canvas.reset(mut c: Canvas, cols: u64, rows: u64) {
 }
 
 /// Writes one glyph at `(x, y)`; coordinates outside the grid are ignored.
-pub fn Canvas.set(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
+priv fn Canvas.set(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
     if x >= c.cols || y >= c.rows {
         return
     }
@@ -156,7 +156,7 @@ pub fn Canvas.set(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
 }
 
 /// Reads the cell at `(x, y)`, returning an unstyled space for out-of-bounds coordinates.
-pub fn Canvas.get(c: Canvas, x: u64, y: u64) -> Cell {
+priv fn Canvas.get(c: Canvas, x: u64, y: u64) -> Cell {
     if x >= c.cols || y >= c.rows {
         return Cell { cp: SPACE, style: .Normal }
     }
@@ -210,7 +210,7 @@ pub fn Canvas.put_field(
 }
 
 /// Writes a single glyph at `(x, y)`.
-pub fn Canvas.put_glyph(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
+priv fn Canvas.put_glyph(mut c: Canvas, x: u64, y: u64, cp: u32, style: Style) {
     c.set(x, y, cp, style)
 }
 
@@ -248,7 +248,7 @@ pub fn Canvas.panel(mut c: Canvas, r: Rect, title: str) {
 }
 
 /// Inner content rect of a panel.
-pub fn panel_inner(r: Rect) -> Rect {
+priv fn panel_inner(r: Rect) -> Rect {
     if r.w < 2u64 || r.h < 2u64 {
         return Rect { x: r.x, y: r.y, w: 0u64, h: 0u64 }
     }
@@ -256,7 +256,7 @@ pub fn panel_inner(r: Rect) -> Rect {
 }
 
 /// Splits `total` by integer percentages; the last bucket absorbs rounding remainder.
-pub fn split_percent(total: u64, p1: u64, p2: u64) -> (u64, u64, u64) {
+priv fn split_percent(total: u64, p1: u64, p2: u64) -> (u64, u64, u64) {
     let a = total * p1 / 100u64
     let b = total * p2 / 100u64
     let c = total - a - b
@@ -304,11 +304,7 @@ pub fn Canvas.to_plain(c: Canvas) -> str {
     let out = std.bytes.Bytes.with_capacity(c.rows * (c.cols + 1u64))
     c.to_plain_into(mut out)
     // `push_cp_utf8` always emits valid UTF-8 (including U+FFFD for surrogates/>0x10FFFF).
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 /// Appends full-frame ANSI output (no cursor positioning) into `out`.
@@ -343,22 +339,18 @@ pub fn Canvas.to_ansi(c: Canvas, theme: Theme) -> str {
     let out = std.bytes.Bytes.with_capacity(c.rows * (c.cols + 1u64) * 2u64)
     c.to_ansi_into(theme, mut out)
     // `push_cp_utf8` always emits valid UTF-8 (including U+FFFD for surrogates/>0x10FFFF).
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 /// Code point for the solid bullet glyph (`●`).
-pub fn glyph_bullet_dot() -> u32 { BULLET_DOT }
+priv fn glyph_bullet_dot() -> u32 { BULLET_DOT }
 /// Code point for the small bullet glyph (`•`).
-pub fn glyph_bullet_small() -> u32 { BULLET_SMALL }
+priv fn glyph_bullet_small() -> u32 { BULLET_SMALL }
 /// Code point for the middle dot glyph (`·`).
-pub fn glyph_middle_dot() -> u32 { MIDDLE_DOT }
+priv fn glyph_middle_dot() -> u32 { MIDDLE_DOT }
 /// Code point for the em dash glyph (`—`).
-pub fn glyph_em_dash() -> u32 { EM_DASH }
+priv fn glyph_em_dash() -> u32 { EM_DASH }
 /// Code point for the ellipsis glyph (`…`).
-pub fn glyph_ellipsis() -> u32 { ELLIPSIS }
+priv fn glyph_ellipsis() -> u32 { ELLIPSIS }
 /// Code point for the right-pointing triangle glyph (`▶`).
-pub fn glyph_arrow_right() -> u32 { ARROW_RIGHT }
+priv fn glyph_arrow_right() -> u32 { ARROW_RIGHT }

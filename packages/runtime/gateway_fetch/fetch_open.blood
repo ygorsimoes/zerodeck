@@ -3,7 +3,7 @@ namespace gateway_fetch
 
 /// Progress of one `UpstreamOpen.step` turn.
 @derive(Copy, Eq)
-pub enum UpstreamOpenStep {
+priv enum UpstreamOpenStep {
     Pending,
     Ready,
     Failed,
@@ -116,7 +116,7 @@ pub fn start_upstream_open(
         tls_deadline_ns: 0u64,
         reply: .None,
         error: .None,
-        last_detail: "no approved addresses".clone(),
+        last_detail: "no approved addresses",
     })
 }
 

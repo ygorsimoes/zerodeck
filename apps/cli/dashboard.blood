@@ -283,7 +283,7 @@ priv fn dash_draw(
 }
 
 /// Runs the interactive dashboard loop. The caller already verified stdin/stdout are terminals.
-pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome needs {
+priv fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env
 } {
     if !env.stdin_tty || !env.stdout_tty {

@@ -15,7 +15,7 @@ priv fn ops_tar_read_entry_bounded(mut reader: archives.TarReader, max_bytes: u6
         let next: Result<Option<u64>, str> = try {
             .Ok(reader.next_data(mut part, OPS_BACKUP_CHUNK_BYTES)?)
         } catch {
-            _ => .Err("backup archive entry is truncated".clone())
+            _ => .Err("backup archive entry is truncated")
         }
         match next {
             .Ok(.Some(n)) => {
@@ -122,7 +122,7 @@ priv fn ops_restore_stream_file(
         let next: Result<Option<u64>, str> = try {
             .Ok(reader.next_data(mut part, OPS_BACKUP_CHUNK_BYTES)?)
         } catch {
-            _ => .Err("backup archive entry is truncated".clone())
+            _ => .Err("backup archive entry is truncated")
         }
         match next {
             .Ok(.Some(n)) => {
@@ -178,7 +178,7 @@ priv fn ops_restore_stream_file(
     }
 }
 
-pub fn ops_open_and_verify_archive(archive: str, expected_norm: str) -> Result<OpsVerifiedArchive, OpError> needs { std.sys.Fs } {
+priv fn ops_open_and_verify_archive(archive: str, expected_norm: str) -> Result<OpsVerifiedArchive, OpError> needs { std.sys.Fs } {
     let opened: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Fs.open(archive.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
     } catch {
@@ -264,7 +264,7 @@ priv struct OpsRestoreOutcome {
     replaced: Vec<str>,
 }
 
-pub fn ops_restore_from_fd(
+priv fn ops_restore_from_fd(
     homebrew: str,
     staging: str,
     tx_id: str,
@@ -276,7 +276,7 @@ pub fn ops_restore_from_fd(
     let reader_open: Result<archives.TarReader, str> = try {
         .Ok(archives.TarReader.from_fd(move archive_fd, ops_backup_tar_limits())?)
     } catch {
-        _ => .Err("the backup archive is not a valid TAR/gzip archive".clone())
+        _ => .Err("the backup archive is not a valid TAR/gzip archive")
     }
     let reader = match reader_open {
         .Ok(r) => r,
@@ -297,7 +297,7 @@ pub fn ops_restore_from_fd(
             archives.TarError.TooManyEntries { count, max } => .Err("backup archive exceeds the entry limit (${count} > ${max})"),
             archives.TarError.EntryTooLarge { path, .. } => .Err("backup archive entry is too large: ${path}"),
             archives.TarError.TotalTooLarge { .. } => .Err("the archive exceeds the 268435456-byte limit"),
-            _ => .Err("the backup archive is corrupt or unsafe".clone()),
+            _ => .Err("the backup archive is corrupt or unsafe"),
         }
         let entry = match next_entry {
             .Ok(.Some(e)) => e,
@@ -371,7 +371,7 @@ pub fn ops_restore_from_fd(
     let staged_roots: Vec<str> = []
     for root in ["settings", "data"] {
         let staged_path: str = host.path_join(staging, root.clone())
-        let exists: bool = try { std.sys.Fs.exists(staged_path)? } catch { _ => false }
+        let exists: bool = try { std.sys.Fs.exists(staged_path)? } catch { std.sys.IoError { .. } => false }
         if exists {
             staged_roots.push(root.clone())
         }

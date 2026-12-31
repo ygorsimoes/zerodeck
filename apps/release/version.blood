@@ -19,7 +19,7 @@ pub fn VersionError.message(e: VersionError) -> str {
 
 /// Translates a SemVer prerelease string to PEP 440 for `hosts/python/pyproject.toml`:
 /// `alpha` -> `a`, `beta` -> `b`, `rc` -> `rc`.
-pub fn python_version(value: str) -> str {
+priv fn python_version(value: str) -> str {
     let dash: u64 = std.bytes.find_byte(value, 0u64, value.len, 45u8)
     if dash >= value.len {
         return value.clone()
@@ -97,7 +97,7 @@ priv fn find_substr(haystack: str, needle: str, from: u64) -> Option<u64> {
 }
 
 priv fn toml_select(text: str, path: [str]) -> Option<toml.Value> {
-    let doc: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { _ => .None }
+    let doc: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { toml.Error { .. } => .None }
     match doc {
         .Some(v) => v.select(path),
         .None => .None,
@@ -119,12 +119,12 @@ priv fn toml_bool(text: str, path: [str]) -> Option<bool> {
 }
 
 /// Parses and validates a `VERSION` file's contents (single source of truth).
-pub fn parse_version_file(text: str) -> str fails { VersionError } {
+priv fn parse_version_file(text: str) -> str fails { VersionError } {
     let v: str = text.trim()
     if v.len == 0u64 {
         fail VersionError.Invalid { message: "VERSION file is empty" }
     }
-    let parsed: Option<semver.Version> = try { .Some(semver.Version.parse(v)?) } catch { _ => .None }
+    let parsed: Option<semver.Version> = try { .Some(semver.Version.parse(v)?) } catch { semver.Error { .. } => .None }
     let .Some(version) = parsed else {
         fail VersionError.Invalid { message: "VERSION is invalid SemVer: '${v}'" }
     }
@@ -135,7 +135,7 @@ pub fn parse_version_file(text: str) -> str fails { VersionError } {
 }
 
 /// Reads `[workspace.package].version` from `Cargo.toml` text.
-pub fn parse_cargo_workspace_version(text: str) -> str fails { VersionError } {
+priv fn parse_cargo_workspace_version(text: str) -> str fails { VersionError } {
     let .Some(v) = toml_string(text, ["workspace", "package", "version"]) else {
         fail VersionError.Invalid { message: "Cargo.toml has no [workspace.package].version" }
     }
@@ -149,7 +149,7 @@ pub fn parse_cargo_workspace_version(text: str) -> str fails { VersionError } {
 }
 
 /// Checks `[workspace.dependencies]` path entries in `Cargo.toml` text against `expected`.
-pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
+priv fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
     let problems: Vec<str> = []
     let .Some(deps_val) = toml_select(text, ["workspace", "dependencies"]) else {
         return problems
@@ -191,7 +191,7 @@ pub fn check_cargo_workspace_deps(text: str, expected: str) -> Vec<str> {
 }
 
 /// Reads `[project].version` from `hosts/python/pyproject.toml` text.
-pub fn parse_pyproject_version(text: str) -> str fails { VersionError } {
+priv fn parse_pyproject_version(text: str) -> str fails { VersionError } {
     let .Some(v) = toml_string(text, ["project", "version"]) else {
         fail VersionError.Invalid { message: "hosts/python/pyproject.toml has no [project].version" }
     }
@@ -202,7 +202,7 @@ pub fn parse_pyproject_version(text: str) -> str fails { VersionError } {
 }
 
 /// Reads top-level `"version"` from `frontend/package.json` text via `std.json.Value`.
-pub fn parse_package_json_version(text: str) -> str fails { VersionError } {
+priv fn parse_package_json_version(text: str) -> str fails { VersionError } {
     let doc: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
@@ -224,7 +224,7 @@ pub fn parse_package_json_version(text: str) -> str fails { VersionError } {
 }
 
 /// Reads `ARG VERSION=...` from `Dockerfile` text.
-pub fn parse_dockerfile_version(text: str) -> Option<str> {
+priv fn parse_dockerfile_version(text: str) -> Option<str> {
     for line in split_lines(text) {
         if line.starts_with("ARG VERSION=") {
             return .Some(line[12u64..line.len].trim())
@@ -234,14 +234,14 @@ pub fn parse_dockerfile_version(text: str) -> Option<str> {
 }
 
 /// Extracts `(name, version, uses_workspace)` from a crate `Cargo.toml`'s `[package]` section.
-pub struct CrateManifestInfo {
+priv struct CrateManifestInfo {
     pub name: Option<str>,
     pub version: Option<str>,
     pub version_workspace: bool,
 }
 
 /// Parses a legacy `Cargo.toml` `[package]` section into name, version and `version.workspace`.
-pub fn parse_crate_manifest(text: str) -> CrateManifestInfo {
+priv fn parse_crate_manifest(text: str) -> CrateManifestInfo {
     let name: Option<str> = toml_string(text, ["package", "name"])
     let version_workspace: bool = match toml_bool(text, ["package", "version", "workspace"]) {
         .Some(v) => v,

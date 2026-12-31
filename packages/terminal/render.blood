@@ -2,19 +2,19 @@
 namespace terminal
 
 /// Renders the dashboard as plain text (no ANSI), dimensions taken from the machine.
-pub fn render_plain(m: Machine, ctx: CommandContext) -> str {
+priv fn render_plain(m: Machine, ctx: CommandContext) -> str {
     let canvas = build_canvas(m, ctx)
     canvas.to_plain()
 }
 
 /// Renders the dashboard as plain text, reusing caller-owned `canvas` and appending into `out`.
-pub fn render_plain_into(m: Machine, ctx: CommandContext, mut canvas: Canvas, mut out: std.bytes.Bytes) {
+priv fn render_plain_into(m: Machine, ctx: CommandContext, mut canvas: Canvas, mut out: std.bytes.Bytes) {
     build_canvas_into(mut canvas, m, ctx)
     canvas.to_plain_into(mut out)
 }
 
 /// Renders the dashboard as a full-frame ANSI string (no cursor positioning).
-pub fn render_ansi(m: Machine, ctx: CommandContext) -> str {
+priv fn render_ansi(m: Machine, ctx: CommandContext) -> str {
     let canvas = build_canvas(m, ctx)
     canvas.to_ansi(m.theme)
 }
@@ -26,7 +26,7 @@ pub fn render_ansi_into(m: Machine, ctx: CommandContext, mut canvas: Canvas, mut
 }
 
 /// Renders with explicit dimensions/theme without mutating the machine.
-pub fn render_plain_sized(
+priv fn render_plain_sized(
     width: u64,
     height: u64,
     colored: bool,
@@ -41,7 +41,7 @@ pub fn render_plain_sized(
 }
 
 /// Renders ANSI with explicit dimensions/theme.
-pub fn render_ansi_sized(
+priv fn render_ansi_sized(
     width: u64,
     height: u64,
     colored: bool,
@@ -70,7 +70,7 @@ priv fn push_pad4(mut s: str, n: u64) {
 }
 
 /// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS UTC` (clamped so huge values stay printable).
-pub fn format_timestamp(seconds: u64) -> str {
+priv fn format_timestamp(seconds: u64) -> str {
     let days: i64 = if seconds / 86400u64 > 9223372036854775807u64 {
         9223372036854775807i64
     } else {
@@ -121,7 +121,7 @@ priv fn is_expired(now_unix: u64, expires: u64) -> bool {
 priv fn option_text(value: Option<str>) -> str {
     match value {
         .Some(v) => v.clone(),
-        .None => "—".clone(),
+        .None => "—",
     }
 }
 
@@ -138,22 +138,22 @@ priv fn short_digest(value: str) -> str {
 priv fn short_option(value: Option<str>) -> str {
     match value {
         .Some(v) => short_digest(v.clone()),
-        .None => "—".clone(),
+        .None => "—",
     }
 }
 
 priv fn health_badge(doctor: Load<DoctorView>) -> (str, Style) {
     match doctor {
-        .Loading | .NeedsAuthorization => ("● checking".clone(), .Warn),
-        .Failed(_) => ("● diagnostics unavailable".clone(), .Danger),
+        .Loading | .NeedsAuthorization => ("● checking", .Warn),
+        .Failed(_) => ("● diagnostics unavailable", .Danger),
         .Ready(value) => {
             let (_, warn, fail) = value.counts()
             if fail > 0u64 {
-                ("● failure".clone(), .Danger)
+                ("● failure", .Danger)
             } else if warn > 0u64 || !value.healthy {
-                ("● warning".clone(), .Warn)
+                ("● warning", .Warn)
             } else {
-                ("● healthy".clone(), .Ok)
+                ("● healthy", .Ok)
             }
         }
     }
@@ -276,7 +276,7 @@ priv fn render_header(mut c: Canvas, m: Machine) {
     }
     let version_text = match version {
         .Some(v) => "v${v}",
-        .None => "v—".clone(),
+        .None => "v—",
     }
     let (badge, badge_style) = health_badge(m.doctor.clone())
     let x = c.put_line(0u64, 0u64, m.width, "ZeroDeck", .Accent)
@@ -303,7 +303,7 @@ priv fn render_header(mut c: Canvas, m: Machine) {
     }
     let source = match status {
         .Some(s) => s.source.label(),
-        .None => "loading status".clone(),
+        .None => "loading status",
     }
     if m.height > 1u64 {
         let _ = c.put_line(
@@ -355,15 +355,15 @@ priv fn render_notice(mut c: Canvas, m: Machine) {
 
 priv fn footer_hint(m: Machine) -> str {
     if m.help_open {
-        return "Esc/? close help · q quit".clone()
+        return "Esc/? close help · q quit"
     }
     if m.confirm_action is .Some(_) {
-        return "Enter/y confirm · Esc/n cancel".clone()
+        return "Enter/y confirm · Esc/n cancel"
     }
     match m.tab {
-        .Logs => "Tab/←→ tabs · ↑↓/j k scroll · Home/End/PgUp/PgDn · r refresh · ? help · q quit".clone(),
-        .Qam => "Tab/Shift-Tab/←→ tabs · Enter load QAM via sudo · r refresh · ? help · q quit".clone(),
-        _ => "Tab/Shift-Tab/←→ tabs · ↑↓/j k select · Enter confirm · r refresh · ? help · q quit".clone(),
+        .Logs => "Tab/←→ tabs · ↑↓/j k scroll · Home/End/PgUp/PgDn · r refresh · ? help · q quit",
+        .Qam => "Tab/Shift-Tab/←→ tabs · Enter load QAM via sudo · r refresh · ? help · q quit",
+        _ => "Tab/Shift-Tab/←→ tabs · ↑↓/j k select · Enter confirm · r refresh · ? help · q quit",
     }
 }
 
@@ -650,7 +650,7 @@ priv fn render_update_panel(mut c: Canvas, status: StatusView, area: Rect) {
             y = y + 1u64
             let valid = match update.valid_until {
                 .Some(v) => format_timestamp(v),
-                .None => "—".clone(),
+                .None => "—",
             }
             styled_field(mut c, inner, y, "Valid until: ", valid)
             y = y + 1u64
@@ -658,7 +658,7 @@ priv fn render_update_panel(mut c: Canvas, status: StatusView, area: Rect) {
             y = y + 1u64
             let checked = match update.checked_at {
                 .Some(v) => format_timestamp(v),
-                .None => "—".clone(),
+                .None => "—",
             }
             styled_field(mut c, inner, y, "Checked at: ", checked)
         }

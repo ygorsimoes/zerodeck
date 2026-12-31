@@ -2,7 +2,7 @@
 namespace daemon
 
 /// Event emitted by `watch_tick_locked` for broadcast to connected clients.
-pub struct WatchEvent {
+priv struct WatchEvent {
     pub event: str,
     pub plugin: str,
     pub directory: str,
@@ -137,7 +137,7 @@ priv fn watch_has_active_debug_plugins(coord: CallCoordinator, safe_mode: bool) 
 
 /// Returns the next monotonic deadline when the hot-reload watcher needs to run a sweep or flush
 /// a debounced reload, or `None` when safe mode is active or no debug plugins are enabled.
-pub fn watch_next_deadline_ns(
+priv fn watch_next_deadline_ns(
     watch: WatchRuntimeState,
     coord: CallCoordinator,
     safe_mode: bool,
@@ -163,7 +163,7 @@ pub fn watch_next_deadline_ns(
 /// Advances the pure watcher snapshot/debounce state; reloads changed debug plugins and returns
 /// events to broadcast. Reconciliation runs inside the same lock so the next call sees the new
 /// worker code immediately after the event is queued.
-pub fn watch_tick_locked(
+priv fn watch_tick_locked(
     mut state: DaemonRuntimeState,
     cfg: DaemonConfig,
     now_ns: u64,
@@ -290,7 +290,7 @@ pub fn watch_tick_locked(
                     }
                     needs_reconcile = true
                     events.push(WatchEvent {
-                        event: "zerodeck/plugin_reloaded".clone(),
+                        event: "zerodeck/plugin_reloaded",
                         plugin: pname,
                         directory: plugin.directory.clone(),
                     })
@@ -299,7 +299,7 @@ pub fn watch_tick_locked(
             }
         } else {
             events.push(WatchEvent {
-                event: "zerodeck/frontend_reloaded".clone(),
+                event: "zerodeck/frontend_reloaded",
                 plugin: plugin.name.clone(),
                 directory: plugin.directory.clone(),
             })

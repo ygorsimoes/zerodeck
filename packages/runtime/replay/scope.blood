@@ -10,7 +10,7 @@
 namespace replay
 
 /// Maximum allowed length (in ASCII bytes) for a `session` identifier.
-pub const MAX_SESSION_LEN: u64 = 64u64
+priv const MAX_SESSION_LEN: u64 = 64u64
 
 /// Namespace isolating call ids per client page load.
 ///

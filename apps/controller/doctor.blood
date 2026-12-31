@@ -8,7 +8,7 @@
 namespace controller
 
 /// Systemd units a complete installation is expected to have installed.
-pub const EXPECTED_UNITS: [str; 6] = [
+priv const EXPECTED_UNITS: [str; 6] = [
     "zerodeck.service",
     "zerodeck-apply.service",
     "zerodeck-admin.service",
@@ -19,7 +19,7 @@ pub const EXPECTED_UNITS: [str; 6] = [
 
 /// Severity of one doctor check; only `Fail` makes `zerodeckctl doctor` exit non-zero.
 @derive(Copy, Eq)
-pub enum CheckStatus {
+priv enum CheckStatus {
     /// Check passed.
     Ok,
     /// Check found a non-blocking problem or degraded state.
@@ -29,7 +29,7 @@ pub enum CheckStatus {
 }
 
 /// Fixed-width display label used to align the human-readable report.
-pub fn CheckStatus.label(status: CheckStatus) -> str {
+priv fn CheckStatus.label(status: CheckStatus) -> str {
     match status {
         .Ok => "ok  ",
         .Warn => "warn",
@@ -38,7 +38,7 @@ pub fn CheckStatus.label(status: CheckStatus) -> str {
 }
 
 /// Lowercase wire spelling used in JSON output and status documents.
-pub fn CheckStatus.as_str(status: CheckStatus) -> str {
+priv fn CheckStatus.as_str(status: CheckStatus) -> str {
     match status {
         .Ok => "ok",
         .Warn => "warn",
@@ -60,12 +60,12 @@ pub struct Check {
 }
 
 /// Creates a check without an error code.
-pub fn check_new(name: str, status: CheckStatus, detail: str) -> Check {
+priv fn check_new(name: str, status: CheckStatus, detail: str) -> Check {
     Check { name: name.clone(), status, detail: detail.clone(), code: .None }
 }
 
 /// Returns a copy of `check` tagged with a machine-readable diagnostic code.
-pub fn check_with_code(check: Check, code: str) -> Check {
+priv fn check_with_code(check: Check, code: str) -> Check {
     Check {
         name: check.name.clone(),
         status: check.status,
@@ -108,7 +108,7 @@ pub fn DoctorReport.failures(report: DoctorReport) -> u64 {
 }
 
 /// Counts checks with `Warn` severity.
-pub fn DoctorReport.warnings(report: DoctorReport) -> u64 {
+priv fn DoctorReport.warnings(report: DoctorReport) -> u64 {
     let n = 0u64
     for c in report.checks {
         if c.status is .Warn {
@@ -131,11 +131,7 @@ pub fn DoctorReport.render(report: DoctorReport) -> str {
     }
     let ok = report.checks.len() - report.failures() - report.warnings()
     b.push_str("doctor: ${ok} ok, ${report.warnings()} warn, ${report.failures()} fail\n")
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 priv fn doc_push_json_str(mut b: std.bytes.Bytes, s: str) {
@@ -184,11 +180,7 @@ pub fn DoctorReport.render_json(report: DoctorReport) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     out.push_str(text)
     out.push_byte(10u8)
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 priv fn doc_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -278,7 +270,7 @@ priv fn doc_env_summary(
 ) -> str {
     let os = match os_id.clone() {
         .Some(id) => {
-            let name = if id == "steamos" { "SteamOS".clone() } else { id.clone() }
+            let name = if id == "steamos" { "SteamOS" } else { id.clone() }
             match (os_version.clone(), os_build.clone()) {
                 (.Some(ver), .Some(build)) => "${name} ${ver} (${build})"
                 (.Some(ver), .None) => "${name} ${ver}"
@@ -286,7 +278,7 @@ priv fn doc_env_summary(
                 (.None, .None) => name
             }
         }
-        .None => "system unknown".clone(),
+        .None => "system unknown",
     }
     let client = match (client_channel.clone(), client_running) {
         (.Some(ch), true) => "Steam client ${ch} (running)"
@@ -328,7 +320,7 @@ priv fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
     roots.push(std.path.join_in(.Posix, home.clone(), ".local/share/Steam"))
     roots.push(std.path.join_in(.Posix, home.clone(), ".var/app/com.valvesoftware.Steam/.local/share/Steam"))
     let root_exists = false
-    let marker_state = "unknown".clone()
+    let marker_state = "unknown"
     let marker_found = for raw_root in roots {
         let root = host.trim_trailing_slashes(raw_root.clone())
         if !doc_dir_exists(root.clone()) {
@@ -344,17 +336,17 @@ priv fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
         match move observed {
             .Ok(st) => {
                 if st.kind is .File {
-                    marker_state = "present".clone()
+                    marker_state = "present"
                     break true
                 } else {
-                    marker_state = "invalid".clone()
+                    marker_state = "invalid"
                     break true
                 }
             }
             .Err(e) => {
                 if e.kind is .NotFound {
                 } else {
-                    marker_state = "invalid".clone()
+                    marker_state = "invalid"
                     break true
                 }
             }
@@ -363,7 +355,7 @@ priv fn doc_check_environment(home: str) -> Check needs { std.sys.Fs } {
         false
     }
     if root_exists && !marker_found {
-        marker_state = "absent".clone()
+        marker_state = "absent"
     }
     let client_channel: Option<str> = .None
     let client_running = false
@@ -408,7 +400,7 @@ priv fn doc_check_generation_files(root: str, generation: state.GenerationId) ->
     match doc_lstat_opt(daemon) {
         .Some(st) => {
             if (st.mode.to_u32() & 0o111u32) == 0u32 {
-                not_exec.push("bin/zerodeckd".clone())
+                not_exec.push("bin/zerodeckd")
             }
         }
         .None => {}
@@ -439,11 +431,7 @@ priv fn vec_join(items: Vec<str>, sep: str) -> str {
         b.push_str(items[i].clone())
         i = i + 1u64
     }
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 @derive(Eq)
@@ -543,7 +531,7 @@ priv fn doc_parse_integrity(bytes: [u8]) -> Result<DocIntegrity, str> {
     .Ok(DocIntegrity { generation, version, build_id, entries })
 }
 
-pub fn doc_collect_tree(tree: str, relative: str, mut out: Vec<DocIntegrityEntry>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn doc_collect_tree(tree: str, relative: str, mut out: Vec<DocIntegrityEntry>) -> Result<(), str> needs { std.sys.Fs } {
     let dir = if relative.len() == 0u64 { tree.clone() } else { std.path.join_in(.Posix, tree.clone(), relative.clone()) }
     let entries = try {
         std.sys.Fs.list(dir)?
@@ -741,7 +729,7 @@ priv fn doc_checks_from_public(root: str, active: Option<state.GenerationId>, pu
     doc_check_public_sidecar(root, mut checks)
     match public.pending.clone() {
         .Some(p) => {
-            let candidate = match p.candidate.clone() { .Some(c) => c, .None => "host".clone() }
+            let candidate = match p.candidate.clone() { .Some(c) => c, .None => "host" }
             checks.push(check_new("pending transaction", .Warn, "candidate ${candidate} (${p.phase})"))
         }
         .None => checks.push(check_new("pending transaction", .Ok, "none")),
@@ -794,7 +782,7 @@ priv fn doc_check_update_state(root: str, active: Option<state.GenerationId>) ->
         .Some(p) => {
             let candidate = match p.runtime_candidate() {
                 .Some(g) => g.as_str(),
-                .None => "host".clone(),
+                .None => "host",
             }
             checks.push(check_new(
                 "pending transaction",
@@ -973,7 +961,7 @@ priv fn doc_check_journal(root: str) -> Check needs { std.sys.Fs } {
     }
 }
 
-pub fn doc_flatten_systemctl_reason(reason: str) -> str {
+priv fn doc_flatten_systemctl_reason(reason: str) -> str {
     let prefix = "systemctl `"
     if !std.text.starts_with(reason.clone(), prefix) {
         return reason.clone()
@@ -989,7 +977,7 @@ pub fn doc_flatten_systemctl_reason(reason: str) -> str {
 }
 
 priv fn doc_check_service(systemctl: str) -> Check needs { std.sys.Process } {
-    match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+    match host_fs.is_active(systemctl.clone(), "zerodeck.service") {
         .Ok(true) => check_new("managed service", .Ok, "active"),
         .Ok(false) => check_new("managed service", .Warn, "inactive"),
         .Err(err) => {
@@ -1006,7 +994,7 @@ priv fn doc_check_service(systemctl: str) -> Check needs { std.sys.Process } {
 }
 
 /// Runs every read-only check and returns the report.
-pub fn run_doctor(options: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
+priv fn run_doctor(options: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
     let checks = Vec.new<Check>()
     checks.push(doc_check_update_root(options.root.clone()))
     checks.push(doc_check_environment(options.steam_home.clone()))

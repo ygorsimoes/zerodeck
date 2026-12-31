@@ -5,12 +5,12 @@
 namespace zerodeck_cli
 
 /// Formats the `--version` output from the caller-supplied `VERSION` string.
-pub fn version_text(version: str) -> str {
+priv fn version_text(version: str) -> str {
     "zerodeck ${version.trim()}"
 }
 
 /// Formats a usage error line with the `zerodeck: <message>` prefix.
-pub fn usage_error(err: CliError) -> str {
+priv fn usage_error(err: CliError) -> str {
     "zerodeck: ${err.message}"
 }
 
@@ -63,7 +63,7 @@ priv fn dynamic_delegation_options(env: EnvDefaults) -> str {
 }
 
 /// Renders help text with the resolved path defaults and the shipped defaults for other options.
-pub fn help_text_with_defaults(target: HelpTarget, env: EnvDefaults) -> str {
+priv fn help_text_with_defaults(target: HelpTarget, env: EnvDefaults) -> str {
     let common = delegation_options(env.clone())
     let common_no_sudo = dynamic_delegation_options(env.clone())
     match target {
@@ -91,22 +91,22 @@ pub fn help_text_with_defaults(target: HelpTarget, env: EnvDefaults) -> str {
 }
 
 /// Renders help text using the shipped managed defaults.
-pub fn help_text(target: HelpTarget) -> str {
+priv fn help_text(target: HelpTarget) -> str {
     help_text_with_defaults(target, EnvDefaults.default())
 }
 
 /// Convenience wrapper rendering help for a parsed `Command`.
-pub fn help_for(cmd: Command) -> str {
+priv fn help_for(cmd: Command) -> str {
     help_text(cmd.help_target())
 }
 
 /// Renders help text styled through the shared terminal theme; monochrome output is plain.
-pub fn help_text_themed(theme: terminal.Theme, target: HelpTarget) -> str {
+priv fn help_text_themed(theme: terminal.Theme, target: HelpTarget) -> str {
     terminal.Theme.style_help(theme, help_text(target))
 }
 
 /// Renders help text with resolved defaults styled through the shared terminal theme.
-pub fn help_text_with_defaults_themed(
+priv fn help_text_with_defaults_themed(
     theme: terminal.Theme,
     target: HelpTarget,
     env: EnvDefaults,
@@ -115,27 +115,27 @@ pub fn help_text_with_defaults_themed(
 }
 
 /// Renders the `--version` line with the brand accent when color is enabled.
-pub fn version_text_themed(theme: terminal.Theme, version: str) -> str {
+priv fn version_text_themed(theme: terminal.Theme, version: str) -> str {
     if !theme.is_colored() {
         return version_text(version.clone())
     }
-    let name = terminal.Theme.paint(theme, .Accent, "zerodeck".clone())
+    let name = terminal.Theme.paint(theme, .Accent, "zerodeck")
     let value = terminal.Theme.paint(theme, .Info, version.trim().clone())
     "${name} ${value}"
 }
 
 /// Renders a usage error with the shared semantic roles; plain output is byte-identical.
-pub fn usage_error_themed(theme: terminal.Theme, err: CliError) -> str {
+priv fn usage_error_themed(theme: terminal.Theme, err: CliError) -> str {
     terminal.Theme.style_error(theme, usage_error(err))
 }
 
 /// Renders an execution error message prefixed with `zerodeck:` and styled when colored.
-pub fn error_message_themed(theme: terminal.Theme, message: str) -> str {
+priv fn error_message_themed(theme: terminal.Theme, message: str) -> str {
     terminal.Theme.style_error(theme, "zerodeck: ${message}")
 }
 
 /// Styles `zerodeck url` human output labels and values; plain output is byte-identical.
-pub fn url_output_themed(theme: terminal.Theme, text: str) -> str {
+priv fn url_output_themed(theme: terminal.Theme, text: str) -> str {
     if !theme.is_colored() {
         return text.clone()
     }
@@ -181,7 +181,7 @@ priv struct StatusUnavailableJson {
 }
 
 /// Schema v1 JSON emitted by `zerodeck url --json`.
-pub fn url_json(base: str) -> str {
+priv fn url_json(base: str) -> str {
     let encoded = std.json.encode(UrlJson {
         schema: 1u64,
         url: base.clone(),
@@ -195,7 +195,7 @@ pub fn url_json(base: str) -> str {
 
 /// Schema v1 JSON emitted by `zerodeck status --json` when no readable public status snapshot
 /// exists; the detail tells the caller that the next install, update, or check refreshes it.
-pub fn status_unavailable_json() -> str {
+priv fn status_unavailable_json() -> str {
     std.json.encode(StatusUnavailableJson {
         available: false,
         detail: "no readable public status snapshot; it is refreshed on the next install, update or check",
@@ -230,14 +230,14 @@ pub struct PublicPreview {
 
 /// Coarse outcome of the most recent signed update check.
 @derive(Copy, Eq)
-pub enum UpdateOutcome {
+priv enum UpdateOutcome {
     UpToDate,
     Available,
     Failed,
 }
 
 /// Wire spelling of an `UpdateOutcome` in `PublicStatus.update`.
-pub fn UpdateOutcome.as_str(outcome: UpdateOutcome) -> str {
+priv fn UpdateOutcome.as_str(outcome: UpdateOutcome) -> str {
     match outcome {
         .UpToDate => "up_to_date",
         .Available => "available",
@@ -247,7 +247,7 @@ pub fn UpdateOutcome.as_str(outcome: UpdateOutcome) -> str {
 
 /// Coarse failure code of the most recent signed update check, hiding network/crypto details.
 @derive(Copy, Eq)
-pub enum UpdateCheckFailure {
+priv enum UpdateCheckFailure {
     Unreachable,
     Rejected,
     Expired,
@@ -255,7 +255,7 @@ pub enum UpdateCheckFailure {
 }
 
 /// Wire spelling of an `UpdateCheckFailure` in `PublicStatus.update`.
-pub fn UpdateCheckFailure.as_str(failure: UpdateCheckFailure) -> str {
+priv fn UpdateCheckFailure.as_str(failure: UpdateCheckFailure) -> str {
     match failure {
         .Unreachable => "unreachable",
         .Rejected => "rejected",
@@ -348,7 +348,7 @@ priv fn public_update_wire(update: Option<PublicUpdate>) -> Option<PublicUpdateW
 ///
 /// Exposes installed/current/rollback, pending, preview, quarantine and update-check state without
 /// local paths or trust material; all option fields serialize as `null` when absent.
-pub fn status_public_json(
+priv fn status_public_json(
     controller_version: str,
     current: Option<str>,
     last_confirmed: Option<str>,
@@ -400,7 +400,7 @@ priv struct DoctorReportWire {
 }
 
 /// JSON report emitted by `zerodeck doctor --json`, combining overall health and check entries.
-pub fn doctor_json(healthy: bool, checks: [DoctorCheckJson]) -> str {
+priv fn doctor_json(healthy: bool, checks: [DoctorCheckJson]) -> str {
     let owned = Vec.with_capacity(checks.len())
     for c in checks {
         owned.push(c.clone())
@@ -478,7 +478,7 @@ priv struct UpdateCheckErrorWire {
 ///
 /// The `kind` field selects among `available`, `unavailable`, `pinned`, `preview`, and `error`;
 /// `available` is `null` for every kind except `available` and `preview`.
-pub fn update_check_available_json(
+priv fn update_check_available_json(
     channel: Channel,
     version: str,
     digest: str,
@@ -496,7 +496,7 @@ pub fn update_check_available_json(
 }
 
 /// Emits the `unavailable` update-check report when no signed update can be selected.
-pub fn update_check_unavailable_json(channel: Channel) -> str {
+priv fn update_check_unavailable_json(channel: Channel) -> str {
     std.json.encode(UpdateCheckUnavailableWire {
         kind: "unavailable",
         channel: channel.as_str(),
@@ -505,7 +505,7 @@ pub fn update_check_unavailable_json(channel: Channel) -> str {
 }
 
 /// Emits the `pinned` update-check report for a build pinned to an exact version.
-pub fn update_check_pinned_json(pinned: str, build_id: str) -> str {
+priv fn update_check_pinned_json(pinned: str, build_id: str) -> str {
     std.json.encode(UpdateCheckPinnedWire {
         kind: "pinned",
         pinned: pinned.clone(),
@@ -515,7 +515,7 @@ pub fn update_check_pinned_json(pinned: str, build_id: str) -> str {
 }
 
 /// Emits the `preview` update-check report, optionally carrying an available stable release.
-pub fn update_check_preview_json(
+priv fn update_check_preview_json(
     preview: UpdateCheckPreview,
     available: Option<ReleaseSummary>,
 ) -> str {
@@ -549,13 +549,13 @@ priv fn update_check_error_with(
 }
 
 /// Emits the `error` update-check report with an optional channel and a coarse error message.
-pub fn update_check_error_json(channel: Option<Channel>, error: str) -> str {
+priv fn update_check_error_json(channel: Option<Channel>, error: str) -> str {
     update_check_error_with(channel, .None, error)
 }
 
 /// Emits the preview-bearing `error` update-check report so an active preview stays visible
 /// even when the check fails.
-pub fn update_check_preview_error_json(preview: UpdateCheckPreview, error: str) -> str {
+priv fn update_check_preview_error_json(preview: UpdateCheckPreview, error: str) -> str {
     update_check_error_with(.None, .Some(preview.clone()), error)
 }
 
@@ -595,7 +595,7 @@ priv struct ResetCefWire {
 
 /// JSON emitted by `zerodeck qam status --json`; `active` is `null` unless the daemon reports
 /// QAM state, and `pending` indicates an unapplied mode change.
-pub fn qam_status_json(
+priv fn qam_status_json(
     mode: QamAction,
     source: str,
     saved_mode: QamAction,
@@ -631,13 +631,13 @@ pub fn qam_status_json(
 }
 
 /// JSON emitted by `zerodeck qam off|auto|on --json`, carrying the requested mode.
-pub fn qam_mode_json(mode: QamAction) -> str {
+priv fn qam_mode_json(mode: QamAction) -> str {
     std.json.encode(QamModeWire {
         mode: mode.as_str(),
     })
 }
 
 /// JSON body expected by `POST /cef/reset` on the loopback daemon.
-pub fn reset_cef_json(reset: bool) -> str {
+priv fn reset_cef_json(reset: bool) -> str {
     std.json.encode(ResetCefWire { reset })
 }

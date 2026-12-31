@@ -37,7 +37,7 @@ pub struct GraphExternal {
 }
 
 /// Copies a slice of strings into an owned vector.
-pub fn gp_str_list(items: [str]) -> Vec<str> {
+priv fn gp_str_list(items: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for item in items {
         out.push(item.clone())
@@ -46,7 +46,7 @@ pub fn gp_str_list(items: [str]) -> Vec<str> {
 }
 
 /// Returns `items_in` sorted and deduplicated for deterministic policy comparisons.
-pub fn gp_sorted_unique(items_in: Vec<str>) -> Vec<str> {
+priv fn gp_sorted_unique(items_in: Vec<str>) -> Vec<str> {
     let items: Vec<str> = []
     for item in items_in {
         items.push(item.clone())
@@ -72,7 +72,7 @@ pub fn gp_sorted_unique(items_in: Vec<str>) -> Vec<str> {
 }
 
 /// True if `needle` appears in `items`.
-pub fn gp_contains(items: [str], needle: str) -> bool {
+priv fn gp_contains(items: [str], needle: str) -> bool {
     for item in items {
         if item == needle {
             return true
@@ -82,7 +82,7 @@ pub fn gp_contains(items: [str], needle: str) -> bool {
 }
 
 /// True if every element of `small` is present in `large`.
-pub fn gp_subset(small: [str], large: [str]) -> bool {
+priv fn gp_subset(small: [str], large: [str]) -> bool {
     for item in small {
         if !gp_contains(large, item.clone()) {
             return false
@@ -92,7 +92,7 @@ pub fn gp_subset(small: [str], large: [str]) -> bool {
 }
 
 /// Returns sorted elements of `left` that are absent from `right`.
-pub fn gp_difference(left: [str], right: [str]) -> Vec<str> {
+priv fn gp_difference(left: [str], right: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for item in left {
         if !gp_contains(right, item.clone()) {
@@ -103,7 +103,7 @@ pub fn gp_difference(left: [str], right: [str]) -> Vec<str> {
 }
 
 /// True if `left` and `right` contain the same strings in the same order.
-pub fn gp_same_strings(left: [str], right: [str]) -> bool {
+priv fn gp_same_strings(left: [str], right: [str]) -> bool {
     if left.len() != right.len() {
         return false
     }
@@ -118,9 +118,9 @@ pub fn gp_same_strings(left: [str], right: [str]) -> bool {
 }
 
 /// Formats `items` as a Python-style quoted list for error messages.
-pub fn gp_list_repr(items: [str]) -> str {
+priv fn gp_list_repr(items: [str]) -> str {
     if items.len() == 0u64 {
-        return "[]".clone()
+        return "[]"
     }
     let parts: Vec<str> = []
     for item in items {
@@ -130,9 +130,9 @@ pub fn gp_list_repr(items: [str]) -> str {
 }
 
 /// Formats `items` as a Python-style quoted tuple (including the trailing comma for one item).
-pub fn gp_tuple_repr(items: [str]) -> str {
+priv fn gp_tuple_repr(items: [str]) -> str {
     if items.len() == 0u64 {
-        return "()".clone()
+        return "()"
     }
     let parts: Vec<str> = []
     for item in items {
@@ -150,7 +150,7 @@ priv fn gp_word(b: u8) -> bool {
 
 /// Returns the index of the delimiter matching `open_ch` at `open_index`, ignoring quoted
 /// strings, or `text.len` when unbalanced.
-pub fn gp_find_matching(
+priv fn gp_find_matching(
     text: str,
     open_index: u64,
     open_ch: u8,
@@ -186,7 +186,7 @@ pub fn gp_find_matching(
 }
 
 /// Returns the index of the first occurrence of `needle` at or after `from`, or `text.len`.
-pub fn gp_find_byte(text: str, from: u64, needle: u8) -> u64 {
+priv fn gp_find_byte(text: str, from: u64, needle: u8) -> u64 {
     let i: u64 = from
     while i < text.len {
         if text.byte(i) == needle {
@@ -217,21 +217,17 @@ priv fn gp_read_quoted(text: str, start: u64) -> (str, u64) {
             continue
         }
         if b == 34u8 {
-            let s: str = try {
-                std.text.from_utf8(out)?
-            } catch {
-                std.Malformed { .. } => "".clone(),
-            }
+            let s: str = std.text.from_utf8(out) ?? ""
             return (s, i + 1u64)
         }
         out.push(b)
         i = i + 1u64
     }
-    ("".clone(), text.len)
+    ("", text.len)
 }
 
 /// Returns the index of the first parsed field named `key`, or `.None` if absent.
-pub fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
+priv fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < fields.len() {
         if fields[i].key == key {
@@ -244,7 +240,7 @@ pub fn gp_field_index(fields: [ParsedField], key: str) -> Option<u64> {
 
 /// Parses semicolon/comma/newline-separated `key: value` entries from a Blood block body,
 /// appending diagnostics for malformed entries to `errors`.
-pub fn gp_parse_fields(
+priv fn gp_parse_fields(
     body: str,
     context: str,
     mut errors: Vec<str>,
@@ -284,8 +280,8 @@ pub fn gp_parse_fields(
             break
         }
         let kind: FieldKind = FieldKind.Scalar
-        let value: str = "".clone()
-        let type_name: str = "".clone()
+        let value: str = ""
+        let type_name: str = ""
         let lead: u8 = body.byte(i)
         if lead == 91u8 {
             let end: u64 = gp_find_matching(body, i, 91u8, 93u8)
@@ -367,7 +363,7 @@ pub fn gp_parse_fields(
 
 /// Reads required string field `key` from `fields`; records an error and returns `""` if the
 /// field is missing or not a string.
-pub fn gp_as_string(
+priv fn gp_as_string(
     fields: [ParsedField],
     key: str,
     context: str,
@@ -376,12 +372,12 @@ pub fn gp_as_string(
     match gp_field_index(fields, key.clone()) {
         .None => {
             errors.push("${context}: required field '${key}' is missing")
-            "".clone()
+            ""
         }
         .Some(idx) => {
             if !(fields[idx].kind is .String) {
                 errors.push("${context}: field '${key}' must be a string")
-                "".clone()
+                ""
             } else {
                 fields[idx].value.clone()
             }
@@ -391,7 +387,7 @@ pub fn gp_as_string(
 
 /// Parses a `.cap` capability list from `raw`, returning sorted unique names and recording an
 /// error for any leftover non-whitespace tokens.
-pub fn gp_parse_caps(raw: str, context: str, mut errors: Vec<str>) -> Vec<str> {
+priv fn gp_parse_caps(raw: str, context: str, mut errors: Vec<str>) -> Vec<str> {
     let caps: Vec<str> = []
     let leftover_non_ws: bool = false
     let i: u64 = 0u64
@@ -420,7 +416,7 @@ pub fn gp_parse_caps(raw: str, context: str, mut errors: Vec<str>) -> Vec<str> {
 
 /// Parses optional caps list field `key`, returning an empty vector when absent and recording
 /// an error when present with the wrong syntax.
-pub fn gp_parse_caps_field(
+priv fn gp_parse_caps_field(
     fields: [ParsedField],
     key: str,
     context: str,
@@ -441,7 +437,7 @@ pub fn gp_parse_caps_field(
 
 /// Reads optional boolean field `key`, returning `default` when absent or invalid and
 /// recording an error for non-`true`/`false` scalars.
-pub fn gp_parse_bool_field(
+priv fn gp_parse_bool_field(
     fields: [ParsedField],
     key: str,
     default: bool,
@@ -465,25 +461,25 @@ pub fn gp_parse_bool_field(
 /// Validates a 0.0.27 `source:` field (`.Blood` or `.Git { url, path? }`, plus `.Path { path }`
 /// for workspace-relative `Dep` sources) and returns the normalized source kind or `""` after
 /// recording a diagnostic. When `allow_path` is false `.Path` is rejected.
-pub fn gp_parse_source(
+priv fn gp_parse_source(
     fields: [ParsedField],
     context: str,
     allow_path: bool,
     mut errors: Vec<str>,
 ) -> str {
-    match gp_field_index(fields, "source".clone()) {
+    match gp_field_index(fields, "source") {
         .None => {
             errors.push("${context}: required field 'source' is missing")
-            "".clone()
+            ""
         }
         .Some(idx) => {
             let field: ParsedField = fields[idx].clone()
             if field.kind is .Scalar {
                 if field.value == ".Blood" {
-                    ".Blood".clone()
+                    ".Blood"
                 } else {
                     errors.push("${context}: field 'source' must be .Blood or .Git { url, path? }")
-                    "".clone()
+                    ""
                 }
             } else if field.kind is .Block {
                 if field.type_name == ".Git" {
@@ -500,17 +496,17 @@ pub fn gp_parse_source(
                     }
                     let url: str = gp_as_string(
                         git_fields.view_of(),
-                        "url".clone(),
+                        "url",
                         git_ctx.clone(),
                         mut errors,
                     )
-                    if gp_field_index(git_fields.view_of(), "url".clone()) is .Some(_) && url.len() == 0u64 {
+                    if gp_field_index(git_fields.view_of(), "url") is .Some(_) && url.len() == 0u64 {
                         errors.push("${git_ctx}: field 'url' must not be empty")
                     }
-                    if gp_field_index(git_fields.view_of(), "path".clone()) is .Some(_) {
+                    if gp_field_index(git_fields.view_of(), "path") is .Some(_) {
                         let path: str = gp_as_string(
                             git_fields.view_of(),
-                            "path".clone(),
+                            "path",
                             git_ctx.clone(),
                             mut errors,
                         )
@@ -518,7 +514,7 @@ pub fn gp_parse_source(
                             errors.push("${git_ctx}: field 'path' must not be empty")
                         }
                     }
-                    ".Git".clone()
+                    ".Git"
                 } else if allow_path && field.type_name == ".Path" {
                     let path_ctx: str = "${context}.source.Path"
                     let path_fields: Vec<ParsedField> = gp_parse_fields(
@@ -533,21 +529,21 @@ pub fn gp_parse_source(
                     }
                     let path: str = gp_as_string(
                         path_fields.view_of(),
-                        "path".clone(),
+                        "path",
                         path_ctx.clone(),
                         mut errors,
                     )
-                    if gp_field_index(path_fields.view_of(), "path".clone()) is .Some(_) && path.len() == 0u64 {
+                    if gp_field_index(path_fields.view_of(), "path") is .Some(_) && path.len() == 0u64 {
                         errors.push("${path_ctx}: field 'path' must not be empty")
                     }
-                    ".Path".clone()
+                    ".Path"
                 } else {
                     errors.push("${context}: field 'source' must be .Blood or .Git { url, path? }")
-                    "".clone()
+                    ""
                 }
             } else {
                 errors.push("${context}: field 'source' must be .Blood or .Git { url, path? }")
-                "".clone()
+                ""
             }
         }
     }
@@ -555,7 +551,7 @@ pub fn gp_parse_source(
 
 /// Parses a `deps`/`test_deps` list of `Dep { ... }` blocks into `GraphDep` entries, stopping
 /// at the first malformed item and recording a diagnostic.
-pub fn gp_parse_dep_blocks(
+priv fn gp_parse_dep_blocks(
     raw_list: str,
     context: str,
     mut errors: Vec<str>,
@@ -593,10 +589,10 @@ pub fn gp_parse_dep_blocks(
         let dep_fields: Vec<ParsedField> = gp_parse_fields(dep_body, "${context}.Dep", mut errors)
         let dep_name: str = gp_as_string(dep_fields.view_of(), "name", "${context}.Dep", mut errors)
         let dep_context: str = "${context}.Dep(${dep_name})"
-        if gp_field_index(dep_fields.view_of(), "source".clone()) is .Some(_) {
+        if gp_field_index(dep_fields.view_of(), "source") is .Some(_) {
             let _ = gp_parse_source(dep_fields.view_of(), dep_context.clone(), true, mut errors)
         }
-        let dep_caps: Vec<str> = match gp_field_index(dep_fields.view_of(), "caps".clone()) {
+        let dep_caps: Vec<str> = match gp_field_index(dep_fields.view_of(), "caps") {
             .None => [],
             .Some(cidx) => {
                 if !(dep_fields[cidx].kind is .List) {
@@ -613,7 +609,7 @@ pub fn gp_parse_dep_blocks(
         }
         let allow_ffi: bool = gp_parse_bool_field(
             dep_fields.view_of(),
-            "allow_ffi".clone(),
+            "allow_ffi",
             false,
             dep_context.clone(),
             mut errors,
@@ -629,7 +625,7 @@ pub fn gp_parse_dep_blocks(
 }
 
 /// Returns the directory portion of a slash-separated relative path, or `""` if none.
-pub fn gp_dirname(rel: str) -> str {
+priv fn gp_dirname(rel: str) -> str {
     let last: u64 = rel.len
     let i: u64 = 0u64
     while i < rel.len {
@@ -639,14 +635,14 @@ pub fn gp_dirname(rel: str) -> str {
         i = i + 1u64
     }
     if last >= rel.len {
-        "".clone()
+        ""
     } else {
         rel[0u64..last].clone()
     }
 }
 
 /// Returns the final slash-separated component of `rel`, or `""` if none.
-pub fn gp_basename(rel: str) -> str {
+priv fn gp_basename(rel: str) -> str {
     let last: u64 = rel.len
     let i: u64 = 0u64
     while i < rel.len {
@@ -705,7 +701,7 @@ priv fn gp_find_keyword_brace_from(
 }
 
 /// Returns the index of the opening brace of the first `keyword` block at a word boundary.
-pub fn gp_find_keyword_brace(text: str, keyword: str) -> Option<u64> {
+priv fn gp_find_keyword_brace(text: str, keyword: str) -> Option<u64> {
     match gp_find_keyword_brace_from(text, keyword, 0u64) {
         .Some((_start, open)) => .Some(open),
         .None => .None,
@@ -713,7 +709,7 @@ pub fn gp_find_keyword_brace(text: str, keyword: str) -> Option<u64> {
 }
 
 /// Returns opening-brace indices of all `keyword` blocks in `text`, in source order.
-pub fn gp_find_all_keyword_braces(text: str, keyword: str) -> Vec<u64> {
+priv fn gp_find_all_keyword_braces(text: str, keyword: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let pos: u64 = 0u64
     while pos < text.len {
@@ -732,13 +728,13 @@ priv fn gp_find_extern_service_braces(text: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let i: u64 = 0u64
     while i < text.len {
-        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, "extern".clone()) {
+        if gp_word_boundary_before(text, i) && gp_matches_at(text, i, "extern") {
             let j: u64 = i + 6u64
             let ws_start: u64 = j
             while j < text.len && is_ascii_ws(text.byte(j)) {
                 j = j + 1u64
             }
-            if j > ws_start && gp_matches_at(text, j, "service".clone()) {
+            if j > ws_start && gp_matches_at(text, j, "service") {
                 j = j + 7u64
                 let ws2: u64 = j
                 while j < text.len && is_ascii_ws(text.byte(j)) {
@@ -773,7 +769,7 @@ priv fn gp_find_fn_matches(body: str) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
     let i: u64 = 0u64
     while i < body.len {
-        if gp_word_boundary_before(body, i) && gp_matches_at(body, i, "fn".clone()) {
+        if gp_word_boundary_before(body, i) && gp_matches_at(body, i, "fn") {
             let j: u64 = i + 2u64
             let ws_start: u64 = j
             while j < body.len && is_ascii_ws(body.byte(j)) {
@@ -826,7 +822,7 @@ priv fn gp_find_alias(stmt: str) -> Option<str> {
 
 /// Lists the FFI symbol names (aliases when present, otherwise function names) declared in
 /// `extern service` blocks; records an error for an unclosed block.
-pub fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str> {
+priv fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str> {
     let stripped: str = strip_comments(raw_text)
     let symbols: Vec<str> = []
     let opens: Vec<u64> = gp_find_extern_service_braces(stripped.clone())
@@ -850,7 +846,7 @@ pub fn gp_extract_extern_symbols(raw_text: str, mut errors: Vec<str>) -> Vec<str
 }
 
 /// Extracts the contents of double-quoted strings from `text`, stopping at an unclosed quote.
-pub fn gp_quoted_strings(text: str) -> Vec<str> {
+priv fn gp_quoted_strings(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0u64
     while i < text.len {
@@ -873,7 +869,7 @@ pub fn gp_quoted_strings(text: str) -> Vec<str> {
 }
 
 /// Extracts quoted entries from a `keyword: [...]` declaration, or `.None` if absent.
-pub fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
+priv fn gp_extract_ffi_bracket(text: str, keyword: str) -> Option<Vec<str>> {
     let i: u64 = 0u64
     while i < text.len {
         if gp_word_boundary_before(text, i) && gp_matches_at(text, i, keyword) {
@@ -910,7 +906,7 @@ priv fn gp_tls_token_boundary_after(text: str, end: u64) -> bool {
 
 /// True if `code` references any blocked TLS/crypto API (`http.Tls`, `TlsTransport`, or a
 /// `tls.*` token other than the `tls.Tls` capability and `tls.Disabled` provider).
-pub fn gp_has_tls_reference(code: str) -> bool {
+priv fn gp_has_tls_reference(code: str) -> bool {
     let http_tls: str = std.text.concat("http.", "Tls")
     if std.text.contains(code.clone(), http_tls) {
         return true
@@ -944,13 +940,13 @@ pub fn gp_has_tls_reference(code: str) -> bool {
 
 /// Parses one `package.blood` manifest at relative path `rel` into a `GraphPackage`, appending
 /// any syntax or missing-field diagnostics to `errors`.
-pub fn gp_parse_manifest(
+priv fn gp_parse_manifest(
     rel: str,
     text: str,
     mut errors: Vec<str>,
 ) -> Option<GraphPackage> {
     let raw: str = strip_comments(text)
-    let open_index: u64 = match gp_find_keyword_brace(raw.clone(), "Package".clone()) {
+    let open_index: u64 = match gp_find_keyword_brace(raw.clone(), "Package") {
         .Some(idx) => idx,
         .None => {
             errors.push("${rel}: missing Package block")
@@ -964,30 +960,30 @@ pub fn gp_parse_manifest(
     }
     let body: str = raw[open_index + 1u64..close_index].clone()
     let fields: Vec<ParsedField> = gp_parse_fields(body, rel.clone(), mut errors)
-    let name: str = gp_as_string(fields.view_of(), "name".clone(), rel.clone(), mut errors)
+    let name: str = gp_as_string(fields.view_of(), "name", rel.clone(), mut errors)
     if name.len == 0u64 {
         return .None
     }
     let display: str = "${rel} (${name})"
-    let caps: Vec<str> = match gp_field_index(fields.view_of(), "caps".clone()) {
+    let caps: Vec<str> = match gp_field_index(fields.view_of(), "caps") {
         .None => {
             errors.push("${display} does not declare caps: (without caps the ceiling is everything); declare caps: [] or the exact list")
             []
         }
-        .Some(_) => gp_parse_caps_field(fields.view_of(), "caps".clone(), display.clone(), mut errors),
+        .Some(_) => gp_parse_caps_field(fields.view_of(), "caps", display.clone(), mut errors),
     }
     let test_caps: Vec<str> = gp_parse_caps_field(
         fields.view_of(),
-        "test_caps".clone(),
+        "test_caps",
         display.clone(),
         mut errors,
     )
-    let has_ffi: bool = gp_field_index(fields.view_of(), "ffi".clone()) is .Some(_)
-    let ffi_raw: str = match gp_field_index(fields.view_of(), "ffi".clone()) {
+    let has_ffi: bool = gp_field_index(fields.view_of(), "ffi") is .Some(_)
+    let ffi_raw: str = match gp_field_index(fields.view_of(), "ffi") {
         .Some(idx) => fields[idx].value.clone(),
-        .None => "".clone(),
+        .None => "",
     }
-    let deps: Vec<GraphDep> = match gp_field_index(fields.view_of(), "deps".clone()) {
+    let deps: Vec<GraphDep> = match gp_field_index(fields.view_of(), "deps") {
         .None => [],
         .Some(idx) => {
             if !(fields[idx].kind is .List) {
@@ -1002,7 +998,7 @@ pub fn gp_parse_manifest(
             }
         }
     }
-    let test_deps: Vec<GraphDep> = match gp_field_index(fields.view_of(), "test_deps".clone()) {
+    let test_deps: Vec<GraphDep> = match gp_field_index(fields.view_of(), "test_deps") {
         .None => [],
         .Some(idx) => {
             if !(fields[idx].kind is .List) {
@@ -1032,10 +1028,10 @@ pub fn gp_parse_manifest(
 
 /// Parses all `LockedDep` blocks from `package.lock` into external dependency descriptors;
 /// duplicate names are overwritten by the later block.
-pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> {
+priv fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> {
     let text: str = strip_comments(raw_text)
     let external: Vec<GraphExternal> = []
-    let opens: Vec<u64> = gp_find_all_keyword_braces(text.clone(), "LockedDep".clone())
+    let opens: Vec<u64> = gp_find_all_keyword_braces(text.clone(), "LockedDep")
     for open_index in opens {
         let close_index: u64 = gp_find_matching(text, open_index, 123u8, 125u8)
         if close_index >= text.len {
@@ -1043,11 +1039,11 @@ pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> 
             continue
         }
         let body: str = text[open_index + 1u64..close_index].clone()
-        let fields: Vec<ParsedField> = gp_parse_fields(body, "package.lock.LockedDep".clone(), mut errors)
+        let fields: Vec<ParsedField> = gp_parse_fields(body, "package.lock.LockedDep", mut errors)
         let name: str = gp_as_string(
             fields.view_of(),
-            "name".clone(),
-            "package.lock.LockedDep".clone(),
+            "name",
+            "package.lock.LockedDep",
             mut errors,
         )
         if name.len == 0u64 {
@@ -1056,11 +1052,11 @@ pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> 
         let context: str = "package.lock.${name}"
         let caps: Vec<str> = gp_parse_caps_field(
             fields.view_of(),
-            "caps".clone(),
+            "caps",
             context.clone(),
             mut errors,
         )
-        let deps: Vec<str> = match gp_field_index(fields.view_of(), "deps".clone()) {
+        let deps: Vec<str> = match gp_field_index(fields.view_of(), "deps") {
             .None => [],
             .Some(idx) => {
                 if !(fields[idx].kind is .List) {
@@ -1073,7 +1069,7 @@ pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> 
         }
         let test_only: bool = gp_parse_bool_field(
             fields.view_of(),
-            "test_only".clone(),
+            "test_only",
             false,
             context,
             mut errors,
@@ -1097,7 +1093,7 @@ pub fn gp_parse_lock(raw_text: str, mut errors: Vec<str>) -> Vec<GraphExternal> 
 }
 
 /// Returns the index of the external dependency named `name`, or `.None` if absent.
-pub fn gp_ext_index(external: [GraphExternal], name: str) -> Option<u64> {
+priv fn gp_ext_index(external: [GraphExternal], name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < external.len() {
         if external[i].name == name {

@@ -348,7 +348,7 @@ priv fn close_conn(
 }
 
 /// Converts a `http.DetachedConn` to `http.Duplex` and registers it into `l`.
-pub fn WsLoop.adopt(mut l: WsLoop, move detached: http.DetachedConn, now_ns: u64) -> std.sys.Token needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+priv fn WsLoop.adopt(mut l: WsLoop, move detached: http.DetachedConn, now_ns: u64) -> std.sys.Token needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
     let duplex = http.Duplex.from_detached(move detached)
     l.adopt_duplex(move duplex, now_ns)?
 }
@@ -715,7 +715,7 @@ pub fn WsLoop.session_of(l: WsLoop, token: std.sys.Token) -> Option<str> {
 }
 
 /// Returns the poller tokens of all currently active WebSocket connections in adoption order.
-pub fn WsLoop.tokens(l: WsLoop) -> Vec<std.sys.Token> {
+priv fn WsLoop.tokens(l: WsLoop) -> Vec<std.sys.Token> {
     let out = Vec.with_capacity<std.sys.Token>(l.active_conns)
     let cur = l.head
     while cur != WS_SLOT_NONE {
@@ -814,7 +814,7 @@ pub fn WsLoop.broadcast_plugin_event(
 }
 
 /// Sends a close frame and closes `token` on the next flush turn.
-pub fn WsLoop.enqueue_close(mut l: WsLoop, token: std.sys.Token, code: u16, reason: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn WsLoop.enqueue_close(mut l: WsLoop, token: std.sys.Token, code: u16, reason: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let frame = ws_session.encode_close_lossy(code, reason)
     l.enqueue_frame(token, frame.view_of())
 }
@@ -906,10 +906,10 @@ pub fn WsLoop.total_closed(l: WsLoop) -> u64 { l.total_closed }
 pub fn WsLoop.total_pings_sent(l: WsLoop) -> u64 { l.total_pings_sent }
 
 /// Total idle-timeout Close frames emitted by `Session.poll`.
-pub fn WsLoop.total_close_idle(l: WsLoop) -> u64 { l.total_close_idle }
+priv fn WsLoop.total_close_idle(l: WsLoop) -> u64 { l.total_close_idle }
 
 /// Total awaiting calls expired by `Session.poll`.
-pub fn WsLoop.total_expired_awaiting(l: WsLoop) -> u64 { l.total_expired_awaiting }
+priv fn WsLoop.total_expired_awaiting(l: WsLoop) -> u64 { l.total_expired_awaiting }
 
 /// Total WebSocket protocol-error events (rejected frames/messages) observed by active sessions.
 pub fn WsLoop.total_rejected_frames(l: WsLoop) -> u64 { l.total_rejected_frames }

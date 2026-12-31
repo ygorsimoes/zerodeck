@@ -63,12 +63,12 @@ priv fn is_port_allowed(policy: OutboundPolicy, port: u16) -> bool {
 }
 
 /// Validates an IP address against `policy` (without a port context).
-pub fn validate_ip(policy: OutboundPolicy, ip: IpAddr) -> Result<(), PolicyError> {
+priv fn validate_ip(policy: OutboundPolicy, ip: IpAddr) -> Result<(), PolicyError> {
     validate_ip_inner(policy, ip, .None)
 }
 
 /// Validates an IP address and target port against `policy` (honoring test loopback port list).
-pub fn validate_ip_for_port(policy: OutboundPolicy, ip: IpAddr, port: u16) -> Result<(), PolicyError> {
+priv fn validate_ip_for_port(policy: OutboundPolicy, ip: IpAddr, port: u16) -> Result<(), PolicyError> {
     validate_ip_inner(policy, ip, .Some(port))
 }
 
@@ -131,7 +131,7 @@ pub fn validate_url(policy: OutboundPolicy, raw: str) -> Result<Url, PolicyError
 }
 
 /// Resolves and validates a `Location` redirect target relative to `current`.
-pub fn validate_redirect_target(
+priv fn validate_redirect_target(
     policy: OutboundPolicy,
     current: Url,
     location: str,

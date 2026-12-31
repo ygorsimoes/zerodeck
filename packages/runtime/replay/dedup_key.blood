@@ -52,7 +52,7 @@
 namespace replay
 
 /// Maximum JSON nesting depth accepted during canonicalization (matches `serde_json` default).
-pub const MAX_JSON_DEPTH: u64 = 128u64
+priv const MAX_JSON_DEPTH: u64 = 128u64
 
 /// Composite deduplication key `(scope, id, route, args_key)`.
 @derive(Eq, Hash)
@@ -65,7 +65,7 @@ pub struct DedupKey {
 
 /// Errors produced while canonicalizing WS call arguments.
 @derive(Copy, Eq)
-pub enum DedupError {
+priv enum DedupError {
     InvalidJson,
     InvalidNumber,
     MaxDepthExceeded,
@@ -149,13 +149,13 @@ priv fn canonicalize_node(v: std.json.Value, depth: u64) -> Result<str, DedupErr
 }
 
 /// Canonicalizes a parsed `std.json.Value` according to Policy 2 of §6.1.
-pub fn canonicalize_value(v: std.json.Value) -> Result<str, DedupError> {
+priv fn canonicalize_value(v: std.json.Value) -> Result<str, DedupError> {
     canonicalize_node(v, 0u64)
 }
 
 /// Parses and canonicalizes raw JSON text according to Policy 2 of §6.1.
 /// Never hashes or compares raw socket bytes.
-pub fn canonicalize_args_json(raw_json: str) -> Result<str, DedupError> {
+priv fn canonicalize_args_json(raw_json: str) -> Result<str, DedupError> {
     let parsed = try {
         std.json.Value.parse(raw_json)?
     } catch {

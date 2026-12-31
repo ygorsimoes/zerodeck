@@ -9,21 +9,21 @@ namespace backup
 /// Current backup manifest schema (schema 2 records per-root state).
 pub const BACKUP_SCHEMA: u32 = 2u32
 /// Legacy schema 1 manifest, still accepted on read for compatibility.
-pub const LEGACY_BACKUP_SCHEMA: u32 = 1u32
+priv const LEGACY_BACKUP_SCHEMA: u32 = 1u32
 /// Manifest member name inside a backup archive.
-pub const BACKUP_MANIFEST: str = "manifest.json"
+priv const BACKUP_MANIFEST: str = "manifest.json"
 /// Maximum compressed backup archive size (256 MiB).
 pub const MAX_BACKUP_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 /// Maximum manifest size (64 KiB).
 pub const MAX_MANIFEST_BYTES: u64 = 64u64 * 1024u64
 /// Default POSIX directory mode (`0755`).
-pub const DEFAULT_DIR_MODE: u32 = 493u32   // 0o755
+priv const DEFAULT_DIR_MODE: u32 = 493u32   // 0o755
 /// Default POSIX file mode (`0600`).
-pub const DEFAULT_FILE_MODE: u32 = 384u32  // 0o600
+priv const DEFAULT_FILE_MODE: u32 = 384u32  // 0o600
 /// Name of the backup-covered settings root.
-pub const ROOT_SETTINGS: str = "settings"
+priv const ROOT_SETTINGS: str = "settings"
 /// Name of the backup-covered data root.
-pub const ROOT_DATA: str = "data"
+priv const ROOT_DATA: str = "data"
 
 const U64_MAX: u64 = 18446744073709551615u64
 const U32_MAX: u64 = 4294967295u64
@@ -143,7 +143,7 @@ pub fn BackupError.code(err: BackupError) -> str {
 
 /// Per-root action inside a validated `RestorePlan`.
 @derive(Eq)
-pub enum RootPlanAction {
+priv enum RootPlanAction {
     /// Replace target with the validated file set (schema 2 `present`, or schema 1 with entries).
     Replace { files: Vec<FileEntry> },
     /// Recreate target as an empty directory (schema 2 `empty`).
@@ -197,7 +197,7 @@ pub struct RestorePlan {
 }
 
 /// Returns true for every step that validates or recovers without mutating target roots.
-pub fn is_validation_step(step: RestoreStep) -> bool {
+priv fn is_validation_step(step: RestoreStep) -> bool {
     match step {
         .ValidateArchive { .. } => true,
         .RecoverStaleArtifacts => true,
@@ -207,7 +207,7 @@ pub fn is_validation_step(step: RestoreStep) -> bool {
 }
 
 /// Returns true for every step that mutates a destination root.
-pub fn is_mutation_step(step: RestoreStep) -> bool {
+priv fn is_mutation_step(step: RestoreStep) -> bool {
     match step {
         .ParkPrevious { .. } => true,
         .InstallStaged { .. } => true,
@@ -231,17 +231,17 @@ pub fn RestorePlan.validates_before_mutating(plan: RestorePlan) -> bool {
 }
 
 /// Returns true if `root` is one of the backup-covered root names.
-pub fn is_known_root(root: str) -> bool {
+priv fn is_known_root(root: str) -> bool {
     root == ROOT_SETTINGS || root == ROOT_DATA
 }
 
 /// Returns the confirmation marker file name for `tx_id`.
-pub fn confirm_marker_name(tx_id: str) -> str {
+priv fn confirm_marker_name(tx_id: str) -> str {
     ".restore-confirm-$tx_id"
 }
 
 /// Returns the abort marker file name for `tx_id`.
-pub fn abort_marker_name(tx_id: str) -> str {
+priv fn abort_marker_name(tx_id: str) -> str {
     ".restore-abort-$tx_id"
 }
 

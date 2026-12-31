@@ -3,7 +3,7 @@ namespace daemon
 
 /// Starts a Python or native plugin worker without waiting for its readiness probe. The returned
 /// worker is in state `starting` and advances through `poll_worker_startup` on later reactor ticks.
-pub fn start_plugin_worker(
+priv fn start_plugin_worker(
     cfg: DaemonConfig,
     plugin: DiscoveredPlugin,
     gen_seq: u64,
@@ -60,7 +60,7 @@ pub fn start_plugin_worker(
     let child_raw = child_fd.borrow().raw_fd()
     let pass_fd = if child_raw <= 2i32 { 3i32 } else { child_raw }
 
-    let worker_home: str = if is_root && plugin.root_flag { "/root".clone() } else { cfg.user_home.clone() }
+    let worker_home: str = if is_root && plugin.root_flag { "/root" } else { cfg.user_home.clone() }
     let req = processes.SpawnRequest.new(cfg.python_bin)
     req.arg("-I")
     req.arg("-s")
@@ -150,24 +150,24 @@ pub fn start_plugin_worker(
 }
 
 /// Advances one starting worker's readiness probe without ever sleeping or blocking the reactor.
-pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix } {
+priv fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPoll needs { std.sys.Net, std.sys.Unix } {
     if w.state == plugins.PluginState.Running {
         return .Ready
     }
     if w.dead {
-        return .Failed { reason: "worker exited during startup".clone() }
+        return .Failed { reason: "worker exited during startup" }
     }
     if w.startup_phase == 1u8 {
         let (next_off, send_dead) = send_all_nonblock(w.sock, mut w.tx_buf, mut w.tx_off)
         w.tx_off = next_off
         if send_dead {
-            return .Failed { reason: "startup probe write failed".clone() }
+            return .Failed { reason: "startup probe write failed" }
         }
         let budget = 0u64
         while budget < IPC_QUERY_STARTUP_BUDGET {
             let want = if IPC_QUERY_STARTUP_BUDGET - budget < IPC_READ_CHUNK { IPC_QUERY_STARTUP_BUDGET - budget } else { IPC_READ_CHUNK }
             match (try std.sys.Net.recv_upto(w.sock, mut w.rx_buf, want)) {
-                .Ok(0u64) => return .Failed { reason: "worker exited during startup probe".clone() },
+                .Ok(0u64) => return .Failed { reason: "worker exited during startup probe" },
                 .Ok(n) => {
                     budget = budget + n
                     loop {
@@ -187,7 +187,7 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
                                 }
                             }
                             .NeedMore => break,
-                            .TooLarge => return .Failed { reason: "startup response exceeded maximum IPC line size".clone() },
+                            .TooLarge => return .Failed { reason: "startup response exceeded maximum IPC line size" },
                         }
                     }
                 }
@@ -195,12 +195,12 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
                     if err.kind is .WouldBlock {
                         break
                     }
-                    return .Failed { reason: "startup probe read failed".clone() }
+                    return .Failed { reason: "startup probe read failed" }
                 }
             }
         }
         if now_ns >= w.startup_deadline_ns {
-            return .Failed { reason: "startup probe timed out".clone() }
+            return .Failed { reason: "startup probe timed out" }
         }
         return .Pending
     }
@@ -259,7 +259,7 @@ pub fn poll_worker_startup(mut w: PluginWorker, now_ns: u64) -> WorkerStartupPol
 
 /// Blocking compatibility wrapper used by direct API callers and legacy tests; the live reactor
 /// uses `start_plugin_worker` + `poll_worker_startup` so readiness never pauses HTTP/WS.
-pub fn spawn_plugin_worker(
+priv fn spawn_plugin_worker(
     cfg: DaemonConfig,
     plugin: DiscoveredPlugin,
     gen_seq: u64,

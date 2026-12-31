@@ -6,7 +6,7 @@
 namespace terminal
 
 /// Display cells occupied by one Unicode scalar (wide CJK/emoji = 2, combining/zero-width = 0).
-pub fn scalar_display_width(cp: u32) -> u64 {
+priv fn scalar_display_width(cp: u32) -> u64 {
     if cp == 0u32 || cp < 32u32 || (cp >= 0x7Fu32 && cp < 0xA0u32) {
         return 0u64
     }
@@ -265,7 +265,7 @@ priv fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
     while i < tokens.len() {
         let tok = tokens[i].clone()
         let has_next = i + 1u64 < tokens.len()
-        let next_tok = if has_next { tokens[i + 1u64].clone() } else { "".clone() }
+        let next_tok = if has_next { tokens[i + 1u64].clone() } else { "" }
         if token_starts_command(tok.clone(), next_tok.clone(), has_next) {
             let unit = tok.clone()
             i = i + 1u64

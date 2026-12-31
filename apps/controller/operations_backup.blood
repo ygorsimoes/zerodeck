@@ -5,7 +5,7 @@ namespace controller
 // TAR writer helpers for verified backup archives
 // ---------------------------------------------------------------------------
 
-pub fn ops_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+priv fn ops_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
     let i = 0u64
     while i < src.len {
         if at + i < dst.len {
@@ -15,7 +15,7 @@ pub fn ops_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
     }
 }
 
-pub fn ops_tar_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+priv fn ops_tar_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
     let i = 0u64
     while i < width {
         dst[at + i] = 48u8
@@ -34,7 +34,7 @@ pub fn ops_tar_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
     }
 }
 
-pub fn ops_tar_set_checksum(mut hb: [u8]) {
+priv fn ops_tar_set_checksum(mut hb: [u8]) {
     let i = 148u64
     while i < 156u64 {
         hb[i] = 32u8
@@ -135,8 +135,8 @@ priv fn ops_tar_headers(name: str, size: u64, mode: u32, flag: u8, mtime: u64) -
     }
     let pax_payload = ops_pax_path_record(name)?
     let pax_pad = ops_pad_for_tar(pax_payload.len())
-    let pax_hdr = ops_tar_header("PaxHeader/entry".clone(), pax_payload.len(), 0o644u32, 120u8, mtime)?
-    let entry_hdr = ops_tar_header("pax-entry".clone(), size, mode, flag, mtime)?
+    let pax_hdr = ops_tar_header("PaxHeader/entry", pax_payload.len(), 0o644u32, 120u8, mtime)?
+    let entry_hdr = ops_tar_header("pax-entry", size, mode, flag, mtime)?
     let out = std.bytes.Bytes.with_capacity(512u64 + pax_payload.len() + pax_pad + 512u64)
     out.push_bytes(pax_hdr.view_of())
     out.push_bytes(pax_payload.view_of())
@@ -167,7 +167,7 @@ priv fn ops_backup_tar_limits() -> archives.TarLimits {
     }
 }
 
-pub fn ops_backup_safe_mode(mode: u32, is_dir: bool) -> u32 {
+priv fn ops_backup_safe_mode(mode: u32, is_dir: bool) -> u32 {
     let masked = mode & 0o755u32
     // Preserve intentional 0o000 on regular files; ensure directories remain traversable.
     if masked == 0u32 && is_dir {
@@ -177,7 +177,7 @@ pub fn ops_backup_safe_mode(mode: u32, is_dir: bool) -> u32 {
     }
 }
 
-pub fn ops_pad_for_tar(size: u64) -> u64 {
+priv fn ops_pad_for_tar(size: u64) -> u64 {
     let rem = size % 512u64
     if rem == 0u64 { 0u64 } else { 512u64 - rem }
 }
@@ -552,7 +552,7 @@ priv fn ops_tar_append_tree(
 priv fn ops_classify_root(homebrew: str, root: str) -> Result<str, OpError> needs { std.sys.Fs } {
     let dir = host.path_join(homebrew, root)
     let .Some(st) = doc_lstat_opt(dir.clone()) else {
-        return .Ok("absent".clone())
+        return .Ok("absent")
     }
     if !(st.kind is .Dir) {
         return .Err(op_fail("${dir} is not a directory"))
@@ -563,15 +563,15 @@ priv fn ops_classify_root(homebrew: str, root: str) -> Result<str, OpError> need
         err => .Err(err)
     }
     match listed {
-        .Ok(entries) => if entries.len() == 0u64 { .Ok("empty".clone()) } else { .Ok("present".clone()) },
+        .Ok(entries) => if entries.len() == 0u64 { .Ok("empty") } else { .Ok("present") },
         .Err(_) => .Err(op_fail("cannot read directory '${dir}'")),
     }
 }
 
 priv fn ops_backup_manifest(homebrew: str, created_unix: u64) -> Result<backup.Manifest, OpError> needs { std.sys.Fs } {
     let roots = Vec.new<str>()
-    roots.push("settings".clone())
-    roots.push("data".clone())
+    roots.push("settings")
+    roots.push("data")
     let states = Vec.new<backup.RootEntry>()
     for root in ["settings", "data"] {
         let state_str = ops_classify_root(homebrew, root.clone())?
@@ -622,7 +622,7 @@ priv fn ops_backup_manifest_bytes(manifest: backup.Manifest) -> Result<Vec<u8>, 
 
 /// Published backup archive metadata reported in JSON and plain output.
 @derive(Eq)
-pub struct BackupInfo {
+priv struct BackupInfo {
     /// Final archive path chosen by the caller.
     pub path: str,
     /// SHA-256 of the published archive bytes.
@@ -634,7 +634,7 @@ pub struct BackupInfo {
 /// Writes a verified TAR backup of the plugin `settings` and `data` trees plus a manifest to a
 /// new path outside the archived trees. Refuses to overwrite an existing output, builds in a
 /// temporary file, syncs it, and publishes with a no-clobber hard link.
-pub fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
+priv fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock
 } {
     let result: Result<str, OpError> = {
@@ -662,7 +662,7 @@ pub fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
             return op_from_result(.Err(op_fail("the backup output ${output} already exists; choose a new path or remove the existing file first")))
         }
         let created_unix = host_fs.now_secs()
-        let manifest = match ops_backup_manifest(resolved_hb.clone(), created_unix.clone()) {
+        let manifest = match ops_backup_manifest(resolved_hb.clone(), created_unix) {
             .Ok(m) => m,
             .Err(err) => return op_from_result(.Err(err.clone())),
         }
@@ -685,10 +685,10 @@ pub fn op_backup(homebrew: str, output: str, json: bool) -> OpOutcome needs {
         let build_err: Option<OpError> = match ops_backup_append_bytes(
             out_fd,
             mut bw,
-            "manifest.json".clone(),
+            "manifest.json",
             0o644u32,
             48u8,
-            created_unix.clone(),
+            created_unix,
             manifest_bytes.view_of(),
         ) {
             .Ok(()) => .None,

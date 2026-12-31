@@ -7,7 +7,7 @@ namespace controller
 /// rather than deleted. User-level integration cleanup is handled separately by the public
 /// wrapper. Preserves plugin `settings`, `data` and optionally the generations directory.
 /// Never removes an unmanaged root and reports partial retention in JSON or text.
-pub fn op_uninstall(
+priv fn op_uninstall(
     root: str,
     yes: bool,
     retain: Option<str>,
@@ -76,9 +76,9 @@ pub fn op_uninstall(
             },
             .None => false,
         }
-        let apply_active = host_fs.is_active(systemctl.clone(), "zerodeck-apply.service".clone())
+        let apply_active = host_fs.is_active(systemctl.clone(), "zerodeck-apply.service")
             .unwrap_or(false)
-        let service_active = host_fs.is_active(systemctl.clone(), "zerodeck.service".clone())
+        let service_active = host_fs.is_active(systemctl.clone(), "zerodeck.service")
             .unwrap_or(false)
         let now = host_fs.now_secs()
         let req = host.UninstallRequest {
@@ -125,11 +125,11 @@ pub fn op_uninstall(
                     w.key("uninstalled")
                     w.bool(false)
                     w.key("reason")
-                    w.str("no_managed_installation".clone())
+                    w.str("no_managed_installation")
                     w.end_object()
                     .Ok(ops_json_writer_text(move w))
                 } else {
-                    .Ok("zerodeckctl: no managed ZeroDeck installation was found\n".clone())
+                    .Ok("zerodeckctl: no managed ZeroDeck installation was found\n")
                 }
             }
             .NeedsConfirmation { exit_code, plan } => {
@@ -143,7 +143,7 @@ pub fn op_uninstall(
                     w.str("confirmation_required")
                     w.end_object()
                     .Err(OpError {
-                        message: "rerun with `--yes` to continue".clone(),
+                        message: "rerun with `--yes` to continue",
                         exit_code: 2u8,
                         stdout: ops_json_writer_text(move w),
                     })
@@ -161,9 +161,9 @@ pub fn op_uninstall(
                     }
                     b.push_str("  preserve plugins, settings and data at ${plan.homebrew}\n")
                     b.push_str("zerodeckctl: rerun with `--yes` to continue\n")
-                    let text = try { b.into_str()? } catch { std.Malformed { .. } => "".clone() }
+                    let text = b.into_str() ?? ""
                     .Err(OpError {
-                        message: "".clone(),
+                        message: "",
                         exit_code: 2u8,
                         stdout: text,
                     })
@@ -180,9 +180,9 @@ pub fn op_uninstall(
                     .Ok(()) => {}
                     .Err(err) => return op_from_result(.Err(err.clone())),
                 }
-                let _ = ops_systemctl_run(systemctl.clone(), ["disable".clone(), "--now".clone(), "zerodeck-check.timer".clone()], false)
-                let _ = ops_systemctl_run(systemctl.clone(), ["disable".clone(), "--now".clone(), "zerodeck.service".clone(), "zerodeck-recovery.service".clone()], false)
-                match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+                let _ = ops_systemctl_run(systemctl.clone(), ["disable", "--now", "zerodeck-check.timer"], false)
+                let _ = ops_systemctl_run(systemctl.clone(), ["disable", "--now", "zerodeck.service", "zerodeck-recovery.service"], false)
+                match host_fs.is_active(systemctl.clone(), "zerodeck.service") {
                     .Ok(true) => {
                         return op_from_result(.Err(op_fail("zerodeck.service is still active; stop it and rerun uninstall")))
                     }
@@ -212,7 +212,7 @@ pub fn op_uninstall(
                     .Ok(_) => {}
                     .Err(err) => return op_from_result(.Err(err.clone())),
                 }
-                match ops_systemctl_run(systemctl.clone(), ["daemon-reload".clone()], true) {
+                match ops_systemctl_run(systemctl.clone(), ["daemon-reload"], true) {
                     .Ok(()) => {}
                     .Err(err) => return op_from_result(.Err(err.clone())),
                 }

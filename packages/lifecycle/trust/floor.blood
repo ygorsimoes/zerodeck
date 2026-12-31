@@ -383,7 +383,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
 ///
 /// An explicit pin overrides the channel selection, but MUST still pass `accept` so it can never
 /// bypass the monotonic trust floor (sequence, root, clock, expiry, `min_updater`).
-pub fn resolve_selection(
+priv fn resolve_selection(
     existing: TrustState,
     selection: Selection,
     channel_candidate: Option<TrustCandidate>,

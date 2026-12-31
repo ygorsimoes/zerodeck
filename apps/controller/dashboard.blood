@@ -146,7 +146,7 @@ priv fn dash_load_logs(cli: Cli) -> terminal.Load<str> needs {
     let _ = cli
     let out = op_logs(false, 200u16, false)
     if out.exit_code != 0u8 {
-        let detail: str = if out.stderr.trim().len > 0u64 { out.stderr.trim().clone() } else { "logs failed".clone() }
+        let detail: str = if out.stderr.trim().len > 0u64 { out.stderr.trim().clone() } else { "logs failed" }
         return .Failed(detail)
     }
     .Ready(out.stdout)
@@ -156,13 +156,13 @@ priv fn dash_load_qam(cli: Cli) -> terminal.Load<terminal.QamView> needs {
     std.sys.Env,
     std.sys.Fs
 } {
-    let out = op_qam(cli.root.clone(), "status".clone(), true)
+    let out = op_qam(cli.root.clone(), "status", true)
     if out.exit_code != 0u8 {
-        let detail: str = if out.stderr.trim().len > 0u64 { out.stderr.trim().clone() } else { "qam status failed".clone() }
+        let detail: str = if out.stderr.trim().len > 0u64 { out.stderr.trim().clone() } else { "qam status failed" }
         return .Failed(detail)
     }
     if out.stdout.trim().len == 0u64 {
-        return .Failed("qam status returned no JSON".clone())
+        return .Failed("qam status returned no JSON")
     }
     match terminal.parse_qam(out.stdout) {
         .Ok(qam) => .Ready(qam),
@@ -181,42 +181,42 @@ priv fn dash_action_cli(cli: Cli, action: terminal.Action) -> Cli {
     next.positionals = Vec.new<str>()
     match action {
         .UpdateCheck => {
-            next.subcommand = "update".clone()
+            next.subcommand = "update"
             next.check_only = true
             next.read_only = true
         }
         .Upgrade => {
-            next.subcommand = "update".clone()
+            next.subcommand = "update"
             next.apply = true
             next.start = true
         }
         .SwitchStable => {
-            next.subcommand = "switch".clone()
-            next.positionals.push("stable".clone())
+            next.subcommand = "switch"
+            next.positionals.push("stable")
             next.start = true
         }
         .SwitchBeta => {
-            next.subcommand = "switch".clone()
-            next.positionals.push("beta".clone())
+            next.subcommand = "switch"
+            next.positionals.push("beta")
             next.start = true
         }
         .SwitchBack => {
-            next.subcommand = "switch".clone()
-            next.positionals.push("back".clone())
+            next.subcommand = "switch"
+            next.positionals.push("back")
             next.start = true
         }
-        .Rollback => next.subcommand = "rollback".clone(),
+        .Rollback => next.subcommand = "rollback",
         .QamOff => {
-            next.subcommand = "qam".clone()
-            next.positionals.push("off".clone())
+            next.subcommand = "qam"
+            next.positionals.push("off")
         }
         .QamAuto => {
-            next.subcommand = "qam".clone()
-            next.positionals.push("auto".clone())
+            next.subcommand = "qam"
+            next.positionals.push("auto")
         }
         .QamOn => {
-            next.subcommand = "qam".clone()
-            next.positionals.push("on".clone())
+            next.subcommand = "qam"
+            next.positionals.push("on")
         }
     }
     next
@@ -281,7 +281,7 @@ priv fn dash_draw(
 /// Runs the interactive controller dashboard on the controlling TTY, restoring the terminal mode
 /// and alternate screen on exit. Suspends the UI while dispatching actions or QAM updates and
 /// refreshes controller-loaded facts in place; only reached from `main` on a real terminal.
-pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
+priv fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, processes.SpawnHost,
     trust_crypto.SodiumHost
@@ -358,7 +358,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
                         } else if result.stdout.trim().len > 0u64 {
                             result.stdout.trim().clone()
                         } else {
-                            "controller action failed".clone()
+                            "controller action failed"
                         }
                         machine.set_error("Action failed: ${detail}")
                     }
@@ -396,5 +396,5 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
     }
     dash_restore_raw(active_mode)
     dash_write_ignore(DASH_ALT_LEAVE)
-    op_ok("".clone())
+    op_ok("")
 }

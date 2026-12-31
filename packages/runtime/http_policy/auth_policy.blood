@@ -9,9 +9,9 @@ pub const STEAM_ORIGIN: str = "https://steamloopback.host"
 /// Header carrying the ephemeral per-process authentication token.
 pub const AUTH_HEADER: str = "X-Decky-Auth"
 /// Response header advertising gateway capabilities.
-pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
+priv const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
 /// Advertised capability list (`full-sync-at-most-once,qam-status-v2`).
-pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
+priv const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
 
 /// Returns `true` when `a` and `b` match ASCII case-insensitively.
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
@@ -188,7 +188,7 @@ pub fn is_query_auth_path(path: [u8]) -> bool {
 }
 
 /// Extracts the raw value for `key` from a query string (without the leading `?`).
-pub fn query_param(query: [u8], key: str) -> Option<str> {
+priv fn query_param(query: [u8], key: str) -> Option<str> {
     let klen = key.len()
     let n = query.len()
     let start: u64 = 0u64
@@ -221,7 +221,7 @@ pub fn query_auth_token(query: [u8]) -> Option<str> {
 }
 
 /// Renders `target` with any `auth` query parameter replaced by `auth=[redacted]`.
-pub fn redacted_target(target: str) -> str {
+priv fn redacted_target(target: str) -> str {
     let n = target.len()
     let qpos: u64 = n
     for i in 0u64..n {

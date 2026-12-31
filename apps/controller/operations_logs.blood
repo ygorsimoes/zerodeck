@@ -7,19 +7,19 @@ namespace controller
 
 priv fn ops_journal_arguments(follow: bool, lines: u16) -> Vec<str> {
     let args = Vec.new<str>()
-    args.push("--unit".clone())
-    args.push("zerodeck.service".clone())
-    args.push("--unit".clone())
-    args.push("zerodeck-apply.service".clone())
-    args.push("--unit".clone())
-    args.push("zerodeck-admin.service".clone())
-    args.push("--unit".clone())
-    args.push("zerodeck-recovery.service".clone())
-    args.push("--no-pager".clone())
-    args.push("--lines".clone())
+    args.push("--unit")
+    args.push("zerodeck.service")
+    args.push("--unit")
+    args.push("zerodeck-apply.service")
+    args.push("--unit")
+    args.push("zerodeck-admin.service")
+    args.push("--unit")
+    args.push("zerodeck-recovery.service")
+    args.push("--no-pager")
+    args.push("--lines")
     args.push("${lines}")
     if follow {
-        args.push("--follow".clone())
+        args.push("--follow")
     }
     args
 }
@@ -40,11 +40,7 @@ priv fn ops_lower_ascii(s: str) -> str {
         }
         i = i + 1u64
     }
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 priv fn ops_assignment_prefix(word: str, key: str) -> Option<str> {
@@ -73,7 +69,7 @@ priv fn ops_redact_quoted_assignment(word: str, key: str) -> Option<str> {
     let needle = "\"${key}\":\""
     let .Some(start) = ops_text_find(lower.clone(), needle.clone()) else { return .None }
     let value_start = start + needle.len()
-    match ops_text_find_from(word.clone(), "\"".clone(), value_start) {
+    match ops_text_find_from(word.clone(), "\"", value_start) {
         .Some(end) => .Some("${word[0u64..value_start]}<redacted>${word[end..word.len()]}"),
         .None => .None,
     }
@@ -84,7 +80,7 @@ priv fn ops_redact_log_line(line: str) -> str {
     let words = Vec.new<str>()
     for word in line.split_whitespace() {
         if redact_next {
-            words.push("<redacted>".clone())
+            words.push("<redacted>")
             redact_next = false
             continue
         }
@@ -94,7 +90,7 @@ priv fn ops_redact_log_line(line: str) -> str {
             redact_next = true
             continue
         }
-        match ops_assignment_prefix(word.clone(), "bearer".clone()) {
+        match ops_assignment_prefix(word.clone(), "bearer") {
             .Some(prefix) => {
                 words.push("${prefix}=<redacted>")
                 continue
@@ -102,7 +98,7 @@ priv fn ops_redact_log_line(line: str) -> str {
             .None => {}
         }
         if std.text.contains(lower.clone(), "x-decky-auth") {
-            match ops_text_find(word.clone(), ":".clone()) {
+            match ops_text_find(word.clone(), ":") {
                 .Some(colon) => {
                     let prefix = word[0u64..colon].clone()
                     let rest = word[colon + 1u64..word.len()].clone()
@@ -113,7 +109,7 @@ priv fn ops_redact_log_line(line: str) -> str {
                         words.push("${prefix}:<redacted>")
                     }
                 }
-                .None => match ops_text_find(word.clone(), "=".clone()) {
+                .None => match ops_text_find(word.clone(), "=") {
                     .Some(eq) => {
                         let prefix = word[0u64..eq].clone()
                         let rest = word[eq + 1u64..word.len()].clone()
@@ -132,28 +128,28 @@ priv fn ops_redact_log_line(line: str) -> str {
             }
             continue
         }
-        match ops_redact_quoted_assignment(word.clone(), "auth".clone()) {
+        match ops_redact_quoted_assignment(word.clone(), "auth") {
             .Some(replaced) => {
                 words.push(replaced)
                 continue
             }
             .None => {}
         }
-        match ops_redact_quoted_assignment(word.clone(), "token".clone()) {
+        match ops_redact_quoted_assignment(word.clone(), "token") {
             .Some(replaced) => {
                 words.push(replaced)
                 continue
             }
             .None => {}
         }
-        match ops_assignment_prefix(word.clone(), "auth".clone()) {
+        match ops_assignment_prefix(word.clone(), "auth") {
             .Some(prefix) => {
                 words.push("${prefix}=<redacted>")
                 continue
             }
             .None => {}
         }
-        match ops_assignment_prefix(word.clone(), "token".clone()) {
+        match ops_assignment_prefix(word.clone(), "token") {
             .Some(prefix) => {
                 words.push("${prefix}=<redacted>")
                 continue
@@ -164,7 +160,7 @@ priv fn ops_redact_log_line(line: str) -> str {
             || std.text.contains(lower.clone(), "localhost:8080")
             || std.text.contains(lower.clone(), "[::1]:8080")
         {
-            words.push("<cdp-endpoint>".clone())
+            words.push("<cdp-endpoint>")
             continue
         }
         words.push(word.clone())
@@ -178,11 +174,7 @@ priv fn ops_redact_log_line(line: str) -> str {
         b.push_str(words[i].clone())
         i = i + 1u64
     }
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 priv fn ops_dev_home_candidate(candidate: str) -> Option<str> needs { std.sys.Fs } {
@@ -254,7 +246,7 @@ priv fn ops_dev_home_path_for(root: str) -> Option<str> needs { std.sys.Env, std
 }
 
 priv fn ops_dev_home_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    ops_dev_home_path_for("".clone())
+    ops_dev_home_path_for("")
 }
 
 priv fn ops_logs_dev_path_hint() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -262,7 +254,7 @@ priv fn ops_logs_dev_path_hint() -> str needs { std.sys.Env, std.sys.Fs } {
         .Some(dev) => std.path.join_in(.Posix, dev, "logs/daemon.log"),
         .None => match ops_env_nonempty("HOME") {
             .Some(home) => std.path.join_in(.Posix, home, "logs/daemon.log"),
-            .None => "logs/daemon.log".clone(),
+            .None => "logs/daemon.log",
         },
     }
 }
@@ -426,7 +418,7 @@ priv fn ops_follow_stream(
             .Err(err) => return .Err(err),
         }
     }
-    .Ok("".clone())
+    .Ok("")
 }
 
 priv fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -> Result<str, OpError> needs {
@@ -444,19 +436,19 @@ priv fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -
         return .Err(op_fail("dev daemon log not found at ${path}\n  next: start the daemon with ./scripts/dev, then read ${path} or run ./scripts/dev logs -f"))
     }
     if follow {
-        let program = ops_resolve_program("tail".clone())
+        let program = ops_resolve_program("tail")
         let cmd = std.sys.command(program)
-        std.sys.arg(mut cmd, "-n".clone())
+        std.sys.arg(mut cmd, "-n")
         std.sys.arg(mut cmd, "${lines}")
-        std.sys.arg(mut cmd, "-f".clone())
+        std.sys.arg(mut cmd, "-f")
         std.sys.arg(mut cmd, path.clone())
         return ops_follow_stream(
             cmd,
             json,
             "cannot read dev daemon log ${path}: ".clone(),
-            "".clone(),
+            "",
             "cannot follow dev daemon log ${path}".clone(),
-            "".clone(),
+            "",
         )
     }
     let read_result: Result<str, str> = try {
@@ -471,7 +463,7 @@ priv fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -
     }
     let all: Vec<str> = raw.split("\n")
     let total: u64 = all.len()
-    let drop_last: bool = total > 0u64 && std.text.ends_with(raw.clone(), "\n".clone())
+    let drop_last: bool = total > 0u64 && std.text.ends_with(raw.clone(), "\n")
     let keep_total: u64 = if drop_last { total - 1u64 } else { total }
     let start: u64 = if keep_total > lines.to_u64() { keep_total - lines.to_u64() } else { 0u64 }
     let redacted_lines = Vec.new<str>()
@@ -486,17 +478,17 @@ priv fn ops_dev_file_logs(dev_home: str, follow: bool, lines: u16, json: bool) -
 /// Streams bounded `journalctl` output for the ZeroDeck units with sensitive lines redacted;
 /// renders a JSON `lines` object, NDJSON objects for `--follow --json`, or plain text. Fails with
 /// guidance when journalctl cannot be run or access is denied.
-pub fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
+priv fn op_logs(follow: bool, lines: u16, json: bool) -> OpOutcome needs {
     std.sys.Process,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Stdio
 } {
-    op_logs_at("".clone(), follow, lines, json)
+    op_logs_at("", follow, lines, json)
 }
 
 /// Like `op_logs`, but also detects a dev home from the explicit `--root` path and its parent.
-pub fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome needs {
+priv fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome needs {
     std.sys.Process,
     std.sys.Fs,
     std.sys.Env,
@@ -506,7 +498,7 @@ pub fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome 
         match ops_dev_home_path_for(root) {
             .Some(dev) => ops_dev_file_logs(dev, follow, lines, json),
             .None => {
-                let program = ops_resolve_program("journalctl".clone())
+                let program = ops_resolve_program("journalctl")
                 let cmd = std.sys.command(program)
                 for arg in ops_journal_arguments(follow, lines) {
                     std.sys.arg(mut cmd, arg)
@@ -516,9 +508,9 @@ pub fn op_logs_at(root: str, follow: bool, lines: u16, json: bool) -> OpOutcome 
                     ops_follow_stream(
                         cmd,
                         json,
-                        "cannot run journalctl: ".clone(),
+                        "cannot run journalctl: ",
                         "; for local dev runs check ${hint}\n  next: use ./scripts/dev logs -f or set ZERODECK_DEV_HOME".clone(),
-                        "journalctl failed".clone(),
+                        "journalctl failed",
                         "; reading the ZeroDeck journal may require the adm group or sudo\n  next: for local dev runs check ${hint} or use ./scripts/dev logs -f".clone(),
                     )
                 } else {

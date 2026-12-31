@@ -4,7 +4,7 @@ namespace controller
 
 /// Result of a verified streamed download to an exclusive temporary file.
 @derive(Eq)
-pub struct NetDownloaded {
+priv struct NetDownloaded {
     /// Path of the verified temporary file under the update root; the caller owns cleanup.
     pub path: str,
     /// Hex SHA-256 of the streamed bytes, matching the expected digest.
@@ -91,7 +91,7 @@ priv fn net_remove_tree_quiet(path: str) needs { std.sys.Fs } {
 /// The effective deadlines come from the pure `staging.plan`: a `ReleaseArchive`/preview archive
 /// plan has no total deadline (only the 30 s per-chunk idle timeout, bounded by the 512 MiB
 /// compressed ceiling), while catalog plans carry their own 60 s total ceiling.
-pub fn net_download_verified(
+priv fn net_download_verified(
     root: str,
     url: str,
     expected_size: u64,
@@ -273,7 +273,7 @@ pub fn net_download_verified(
 
 /// Extracts a verified TAR/gzip release archive into `<root>/generations/<digest>` after
 /// validating the embedded release manifest identity. The active reference is never changed.
-pub fn net_extract_release_archive(
+priv fn net_extract_release_archive(
     root: str,
     archive_path: str,
     digest: str,
@@ -365,7 +365,7 @@ priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(),
     let opened: Result<archives.TarReader, str> = try {
         .Ok(archives.TarReader.open(archive_path.clone())?)
     } catch {
-        _ => .Err("release archive is not a valid TAR/gzip archive".clone()),
+        _ => .Err("release archive is not a valid TAR/gzip archive"),
     }
     let reader = match opened {
         .Ok(r) => r,
@@ -376,7 +376,7 @@ priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(),
         let next: Result<Option<archives.TarEntry>, str> = try {
             .Ok(reader.next_entry()?)
         } catch {
-            _ => .Err("release archive is corrupt or contains an unsafe entry".clone()),
+            _ => .Err("release archive is corrupt or contains an unsafe entry"),
         }
         let entry = match next {
             .Ok(.Some(e)) => e,
@@ -385,7 +385,7 @@ priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(),
         }
         let normalized = match archives.normalize_entry_path(entry.path.clone()) {
             .Ok(p) => p,
-            .Err(_) => return .Ok(.Err("release archive contains an unsafe path".clone())),
+            .Err(_) => return .Ok(.Err("release archive contains an unsafe path")),
         }
         let dest = host.path_join(stage_dir, normalized.clone())
         let mode = entry.mode & 0o777u32
@@ -393,7 +393,7 @@ priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(),
             .Directory => {
                 let dir_mode = if mode == 0u32 { 0o755u32 } else { mode }
                 if dir_mode & 0o022u32 != 0u32 {
-                    return .Ok(.Err("release archive directory is group/other writable".clone()))
+                    return .Ok(.Err("release archive directory is group/other writable"))
                 }
                 match host_fs.create_dir_mode(dest.clone(), dir_mode) {
                     .Ok(()) => {}
@@ -403,7 +403,7 @@ priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(),
             .File => {
                 let file_mode = if mode == 0u32 { 0o644u32 } else { mode }
                 if file_mode & 0o022u32 != 0u32 {
-                    return .Ok(.Err("release archive file is group/other writable".clone()))
+                    return .Ok(.Err("release archive file is group/other writable"))
                 }
                 let parent = host.path_parent(dest.clone())
                 if parent != "." && parent != "/" && parent != host.path_parent(parent.clone()) {
@@ -429,7 +429,7 @@ priv fn net_extract_into(stage_dir: str, archive_path: str) -> Result<Result<(),
                     let data_res: Result<Option<u64>, str> = try {
                         .Ok(reader.next_data(mut part, 65_536u64)?)
                     } catch {
-                        _ => .Err("release archive entry data is corrupt".clone()),
+                        _ => .Err("release archive entry data is corrupt"),
                     }
                     match data_res {
                         .Ok(.Some(_)) => {

@@ -29,24 +29,24 @@ pub enum IpcCode {
 /// `/ws` `ERROR` frame type discriminant (`-1`).
 pub const WS_CODE_ERROR: i16 = -1
 /// `/ws` `CALL` frame type discriminant (`0`).
-pub const WS_CODE_CALL: i16 = 0
+priv const WS_CODE_CALL: i16 = 0
 /// `/ws` `REPLY` frame type discriminant (`1`).
-pub const WS_CODE_REPLY: i16 = 1
+priv const WS_CODE_REPLY: i16 = 1
 /// `/ws` `DISCARD` frame type discriminant (`2`).
-pub const WS_CODE_DISCARD: i16 = 2
+priv const WS_CODE_DISCARD: i16 = 2
 /// `/ws` `RECEIVED_RESPONSE` frame type discriminant (`3`).
-pub const WS_CODE_RECEIVED_RESPONSE: i16 = 3
+priv const WS_CODE_RECEIVED_RESPONSE: i16 = 3
 /// `/ws` `FULL_SYNC` frame type discriminant (`4`).
-pub const WS_CODE_FULL_SYNC: i16 = 4
+priv const WS_CODE_FULL_SYNC: i16 = 4
 /// `/ws` `EVENT` frame type discriminant (`5`).
 pub const WS_CODE_EVENT: i16 = 5
 
 /// Plugin IPC `CALL` frame type discriminant (`0`).
-pub const IPC_CODE_CALL: u8 = 0
+priv const IPC_CODE_CALL: u8 = 0
 /// Plugin IPC `RESPONSE` frame type discriminant (`1`).
-pub const IPC_CODE_RESPONSE: u8 = 1
+priv const IPC_CODE_RESPONSE: u8 = 1
 /// Plugin IPC `EVENT` frame type discriminant (`2`).
-pub const IPC_CODE_EVENT: u8 = 2
+priv const IPC_CODE_EVENT: u8 = 2
 /// Plugin IPC `STARTUP` frame type discriminant (`3`).
 pub const IPC_CODE_STARTUP: u8 = 3
 
@@ -296,14 +296,14 @@ priv fn has_duplicate_object_key(value: std.json.Value) -> bool {
 }
 
 /// One decoded client `CALL` (or `FULL_SYNC` entry) with its raw forwarded JSON `args` slice.
-pub struct RawWsCall {
+priv struct RawWsCall {
     pub id: u64,
     pub route: str,
     pub args_json: str,
 }
 
 /// Client-to-daemon `/ws` frame with raw forwarded `args` instead of a DOM tree.
-pub enum RawWsMessage {
+priv enum RawWsMessage {
     Call { id: u64, route: str, args_json: str },
     ReceivedResponse { id: u64 },
     FullSync { calls: Vec<RawWsCall> },

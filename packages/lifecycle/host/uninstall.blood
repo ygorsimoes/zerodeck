@@ -6,11 +6,11 @@
 namespace host
 
 /// Exit code for a successful or no-op uninstall.
-pub const EXIT_OK: i32 = 0i32
+priv const EXIT_OK: i32 = 0i32
 /// Exit code for a refused or failed uninstall.
-pub const EXIT_ERROR: i32 = 1i32
+priv const EXIT_ERROR: i32 = 1i32
 /// Exit code when an interactive uninstall awaits confirmation.
-pub const EXIT_REQUIRES_CONFIRMATION: i32 = 2i32
+priv const EXIT_REQUIRES_CONFIRMATION: i32 = 2i32
 /// Schema version of the uninstall sidecar intent file.
 pub const UNINSTALL_INTENT_SCHEMA: u32 = 1u32
 /// Maximum wait for the apply service to stop during uninstall (240 s).
@@ -27,7 +27,7 @@ pub struct UninstallIntent {
 
 /// Ordered removal steps executed during uninstall.
 @derive(Copy, Eq)
-pub enum UninstallStep {
+priv enum UninstallStep {
     CleanupUserIntegrationAsDesktopUser,
     RemovePublicCommandLink,
     WriteSidecarIntent,
@@ -46,7 +46,7 @@ pub enum UninstallStep {
 }
 
 /// Returns the canonical ordered list of uninstall steps.
-pub fn uninstall_step_order() -> Vec<UninstallStep> {
+priv fn uninstall_step_order() -> Vec<UninstallStep> {
     let steps = Vec.with_capacity<UninstallStep>(15u64)
     steps.push(.CleanupUserIntegrationAsDesktopUser)
     steps.push(.RemovePublicCommandLink)
@@ -152,7 +152,7 @@ pub struct UninstallRequest {
 
 /// Top-level uninstall decision with explicit exit code.
 @derive(Eq)
-pub enum UninstallDecision {
+priv enum UninstallDecision {
     NoOp { exit_code: i32, clear_stale_sidecar: bool },
     NeedsConfirmation { exit_code: i32, plan: UninstallPlan },
     Execute { exit_code: i32, plan: UninstallPlan, steps: Vec<UninstallStep> },
@@ -172,7 +172,7 @@ pub fn polkit_policy_path(config_dir: str) -> str {
 }
 
 /// Decides whether interactive/flag confirmation is satisfied.
-pub fn is_uninstall_confirmed(confirmed_yes: bool, is_tty: bool, user_answer: Option<str>) -> bool {
+priv fn is_uninstall_confirmed(confirmed_yes: bool, is_tty: bool, user_answer: Option<str>) -> bool {
     if confirmed_yes {
         return true
     }

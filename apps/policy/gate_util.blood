@@ -9,7 +9,7 @@ pub struct GateRun {
 }
 
 /// Removes ANSI CSI color sequences (`ESC [ digits/; * letter`) from `s`.
-pub fn strip_ansi(s: str) -> str {
+priv fn strip_ansi(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let n: u64 = s.len
     let i: u64 = 0u64
@@ -40,7 +40,7 @@ pub fn strip_ansi(s: str) -> str {
 }
 
 /// Splits `text` into lines without their trailing `\n` (no trailing empty line for a final `\n`).
-pub fn split_output_lines(text: str) -> Vec<str> {
+priv fn split_output_lines(text: str) -> Vec<str> {
     let lines: Vec<str> = []
     let n: u64 = text.len
     if n == 0u64 {
@@ -62,7 +62,7 @@ pub fn split_output_lines(text: str) -> Vec<str> {
 }
 
 /// Joins `lines` with a trailing newline after each line.
-pub fn join_lines(lines: [str]) -> str {
+priv fn join_lines(lines: [str]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for line in lines {
         out.push_str(line.clone())
@@ -72,7 +72,7 @@ pub fn join_lines(lines: [str]) -> str {
 }
 
 /// Builds a `GateRun` from already collected stdout/stderr buffers.
-pub fn finish_run(exit_code: u8, out: std.bytes.Bytes, err: std.bytes.Bytes) -> GateRun {
+priv fn finish_run(exit_code: u8, out: std.bytes.Bytes, err: std.bytes.Bytes) -> GateRun {
     GateRun {
         exit_code,
         stdout: std.text.from_utf8_lossy(out.view_of()),
@@ -81,18 +81,18 @@ pub fn finish_run(exit_code: u8, out: std.bytes.Bytes, err: std.bytes.Bytes) -> 
 }
 
 /// Appends one newline-terminated line to a byte buffer.
-pub fn push_line(mut out: std.bytes.Bytes, line: str) {
+priv fn push_line(mut out: std.bytes.Bytes, line: str) {
     out.push_str(line)
     out.push_str("\n")
 }
 
 /// True for ASCII word bytes (`[A-Za-z0-9_]`).
-pub fn gg_is_word(b: u8) -> bool {
+priv fn gg_is_word(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
 }
 
 /// True for ASCII whitespace bytes.
-pub fn gg_is_ws_byte(b: u8) -> bool {
+priv fn gg_is_ws_byte(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
 }
 
@@ -100,7 +100,7 @@ pub fn gg_is_ws_byte(b: u8) -> bool {
 ///
 /// Compares raw bytes so scanning output containing non-ASCII text never slices inside a
 /// multi-byte UTF-8 sequence.
-pub fn gg_lit_at(s: str, at: u64, lit: str) -> bool {
+priv fn gg_lit_at(s: str, at: u64, lit: str) -> bool {
     if at > s.len || lit.len > s.len - at {
         return false
     }
@@ -115,7 +115,7 @@ pub fn gg_lit_at(s: str, at: u64, lit: str) -> bool {
 }
 
 /// Parses an integer option value, returning the old CLI diagnostic on failure.
-pub fn gg_parse_int_arg(raw: str, flag: str) -> Result<i32, str> {
+priv fn gg_parse_int_arg(raw: str, flag: str) -> Result<i32, str> {
     let trimmed: str = std.text.trim(raw.clone())
     let parsed: Option<i64> = try std.text.parse_i64(trimmed.clone())
     match parsed {
@@ -125,7 +125,7 @@ pub fn gg_parse_int_arg(raw: str, flag: str) -> Result<i32, str> {
 }
 
 /// Maps a child process exit status to a signed integer like Python `returncode`.
-pub fn gg_exit_to_i32(status: std.sys.Exit) -> i32 {
+priv fn gg_exit_to_i32(status: std.sys.Exit) -> i32 {
     match status {
         .Code { code } => code.to_i32(),
         .Signal { number } => -(number.to_i32()),
@@ -134,7 +134,7 @@ pub fn gg_exit_to_i32(status: std.sys.Exit) -> i32 {
 }
 
 /// Reads all of stdin (bounded to 64 MiB) as a lossy string.
-pub fn gg_read_stdin_all() -> str needs { std.sys.Stdio } {
+priv fn gg_read_stdin_all() -> str needs { std.sys.Stdio } {
     let data: std.bytes.Bytes = match (try std.sys.Stdio.read_all_bytes(67108864u64)) {
         .Ok(v) => v,
         .Err(_) => std.bytes.Bytes.new(),

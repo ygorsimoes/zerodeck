@@ -43,7 +43,7 @@ pub fn DaemonRuntime.new(move coord: CallCoordinator, move workers: Vec<PluginWo
 }
 
 /// Returns another reference to the same shared runtime.
-pub fn DaemonRuntime.share(rt: DaemonRuntime) -> DaemonRuntime {
+priv fn DaemonRuntime.share(rt: DaemonRuntime) -> DaemonRuntime {
     DaemonRuntime {
         inner: std.sync.Shared.share<std.sync.Mutex<DaemonRuntimeSlot>>(rt.inner),
     }

@@ -6,19 +6,19 @@
 namespace zerodeck_cli
 
 /// Default on-host ZeroDeck root used when `--root`/`ZERODECK_ROOT` are absent.
-pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+priv const DEFAULT_ROOT: str = "/home/.zerodeck"
 /// Default controller binary path under the managed root.
-pub const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
+priv const DEFAULT_CONTROLLER: str = "/home/.zerodeck/bin/zerodeckctl"
 /// Default homebrew data directory used by backup/restore targets.
-pub const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
+priv const DEFAULT_HOMEBREW: str = "/home/deck/homebrew"
 /// Local daemon readiness URL probed by `restart`.
-pub const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
+priv const DEFAULT_READY_URL: str = "http://127.0.0.1:1337"
 /// Default number of journal lines shown by `logs` when `--lines` is omitted.
-pub const DEFAULT_LOG_LINES: u16 = 100u16
+priv const DEFAULT_LOG_LINES: u16 = 100u16
 /// System configuration directory holding the pinned preview root and channel config.
-pub const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
+priv const DEFAULT_CONFIG_DIR: str = "/etc/zerodeck"
 /// User-facing error emitted when `dashboard` is requested without an interactive TTY.
-pub const NOT_A_TERMINAL_MESSAGE: str = "dashboard requires an interactive terminal; use `zerodeck status --json`"
+priv const NOT_A_TERMINAL_MESSAGE: str = "dashboard requires an interactive terminal; use `zerodeck status --json`"
 
 /// Process exit codes shared by `zerodeck` and `zerodeckctl`.
 ///
@@ -48,7 +48,7 @@ pub fn ExitCode.code(c: ExitCode) -> u8 {
 /// Separates semantic outcomes (usage, missing confirmation, not wired, start required) so the
 /// numeric exit mapping stays centralized in `exit_code_for`.
 @derive(Copy, Eq)
-pub enum ExitReason {
+priv enum ExitReason {
     Ok,
     RuntimeError,
     UsageError,
@@ -58,7 +58,7 @@ pub enum ExitReason {
 }
 
 /// Maps an exit reason onto the public exit code contract (`0`, `1`, `2`, `75`).
-pub fn exit_code_for(reason: ExitReason) -> ExitCode {
+priv fn exit_code_for(reason: ExitReason) -> ExitCode {
     match reason {
         .Ok => .Success,
         .RuntimeError => .Error,
@@ -368,7 +368,7 @@ pub fn Command.help_target(cmd: Command) -> HelpTarget {
 
 /// Categories of CLI parsing and contract validation errors.
 @derive(Copy, Eq)
-pub enum CliErrorKind {
+priv enum CliErrorKind {
     UnknownCommand,
     UnknownFlag,
     MissingSubcommand,

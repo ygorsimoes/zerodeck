@@ -34,7 +34,7 @@ pub struct FetchOutcome {
 
 /// Early `http.Handler.check_head` guard returning `Some(413)` when `Content-Length` exceeds
 /// `max_body_bytes` (default `16 MiB`), before buffering the request body.
-pub fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u16> {
+priv fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u16> {
     if head.content_length > max_body_bytes {
         .Some(413u16)
     } else {
@@ -43,7 +43,7 @@ pub fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u
 }
 
 /// Percent-decodes a query component (`%XX` -> byte; leaves other bytes intact).
-pub fn percent_decode(raw: [u8]) -> Option<str> {
+priv fn percent_decode(raw: [u8]) -> Option<str> {
     let decoded = try {
         std.enc.percent_decode_bytes(raw)?
     } catch {
@@ -335,7 +335,7 @@ priv fn read_request_body_bounded(
 
 /// Handles one incoming HTTP/1.1 `/fetch` proxy connection end-to-end with zero whole-body
 /// response buffering. Closes `client_fd` before returning.
-pub fn handle_fetch_fd(
+priv fn handle_fetch_fd(
     move client_fd: std.os.Fd,
     cfg: FetchConfig,
     date: [u8],

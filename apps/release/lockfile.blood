@@ -11,7 +11,7 @@ priv fn contains_str(list: [str], needle: str) -> bool {
 }
 
 /// Checks local crate versions inside a `Cargo.lock` text.
-pub fn check_lockfile_text(label: str, text: str, local_names: [str], expected: str) -> Vec<str> {
+priv fn check_lockfile_text(label: str, text: str, local_names: [str], expected: str) -> Vec<str> {
     let problems: Vec<str> = []
     let current: Option<str> = .None
     let found: bool = false
@@ -49,15 +49,11 @@ pub fn check_lockfile_text(label: str, text: str, local_names: [str], expected: 
 }
 
 /// Rewrites local crate versions inside a `Cargo.lock` text. Returns `(updated_text, changed)`.
-pub fn sync_lockfile_text(text: str, local_names: [str], expected: str) -> (str, bool) {
+priv fn sync_lockfile_text(text: str, local_names: [str], expected: str) -> (str, bool) {
     let lines: Vec<str> = split_lines(text)
     // Preserve the trailing newline: drop the final empty slot from split before re-joining.
     if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
-        try {
-            let _ = lines.pop()?
-        } catch {
-            std.NotFound { .. } => {}
-        }
+        let _ = lines.pop() ?? ""
     }
     let out: Vec<str> = []
     let current: bool = false

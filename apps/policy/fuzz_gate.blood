@@ -17,7 +17,7 @@ pub struct FuzzSummary {
 }
 
 /// Parsed fuzz-gate CLI options and the command to execute.
-pub struct FuzzOptions {
+priv struct FuzzOptions {
     pub label: str,
     pub stdin_mode: bool,
     pub stdin_rc: i32,
@@ -81,37 +81,37 @@ priv fn try_summary_line(raw: str) -> Option<FuzzSummary> {
         at = next_at
     }
     let mut_at: u64 = at
-    let listed_pair = parse_counter(s.clone(), mut_at, "listed".clone())?
+    let listed_pair = parse_counter(s.clone(), mut_at, "listed")?
     mut_at = listed_pair.1
     let (next_ws, saw_ws) = skip_ws(s.clone(), mut_at)
     if !saw_ws { return .None }
     mut_at = next_ws
-    let picked_pair = parse_counter(s.clone(), mut_at, "picked".clone())?
+    let picked_pair = parse_counter(s.clone(), mut_at, "picked")?
     mut_at = picked_pair.1
     let (next_ws2, saw_ws2) = skip_ws(s.clone(), mut_at)
     if !saw_ws2 { return .None }
     mut_at = next_ws2
-    let executed_pair = parse_counter(s.clone(), mut_at, "executed".clone())?
+    let executed_pair = parse_counter(s.clone(), mut_at, "executed")?
     mut_at = executed_pair.1
     let (next_ws3, saw_ws3) = skip_ws(s.clone(), mut_at)
     if !saw_ws3 { return .None }
     mut_at = next_ws3
-    let passed_pair = parse_counter(s.clone(), mut_at, "passed".clone())?
+    let passed_pair = parse_counter(s.clone(), mut_at, "passed")?
     mut_at = passed_pair.1
     let (next_ws4, saw_ws4) = skip_ws(s.clone(), mut_at)
     if !saw_ws4 { return .None }
     mut_at = next_ws4
-    let failed_pair = parse_counter(s.clone(), mut_at, "failed".clone())?
+    let failed_pair = parse_counter(s.clone(), mut_at, "failed")?
     mut_at = failed_pair.1
     let (next_ws5, saw_ws5) = skip_ws(s.clone(), mut_at)
     if !saw_ws5 { return .None }
     mut_at = next_ws5
-    let skipped_pair = parse_counter(s.clone(), mut_at, "skipped".clone())?
+    let skipped_pair = parse_counter(s.clone(), mut_at, "skipped")?
     mut_at = skipped_pair.1
     let (next_ws6, saw_ws6) = skip_ws(s.clone(), mut_at)
     if !saw_ws6 { return .None }
     mut_at = next_ws6
-    let refused_pair = parse_counter(s.clone(), mut_at, "refused".clone())?
+    let refused_pair = parse_counter(s.clone(), mut_at, "refused")?
     mut_at = refused_pair.1
     if mut_at < s.len() && gg_is_word(s.byte(mut_at)) {
         return .None
@@ -128,7 +128,7 @@ priv fn try_summary_line(raw: str) -> Option<FuzzSummary> {
 }
 
 /// Returns counters from the last Blood test summary line in `text`, or `None`.
-pub fn parse_fuzz_summary(text: str) -> Option<FuzzSummary> {
+priv fn parse_fuzz_summary(text: str) -> Option<FuzzSummary> {
     let last: Option<FuzzSummary> = .None
     for raw in split_output_lines(text) {
         match try_summary_line(raw) {
@@ -140,7 +140,7 @@ pub fn parse_fuzz_summary(text: str) -> Option<FuzzSummary> {
 }
 
 /// Returns test names skipped as seed-only under `--fuzz`.
-pub fn find_seed_only_skips(text: str) -> Vec<str> {
+priv fn find_seed_only_skips(text: str) -> Vec<str> {
     let names: Vec<str> = []
     for raw in split_output_lines(text) {
         let clean: str = std.text.trim(strip_ansi(raw.clone()))
@@ -172,16 +172,16 @@ pub fn find_seed_only_skips(text: str) -> Vec<str> {
 }
 
 /// Formats summary counters as a stable `key=value` line.
-pub fn format_fuzz_counters(s: FuzzSummary) -> str {
+priv fn format_fuzz_counters(s: FuzzSummary) -> str {
     "listed=${s.listed} picked=${s.picked} executed=${s.executed} passed=${s.passed} failed=${s.failed} skipped=${s.skipped} refused=${s.refused}"
 }
 
 /// Evaluates a Blood fuzz/seed run and returns whether it passed plus the status line.
-pub fn evaluate_fuzz_output(text: str, rc: i32, label: str) -> FuzzEval {
+priv fn evaluate_fuzz_output(text: str, rc: i32, label: str) -> FuzzEval {
     let prefix: str = if label.len() > 0u64 {
         "fuzz-check [${label}]: ".clone()
     } else {
-        "fuzz-check: ".clone()
+        "fuzz-check: "
     }
     let summary: Option<FuzzSummary> = parse_fuzz_summary(text.clone())
     let seed_only: Vec<str> = find_seed_only_skips(text)
@@ -189,12 +189,12 @@ pub fn evaluate_fuzz_output(text: str, rc: i32, label: str) -> FuzzEval {
     if rc != 0i32 {
         reasons.push("exit=${rc}".clone())
     }
-    let counters: str = "no-summary".clone()
+    let counters: str = "no-summary"
     match summary {
         .Some(s) => {
             counters = format_fuzz_counters(s)
             if s.executed == 0u64 {
-                reasons.push("executed=0".clone())
+                reasons.push("executed=0")
             }
             if s.failed > 0u64 {
                 reasons.push("failed=${s.failed}".clone())
@@ -203,7 +203,7 @@ pub fn evaluate_fuzz_output(text: str, rc: i32, label: str) -> FuzzEval {
                 reasons.push("refused=${s.refused}".clone())
             }
         }
-        .None => reasons.push("missing summary line".clone()),
+        .None => reasons.push("missing summary line"),
     }
     if seed_only.len() > 0u64 && reasons.len() > 0u64 {
         reasons.push("${seed_only.len()} seed-only skipped (use --seeds START:COUNT)".clone())
@@ -216,8 +216,8 @@ pub fn evaluate_fuzz_output(text: str, rc: i32, label: str) -> FuzzEval {
 }
 
 /// Parses fuzz-gate CLI arguments (the `--` separator is consumed).
-pub fn parse_fuzz_args(argv: [str]) -> Result<FuzzOptions, str> {
-    let label: str = "".clone()
+priv fn parse_fuzz_args(argv: [str]) -> Result<FuzzOptions, str> {
+    let label: str = ""
     let stdin_mode: bool = false
     let stdin_rc: i32 = 0i32
     let cmd: Vec<str> = []
@@ -234,7 +234,7 @@ pub fn parse_fuzz_args(argv: [str]) -> Result<FuzzOptions, str> {
         }
         if arg == "--label" {
             if idx + 1u64 >= argv.len() {
-                return .Err("--label requires a value".clone())
+                return .Err("--label requires a value")
             }
             label = argv[idx + 1u64].clone()
             idx = idx + 2u64
@@ -252,9 +252,9 @@ pub fn parse_fuzz_args(argv: [str]) -> Result<FuzzOptions, str> {
         }
         if arg == "--rc" {
             if idx + 1u64 >= argv.len() {
-                return .Err("--rc requires an integer value".clone())
+                return .Err("--rc requires an integer value")
             }
-            match gg_parse_int_arg(argv[idx + 1u64].clone(), "--rc".clone()) {
+            match gg_parse_int_arg(argv[idx + 1u64].clone(), "--rc") {
                 .Ok(v) => {
                     stdin_rc = v
                     idx = idx + 2u64
@@ -265,7 +265,7 @@ pub fn parse_fuzz_args(argv: [str]) -> Result<FuzzOptions, str> {
         }
         if arg.starts_with("--rc=") {
             let raw: str = arg[5..arg.len()].clone()
-            match gg_parse_int_arg(raw, "--rc".clone()) {
+            match gg_parse_int_arg(raw, "--rc") {
                 .Ok(v) => {
                     stdin_rc = v
                     idx = idx + 1u64
@@ -393,12 +393,12 @@ priv fn fg_run_options(
 }
 
 /// Runs the fuzz-gate with parsed options, using `stdin_text` only in `--stdin` mode.
-pub fn run_fuzz_gate_options(opts: FuzzOptions, stdin_text: str) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+priv fn run_fuzz_gate_options(opts: FuzzOptions, stdin_text: str) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
     fg_run_options(opts, stdin_text, false)
 }
 
 /// Parses CLI args and runs the fuzz-gate using an explicit stdin payload.
-pub fn execute_fuzz_gate_with_input(args: [str], stdin_text: str) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+priv fn execute_fuzz_gate_with_input(args: [str], stdin_text: str) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
     let opts: FuzzOptions = match parse_fuzz_args(args) {
         .Ok(v) => v,
         .Err(message) => {
@@ -413,7 +413,7 @@ pub fn execute_fuzz_gate_with_input(args: [str], stdin_text: str) -> GateRun nee
 
 /// Parses CLI args and runs the fuzz-gate, reading stdin only in `--stdin` mode and streaming
 /// child output immediately to stdout.
-pub fn execute_fuzz_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+priv fn execute_fuzz_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
     let opts: FuzzOptions = match parse_fuzz_args(args) {
         .Ok(v) => v,
         .Err(message) => {
@@ -423,6 +423,6 @@ pub fn execute_fuzz_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sy
             return finish_run(2u8, out, err)
         }
     }
-    let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "".clone() }
+    let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "" }
     fg_run_options(opts, stdin_text, true)
 }

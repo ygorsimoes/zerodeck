@@ -11,14 +11,14 @@
 namespace activation
 
 /// Apply-request schema (`state/activation-request.json`).
-pub const REQUEST_SCHEMA: u32 = 1u32
+priv const REQUEST_SCHEMA: u32 = 1u32
 
 /// Activation readiness deadline in nanoseconds (60 s).
-pub const ACTIVATION_DEADLINE_NS: u64 = 60_000_000_000u64
+priv const ACTIVATION_DEADLINE_NS: u64 = 60_000_000_000u64
 
 /// Ordered high-level activation steps reported by callers and tests.
 @derive(Copy, Eq)
-pub enum Step {
+priv enum Step {
     AcquireLock,
     ReadRequest,
     Prepare,
@@ -63,7 +63,7 @@ pub fn Checkpoint.as_str(checkpoint: Checkpoint) -> str {
 
 /// Privileged apply action: upgrade to a newer generation, rollback, or enter a preview.
 @derive(Copy, Eq)
-pub enum ApplyKind {
+priv enum ApplyKind {
     Upgrade,
     Rollback,
     Preview,
@@ -85,7 +85,7 @@ pub struct Request {
 
 /// Structural request validation errors.
 @derive(Copy, Eq)
-pub enum RequestError {
+priv enum RequestError {
     Schema { schema: u32 },
     MissingRelease,
     ReleaseDigestMismatch,
@@ -99,7 +99,7 @@ pub enum RequestError {
 }
 
 /// Stable error code.
-pub fn RequestError.code(err: RequestError) -> str {
+priv fn RequestError.code(err: RequestError) -> str {
     match err {
         .Schema { .. } => "schema",
         .MissingRelease => "missing_release",
@@ -188,7 +188,7 @@ pub struct Journal {
 }
 
 /// Creates an empty persisted activation state.
-pub fn Journal.empty() -> Journal {
+priv fn Journal.empty() -> Journal {
     Journal {
         state: state.empty(),
         request: .None,
@@ -221,7 +221,7 @@ pub enum CurrentUpdate {
 
 /// Terminal recovery outcome.
 @derive(Copy, Eq)
-pub enum RecoveryOutcome {
+priv enum RecoveryOutcome {
     NoOp,
     Confirmed,
     Reverted,
@@ -247,7 +247,7 @@ pub struct RecoveryAction {
 }
 
 /// True when `list` contains `value`.
-pub fn contains_generation(list: Vec<state.GenerationId>, value: state.GenerationId) -> bool {
+priv fn contains_generation(list: Vec<state.GenerationId>, value: state.GenerationId) -> bool {
     for item in list {
         if item == value {
             return true
@@ -257,7 +257,7 @@ pub fn contains_generation(list: Vec<state.GenerationId>, value: state.Generatio
 }
 
 /// Kept for string-list checks used by callers.
-pub fn contains_str(list: Vec<str>, value: str) -> bool {
+priv fn contains_str(list: Vec<str>, value: str) -> bool {
     for item in list {
         if item == value {
             return true
@@ -276,7 +276,7 @@ priv fn is_intact(journal: Journal, facts: DiskFacts, generation: state.Generati
 }
 
 /// Candidate admission guard: a quarantined generation is never selected again.
-pub fn generation_allowed(
+priv fn generation_allowed(
     quarantined: Vec<state.GenerationId>,
     generation: state.GenerationId,
 ) -> bool {
@@ -424,7 +424,7 @@ pub fn recover(journal: Journal, facts: DiskFacts) -> RecoveryAction {
 }
 
 /// Idempotent reconciliation entry point: same decision as `recover`.
-pub fn reconcile(journal: Journal, facts: DiskFacts) -> RecoveryAction {
+priv fn reconcile(journal: Journal, facts: DiskFacts) -> RecoveryAction {
     recover(journal, facts)
 }
 
@@ -509,7 +509,7 @@ pub struct ReadyObservation {
 
 /// Readiness-gate refusals.
 @derive(Copy, Eq)
-pub enum ReadinessError {
+priv enum ReadinessError {
     ServiceNotRunning,
     ServiceNotRestarted,
     ReadinessIdentityMismatch,
@@ -517,7 +517,7 @@ pub enum ReadinessError {
 }
 
 /// Stable readiness error code.
-pub fn ReadinessError.code(err: ReadinessError) -> str {
+priv fn ReadinessError.code(err: ReadinessError) -> str {
     match err {
         .ServiceNotRunning => "service_not_running",
         .ServiceNotRestarted => "service_not_restarted",
@@ -531,7 +531,7 @@ pub fn ReadinessError.code(err: ReadinessError) -> str {
 /// A response from the pre-restart invocation is rejected both as `ServiceNotRestarted` when
 /// systemd still reports the baseline invocation and as `ReadinessIdentityMismatch` when an old
 /// process answers `/readyz` with a different invocation id.
-pub fn verify_readiness(
+priv fn verify_readiness(
     expected: ExpectedReady,
     observed: ReadyObservation,
 ) -> Result<bool, ReadinessError> {

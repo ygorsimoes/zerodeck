@@ -3,7 +3,7 @@ namespace steam_bundle
 
 /// Parsed loopback host category; only `127.x.x.x`, `[::1]`, and `localhost` are accepted.
 @derive(Copy, Eq)
-pub enum LoopbackHostKind {
+priv enum LoopbackHostKind {
     /// IPv4 loopback address; the first octet is always `127`.
     Ipv4 { a: u8, b: u8, c: u8, d: u8 },
     /// Bracketed IPv6 loopback `[::1]`.
@@ -232,7 +232,7 @@ pub fn parse_loopback_ws_endpoint(raw: str) -> Result<LoopbackEndpoint, steam.Ce
 }
 
 /// Returns `true` when `raw` is a loopback `http://` URL without userinfo.
-pub fn is_loopback_http_url(raw: str) -> bool {
+priv fn is_loopback_http_url(raw: str) -> bool {
     parse_loopback_http_endpoint(raw) is .Ok(_)
 }
 

@@ -21,12 +21,12 @@ pub struct SymbolFloorOutcome {
 }
 
 /// True when `s` is a dotted decimal version (`^[0-9]+(\.[0-9]+)*$`).
-pub fn is_dotted_version(s: str) -> bool {
+priv fn is_dotted_version(s: str) -> bool {
     binfmt.parse_version(s) is .Some(_)
 }
 
 /// True when dotted version `a` is strictly greater than dotted version `b`.
-pub fn version_greater(a: str, b: str) -> bool {
+priv fn version_greater(a: str, b: str) -> bool {
     match binfmt.compare_versions(a.clone(), b.clone()) {
         .Some(std.Ordering.Greater) => true,
         _ => false,
@@ -34,7 +34,7 @@ pub fn version_greater(a: str, b: str) -> bool {
 }
 
 /// Parses the command-line floor values, defaulting from `ZERODECK_MAX_*` and the bookworm floor.
-pub fn resolve_floors(
+priv fn resolve_floors(
     max_glibc_in: Option<str>,
     max_openssl_in: Option<str>,
     max_glibcxx_in: Option<str>,
@@ -62,28 +62,28 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
 }
 
 /// Returns an error line when `val` is not a valid floor for `name`, or empty when valid.
-pub fn validate_floor(name: str, val: str, allow_none: bool) -> str {
+priv fn validate_floor(name: str, val: str, allow_none: bool) -> str {
     if allow_none && val == "none" {
-        return "".clone()
+        return ""
     }
     if !is_dotted_version(val.clone()) {
         return "check-symbol-floor: invalid ${name}: '${val}'".clone()
     }
-    "".clone()
+    ""
 }
 
 /// Evaluates a set of `.gnu.version_r` names against the floors, reproducing the shell gate's
 /// diagnostics and summary line.
-pub fn evaluate_symbol_names(
+priv fn evaluate_symbol_names(
     label: str,
     names: [str],
     has_dt_relr_dynamic: bool,
     floors: VersionFloors,
 ) -> SymbolFloorOutcome {
     let errors: Vec<str> = []
-    let hi_glibc: str = "".clone()
-    let hi_openssl: str = "".clone()
-    let hi_glibcxx: str = "".clone()
+    let hi_glibc: str = ""
+    let hi_openssl: str = ""
+    let hi_glibcxx: str = ""
     let saw_dt_relr: bool = has_dt_relr_dynamic
 
     for name in names {
@@ -91,7 +91,7 @@ pub fn evaluate_symbol_names(
             let rest: str = name[6..name.len()].clone()
             if rest == "ABI_DT_RELR" {
                 saw_dt_relr = true
-                if version_greater("2.36".clone(), floors.max_glibc) {
+                if version_greater("2.36", floors.max_glibc) {
                     errors.push("check-symbol-floor: ${label} requires GLIBC_ABI_DT_RELR (needs glibc >= 2.36, floor is ${floors.max_glibc})")
                 }
             } else if rest.starts_with("ABI_") {
@@ -133,7 +133,7 @@ pub fn evaluate_symbol_names(
         errors.push("check-symbol-floor: ${label}: no GLIBC_* version entries found in .gnu.version_r")
     }
     if errors.len() > 0u64 {
-        return SymbolFloorOutcome { ok: false, success_line: "".clone(), errors }
+        return SymbolFloorOutcome { ok: false, success_line: "", errors }
     }
     let summary: str = "GLIBC_${hi_glibc}".clone()
     if saw_dt_relr {
@@ -221,11 +221,11 @@ priv fn collect_foreign_version_names(bytes: [u8], file: binfmt.Elf64File) -> Op
 priv fn fail_outcome(label: str, message: str) -> SymbolFloorOutcome {
     let errors: Vec<str> = []
     errors.push("check-symbol-floor: ${label}: ${message}")
-    SymbolFloorOutcome { ok: false, success_line: "".clone(), errors }
+    SymbolFloorOutcome { ok: false, success_line: "", errors }
 }
 
 /// Checks one ELF64 image held in memory. Every malformed or missing structure fails closed.
-pub fn check_symbol_bytes(
+priv fn check_symbol_bytes(
     label: str,
     bytes: [u8],
     floors: VersionFloors,
@@ -260,7 +260,7 @@ pub fn check_symbol_bytes(
 }
 
 /// Runs the `symbol-floor` subcommand over the parsed options and returns captured output.
-pub fn run_symbol_floor(opts: SymbolFloorOpts) -> GateRun needs { std.sys.Fs, std.sys.Env } {
+priv fn run_symbol_floor(opts: SymbolFloorOpts) -> GateRun needs { std.sys.Fs, std.sys.Env } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let err: std.bytes.Bytes = std.bytes.Bytes.new()
     let floors: VersionFloors = resolve_floors(opts.max_glibc, opts.max_openssl, opts.max_glibcxx)
@@ -281,7 +281,7 @@ pub fn run_symbol_floor(opts: SymbolFloorOpts) -> GateRun needs { std.sys.Fs, st
         return finish_run(2u8, out, err)
     }
     if opts.targets.len() == 0u64 {
-        push_line(mut err, "usage: zerodeck-policy symbol-floor [--max-glibc X.Y] [--max-openssl X.Y.Z] [--max-glibcxx X.Y.Z|none] <binary>...".clone())
+        push_line(mut err, "usage: zerodeck-policy symbol-floor [--max-glibc X.Y] [--max-openssl X.Y.Z] [--max-glibcxx X.Y.Z|none] <binary>...")
         return finish_run(2u8, out, err)
     }
 

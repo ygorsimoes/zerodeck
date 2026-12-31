@@ -3,7 +3,7 @@ namespace release
 
 /// Computes the release plan for `channel` from a `source` commit on `main`, deriving version
 /// floors, next stable/beta version, reserved beta and active-draft state from release history.
-pub fn compute_plan_remote(
+priv fn compute_plan_remote(
     cfg: ApiConfig,
     root: str,
     channel: str,
@@ -23,7 +23,7 @@ pub fn compute_plan_remote(
     if source.len != 40u64 {
         return .Err("--sha must be a full 40-character commit")
     }
-    if !git_is_ancestor(root.clone(), source.clone(), "origin/main".clone()) {
+    if !git_is_ancestor(root.clone(), source.clone(), "origin/main") {
         return .Err("the release source must be on main")
     }
     let declared: str = declared_version_at(root.clone(), source.clone())?
@@ -49,9 +49,9 @@ pub fn compute_plan_remote(
                     if !beta_bases.contains(base.clone()) {
                         beta_bases.push(base.clone())
                     }
-                    if ops_startswith(v.pre.clone(), "beta.".clone()) {
+                    if ops_startswith(v.pre.clone(), "beta.") {
                         let number_text: str = v.pre[5u64..v.pre.len].clone()
-                        let parsed_num: Option<u64> = try { .Some(std.num.parse_u64(number_text)?) } catch { _ => .None }
+                        let parsed_num: Option<u64> = try { .Some(std.num.parse_u64(number_text)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
                         match parsed_num {
                             .Some(n) => {
                                 let found_idx: u64 = 0u64
@@ -130,14 +130,14 @@ pub fn compute_plan_remote(
         .None => stable_floor.clone(),
     }
 
-    let changelog_base_ref: str = "".clone()
-    let version_base_sha: str = "".clone()
+    let changelog_base_ref: str = ""
+    let version_base_sha: str = ""
     if stable_tags.contains(stable_floor.clone()) {
         let tag: str = "v${stable_floor}".clone()
         changelog_base_ref = git_rev_parse(root.clone(), tag.clone())?
         version_base_sha = reachable_baseline(root.clone(), tag, source.clone())?
     } else if stable_floor == declared {
-        let migration_path: str = ops_root_join(root.clone(), "deploy/update/release-migration.json".clone())
+        let migration_path: str = ops_root_join(root.clone(), "deploy/update/release-migration.json")
         let migration_text: str = try {
             std.sys.Fs.read_text(migration_path.clone())?
         } catch {
@@ -149,11 +149,11 @@ pub fn compute_plan_remote(
         } catch {
             std.json.Bad { .. } => return .Err("migration baseline is not valid JSON"),
         }
-        let mv: str = match ops_json_str(migration.clone(), "version".clone()) {
+        let mv: str = match ops_json_str(migration.clone(), "version") {
             .Some(v) => v,
             .None => return .Err("migration baseline has no version"),
         }
-        let msha: str = match ops_json_str(migration.clone(), "sha".clone()) {
+        let msha: str = match ops_json_str(migration.clone(), "sha") {
             .Some(v) => v,
             .None => return .Err("migration baseline has no sha"),
         }
@@ -208,7 +208,7 @@ pub fn compute_plan_remote(
     } else {
         latest_any.clone()
     }
-    let notes_base_sha: str = "".clone()
+    let notes_base_sha: str = ""
     let notes_base_tag: Option<str> = .None
     match notes_release {
         .Some(r) => {
@@ -216,16 +216,16 @@ pub fn compute_plan_remote(
             notes_base_tag = .Some(r.tag_name.clone())
         }
         .None => {
-            let args: Vec<str> = ["rev-list".clone(), "--max-parents=0".clone(), source.clone()]
+            let args: Vec<str> = ["rev-list", "--max-parents=0", source.clone()]
             let out: str = git_run(root.clone(), args)?
             let lines: Vec<str> = ops_lines(out)
-            notes_base_sha = if lines.len() > 0u64 { lines[0u64].trim().clone() } else { "".clone() }
+            notes_base_sha = if lines.len() > 0u64 { lines[0u64].trim().clone() } else { "" }
             notes_base_tag = .None
         }
     }
 
-    let version: str = "".clone()
-    let tag: str = "".clone()
+    let version: str = ""
+    let tag: str = ""
     if channel == "stable" {
         version = match explicit_version {
             .Some(v) => v.clone(),
@@ -254,11 +254,11 @@ pub fn compute_plan_remote(
             .None => "${base}-beta.${next_number}".clone(),
         }
         let prefix: str = "${base}-beta.".clone()
-        let rest: str = match ops_strip_prefix(chosen.clone(), prefix.clone()) {
+        let rest: str = match ops_strip_prefix(chosen.clone(), prefix) {
             .Some(v) => v,
             .None => return .Err("an explicit beta version must be ${base}-beta.N, got ${chosen}"),
         }
-        let number_opt: Option<u64> = try { .Some(std.num.parse_u64(rest)?) } catch { _ => .None }
+        let number_opt: Option<u64> = try { .Some(std.num.parse_u64(rest)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
         let number: u64 = match number_opt {
             .Some(n) => n,
             .None => return .Err("an explicit beta version must be ${base}-beta.N, got ${chosen}"),
@@ -390,7 +390,7 @@ pub fn compute_plan_remote(
 }
 
 /// Renders the plan as pretty-printed JSON with a trailing newline (compact if formatting fails).
-pub fn write_plan_json(plan: ReleasePlan) -> str {
+priv fn write_plan_json(plan: ReleasePlan) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -446,7 +446,7 @@ pub fn write_plan_json(plan: ReleasePlan) -> str {
     let pretty: str = try {
         std.json.format_pretty(compact.clone())?
     } catch {
-        _ => compact.clone(),
+        std.json.Bad { .. } => compact.clone(),
     }
     "${pretty}\n".clone()
 }

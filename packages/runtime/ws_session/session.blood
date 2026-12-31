@@ -13,45 +13,45 @@ namespace ws_session
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 /// Default per-connection cap on calls executing concurrently.
-pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
+priv const DEFAULT_MAX_EXECUTING: u64 = 64u64
 
 /// Default per-connection cap on calls waiting in the `awaiting` queue.
-pub const DEFAULT_MAX_AWAITING: u64 = 1024u64
+priv const DEFAULT_MAX_AWAITING: u64 = 1024u64
 
 /// Default interval between server keepalive pings (30 s).
-pub const DEFAULT_PING_INTERVAL_NS: u64 = 30_000_000_000u64
+priv const DEFAULT_PING_INTERVAL_NS: u64 = 30_000_000_000u64
 
 /// Default deadline for the client to answer a ping before the connection is closed (30 s).
-pub const DEFAULT_PONG_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const DEFAULT_PONG_TIMEOUT_NS: u64 = 30_000_000_000u64
 
 /// Default deadline for queued awaiting calls before they expire (60 s).
-pub const DEFAULT_AWAITING_TIMEOUT_NS: u64 = 60_000_000_000u64
+priv const DEFAULT_AWAITING_TIMEOUT_NS: u64 = 60_000_000_000u64
 
 /// Default byte-retention ceiling for caller IPC bytes waiting in the writer queue (64 MiB).
 pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Canonical error name when a connection's pending call queue overflows.
-pub const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+priv const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
 
 /// Wire may use signed integers; these match `packages/contracts/wire.blood`.
 /// Error frame wire code.
-pub const WS_MSG_ERROR: i16 = -1i16
+priv const WS_MSG_ERROR: i16 = -1i16
 /// Client `CALL` request wire code.
-pub const WS_MSG_CALL: i16 = 0i16
+priv const WS_MSG_CALL: i16 = 0i16
 /// Server `REPLY` response wire code.
-pub const WS_MSG_REPLY: i16 = 1i16
+priv const WS_MSG_REPLY: i16 = 1i16
 /// Server `DISCARD` wire code.
-pub const WS_MSG_DISCARD: i16 = 2i16
+priv const WS_MSG_DISCARD: i16 = 2i16
 /// Client acknowledgement (`RECEIVED_RESPONSE`) wire code.
-pub const WS_MSG_RECEIVED_RESPONSE: i16 = 3i16
+priv const WS_MSG_RECEIVED_RESPONSE: i16 = 3i16
 /// Client full-sync request wire code.
-pub const WS_MSG_FULL_SYNC: i16 = 4i16
+priv const WS_MSG_FULL_SYNC: i16 = 4i16
 /// Server event wire code.
-pub const WS_MSG_EVENT: i16 = 5i16
+priv const WS_MSG_EVENT: i16 = 5i16
 
 /// Wire discriminators for `/ws` messages.
 @derive(Copy, Eq)
-pub enum WsMessageType {
+priv enum WsMessageType {
     Error,
     Call,
     Reply,
@@ -62,7 +62,7 @@ pub enum WsMessageType {
 }
 
 /// Returns the signed integer wire code (`-1/0/1/2/3/4/5`).
-pub fn WsMessageType.as_i16(t: WsMessageType) -> i16 {
+priv fn WsMessageType.as_i16(t: WsMessageType) -> i16 {
     match t {
         .Error => WS_MSG_ERROR,
         .Call => WS_MSG_CALL,
@@ -75,7 +75,7 @@ pub fn WsMessageType.as_i16(t: WsMessageType) -> i16 {
 }
 
 /// Parses an integer wire code into a `WsMessageType`.
-pub fn WsMessageType.from_i64(code: i64) -> Option<WsMessageType> {
+priv fn WsMessageType.from_i64(code: i64) -> Option<WsMessageType> {
     match code {
         -1i64 => .Some(.Error),
         0i64 => .Some(.Call),

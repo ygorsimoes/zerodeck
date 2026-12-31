@@ -5,13 +5,13 @@
 namespace signer
 
 /// Upper bound on a private key file (raw seed, hex seed, or PKCS#8 PEM).
-pub const MAX_KEY_FILE_BYTES: u64 = 4096u64
+priv const MAX_KEY_FILE_BYTES: u64 = 4096u64
 /// Upper bound on a document to sign or verify (16 MiB).
-pub const MAX_DOCUMENT_BYTES: u64 = 16_777_216u64
+priv const MAX_DOCUMENT_BYTES: u64 = 16_777_216u64
 /// Upper bound on a detached signature file.
-pub const MAX_SIGNATURE_FILE_BYTES: u64 = 1024u64
+priv const MAX_SIGNATURE_FILE_BYTES: u64 = 1024u64
 /// Upper bound on a trusted-root key list document.
-pub const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
+priv const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
 
 /// Failure modes for key loading, signing, and trusted-root verification.
 @derive(Eq)
@@ -61,12 +61,12 @@ priv fn parent_dir(path: str) -> str {
 }
 
 /// Returns the sibling detached-signature path `<document>.sig`.
-pub fn default_signature_path(document: str) -> str {
+priv fn default_signature_path(document: str) -> str {
     "${document}.sig"
 }
 
 /// Reads and validates a private key file, refusing symlinks, oversized files and group/other bits.
-pub fn read_private_key(path: str) -> Result<[u8; 32], SignerError> needs { std.sys.Fs } {
+priv fn read_private_key(path: str) -> Result<[u8; 32], SignerError> needs { std.sys.Fs } {
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
@@ -76,28 +76,28 @@ pub fn read_private_key(path: str) -> Result<[u8; 32], SignerError> needs { std.
         std.sys.Fs.stat_fd(fd)?
     } catch {
         err => {
-            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
             return .Err(.Io { path: path.clone(), kind: err.kind })
         },
     }
     if !(st.kind is .File) {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.NotRegularFile { path: path.clone() })
     }
     let mode: u32 = st.mode.to_u32() & 0o7777u32
     if (mode & 0o077u32) != 0u32 || (mode & 0o400u32) == 0u32 {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.InsecureKeyMode { path: path.clone(), mode })
     }
     if st.len > MAX_KEY_FILE_BYTES {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.InvalidKey { path: path.clone() })
     }
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_FILE_BYTES)?
     } catch {
         err => {
-            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
             return .Err(.Io { path: path.clone(), kind: err.kind })
         },
     }
@@ -115,7 +115,7 @@ pub fn read_private_key(path: str) -> Result<[u8; 32], SignerError> needs { std.
 /// Signs the exact bytes of `document` and writes a lowercase hex detached signature plus newline.
 ///
 /// Returns the signature path (`output` when provided, else `<document>.sig`).
-pub fn sign_document(
+priv fn sign_document(
     document: str,
     key_path: str,
     output: Option<str>,
@@ -155,7 +155,7 @@ pub fn sign_document(
 }
 
 /// Verifies a detached hex signature over the exact document bytes against trusted keys.
-pub fn verify_document(
+priv fn verify_document(
     document: str,
     signature: str,
     trusted_keys: Vec<[u8; 32]>,
@@ -192,7 +192,7 @@ pub fn verify_document(
 }
 
 /// Loads a `{keys: [hex...]}` trusted-root document.
-pub fn load_trusted_keys(path: str) -> Result<Vec<[u8; 32]>, SignerError> needs { std.sys.Fs } {
+priv fn load_trusted_keys(path: str) -> Result<Vec<[u8; 32]>, SignerError> needs { std.sys.Fs } {
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRUSTED_ROOT_BYTES)?
     } catch {
@@ -243,7 +243,7 @@ pub fn load_trusted_keys(path: str) -> Result<Vec<[u8; 32]>, SignerError> needs 
 }
 
 /// Derives the hex public key for a private key file.
-pub fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+priv fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let seed: [u8; 32] = read_private_key(key_path)?
     let pk: [u8; 32] = match trust_crypto.public_key(seed) {
         .Some(p) => p,
@@ -255,7 +255,7 @@ pub fn public_key_hex(key_path: str) -> Result<str, SignerError> needs { std.sys
 
 /// Generates a fresh 32-byte Ed25519 seed from OS entropy at a new mode-0600 file and returns its
 /// hex public key. Fails if the output path already exists.
-pub fn generate_key_file(path: str) -> Result<str, SignerError>
+priv fn generate_key_file(path: str) -> Result<str, SignerError>
     needs { std.sys.Fs, std.sys.Random, trust_crypto.SodiumHost }
 {
     let raw: Vec<u8> = try {
@@ -295,11 +295,11 @@ pub fn generate_key_file(path: str) -> Result<str, SignerError>
         err => return .Err(.Io { path: path.clone(), kind: err.kind }),
     }
     if write_err is .Some(kind) {
-        let _ = try { std.sys.Fs.remove(path.clone())?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove(path.clone()) ?? ()
         return .Err(.Io { path: path.clone(), kind })
     }
     let parent_os: std.path.OsPath = std.path.OsPath.from_str(if parent == "." { "" } else { parent.clone() })
-    let _ = try { std.sys.Fs.sync_dir_os(parent_os)?; () } catch { _ => () }
+    let _ = std.sys.Fs.sync_dir_os(parent_os) ?? ()
     let seed: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 {
         seed[i] = raw[i]

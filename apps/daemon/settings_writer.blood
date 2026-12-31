@@ -39,16 +39,16 @@ pub fn AsyncSettingsState.new() -> AsyncSettingsState {
         next_seq: 1u64,
         in_flight: false,
         in_flight_seq: 0u64,
-        in_flight_json: "".clone(),
+        in_flight_json: "",
         in_flight_revision: 0u64,
-        attempted_json: "".clone(),
+        attempted_json: "",
         retry: SettingsPersistRetry.new(),
     }
 }
 
 /// Runs the background settings writer loop until `Shutdown` is received or the command channel
 /// closes. Every write executes `write_loader_settings_json` strictly in FIFO order.
-pub fn run_settings_writer_loop(
+priv fn run_settings_writer_loop(
     cmd_ch: std.sync.Channel<SettingsWriteCmd>,
     res_sink: std.sync.Sink<SettingsWriteResult>,
 ) needs { std.sys.Fs } {
@@ -64,8 +64,8 @@ pub fn run_settings_writer_loop(
                     .Ok(()) => SettingsWriteResult {
                         seq,
                         ok: true,
-                        err_name: "".clone(),
-                        err_msg: "".clone(),
+                        err_name: "",
+                        err_msg: "",
                     },
                     .Err((ename, emsg)) => SettingsWriteResult {
                         seq,
@@ -101,11 +101,11 @@ priv fn apply_settings_write_result(
         if !stale && coord.settings_json == st.in_flight_json {
             coord.settings_dirty = false
         }
-        st.in_flight_json = "".clone()
-        coord.complete_pending_settings_acks(now_ns, written_revision, true, "".clone())
+        st.in_flight_json = ""
+        coord.complete_pending_settings_acks(now_ns, written_revision, true, "")
         return
     }
-    st.in_flight_json = "".clone()
+    st.in_flight_json = ""
     if stale {
         return
     }
@@ -131,7 +131,7 @@ priv fn apply_settings_write_result(
 
 /// Non-blockingly drains a completed background write result and submits at most one new
 /// coalesced snapshot if `coord.settings_dirty` is set and backoff has elapsed.
-pub fn step_async_settings_persist(
+priv fn step_async_settings_persist(
     mut coord: CallCoordinator,
     settings_dir: str,
     mut st: AsyncSettingsState,
@@ -195,7 +195,7 @@ pub fn step_async_settings_persist(
 
 /// Waits for any in-flight async settings write to complete before a synchronous transactional
 /// mutation (`enable`/`disable`/`set_plugin_order`/`uninstall`) runs, preventing stale overwrites.
-pub fn wait_settings_in_flight(
+priv fn wait_settings_in_flight(
     mut coord: CallCoordinator,
     mut st: AsyncSettingsState,
     res_ch: std.sync.Channel<SettingsWriteResult>,
@@ -214,7 +214,7 @@ pub fn wait_settings_in_flight(
 }
 
 /// Drains any in-flight write, flushes dirty settings one last time, and signals writer shutdown.
-pub fn flush_and_stop_settings_writer(
+priv fn flush_and_stop_settings_writer(
     mut coord: CallCoordinator,
     settings_dir: str,
     mut st: AsyncSettingsState,
@@ -248,7 +248,7 @@ pub fn flush_and_stop_settings_writer(
                 match write_loader_settings_json(settings_dir, snapshot) {
                     .Ok(()) => {
                         coord.settings_dirty = false
-                        coord.complete_pending_settings_acks(now_ns, rev, true, "".clone())
+                        coord.complete_pending_settings_acks(now_ns, rev, true, "")
                     }
                     .Err(err) => {
                         coord.counters.record_settings_persist_failure(err.1.clone())
@@ -272,7 +272,7 @@ priv fn is_settings_tx_route(route: str) -> bool {
 
 /// True when a decoded WS message executes a synchronous transactional plugin settings mutation.
 /// Uses the wire parser so JSON-escaped route strings cannot bypass the ordering guard.
-pub fn ws_message_may_mutate_settings_tx(text: str) -> bool {
+priv fn ws_message_may_mutate_settings_tx(text: str) -> bool {
     match parse_ws_inbound(text) {
         .Call { call } => is_settings_tx_route(call.route),
         .FullSync { calls } => {

@@ -2,11 +2,11 @@
 namespace host_fs
 
 /// Maximum attempts to create a unique durable temporary sibling file.
-pub const MAX_DURABLE_TEMP_ATTEMPTS: u64 = 16u64
+priv const MAX_DURABLE_TEMP_ATTEMPTS: u64 = 16u64
 /// Chunk size used for streaming durable file copies (64 KiB).
-pub const COPY_CHUNK_BYTES: u64 = 65536u64
+priv const COPY_CHUNK_BYTES: u64 = 65536u64
 /// Kernel boot id source used on Linux.
-pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+priv const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
 /// Human-readable detail text for an I/O error kind.
 pub fn io_detail(err: std.sys.IoError) -> str {
@@ -34,7 +34,7 @@ pub fn io_error(path: str, err: std.sys.IoError) -> HostFsError {
 }
 
 /// Returns the current effective uid, or `.None` when the platform cannot report it.
-pub fn current_euid() -> Option<u32> {
+priv fn current_euid() -> Option<u32> {
     std.os.current_euid()
 }
 
@@ -86,7 +86,7 @@ pub fn lstat_optional(path: str) -> Result<Option<std.sys.Stat>, HostFsError> ne
 }
 
 /// True when `path` exists without following symlinks; other I/O errors propagate.
-pub fn path_exists(path: str) -> Result<bool, HostFsError> needs { std.sys.Fs } {
+priv fn path_exists(path: str) -> Result<bool, HostFsError> needs { std.sys.Fs } {
     let res = lstat_optional(path.clone())
     match move res {
         .Ok(.Some(_)) => .Ok(true),
@@ -303,7 +303,7 @@ pub fn write_file_durable(
                 std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_path.clone()))?
                 0u64
             } catch {
-                _ => 0u64,
+                std.sys.IoError { .. } => 0u64,
             }
             return .Err(err.clone())
         }
@@ -324,7 +324,7 @@ pub fn write_file_durable(
                 std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_path.clone()))?
                 0u64
             } catch {
-                _ => 0u64,
+                std.sys.IoError { .. } => 0u64,
             }
             return .Err(err.clone())
         }
@@ -405,7 +405,7 @@ pub fn copy_file_durable(
         e => return .Err(io_error(source.clone(), e)),
     }
     defer {
-        let _ = try { std.sys.Fs.close(move src_fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move src_fd)
     }
     let src_st = try {
         std.sys.Fs.stat_fd(src_fd)?
@@ -501,11 +501,11 @@ pub fn copy_file_durable(
         e => .Some(e),
     }
     if stream_err is .Some(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { _ => 0u64 }
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
         return .Err(err.clone())
     }
     if close_err is .Some(e) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { _ => 0u64 }
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
         return .Err(io_error(tmp_path.clone(), e))
     }
     let renamed: Result<(), HostFsError> = try {
@@ -515,7 +515,7 @@ pub fn copy_file_durable(
         e => .Err(io_error(destination.clone(), e)),
     }
     if renamed is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { _ => 0u64 }
+        let _ = try { std.sys.Fs.remove_os(tmp_os)?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
         return .Err(err.clone())
     }
     match sync_dir(parent) {
@@ -559,7 +559,7 @@ pub fn tree_bytes(path: str) -> Result<u64, HostFsError> needs { std.sys.Fs } {
 }
 
 /// Copies a file or directory tree recursively (no symlinks/special files).
-pub fn copy_tree(
+priv fn copy_tree(
     source: str,
     destination: str,
     dir_mode: u32,

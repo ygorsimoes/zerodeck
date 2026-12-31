@@ -38,7 +38,7 @@ pub fn Load.is_ready<T: ?Discard>(load: Load<T>) -> bool {
 }
 
 /// True when loading failed; the failure detail is carried inside `Failed`.
-pub fn Load.is_failed<T: ?Discard>(load: Load<T>) -> bool {
+priv fn Load.is_failed<T: ?Discard>(load: Load<T>) -> bool {
     match load {
         .Failed(_) => true,
         _ => false,
@@ -46,7 +46,7 @@ pub fn Load.is_failed<T: ?Discard>(load: Load<T>) -> bool {
 }
 
 /// Lifts a backend `Result` into a `Load`, preserving the error message on failure.
-pub fn Load.from_result<T: std.Clone>(result: Result<T, str>) -> Load<T> {
+priv fn Load.from_result<T: std.Clone>(result: Result<T, str>) -> Load<T> {
     match result {
         .Ok(value) => .Ready(value.clone()),
         .Err(detail) => .Failed(detail.clone()),
@@ -80,7 +80,7 @@ pub fn Tab.title(tab: Tab) -> str {
 }
 
 /// Zero-based tab position matching `Tab.all` order.
-pub fn Tab.index(tab: Tab) -> u64 {
+priv fn Tab.index(tab: Tab) -> u64 {
     match tab {
         .Dashboard => 0u64,
         .Diagnostic => 1u64,
@@ -306,8 +306,8 @@ pub struct CommandContext {
 /// Placeholder invocation context used before the host injects real paths/uid.
 pub fn CommandContext.default() -> CommandContext {
     CommandContext {
-        controller: "/home/.zerodeck/bin/zerodeckctl".clone(),
-        root: "/home/.zerodeck".clone(),
+        controller: "/home/.zerodeck/bin/zerodeckctl",
+        root: "/home/.zerodeck",
         euid: 1000u32,
         no_color: false,
     }
@@ -323,7 +323,7 @@ pub fn action_invocation(ctx: CommandContext, action: Action) -> str {
 }
 
 /// Builds the exact privileged QAM status invocation.
-pub fn qam_status_invocation(ctx: CommandContext) -> str {
+priv fn qam_status_invocation(ctx: CommandContext) -> str {
     let args = Vec.new<str>()
     args.push("qam")
     args.push("status")
@@ -348,11 +348,7 @@ priv fn invocation_display(ctx: CommandContext, privileged: bool, args: Vec<str>
     for arg in args {
         b.push_str(" ${arg}")
     }
-    try {
-        b.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (b.into_str() ?? "")
 }
 
 // --- Data model views (injected facts) ---
@@ -394,7 +390,7 @@ pub struct UpdateView {
 
 /// Kind of release candidate the status document carries.
 @derive(Copy, Eq)
-pub enum CandidateKind {
+priv enum CandidateKind {
     None,
     Unknown,
     Release,
@@ -416,10 +412,10 @@ pub struct CandidateView {
 pub fn CandidateView.empty() -> CandidateView {
     CandidateView {
         kind: .NotIncluded,
-        version: "".clone(),
-        build_id: "".clone(),
-        digest: "".clone(),
-        channel: "".clone(),
+        version: "",
+        build_id: "",
+        digest: "",
+        channel: "",
         size: 0u64,
     }
 }
@@ -471,7 +467,7 @@ pub struct StatusView {
 pub fn StatusView.empty() -> StatusView {
     StatusView {
         source: .Public,
-        unavailable_detail: "".clone(),
+        unavailable_detail: "",
         controller_version: .None,
         installed_version: .None,
         installed_build_id: .None,
@@ -511,7 +507,7 @@ pub fn StatusView.header_version(s: StatusView) -> Option<str> {
 
 /// Channel label shown in the header; a pinned install always reads `pin`.
 pub fn StatusView.channel_label(s: StatusView) -> Option<str> {
-    if s.pinned { .Some("pin".clone()) } else { s.selected_channel.clone() }
+    if s.pinned { .Some("pin") } else { s.selected_channel.clone() }
 }
 
 /// Quarantine count, falling back to the digest list length when the count field is zero.
@@ -532,7 +528,7 @@ pub enum CheckLevel {
 }
 
 /// Lower-case text label for a check level (`ok`/`warn`/`fail`).
-pub fn CheckLevel.label(level: CheckLevel) -> str {
+priv fn CheckLevel.label(level: CheckLevel) -> str {
     match level {
         .Ok => "ok",
         .Warn => "warn",
@@ -611,7 +607,7 @@ pub struct PluginHealthView {
 }
 
 /// Bundle of loaded dashboard facts injected by a headless snapshot host.
-pub struct SnapshotFact {
+priv struct SnapshotFact {
     pub status: Load<StatusView>,
     pub doctor: Load<DoctorView>,
     pub qam: Load<QamView>,

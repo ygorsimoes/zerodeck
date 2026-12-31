@@ -310,7 +310,7 @@ priv fn g_check_packages(
             if !ffi_allowed {
                 errors.push("${display} declares ffi outside packages/platform/* or trust_crypto")
             }
-            match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "symbols".clone()) {
+            match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "symbols") {
                 .None => {
                     errors.push("${display} declares ffi without an explicit `symbols` list")
                 }
@@ -321,7 +321,7 @@ priv fn g_check_packages(
                     }
                 }
             }
-            match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "c_sources".clone()) {
+            match gp_extract_ffi_bracket(packages[idx].ffi_raw.clone(), "c_sources") {
                 .None => {}
                 .Some(shims) => {
                     declared_c_shims = gp_sorted_unique(shims)
@@ -342,7 +342,7 @@ priv fn g_check_packages(
             g_check_dep(
                 display,
                 rel,
-                "deps".clone(),
+                "deps",
                 dep,
                 allowed.view_of(),
                 empty_extra.view_of(),
@@ -362,7 +362,7 @@ priv fn g_check_packages(
             g_check_dep(
                 display,
                 rel,
-                "test_deps".clone(),
+                "test_deps",
                 dep,
                 allowed.view_of(),
                 extra_test.view_of(),
@@ -409,7 +409,7 @@ priv fn g_dep_list_allows_ffi(deps: [GraphDep], name: str) -> bool {
 }
 
 priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Option<Vec<Vec<str>>> needs { std.sys.Fs } {
-    let ws_path: str = g_join(root_abs, "workspace.blood".clone())
+    let ws_path: str = g_join(root_abs, "workspace.blood")
     let exists: bool = match g_is_regular_file(ws_path.clone()) {
         .Ok(v) => v,
         .Err(e) => {
@@ -428,7 +428,7 @@ priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Opti
         }
     }
     let ws_raw: str = strip_comments(text)
-    let open_index: u64 = match gp_find_keyword_brace(ws_raw.clone(), "Workspace".clone()) {
+    let open_index: u64 = match gp_find_keyword_brace(ws_raw.clone(), "Workspace") {
         .Some(idx) => idx,
         .None => return .None,
     }
@@ -438,9 +438,9 @@ priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Opti
     }
     let body: str = ws_raw[open_index + 1u64..close_index].clone()
     let parse_errs: Vec<str> = []
-    let fields: Vec<ParsedField> = gp_parse_fields(body, "workspace.blood".clone(), mut parse_errs)
+    let fields: Vec<ParsedField> = gp_parse_fields(body, "workspace.blood", mut parse_errs)
     let vias: Vec<Vec<str>> = []
-    match gp_field_index(fields.view_of(), "grants".clone()) {
+    match gp_field_index(fields.view_of(), "grants") {
         .None => {}
         .Some(idx) => {
             if fields[idx].kind is .List {
@@ -478,10 +478,10 @@ priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Opti
                     let gbody: str = graw[gj + 1u64..gend].clone()
                     let gfields: Vec<ParsedField> = gp_parse_fields(
                         gbody,
-                        "workspace.blood.Grant".clone(),
+                        "workspace.blood.Grant",
                         mut parse_errs,
                     )
-                    match gp_field_index(gfields.view_of(), "via".clone()) {
+                    match gp_field_index(gfields.view_of(), "via") {
                         .Some(vidx) => {
                             if gfields[vidx].kind is .List {
                                 vias.push(gp_quoted_strings(gfields[vidx].value.clone()))
@@ -502,19 +502,19 @@ priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Opti
 /// `test_cap_ceiling` caps unused by their package, unused `allow_ffi_exceptions`,
 /// `tls_capability_packages`, `http_allowed_packages` and (when `workspace.blood` exists)
 /// `allowed_workspace_grants` entries, and rows without a matching manifest.
-pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
     let errors: Vec<str> = []
     let rules: GraphRuleSet = g_rules()
     let root_abs: str = try {
         std.sys.Fs.resolve(root.clone())?
     } catch {
-        _ => root.clone(),
+        std.sys.IoError { .. } => root.clone(),
     }
     let manifest_rels: Vec<str> = []
     match g_collect_files(
         root_abs.clone(),
-        "apps".clone(),
-        "package.blood".clone(),
+        "apps",
+        "package.blood",
         true,
         mut manifest_rels,
     ) {
@@ -523,28 +523,28 @@ pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
     }
     match g_collect_files(
         root_abs.clone(),
-        "packages".clone(),
-        "package.blood".clone(),
+        "packages",
+        "package.blood",
         true,
         mut manifest_rels,
     ) {
         .Err(e) => errors.push(e),
         .Ok(_) => {}
     }
-    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto-gen/package.blood".clone())
+    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto-gen/package.blood")
     match g_is_regular_file(tools_manifest) {
         .Ok(v) => {
             if v {
-                manifest_rels.push("tools/dto-gen/package.blood".clone())
+                manifest_rels.push("tools/dto-gen/package.blood")
             }
         }
         .Err(e) => errors.push(e),
     }
-    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood".clone())
+    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood")
     match g_is_regular_file(bench_manifest) {
         .Ok(v) => {
             if v {
-                manifest_rels.push("bench/package.blood".clone())
+                manifest_rels.push("bench/package.blood")
             }
         }
         .Err(e) => errors.push(e),
@@ -639,10 +639,10 @@ pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
             .Some(idx) => {
                 let used: bool = g_dep_list_contains(
                     packages[idx].deps.view_of(),
-                    "tls".clone(),
+                    "tls",
                 ) || g_dep_list_contains(
                     packages[idx].test_deps.view_of(),
-                    "tls".clone(),
+                    "tls",
                 )
                 if !used {
                     errors.push("${rel} tls_capability_packages entry is unused (package does not depend on 'tls')")
@@ -655,8 +655,8 @@ pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
         let used: bool = false
         for pkg in packages.view_of() {
             if g_rel_matches_patterns(single.view_of(), pkg.dir.clone())
-                && (g_dep_list_contains(pkg.deps.view_of(), "http".clone())
-                    || g_dep_list_contains(pkg.test_deps.view_of(), "http".clone()))
+                && (g_dep_list_contains(pkg.deps.view_of(), "http")
+                    || g_dep_list_contains(pkg.test_deps.view_of(), "http"))
             {
                 used = true
                 break

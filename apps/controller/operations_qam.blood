@@ -9,7 +9,7 @@ priv fn ops_qam_mode_read(root: str) -> Result<(steam.QamMode, str), OpError> ne
     let path = qam_mode_path(root)
     let bytes = match read_optional_bytes(path.clone(), 64u64 * 1024u64) {
         .Ok(.Some(b)) => b,
-        .Ok(.None) => return .Ok((.Auto, "default".clone())),
+        .Ok(.None) => return .Ok((.Auto, "default")),
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
     let value = try {
@@ -23,7 +23,7 @@ priv fn ops_qam_mode_read(root: str) -> Result<(steam.QamMode, str), OpError> ne
     let .Some(mode) = steam.QamMode.parse(raw.clone()) else {
         return .Err(op_fail("qam mode state is invalid"))
     }
-    .Ok((mode, "state".clone()))
+    .Ok((mode, "state"))
 }
 
 priv fn ops_qam_mode_write(root: str, mode: steam.QamMode) -> Result<(), OpError> needs { std.sys.Fs } {
@@ -132,10 +132,10 @@ priv fn ops_runtime_str(value: std.json.Value, key: str) -> Option<str> {
 priv fn ops_qam_effective(saved: steam.QamMode, saved_source: str) -> (steam.QamMode, str) needs { std.sys.Env } {
     match ops_env_nonempty("ZERODECK_QAM_NATIVE") {
         .Some(v) => match steam.QamMode.parse(v) {
-            .Some(parsed) => (parsed, "environment".clone()),
-            .None => (saved.clone(), saved_source.clone()),
+            .Some(parsed) => (parsed, "environment"),
+            .None => (saved, saved_source.clone()),
         },
-        .None => (saved.clone(), saved_source.clone()),
+        .None => (saved, saved_source.clone()),
     }
 }
 
@@ -194,7 +194,7 @@ priv fn ops_qam_status_json(
 
 /// Reads or writes the persisted native QAM mode (`status`, `off`, `auto`, `on`), reporting the
 /// effective mode and runtime confirmation state; invalid actions return a usage error.
-pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
+priv fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
     std.sys.Fs,
     std.sys.Env
 } {
@@ -203,7 +203,7 @@ pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
         match read {
             .Err(err) => .Err(err),
             .Ok((saved_mode, saved_source)) => {
-                let (mode, source) = ops_qam_effective(saved_mode.clone(), saved_source.clone())
+                let (mode, source) = ops_qam_effective(saved_mode, saved_source.clone())
                 match ops_read_qam_runtime(root.clone()) {
                     .Err(err) => .Err(err),
                     .Ok(runtime) => {
@@ -229,11 +229,11 @@ pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
                                 }
                                 match runtime.phase.clone() {
                                     .Some(phase) => {
-                                        let surface = match runtime.surface.clone() { .Some(s) => s, .None => "unknown".clone() }
+                                        let surface = match runtime.surface.clone() { .Some(s) => s, .None => "unknown" }
                                         b.push_str("effective surface: ${surface} (${phase})\n")
                                     }
                                     .None => {
-                                        let surface = match runtime.surface.clone() { .Some(s) => s, .None => "unknown".clone() }
+                                        let surface = match runtime.surface.clone() { .Some(s) => s, .None => "unknown" }
                                         b.push_str("effective surface: ${surface}\n")
                                     }
                                 }
@@ -247,7 +247,7 @@ pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
                                         if runtime.reporting && active != mode.as_str() {
                                             b.push_str("application pending: yes (active ${active}, requested ${mode.as_str()})\n")
                                         } else if runtime.reporting {
-                                            let state = match runtime.state.clone() { .Some(s) => s, .None => "unknown".clone() }
+                                            let state = match runtime.state.clone() { .Some(s) => s, .None => "unknown" }
                                             b.push_str("application pending: yes (active ${active}, state ${state})\n")
                                         } else {
                                             b.push_str("application pending: yes (requested ${mode.as_str()} not applied)\n")
@@ -271,15 +271,15 @@ pub fn op_qam(root: str, action: str, json: bool) -> OpOutcome needs {
     } else {
         match action {
             "off" => match ops_qam_mode_write(root, .Off) {
-                .Ok(()) => if json { .Ok(ops_qam_mode_json(.Off)) } else { .Ok("qam mode set to off\n".clone()) },
+                .Ok(()) => if json { .Ok(ops_qam_mode_json(.Off)) } else { .Ok("qam mode set to off\n") },
                 .Err(err) => .Err(err),
             },
             "auto" => match ops_qam_mode_write(root, .Auto) {
-                .Ok(()) => if json { .Ok(ops_qam_mode_json(.Auto)) } else { .Ok("qam mode set to auto\n".clone()) },
+                .Ok(()) => if json { .Ok(ops_qam_mode_json(.Auto)) } else { .Ok("qam mode set to auto\n") },
                 .Err(err) => .Err(err),
             },
             "on" => match ops_qam_mode_write(root, .On) {
-                .Ok(()) => if json { .Ok(ops_qam_mode_json(.On)) } else { .Ok("qam mode set to on\n".clone()) },
+                .Ok(()) => if json { .Ok(ops_qam_mode_json(.On)) } else { .Ok("qam mode set to on\n") },
                 .Err(err) => .Err(err),
             },
             _ => .Err(op_usage("invalid qam action `${action}`; expected status, off, auto or on")),
@@ -300,7 +300,7 @@ priv fn ops_loopback_post_reset(
 } {
     let headers = Vec.new<network_policy.HeaderPair>()
     headers.push(network_policy.HeaderPair {
-        name: "X-Decky-Auth".clone(),
+        name: "X-Decky-Auth",
         value: token.clone(),
     })
     net_fetch_loopback_auth_request(
@@ -319,7 +319,7 @@ priv fn ops_loopback_post_reset(
 /// Fetches an ephemeral auth token from the local daemon's `/auth/token` endpoint and posts to
 /// `/cef/reset` to clear the CEF safe-mode latch; refuses non-loopback endpoints and non-`true`
 /// responses.
-pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
+priv fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
     std.sys.Env,
     std.sys.Clock,
     std.sys.Net,
@@ -376,11 +376,11 @@ pub fn op_reset_cef(quiet: bool, json: bool) -> OpOutcome needs {
             return op_from_result(.Err(op_fail("CEF safe mode reset was not accepted by the daemon at ${base}/cef/reset; the daemon may be a minimal/headless instance without CEF supervision")))
         }
         if json {
-            .Ok("{\"reset\":true}\n".clone())
+            .Ok("{\"reset\":true}\n")
         } else if quiet {
-            .Ok("".clone())
+            .Ok("")
         } else {
-            .Ok("CEF safe mode reset: true\n".clone())
+            .Ok("CEF safe mode reset: true\n")
         }
     }
     op_from_result(result)

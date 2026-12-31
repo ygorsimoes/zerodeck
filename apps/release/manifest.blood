@@ -22,7 +22,7 @@ priv struct UnitDigestOrder {
 /// Computes the deterministic systemd units digest used by `candidate.json`.
 /// Each entry is reduced to its basename, sorted lexicographically, and hashed as
 /// `name + 0x00 + bytes + 0x00`.
-pub fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
+priv fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
     let items: Vec<UnitDigestOrder> = []
     let i: u64 = 0u64
     while i < names.len {
@@ -53,7 +53,7 @@ pub fn units_digest_from_entries(names: [str], contents: [Vec<u8>]) -> str {
 }
 
 /// Validates a target architecture string and enforces `x86_64` for managed generations.
-pub fn normalize_arch_for_mode(mode: PackageMode, arch: str) -> str fails { ManifestError } {
+priv fn normalize_arch_for_mode(mode: PackageMode, arch: str) -> str fails { ManifestError } {
     let normalized: str = if arch == "amd64" || arch == "x86_64" {
         "x86_64"
     } else if arch == "arm64" || arch == "aarch64" {
@@ -68,7 +68,7 @@ pub fn normalize_arch_for_mode(mode: PackageMode, arch: str) -> str fails { Mani
 }
 
 /// Verifies a `v`-prefixed `tag` names the same SemVer as `version`.
-pub fn verify_tag_matches_version(tag: str, version: str) fails { ManifestError } {
+priv fn verify_tag_matches_version(tag: str, version: str) fails { ManifestError } {
     if tag.starts_with("v") {
         let rest: str = tag[1u64..tag.len]
         if rest != version {
@@ -78,7 +78,7 @@ pub fn verify_tag_matches_version(tag: str, version: str) fails { ManifestError 
 }
 
 /// Rejects an empty `build_id` and requires an explicit non-`dev` id for `v`-prefixed releases.
-pub fn verify_build_id_for_tag(tag: str, build_id: str) fails { ManifestError } {
+priv fn verify_build_id_for_tag(tag: str, build_id: str) fails { ManifestError } {
     if build_id.trim().len == 0u64 {
         fail ManifestError.Invalid { message: "ZERODECK_BUILD_ID must not be empty" }
     }
@@ -88,7 +88,7 @@ pub fn verify_build_id_for_tag(tag: str, build_id: str) fails { ManifestError } 
 }
 
 /// Checks a manual archive wrapper name (`^zerodeck-.+-linux-[A-Za-z0-9_]+$`).
-pub fn is_valid_wrapper_name(name: str) -> bool {
+priv fn is_valid_wrapper_name(name: str) -> bool {
     if !name.starts_with("zerodeck-") {
         return false
     }
@@ -136,7 +136,7 @@ pub fn is_valid_wrapper_name(name: str) -> bool {
 }
 
 /// Extracts `v<SemVer>` from a canonical archive file name, matching `expected_version_from_name`.
-pub fn expected_version_from_archive_name(file_name: str) -> Option<str> {
+priv fn expected_version_from_archive_name(file_name: str) -> Option<str> {
     let stem: str = if file_name.ends_with(MANAGED_SUFFIX) {
         file_name[0u64..file_name.len - MANAGED_SUFFIX.len]
     } else if file_name.ends_with(ARCHIVE_SUFFIX) {
@@ -178,7 +178,7 @@ pub fn expected_version_from_archive_name(file_name: str) -> Option<str> {
 }
 
 /// Formats schema 1 `release.json` containing `build_id`, `version` and `data_schema`.
-pub fn format_release_json(build_id: str, version: str) -> str {
+priv fn format_release_json(build_id: str, version: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -196,7 +196,7 @@ pub fn format_release_json(build_id: str, version: str) -> str {
 }
 
 /// Validates a `release.json` document and returns `(version, build_id)`.
-pub fn validate_release_json_text(name: str, text: str) -> (str, str) fails { ManifestError } {
+priv fn validate_release_json_text(name: str, text: str) -> (str, str) fails { ManifestError } {
     let doc: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
@@ -230,7 +230,7 @@ pub fn validate_release_json_text(name: str, text: str) -> (str, str) fails { Ma
 }
 
 /// Formats `SHA256SUMS.txt` lines (`"<digest>  <name>\n"`).
-pub fn format_checksums(names: [str], digests: [str]) -> str {
+priv fn format_checksums(names: [str], digests: [str]) -> str {
     let out: str = ""
     let i: u64 = 0u64
     while i < names.len && i < digests.len {
@@ -241,7 +241,7 @@ pub fn format_checksums(names: [str], digests: [str]) -> str {
 }
 
 /// Formats schema 1 `candidate.json` with release identity, units digest and exact asset table.
-pub fn format_candidate_json(
+priv fn format_candidate_json(
     tag: str,
     version: str,
     channel: str,
@@ -303,7 +303,7 @@ pub struct ChecksumEntry {
 }
 
 /// Parses `SHA256SUMS.txt` lines, rejecting malformed/duplicate or missing required entries.
-pub fn parse_checksums_text(text: str, required_name: str) -> Vec<ChecksumEntry> fails { ManifestError } {
+priv fn parse_checksums_text(text: str, required_name: str) -> Vec<ChecksumEntry> fails { ManifestError } {
     let entries: Vec<ChecksumEntry> = []
     let seen_names: Vec<str> = []
     let covers_required: bool = false

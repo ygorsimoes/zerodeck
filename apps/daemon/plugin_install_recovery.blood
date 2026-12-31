@@ -39,7 +39,7 @@ priv fn read_install_identity(target: str) -> Result<Option<str>, str> needs { s
                 .Ok(.None)
             }
         }
-        .Err(_) => .Err("plugin install identity is not valid UTF-8".clone()),
+        .Err(_) => .Err("plugin install identity is not valid UTF-8"),
     }
 }
 
@@ -48,7 +48,7 @@ priv fn read_install_identity(target: str) -> Result<Option<str>, str> needs { s
 /// back only when their `.zerodeck-install-id` matches; stale published journals beside an
 /// already-restored tree converge; unreferenced legacy parked trees are restored by the pure
 /// `plugins.reconcile_legacy` policy. Ambiguous state still fails closed.
-pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs { std.sys.Fs } {
     match lstat_optional(plugins_dir.clone()) {
         .Ok(.None) => return .Ok(()),
         .Ok(.Some(_)) => {}
@@ -193,7 +193,7 @@ pub fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs
         let sep_opt: Option<u64> = try {
             .Some(name.find(".previous-")?)
         } catch {
-            _ => .None,
+            std.NotFound { .. } => .None,
         }
         let .Some(sep) = sep_opt else {
             continue

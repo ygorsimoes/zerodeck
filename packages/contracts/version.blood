@@ -6,7 +6,7 @@ namespace contracts.version
 
 /// SemVer prerelease forms used by the release pipeline: numeric stable, `alpha.N`, `beta.N`.
 @derive(Copy, Eq, Show)
-pub enum Prerelease {
+priv enum Prerelease {
     Stable
     Alpha(u64)
     Beta(u64)
@@ -15,7 +15,7 @@ pub enum Prerelease {
 /// Semantic version triple plus prerelease tag; components are compared in major, minor,
 /// patch, prerelease order by callers.
 @derive(Copy, Eq, Show)
-pub struct Version {
+priv struct Version {
     pub major: u64
     pub minor: u64
     pub patch: u64
@@ -24,7 +24,7 @@ pub struct Version {
 
 /// Installed controller identity carried by `InstalledInfo` (`version` + `build_id`).
 @derive(Eq, Show)
-pub struct Build {
+priv struct Build {
     pub version: Version
     pub build_id: str
 }

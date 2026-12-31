@@ -185,7 +185,7 @@ priv fn collect_dir_entries(
 }
 
 /// Packages a directory tree deterministically into a `.tar.gz` file on disk.
-pub fn write_deterministic_archive_from_dir(
+priv fn write_deterministic_archive_from_dir(
     directory: str,
     prefix: str,
     destination: str,
@@ -245,7 +245,7 @@ priv fn emit_copied_members(
 }
 
 /// Produces a deliberately broken copy of an archive for negative validation tests.
-pub fn mutate_archive(
+priv fn mutate_archive(
     source: str,
     destination: str,
     kind: str,
@@ -365,7 +365,7 @@ pub struct LocalPackageOptions {
 
 /// Produces the deterministic release archive pair, `install.sh.sha256` and `SHA256SUMS.txt`
 /// using the shared release layout and asset names.
-pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+priv fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let _ = try { verify_tag_matches_version(opts.tag, opts.version)? } catch { e => return .Err(ManifestError.message(e)) }
     let _ = try { verify_build_id_for_tag(opts.tag, opts.build_id)? } catch { e => return .Err(ManifestError.message(e)) }
     let arch_name: str = try { normalize_arch_for_mode(opts.mode, opts.arch)? } catch { e => return .Err(ManifestError.message(e)) }
@@ -416,7 +416,7 @@ pub fn package_from_stages(opts: LocalPackageOptions) -> Result<Vec<str>, str> n
         for pair in copy_list {
             let src: str = path_join(opts.manual_stage_dir, pair[0])
             let dst: str = path_join(opts.outdir, pair[1])
-            let has_src: bool = try { std.sys.Fs.exists(src)? } catch { _ => false }
+            let has_src: bool = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
             if has_src {
                 let bytes = try {
                     std.sys.Fs.read(src)?

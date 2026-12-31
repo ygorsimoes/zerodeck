@@ -3,22 +3,22 @@ namespace gateway_http
 
 /// Default global ceiling for WebSocket connections (active + detached).
 /// Matches the existing reactor-side `max_conns=256` so current behavior is unchanged.
-pub const DEFAULT_WS_MAX_CONNECTIONS: u64 = 256u64
+priv const DEFAULT_WS_MAX_CONNECTIONS: u64 = 256u64
 
 /// Default maximum number of detached connections waiting for `WsLoop` adoption.
-pub const DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS: u64 = 256u64
+priv const DEFAULT_WS_DETACH_QUEUE_MAX_ITEMS: u64 = 256u64
 
 /// Default maximum buffered bytes retained by queued detached connections.
 /// Matches the 16 MiB WebSocket message cap (`contracts.limits.WS_MAX_MESSAGE_BYTES`).
-pub const DEFAULT_WS_DETACH_QUEUE_MAX_BYTES: u64 = 16777216u64
+priv const DEFAULT_WS_DETACH_QUEUE_MAX_BYTES: u64 = 16777216u64
 
 /// Stable HTTP status returned when a `/ws` upgrade is refused before the 101 handshake.
-pub const WS_REFUSE_HTTP_STATUS: u16 = 503u16
+priv const WS_REFUSE_HTTP_STATUS: u16 = 503u16
 
 /// Stable RFC 6455 close code sent when a detached connection is refused after the 101 handshake.
-pub const WS_REFUSE_CLOSE_CODE: u16 = 1013u16
+priv const WS_REFUSE_CLOSE_CODE: u16 = 1013u16
 /// Human-readable close reason sent with `WS_REFUSE_CLOSE_CODE`.
-pub const WS_REFUSE_CLOSE_REASON: str = "capacity exceeded"
+priv const WS_REFUSE_CLOSE_REASON: str = "capacity exceeded"
 
 /// Why a multiplexed WebSocket connection ended.
 @derive(Copy, Eq)
@@ -352,7 +352,7 @@ priv fn push_limited(
             let QueuedDetach { id: _, fd: refused_fd, buffered: _, session: _ } = move item
             let sock = std.os.from_raw(refused_fd)
             let frame = ws_session.encode_close_lossy(WS_REFUSE_CLOSE_CODE, WS_REFUSE_CLOSE_REASON)
-            let _ = try { std.sys.Net.send_vectored2(sock, frame.view_of(), b"")?; () } catch { _ => () }
+            let _ = std.sys.Net.send_vectored2(sock, frame.view_of(), b"") ?? 0u64
             std.sys.Net.close_quiet(move sock)
         }
         .None => ()
@@ -361,7 +361,7 @@ priv fn push_limited(
 
 /// Enqueues a detached connection without blocking the reactor thread, using the default
 /// connection and detach-queue bounds.
-pub fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) needs { std.sys.Net } {
+priv fn WsDetachQueue.push(q: WsDetachQueue, move detached: http.DetachedConn) needs { std.sys.Net } {
     push_limited(
         q,
         move detached,
@@ -485,7 +485,7 @@ pub fn WsDetachQueue.rejected_bytes(q: WsDetachQueue) -> u64 {
 }
 
 /// Detach-queued buffered bytes included in retained-memory accounting alongside active sessions.
-pub fn WsDetachQueue.total_retained_bytes(q: WsDetachQueue) -> u64 {
+priv fn WsDetachQueue.total_retained_bytes(q: WsDetachQueue) -> u64 {
     WsDetachQueue.queued_bytes(q)
 }
 

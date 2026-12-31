@@ -66,11 +66,11 @@ priv fn drain_log_fd(mut w: PluginWorker, is_err: bool) needs { std.sys.Net, std
 }
 
 /// Closes an optional worker poller descriptor, ignoring close errors.
-pub fn close_worker_poller_option(move opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
+priv fn close_worker_poller_option(move opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
     match opt {
         .Some(p) => {
             let p = move p
-            let _ = try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
+            let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
         }
         .None => {}
     }
@@ -153,7 +153,7 @@ priv fn PluginWorker.refresh_io_readiness(mut w: PluginWorker) needs { std.sys.P
 priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process, std.sys.Poll } {
     w.close_io_poller()
     if w.pid > 0i32 {
-        let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { _ => false }
+        let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { std.os.Errno { .. } => false }
     }
     w.dead = true
     w.state = plugins.PluginState.Stopped
@@ -219,7 +219,7 @@ pub fn PluginWorker.timed_out_outstanding_calls(w: PluginWorker, live_client_cal
 /// are never replayed, and no worker is restarted here. A worker becomes degraded once timed-out
 /// wire work stays outstanding above `WORKER_SATURATION_HEADROOM` for
 /// `WORKER_DEGRADED_AFTER_NS`, logging the stable event/code exactly once per transition.
-pub fn update_worker_degradation(
+priv fn update_worker_degradation(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     now_ns: u64,

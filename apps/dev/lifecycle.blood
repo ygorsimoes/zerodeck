@@ -77,6 +77,22 @@ priv fn readiness_ok(port: u16, token: str, frontend_expected: bool) -> bool nee
     true
 }
 
+/// Returns up to `limit` `daemon.log` lines matching `worker failed`, formatted as
+/// `<line_number>:<line>` (1-indexed) to match the shell contract.
+pub fn collect_worker_failures(log_text: str, limit: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let lines: Vec<str> = split_lines(log_text)
+    let i: u64 = 0u64
+    while i < lines.len() && found.len() < limit {
+        let line: str = lines[i].clone()
+        if line.contains("worker failed") {
+            found.push("${i + 1u64}:${line}")
+        }
+        i = i + 1u64
+    }
+    found
+}
+
 priv fn print_last_log(log_file: str) needs { std.sys.Fs, std.sys.Stdio } {
     match read_text_opt(log_file.clone()) {
         .Some(text) => {
@@ -100,7 +116,7 @@ pub fn launch_daemon(
     opts: DevOptions,
     paths: DevPaths,
     prep: PreparedState,
-) -> Result<u8, (str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+) -> Result<u8, (str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     if tcp_open_loopback(opts.port) {
         if opts.port == 1337u16 {
             return .Err((
@@ -162,9 +178,16 @@ pub fn launch_daemon(
         own_group: false,
         reset_sigpipe: true,
     }
+    let signals: std.sys.SignalWatcher = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
+        .Ok(sw) => sw,
+        .Err(e) => return .Err(("cannot register signal handler: ${e.kind}", "retry ./scripts/dev")),
+    }
     let child = match (try std.sys.spawn_io(cmd, spawn_opts)) {
         .Ok(c) => c,
-        .Err(e) => return .Err(("cannot start zerodeckd: ${e.kind}", "run ./scripts/dev doctor")),
+        .Err(e) => {
+            let _ = try std.sys.Signals.close(move signals)
+            return .Err(("cannot start zerodeckd: ${e.kind}", "run ./scripts/dev doctor"))
+        }
     }
     let pid: u64 = std.sys.IoChild.pid(child).to_u64()
     let _ = try std.sys.Fs.write(pid_file.clone(), std.bytes.of_str("${pid}\n"))
@@ -172,9 +195,16 @@ pub fn launch_daemon(
     let ready: bool = false
     let token: str = ""
     while std.sys.Clock.now() < deadline {
+        if signal_received(signals) {
+            stop_daemon_child(pid, move child, pid_file)
+            let _ = try std.sys.Signals.close(move signals)
+            print_err("\ndev: stopped.")
+            return .Ok(0u8)
+        }
         if !pid_alive(pid) {
             let _ = try child.wait()
             let _ = try std.sys.Fs.remove(pid_file)
+            let _ = try std.sys.Signals.close(move signals)
             print_last_log(log_file.clone())
             return .Err(("zerodeckd exited before becoming ready", "read ${log_file} or run ./scripts/dev doctor"))
         }
@@ -202,20 +232,33 @@ pub fn launch_daemon(
         std.sys.Clock.sleep(std.time.millis(200i64))
     }
     if !ready {
-        let _ = try std.sys.Process.kill(pid, 15i32)
-        let _ = try child.wait()
-        let _ = try std.sys.Fs.remove(pid_file)
+        stop_daemon_child(pid, move child, pid_file)
+        let _ = try std.sys.Signals.close(move signals)
         print_last_log(log_file.clone())
         return .Err((
             "zerodeckd did not become ready at http://127.0.0.1:${opts.port} within 20 seconds",
             "inspect ${log_file} or try ./scripts/dev doctor",
         ))
     }
+    let worker_failures: Vec<str> = match read_text_opt(log_file.clone()) {
+        .Some(text) => collect_worker_failures(text, 5u64),
+        .None => [],
+    }
+    if worker_failures.len() > 0u64 {
+        print_err("\ndev: warning: plugin worker failed during startup:")
+        for wf in worker_failures.view_of() {
+            print_err("  ${wf}")
+        }
+    }
     print_out("")
     if style.is_tty {
         print_wrapped_out(style, format_build_summary(prep.stats), "", "  ")
     }
-    print_out("dev: ZeroDeck is ready.")
+    if worker_failures.len() > 0u64 {
+        print_out("dev: ZeroDeck is reachable, but plugin workers failed (see ${log_file}).")
+    } else {
+        print_out("dev: ZeroDeck is ready.")
+    }
     print_ready_line(style, "URL", "http://127.0.0.1:${opts.port} (health: /healthz, ready: /readyz with X-Decky-Auth)")
     print_ready_line(style, "Dev home", paths.home_dir.clone())
     print_ready_line(style, "Log", log_file)
@@ -226,6 +269,18 @@ pub fn launch_daemon(
     print_ready_line(style, "Environment", "source ${paths.home_dir}/dev.env")
     print_ready_line(style, "Stop", "Ctrl-C")
     print_out("")
+    while true {
+        if signal_received(signals) {
+            stop_daemon_child(pid, move child, pid_file)
+            let _ = try std.sys.Signals.close(move signals)
+            print_err("\ndev: stopped.")
+            return .Ok(0u8)
+        }
+        if !pid_alive(pid) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
     let exit_code: u8 = match (try child.wait()) {
         .Ok(status) => match status {
             .Code { code } => code,
@@ -234,8 +289,36 @@ pub fn launch_daemon(
         },
         .Err(_) => 1u8,
     }
+    let _ = try std.sys.Signals.close(move signals)
     let _ = try std.sys.Fs.remove(pid_file)
     .Ok(exit_code)
+}
+
+priv fn signal_received(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    match (try std.sys.Signals.try_recv(signals)) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn stop_daemon_child(
+    pid: u64,
+    move child: std.sys.IoChild,
+    pid_file: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if pid_alive(pid) {
+        let _ = try std.sys.Process.kill(pid, 15i32)
+        let tries: u64 = 0u64
+        while tries < 15u64 && pid_alive(pid) {
+            std.sys.Clock.sleep(std.time.millis(200i64))
+            tries = tries + 1u64
+        }
+        if pid_alive(pid) {
+            let _ = try std.sys.Process.kill(pid, 9i32)
+        }
+    }
+    let _ = try child.wait()
+    let _ = try std.sys.Fs.remove(pid_file)
 }
 
 priv fn print_ready_line(style: TermStyle, label: str, value: str) needs { std.sys.Stdio } {

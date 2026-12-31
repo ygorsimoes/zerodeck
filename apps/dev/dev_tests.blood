@@ -347,3 +347,71 @@ test "sha256_file_hex matches RFC vector and stage_frontend_sources excludes out
         }
     }
 }
+
+test "probe_runtime_for_mode skips docker in native mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let pins = ToolchainPins {
+            blood_version: "0.0.28",
+            blood_sha256_amd64: "",
+            blood_sha256_arm64: "",
+            blood_image: "zerodeck-blood-dev:0.0.28",
+            pnpm_version: "12.29.0",
+            pnpm_sha256: "",
+            node_version: "26.15.1",
+            node_sha256_amd64: "",
+            node_sha256_arm64: "",
+            frontend_image: "zerodeck-frontend-build:26",
+        }
+        let paths = DevPaths {
+            root: "/nonexistent/root",
+            repo_writable: false,
+            home_dir: "/nonexistent/home",
+            home_set: true,
+            data_root: "/nonexistent/data",
+            user_blood_bin: "/nonexistent/data/bin/blood",
+            user_blood_store: "/nonexistent/data/std-store",
+            user_node_dir: "/nonexistent/data/node",
+            user_pnpm_prefix: "/nonexistent/data/pnpm",
+            cache_host: "/nonexistent/cache",
+            cache_parent: "/nonexistent",
+            lock_path: "/nonexistent/zerodeck-dev.lock",
+        }
+        let probe = probe_runtime_for_mode(.Native, pins, paths)
+        assert !probe.docker_cli
+        assert probe.docker_state is .Missing
+        assert probe.docker_detail == "skipped in --native mode"
+    }
+}
+
+test "header_present_in searches provided directories without reprobing" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dev-hdr-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let inc_a = std.path.join(td.path().clone(), "inc-a")
+        let inc_b = std.path.join(td.path().clone(), "inc-b")
+        std.sys.Fs.make_dir_all(std.path.join(inc_b.clone(), "openssl"))?
+        std.sys.Fs.write(std.path.join(inc_b.clone(), "openssl/ssl.h"), std.bytes.of_str("/* ok */"))?
+        let dirs: Vec<str> = [inc_a, inc_b]
+        assert header_present_in(dirs.view_of(), "openssl/ssl.h")
+        assert !header_present_in(dirs.view_of(), "sodium.h")
+    }
+}
+
+test "format_gib_one_decimal and disk_space_low match doctor threshold" {
+    assert format_gib_one_decimal(100u64) == "0.0"
+    assert format_gib_one_decimal(1048576u64) == "1.0"
+    assert format_gib_one_decimal(6291456u64) == "6.0"
+    assert disk_space_low(100u64)
+    assert disk_space_low(6291455u64)
+    assert !disk_space_low(6291456u64)
+}
+
+test "collect_worker_failures preserves 1-based line numbers and enforces limit" {
+    assert collect_worker_failures("", 5u64).len() == 0u64
+    assert collect_worker_failures("info: started\ninfo: ready\n", 5u64).len() == 0u64
+    let sample = "info: boot\nzerodeckd worker failed plugin=CI Echo error=boom\ninfo: listening\nworker failed plugin=Two\nworker failed plugin=Three\n"
+    let hits = collect_worker_failures(sample, 2u64)
+    assert hits.len() == 2u64
+    assert hits[0u64] == "2:zerodeckd worker failed plugin=CI Echo error=boom"
+    assert hits[1u64] == "4:worker failed plugin=Two"
+}

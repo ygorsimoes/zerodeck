@@ -183,7 +183,7 @@ chmod +x "${wrong_dir}/blood"
 wrong_home="${WORK}/home-wrong-blood"
 make_home "${wrong_home}"
 run_capture "${out_file}" base_env "${wrong_home}" "${wrong_dir}:${BASE_PATH}" \
-  "${DEV}" --native --home "${wrong_home}/devhome" setup --no-frontend --no-demo-plugin
+  "${DEV}" --home "${wrong_home}/devhome" setup --no-frontend --no-demo-plugin
 [[ "${RC}" -eq 1 ]] || fail "wrong-version expected exit 1, got ${RC}"
 assert_mentions "host Blood is 0.0.24, need 0.0.28" "next:"
 [[ ! -e "${wrong_home}/devhome" ]] || fail "wrong-version preflight created the dev home"
@@ -850,12 +850,7 @@ EOF
 chmod +x "${stub_bin}/sha256sum"
 boot_log="${WORK}/boot-blood.log"
 good_port="$(find_free_port)"
-run_capture "${out_file}" env \
-  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
-  -u ZERODECK_DEV_BIN -u ZERODECK_DEV_ROOT \
-  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
-  HOME="${good_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
-  XDG_STATE_HOME="${good_home}/.local/state" PATH="${stub_bin}:${BASE_PATH}" \
+run_capture "${out_file}" cli_env "${good_home}" "${stub_bin}:${BASE_PATH}" \
   ZERODECK_BLOOD_TARBALL="${good_tarball}" FAKE_BLOOD_LOG="${boot_log}" \
   "${DEV}" --native --home "${good_home}/devhome" --port "${good_port}" \
   --no-frontend --no-demo-plugin bootstrap --yes --build-only
@@ -903,12 +898,7 @@ clear_tarball="${WORK}/clear-blood.tar.gz"
 tar -czf "${clear_tarball}" -C "${clear_root}" .
 clear_home="${WORK}/home-boot-clear"
 make_home "${clear_home}"
-run_capture "${out_file}" env \
-  -u ZERODECK_BLOOD_CACHE -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE -u ZERODECK_DEV_PORT -u SERVER_PORT \
-  -u ZERODECK_DEV_BIN -u ZERODECK_DEV_ROOT \
-  -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL -u GIT_CONFIG_GLOBAL \
-  HOME="${clear_home}" XDG_CACHE_HOME="${clear_home}/.cache" XDG_DATA_HOME="${clear_home}/.local/share" \
-  XDG_STATE_HOME="${clear_home}/.local/state" PATH="${stub_bin}:${BASE_PATH}" \
+run_capture "${out_file}" cli_env "${clear_home}" "${stub_bin}:${BASE_PATH}" \
   ZERODECK_BLOOD_TARBALL="${clear_tarball}" \
   "${DEV}" --native --home "${clear_home}/devhome" --port "$(find_free_port)" \
   --no-frontend --no-demo-plugin bootstrap --yes --build-only
@@ -1170,13 +1160,7 @@ fi
 
 node_npm_log="${WORK}/node-npm.log"
 node_port="$(find_free_port)"
-run_capture "${out_file}" env \
-  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
-  -u ZERODECK_DEV_BIN -u ZERODECK_DEV_ROOT \
-  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL -u ZERODECK_PNPM_TARBALL \
-  HOME="${good_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
-  XDG_STATE_HOME="${good_home}/.local/state" PATH="${node_sha_bin}:${BASE_PATH}" \
+run_capture "${out_file}" cli_env "${good_home}" "${node_sha_bin}:${BASE_PATH}" \
   ZERODECK_NODE_TARBALL="${node_tarball}" ZERODECK_PNPM_TARBALL="${pnpm_tarball}" \
   FAKE_NPM_LOG="${node_npm_log}" \
   NODE_NEW_PROBE="${good_home}/.local/share/zerodeck/node/node-v${node_version}.new/sentinel" \
@@ -1289,13 +1273,8 @@ reuse_home="${WORK}/home-reuse-node"
 make_home "${reuse_home}"
 reuse_port="$(find_free_port)"
 reuse_marker="${WORK}/reuse-docker-marker"
-run_capture "${out_file}" env \
-  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
-  -u ZERODECK_DEV_BIN -u ZERODECK_DEV_ROOT \
-  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
-  -u ZERODECK_NODE_TARBALL -u ZERODECK_PNPM_TARBALL -u ZERODECK_FRONTEND_IMAGE -u GIT_CONFIG_GLOBAL \
-  HOME="${reuse_home}" XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
-  XDG_STATE_HOME="${reuse_home}/.local/state" PATH="${poison_dir}:${BASE_PATH}" \
+run_capture "${out_file}" cli_env "${reuse_home}" "${poison_dir}:${BASE_PATH}" \
+  XDG_CACHE_HOME="${good_home}/.cache" XDG_DATA_HOME="${good_home}/.local/share" \
   DOCKER_MARKER="${reuse_marker}" FAKE_BLOOD_LOG="${fake_log}" \
   "${DEV}" --native --home "${reuse_home}/devhome" --port "${reuse_port}" \
   --no-demo-plugin setup
@@ -1383,7 +1362,13 @@ EOF
 chmod +x "${no_clobber_blood_dir}/blood"
 run_port="$(find_free_port)"
 run_out="${WORK}/run-out.log"
-cli_env "${run_home}" "${no_clobber_blood_dir}:${http_bin}" \
+env \
+  -u ZERODECK_BLOOD_CACHE -u ZERODECK_BLOOD_TARBALL -u ZERODECK_DEV_RUNTIME -u ZERODECK_DEV_IMAGE \
+  -u ZERODECK_DEV_PORT -u SERVER_PORT -u BLOOD_STD_STORE -u ZERODECK_PYTHON_BIN -u ZERODECK_READY_URL \
+  -u GIT_CONFIG_GLOBAL \
+  HOME="${run_home}" XDG_CACHE_HOME="${run_home}/.cache" XDG_DATA_HOME="${run_home}/.local/share" \
+  XDG_STATE_HOME="${run_home}/.local/state" PATH="${no_clobber_blood_dir}:${http_bin}" \
+  ZERODECK_DEV_BIN="${DEV_CLI_BIN}" ZERODECK_DEV_ROOT="${ROOT}" \
   "${DEV}" --native --home "${run_home}/devhome" --port "${run_port}" \
   --no-frontend --no-demo-plugin --no-cef-check run >"${run_out}" 2>&1 &
 dev_pid=$!

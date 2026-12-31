@@ -396,6 +396,7 @@ dev_cli_stale() {
 }
 
 try_exec_blood_dev_cli() {
+  if declare -F release_lock >/dev/null 2>&1; then release_lock; fi
   export ZERODECK_DEV_ROOT="${ROOT}"
   if [[ -n "${ZERODECK_DEV_BIN:-}" && -x "${ZERODECK_DEV_BIN}" ]]; then
     exec "${ZERODECK_DEV_BIN}" "${ORIG_ARGS[@]}"
@@ -448,8 +449,22 @@ bare_host_doctor() {
   exit 1
 }
 
+# Avoid probing `blood --version` in the shim when a ready zerodeck-dev binary already exists
+# (except for `bootstrap`, which may need to install user-space Blood/Node/pnpm first).
+CACHE_DEV_BIN="${XDG_CACHE_HOME:-${HOME:-}/.cache}/zerodeck/dev/zerodeck-dev"
+if [[ "${SUBCMD}" != "bootstrap" ]]; then
+  if [[ -n "${ZERODECK_DEV_BIN:-}" && -x "${ZERODECK_DEV_BIN}" ]]; then
+    export ZERODECK_DEV_ROOT="${ROOT}"
+    exec "${ZERODECK_DEV_BIN}" "${ORIG_ARGS[@]}"
+  fi
+  if ! dev_cli_stale "${CACHE_DEV_BIN}"; then
+    export ZERODECK_DEV_ROOT="${ROOT}"
+    exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
+  fi
+fi
+
 detect_blood_on_path
-if [[ "${MODE}" != "docker" ]] && try_exec_blood_dev_cli; then
+if [[ "${MODE}" != "docker" && "${SUBCMD}" != "bootstrap" ]] && try_exec_blood_dev_cli; then
   exit 0
 fi
 
@@ -461,9 +476,35 @@ case "${SUBCMD}" in
     bare_host_doctor
     ;;
   bootstrap)
+    PYTHON_BIN="${PYTHON_BIN:-python3}"
     bootstrap_resolve_runtime
     if [[ "${BOOTSTRAP_NEEDS_INSTALL}" -eq 1 ]]; then
       bootstrap_install_user_blood
+    fi
+    if [[ "${RUNTIME}" == "native" && "${BUILD_FRONTEND}" -eq 1 ]] && ! host_pnpm_ok && ! user_pnpm_ok; then
+      init_cache
+      install_user_frontend_toolchain
+      release_lock
+    fi
+    if [[ "${RUNTIME}" == "docker" ]]; then
+      if [[ -n "${ZERODECK_DEV_BIN:-}" && -x "${ZERODECK_DEV_BIN}" ]]; then
+        export ZERODECK_DEV_ROOT="${ROOT}"
+        exec "${ZERODECK_DEV_BIN}" "${ORIG_ARGS[@]}"
+      fi
+      if docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
+        mkdir -p "$(dirname "${CACHE_DEV_BIN}")"
+        if dev_cli_stale "${CACHE_DEV_BIN}"; then
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
+            -v "${ROOT}:/workspace" -v "$(dirname "${CACHE_DEV_BIN}"):/out" \
+            -v "${XDG_CACHE_HOME:-${HOME:-}/.cache}/blood:/home/dev/.cache/blood" \
+            -w /workspace "${BLOOD_IMAGE}" blood build dev.main -o /out/zerodeck-dev >/dev/null 2>&1 \
+            || die "failed to build zerodeck-dev in ${BLOOD_IMAGE}" "run ./scripts/dev doctor"
+        fi
+        export ZERODECK_DEV_ROOT="${ROOT}"
+        exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
+      fi
+      die "Blood image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker"
     fi
     if try_exec_blood_dev_cli; then exit 0; fi
     die "Blood ${BLOOD_VERSION} is installed but zerodeck-dev could not be built" "run ./scripts/dev check"
@@ -476,18 +517,17 @@ case "${SUBCMD}" in
         die "${RUNTIME_REASON}" "${RUNTIME_NEXT}"
       fi
       if docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
-        cache_bin="${XDG_CACHE_HOME:-${HOME:-}/.cache}/zerodeck/dev/zerodeck-dev"
-        mkdir -p "$(dirname "${cache_bin}")"
-        if dev_cli_stale "${cache_bin}"; then
+        mkdir -p "$(dirname "${CACHE_DEV_BIN}")"
+        if dev_cli_stale "${CACHE_DEV_BIN}"; then
           docker run --rm --user "$(id -u):$(id -g)" \
             -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
-            -v "${ROOT}:/workspace" -v "$(dirname "${cache_bin}"):/out" \
+            -v "${ROOT}:/workspace" -v "$(dirname "${CACHE_DEV_BIN}"):/out" \
             -v "${XDG_CACHE_HOME:-${HOME:-}/.cache}/blood:/home/dev/.cache/blood" \
             -w /workspace "${BLOOD_IMAGE}" blood build dev.main -o /out/zerodeck-dev >/dev/null 2>&1 \
             || die "failed to build zerodeck-dev in ${BLOOD_IMAGE}" "run ./scripts/dev doctor"
         fi
         export ZERODECK_DEV_ROOT="${ROOT}"
-        exec "${cache_bin}" "${ORIG_ARGS[@]}"
+        exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
       fi
       die "Blood image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker"
     fi
@@ -499,21 +539,29 @@ case "${SUBCMD}" in
     fi
     classify_docker
     if [[ "${DOCKER_STATE}" == "ok" ]]; then
+      if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
+        printf 'dev: warning: host Blood is %s; need %s\n' "${BLOOD_PATH_VERSION:-unknown}" "${BLOOD_VERSION}" >&2
+      fi
       if docker image inspect "${BLOOD_IMAGE}" >/dev/null 2>&1; then
-        cache_bin="${XDG_CACHE_HOME:-${HOME:-}/.cache}/zerodeck/dev/zerodeck-dev"
-        mkdir -p "$(dirname "${cache_bin}")"
-        if dev_cli_stale "${cache_bin}"; then
+        mkdir -p "$(dirname "${CACHE_DEV_BIN}")"
+        if dev_cli_stale "${CACHE_DEV_BIN}"; then
           docker run --rm --user "$(id -u):$(id -g)" \
             -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
-            -v "${ROOT}:/workspace" -v "$(dirname "${cache_bin}"):/out" \
+            -v "${ROOT}:/workspace" -v "$(dirname "${CACHE_DEV_BIN}"):/out" \
             -v "${XDG_CACHE_HOME:-${HOME:-}/.cache}/blood:/home/dev/.cache/blood" \
             -w /workspace "${BLOOD_IMAGE}" blood build dev.main -o /out/zerodeck-dev >/dev/null 2>&1 \
             || die "failed to build zerodeck-dev in ${BLOOD_IMAGE}" "run ./scripts/dev doctor"
         fi
         export ZERODECK_DEV_ROOT="${ROOT}"
-        exec "${cache_bin}" "${ORIG_ARGS[@]}"
+        exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
+      fi
+      if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
+        die "host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}; Docker image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker (or install Blood ${BLOOD_VERSION})"
       fi
       die "no Blood ${BLOOD_VERSION} on PATH and Docker image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker (or install Blood ${BLOOD_VERSION})"
+    fi
+    if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
+      die "host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}; Docker unavailable (${DOCKER_DETAIL})" "run ./scripts/dev bootstrap to install a runtime (or install Blood ${BLOOD_VERSION} / Docker)"
     fi
     die "no Blood ${BLOOD_VERSION} on PATH; Docker unavailable (${DOCKER_DETAIL})" "run ./scripts/dev bootstrap to install a runtime (or install Blood ${BLOOD_VERSION} / Docker)"
     ;;

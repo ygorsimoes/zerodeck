@@ -336,13 +336,39 @@ pub fn run_blood(
     paths: DevPaths,
     pins: ToolchainPins,
     blood_args: [str],
-) -> Result<u8, str> needs { std.sys.Env, std.sys.Process } {
+) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if runtime == "native" {
-        let cmd = std.sys.command("blood")
+        let blood_bin: str = "blood"
+        let use_user_store: bool = false
+        let on_path_ok: bool = match std.sys.which("blood", .BinaryOnly) {
+            .Some(found) => match run_captured(found, ["--version"], .None) {
+                .Ok((_, out, _)) => {
+                    let ls: Vec<str> = split_lines(out)
+                    ls.len() > 0u64 && version_token_from_line(ls[0u64].clone()) == pins.blood_version
+                }
+                _ => false,
+            },
+            .None => false,
+        }
+        if !on_path_ok && is_executable_file(paths.user_blood_bin.clone()) && is_dir(paths.user_blood_store.clone()) {
+            blood_bin = paths.user_blood_bin.clone()
+            use_user_store = true
+        }
+        let cmd = std.sys.command(blood_bin)
         for a in blood_args {
             std.sys.arg(mut cmd, a.clone())
         }
         std.sys.in_dir(mut cmd, paths.root)
+        if use_user_store {
+            let env_entries: Vec<str> = []
+            for pair in std.sys.Env.vars() {
+                if pair.0.len > 0u64 && pair.0 != "BLOOD_STD_STORE" {
+                    env_entries.push("${pair.0}=${pair.1}")
+                }
+            }
+            env_entries.push("BLOOD_STD_STORE=${paths.user_blood_store}")
+            cmd.env = .Some(env_entries)
+        }
         let opts = std.sys.SpawnOptions {
             stdin: std.sys.StdinMode.Inherit,
             stdout: std.sys.Stream.Inherit,
@@ -382,6 +408,63 @@ pub fn run_blood(
             args.push(a.clone())
         }
         run_inherited("docker", args.view_of(), .None)
+    }
+}
+
+priv fn run_pnpm_cmd(
+    use_user_fe: bool,
+    paths: DevPaths,
+    args: [str],
+    cwd: Option<str>,
+) -> Result<u8, str> needs { std.sys.Env, std.sys.Process } {
+    if !use_user_fe {
+        return run_inherited("pnpm", args, cwd)
+    }
+    let pnpm_bin: str = std.path.join(paths.user_pnpm_prefix.clone(), "bin/pnpm")
+    let node_bin_dir: str = std.path.join(paths.user_node_dir.clone(), "bin")
+    let cmd = std.sys.command(pnpm_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd {
+        .Some(dir) => std.sys.in_dir(mut cmd, dir),
+        .None => {}
+    }
+    let cur_path: str = std.sys.Env.var("PATH") ?? ""
+    let next_path: str = if cur_path.len > 0u64 {
+        "${node_bin_dir}:${cur_path}"
+    } else {
+        node_bin_dir
+    }
+    let env_entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0.len > 0u64 && pair.0 != "PATH" {
+            env_entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_entries.push("PATH=${next_path}")
+    cmd.env = .Some(env_entries)
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = match (try std.sys.spawn_io(cmd, sopts)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("cannot spawn pnpm: ${e.kind}"),
+    }
+    match (try child.wait()) {
+        .Ok(status) => {
+            let code: u8 = match status {
+                .Code { code } => code,
+                .Signal { number } => 128u8 + number,
+                .Unknown => 1u8,
+            }
+            .Ok(code)
+        }
+        .Err(e) => .Err("wait pnpm: ${e.kind}"),
     }
 }
 
@@ -538,7 +621,7 @@ pub fn run_preflight(
     pins: ToolchainPins,
     check_port: bool,
 ) -> Result<(str, str), (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
-    let probe: RuntimeProbe = probe_runtime(pins.clone(), paths.clone())
+    let probe: RuntimeProbe = probe_runtime_for_mode(opts.mode, pins.clone(), paths.clone())
     let res: RuntimeResolution = decide_runtime(opts.mode, pins.blood_version, probe, current_username())
     if !res.ok {
         return .Err((res.reason, res.next))
@@ -771,11 +854,16 @@ pub fn prepare_all(
             print_out("dev: building frontend (frontend/dist)...")
             let stage: str = std.path.join(paths.home_dir.clone(), "frontend-src")
             let (host_ok, _, _) = probe_host_frontend(pins.pnpm_version.clone())
-            if host_ok || user_frontend_ok(paths.clone(), pins.clone()) {
+            let use_user_fe: bool = !host_ok && user_frontend_ok(paths.clone(), pins.clone())
+            if host_ok || use_user_fe {
+                if use_user_fe {
+                    print_out("dev: using user-space Node.js ${pins.node_version} and pnpm ${pins.pnpm_version}")
+                }
                 if use_repo_out {
                     if !is_dir(std.path.join(paths.root.clone(), "frontend/node_modules")) {
-                        match run_inherited(
-                            "pnpm",
+                        match run_pnpm_cmd(
+                            use_user_fe,
+                            paths.clone(),
                             ["install", "--frozen-lockfile", "--filter", "@zerodeck/frontend...", "--config.confirmModulesPurge=false"],
                             .Some(paths.root.clone()),
                         ) {
@@ -783,7 +871,7 @@ pub fn prepare_all(
                             _ => return .Err(("frontend dependency install failed", "check network access and pnpm ${pins.pnpm_version}")),
                         }
                     }
-                    match run_inherited("pnpm", ["--dir", "frontend", "build"], .Some(paths.root.clone())) {
+                    match run_pnpm_cmd(use_user_fe, paths.clone(), ["--dir", "frontend", "build"], .Some(paths.root.clone())) {
                         .Ok(0u8) => {}
                         _ => return .Err(("frontend build failed", "run pnpm --dir frontend build manually")),
                     }
@@ -792,8 +880,9 @@ pub fn prepare_all(
                         .Ok(_) => {}
                         .Err(e) => return .Err(("failed to stage frontend sources: ${e}", "check read permissions on ${paths.root}/frontend")),
                     }
-                    let rc1: u8 = match run_inherited(
-                        "pnpm",
+                    let rc1: u8 = match run_pnpm_cmd(
+                        use_user_fe,
+                        paths.clone(),
                         ["install", "--frozen-lockfile", "--filter", "@zerodeck/frontend...", "--config.confirmModulesPurge=false"],
                         .Some(stage.clone()),
                     ) {
@@ -801,7 +890,7 @@ pub fn prepare_all(
                         .Err(_) => 1u8,
                     }
                     let rc2: u8 = if rc1 == 0u8 {
-                        match run_inherited("pnpm", ["--dir", "frontend", "build"], .Some(stage.clone())) {
+                        match run_pnpm_cmd(use_user_fe, paths.clone(), ["--dir", "frontend", "build"], .Some(stage.clone())) {
                             .Ok(c) => c,
                             .Err(_) => 1u8,
                         }

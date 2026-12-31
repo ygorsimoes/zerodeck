@@ -28,6 +28,10 @@ pass() {
   printf 'clean-host-smoke: ok: %s\n' "$1"
 }
 
+BLOOD_VERSION="$(sed -n 's/^BLOOD_VERSION=//p' "${REPO}/tools/blood/toolchain.env" | head -n 1)"
+[[ -n "${BLOOD_VERSION}" ]] || fail "tools/blood/toolchain.env does not define BLOOD_VERSION"
+BLOOD_VERSION_RE="${BLOOD_VERSION//./\\.}"
+
 write_stub() {
   local path="$1"
   local content="$2"
@@ -353,7 +357,7 @@ expect_absent "Permission denied" "no raw permission error before the runtime ch
 
 run_dev native "" --native --home "${WORK}/home-native/dev-home" --no-frontend --no-demo-plugin --port 19337
 expect_nonzero "--native fails without host Blood"
-expect_ci_contains 'blood( |/)0\.0\.26|blood .*0\.0\.26' "--native error names Blood 0.0.28"
+expect_ci_contains "blood( |/)${BLOOD_VERSION_RE}|blood .*${BLOOD_VERSION_RE}" "--native error names Blood ${BLOOD_VERSION}"
 expect_ci_contains 'not found' "--native error explains Blood is absent"
 expect_contains "next:" "--native error prints a next step"
 
@@ -367,7 +371,7 @@ expect_contains "next:" "--docker missing CLI prints a next step"
 run_dev wrong-blood "${WORK}/bin-blood-old" --native --home "${WORK}/home-wrong/dev-home" --no-frontend --no-demo-plugin --port 19337
 expect_nonzero "wrong host Blood version fails"
 expect_ci_contains '0\.0\.24|version' "wrong Blood diagnostic names the version"
-expect_ci_contains '0\.0\.26' "wrong Blood diagnostic names the pinned version"
+expect_ci_contains "${BLOOD_VERSION_RE}" "wrong Blood diagnostic names the pinned version"
 expect_contains "next:" "wrong Blood diagnostic prints a next step"
 
 # 4. Docker CLI present but runtime states are distinguished.
